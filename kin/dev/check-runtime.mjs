@@ -16,6 +16,8 @@ await build({
     root + '/kin/src/health/checks.ts',
     root + '/kin/src/steward/create.ts',
     root + '/kin/src/contact/rules.ts',
+    root + '/kin/src/contact/look.ts',
+    root + '/kin/src/turn.ts',
   ],
   outdir: output, format: 'esm', platform: 'node', bundle: true, packages: 'external',
 })
@@ -27,6 +29,9 @@ try {
   const { watch } = await import(output + '/health/checks.js')
   const { CREATION_SCHEMA, inspectCreationOutput } = await import(output + '/steward/create.js')
   const { hold } = await import(output + '/contact/rules.js')
+  const { look } = await import(output + '/contact/look.js')
+  const { typed } = await import(output + '/turn.js')
+  const { memoriesOf } = await import(output + '/render.js')
   const expected = '你好呀\n\n今天过得怎么样？'
   const envelopes = [
     '🧠\nPrivate test reasoning.\n🪒' + expected,
@@ -187,6 +192,74 @@ try {
   assert.equal(hold(gapRules, { heard: heardAt, answered: heardAt }, new Date('2026-01-01T12:04:00Z')), 'just-talked')
   assert.equal(hold(gapRules, { heard: heardAt, answered: heardAt }, new Date('2026-01-01T12:10:00Z')), undefined)
   assert.equal(hold(gapRules, { heard: '2026-01-01T10:00:00Z', reached: [heardAt] }, new Date('2026-01-01T12:10:00Z')), 'just-talked')
+
+  // File paths surface in typed desktop inputs, rendered recall items, and full-history kin_conversations searches.
+  const mockStore = {
+    imageHostPath: att => `/synthetic/${att.id}.png`,
+    fileHostPath: att => `/synthetic/${att.id}.txt`,
+  }
+  const typedText = typed({
+    role: 'user',
+    source: { kind: 'user' },
+    content: [
+      { type: 'text', text: 'Synthetic caption' },
+      { type: 'image', attachment: { id: 'desk-img' } },
+      { type: 'file', attachment: { id: 'desk-doc', name: 'note.txt' } },
+    ],
+  }, mockStore)
+  assert.match(typedText, /\[图片\] \/synthetic\/desk-img\.png/)
+  assert.match(typedText, /\[文件：note\.txt\] \/synthetic\/desk-doc\.txt/)
+
+  const renderedMems = memoriesOf({
+    rendered_text: JSON.stringify({
+      id: 'mem_1',
+      text: '小美： Synthetic photo discussion',
+      basis: 'explicit',
+      facts: { artifact_paths: ['/synthetic/sample.jpg'], sources: [{ source_at: '2026-11-20T01:00:00Z', speaker_person_id: 'person:mei', recipient_person_id: 'person:mei' }] },
+    }),
+  }, id => (id === 'person:mei' ? '小美' : id))
+  assert.match(renderedMems[0].text, /文件路径：\/synthetic\/sample\.jpg/)
+
+  const baseTime = Date.parse('2026-11-20T01:00:00Z')
+  const fakeEvents = [
+    { type: 'user/message', time: baseTime, data: { source: { kind: 'kin-channel', speaker: 'person:mei' }, content: [{ type: 'text', text: '小美：[图片] /synthetic/in-sample.jpg' }] } },
+    { type: 'user/message', time: baseTime + 20_000, data: { source: { kind: 'kin-channel', speaker: 'person:mei' }, content: [{ type: 'text', text: '小美：能帮忙修一下示例照片吗' }] } },
+    { type: 'tool/result', time: baseTime + 40_000, data: { message: { isError: false, content: [{ type: 'image', attachment: { id: 'tool-edit' } }] } } },
+    ...Array.from({ length: 24 }, (_, idx) => ({
+      type: 'user/message', time: baseTime + (idx + 2) * 60_000,
+      data: { source: { kind: 'kin-channel', speaker: 'person:mei' }, content: [{ type: 'text', text: `小美：闲聊第 ${idx} 句` }] },
+    })),
+  ]
+  const fakeSession = { id: 's-mei', get seq() { return fakeEvents.length }, eventAt: seq => fakeEvents[seq] }
+  const lookHost = {
+    conversations: () => ({
+      'feishu:mei': { sessionId: 's-mei', channel: 'feishu', recipient: 'person:mei', address: { chat: 'mei', kind: 'direct' } },
+      'wechat:owner': { sessionId: 's-owner', channel: 'wechat', recipient: 'person:person_a', address: { chat: 'owner', kind: 'direct' } },
+    }),
+    ctx: {
+      get: name => name === 'attachments' ? mockStore
+        : name === 'kin' ? { scopeOf: s => ({ conversation_key: s === 's-mei' ? 'feishu:mei' : 'wechat:owner' }) }
+        : name === 'sessionController' ? { resolveAgent: async () => ({ agent: { session: fakeSession } }) }
+        : undefined,
+    },
+  }
+  const fakeDeliveries = [
+    {
+      id: 'file:s-mei:c1', kind: 'relay', key: 'wechat:owner', fromSession: 's-mei',
+      recipient: 'person:person_a', transport: 'wechat', to: { chat: 'owner', kind: 'direct' },
+      parts: [{ file: '/synthetic/relay-sample.png', kind: 'image' }], sent: [], state: 'cancelled', at: '2026-11-20T01:05:00Z',
+    },
+  ]
+  const lookRes = await look(
+    lookHost,
+    { people: [{ id: 'person:person_a', name: '主人', accounts: {} }, { id: 'person:mei', name: '小美', accounts: {} }], groups: [] },
+    's-owner', '小美', fakeDeliveries, '示例照片', 20,
+  )
+  assert.match(lookRes, /最近的话/)
+  assert.match(lookRes, /能帮忙修一下示例照片吗/)
+  assert.match(lookRes, /收到图片 \/synthetic\/in-sample\.jpg（备注：能帮忙修一下示例照片吗）/)
+  assert.match(lookRes, /生成附件 \/synthetic\/tool-edit\.png/)
+  assert.match(lookRes, /转给主人的图片 \/synthetic\/relay-sample\.png（发送失败）/)
 
   console.log('PASS: fallback before usable output; abandoned reasoning discarded; Core moment retained and deduplicated; budget thresholds, health route, creation schema & contact gap checks verified')
 } finally {

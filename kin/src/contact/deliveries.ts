@@ -32,8 +32,12 @@ export interface Delivery {
   at: string
   /** When the platform first confirmed a part; settlement retries keep this timestamp. */
   acceptedAt?: string
+  /** Session where a cross-conversation relay/tell originated, for failure feedback and history lookup. */
+  fromSession?: string
   /** Waits until then: quiet hours. */
   notBefore?: string
+  /** Retry backoff deadline before the next attempt on transient failures. */
+  retryAt?: string
   /** An unknown outcome is asked about again then. */
   checkAt?: string
   checks?: number
@@ -61,6 +65,7 @@ const MINUTE = 60_000
 /** A file part in words: what it is. */
 export const PART_WORDS = { image: '图片', voice: '语音', video: '视频', file: '文件' }
 const TRIES = 3
+const RELAY_BACKOFF_MIN = [1, 2, 5, 10, 20]
 const PERMANENT_FAILURE = /ENOENT|no such file|微信上只发|还没在微信上找过|不支持/
 const KEEP_MS = 7 * 24 * 60 * MINUTE
 const FILE = 'deliveries.json'
@@ -96,7 +101,7 @@ export class Deliveries {
   }
 
   /** A delivery under its own id: made once, and the same one when asked again. Its words change only while none has gone out. */
-  open(given: Pick<Delivery, 'id' | 'kind' | 'key' | 'recipient' | 'transport' | 'to' | 'parts'> & Pick<Delivery, 'notBefore' | 'written'>): Delivery {
+  open(given: Pick<Delivery, 'id' | 'kind' | 'key' | 'recipient' | 'transport' | 'to' | 'parts'> & Pick<Delivery, 'fromSession' | 'notBefore' | 'written'>): Delivery {
     const known = this.all[given.id]
     if (known && (known.sent.length || known.state !== 'pending')) return known
     const excerpt = given.parts.map((part) => ('text' in part ? part.text : `[${PART_WORDS[part.kind]}]`)).join(' ').slice(0, 80)
@@ -164,7 +169,7 @@ export class Deliveries {
       if (this.preparing.has(delivery.id)) continue
       if (delivery.state === 'unknown' && delivery.checkAt! <= now) {
         await line(delivery.key, async () => { if (delivery.state === 'unknown') await this.check(delivery, () => may(delivery)) })
-      } else if (delivery.state === 'pending' && !this.busy.has(delivery.id)) await line(delivery.key, () => this.send(delivery.id, () => may(delivery)))
+      } else if (delivery.state === 'pending' && !this.busy.has(delivery.id) && (!delivery.retryAt || delivery.retryAt <= now)) await line(delivery.key, () => this.send(delivery.id, () => may(delivery)))
       else if (delivery.state !== 'pending' && !delivery.remembered) await this.remember(delivery)
     }
   }
@@ -189,14 +194,23 @@ export class Deliveries {
         .catch((error: Error) => ({ state: 'unknown', reason: error.message }))
       if (sent.state === 'failed') {
         if (delivery.withdrawn) return this.close(delivery)
-        delivery.tries = sent.reason && PERMANENT_FAILURE.test(sent.reason) ? TRIES : (delivery.tries ?? 0) + 1
+        const maxTries = delivery.kind === 'relay' ? RELAY_BACKOFF_MIN.length + 1 : TRIES
+        delivery.tries = sent.reason && PERMANENT_FAILURE.test(sent.reason) ? maxTries : (delivery.tries ?? 0) + 1
         delivery.reason = sent.reason
-        if (delivery.tries < TRIES) return this.save(), delivery
+        if (delivery.tries < maxTries) {
+          if (delivery.kind === 'relay') {
+            const mins = RELAY_BACKOFF_MIN[Math.min(delivery.tries - 1, RELAY_BACKOFF_MIN.length - 1)]!
+            delivery.retryAt = new Date(Date.now() + this.host.ms(mins * MINUTE)).toISOString()
+          }
+          return this.save(), delivery
+        }
+        delete delivery.retryAt
         return this.finish(delivery, delivery.sent.length ? 'needs-review' : 'cancelled')
       }
       delivery.sent.push(sent)
       if (sent.state === 'accepted') delivery.acceptedAt ??= new Date().toISOString()
       delivery.tries = 0
+      delete delivery.retryAt
       if (sent.state === 'unknown') {
         delivery.checks = 0
         delivery.checkAt = new Date(Date.now() + this.host.ms(MINUTE)).toISOString()

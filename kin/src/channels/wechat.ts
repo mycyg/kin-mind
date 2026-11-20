@@ -315,7 +315,7 @@ export class WeChat implements Transport {
     })
     const param = response.headers.get('x-encrypted-param')
     const code = response.headers.get('x-error-code')
-    if (response.status === 500 && code === '-5104001') throw new CdnUploadInterrupted('微信媒体上传失败：500（' + code + '）')
+    if (image && (response.status >= 500 || response.status === 413)) throw new CdnUploadInterrupted(`微信媒体上传失败：${response.status}${code ? '（' + code + '）' : ''}`)
     if (!response.ok) throw new Error(`微信媒体上传失败：${response.status}${code ? '（' + code + '）' : ''}`)
     if (!param) throw new Error('微信媒体上传缺少回执')
     // The key goes as base64 of its hex, the form the receiving side reads.

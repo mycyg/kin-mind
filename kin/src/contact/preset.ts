@@ -88,12 +88,14 @@ export function apply(ctx: Context) {
 
   ctx.tools.register(defineTool({
     name: 'kin_conversations',
-    description: '看看你在别处的对话：不填 who 就列出都有哪些（谁、在哪、最近什么时候说过话）；填一个人或群的名字，就看那边最近谁说了什么、发过哪些文件及其路径和状态。'
-      + '看到了不等于要转述：说不说、说多少由你判断，别人请你别外传的话替对方守着。',
+    description: '看看你在别处的对话：不填 who 就列出都有哪些（谁、在哪、最近什么时候说过话）；填一个人或群的名字，就看最近谁说了什么、收到/发出/生成或跨对话转寄过哪些文件及其本机路径和状态。'
+      + '要翻更早聊过的事或找以前的图片/文件，可以传 query 关键词搜索整段会话历史，或加大 limit。看到了不等于要转述：说不说、说多少由你判断，别人请你别外传的话替对方守着。',
     parameters: {
       who: { type: 'string', description: '人或群的名字' },
+      query: { type: 'string', description: '可选：按关键词在整段历史对话和附件里搜索（找更早的图片、文件或某件事时填）' },
+      limit: { type: 'integer', description: '最多返回多少条对话，默认 20，最多 60' },
     },
     output: answer,
-    execute: (args, exec) => contact.look(exec.agent?.session.id ?? '', args.who),
+    execute: (args, exec) => contact.look(exec.agent?.session.id ?? '', args.who, args.query, args.limit),
   }))
 }

@@ -699,7 +699,15 @@ class Contexts:
                 text = "Delivery remains unresolved; do not claim that the user received its contents."
         elif node["kind"] == "work":
             text = node["title"]
+            paths = []
             with self.engine.db.connect() as conn:
+                for vid in node.get("versions", [])[-6:]:
+                    try:
+                        ver = self.memory._get(conn, vid)
+                        if isinstance(ver.get("path"), str) and ver["path"].strip():
+                            paths.append(ver["path"].strip())
+                    except Missing:
+                        pass
                 records = []
                 for rid in node.get("record_ids", [])[-6:]:
                     try:
@@ -709,9 +717,16 @@ class Contexts:
                             records.append(record["content"])
                     except Missing:
                         pass
-            text += "\n" + "\n".join(records)
+            paths = list(dict.fromkeys(paths))
+            if paths:
+                facts["artifact_paths"] = paths
+                text += "\n文件路径：" + "；".join(paths)
+            if records:
+                text += "\n" + "\n".join(records)
         else:
-            text = dumps({k: node[k] for k in ("name", "work_id") if k in node})
+            if node.get("path"):
+                facts["path"] = node["path"]
+            text = dumps({k: node[k] for k in ("name", "path", "work_id") if k in node})
         return {"id": node["id"], "revision": node["revision"], "basis": "observed", "text": text, "facts": facts,
                 "node_dependency": {"id": node["id"], "revision": node["revision"]}}
 

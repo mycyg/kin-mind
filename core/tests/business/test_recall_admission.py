@@ -634,3 +634,65 @@ def test_concern_and_trait_revisions_do_not_reinject_when_global_state_ticks(sys
     second = Contexts(mind).build(QUERY, purpose="chat", session="s-rev", event_id="t2", automatic=True)
     second_ids = {e["id"] for e in second["index"]}
     assert "c-match" not in second_ids and "c-unrelated" not in second_ids
+
+
+def test_inbound_outbound_and_created_file_paths_persist_and_surface_in_recall(tmp_path):
+    from kin_mind import host
+    from kin_mind.recall_facts import source_facts
+
+    clock = [datetime(2026, 9, 20, 4, tzinfo=timezone.utc)]
+    engine = Engine(tmp_path / "db")
+    mind = Mind(engine, SCOPE, clock=lambda: clock[0].isoformat(timespec="microseconds"))
+    memory = MemoryContinuity(mind)
+    init = engine.receive(SourceInput(namespace="synthetic", key="init", text="fixture init", scope=SCOPE,
+                                      authority="explicit", occurred_at=mind.clock(), extract=False))["id"]
+    mind.initialize(agent_version="fixture-v1", evidence_ids=[init])
+    memory.configure({"records": True, "context": True, "manifests": True, "semantic": True})
+
+    inbound_file = tmp_path / "inbound_photo.jpg"
+    inbound_file.write_bytes(b"synthetic-jpg-bytes")
+    edited_file = tmp_path / "edited_poster.png"
+    edited_file.write_bytes(b"synthetic-png-bytes")
+
+    inbound_sid = engine.receive(SourceInput(
+        namespace="kin-owner-input", key="msg-in", text=f"SyntheticFriend：[图片] {inbound_file}",
+        scope=SCOPE, authority="explicit", occurred_at=mind.clock(), extract=False,
+        metadata={"role": "user", "host_event": "message"},
+    ))["id"]
+    inbound_root = engine.source(inbound_sid)["record_ids"][0]
+    ep = engine.add_record(RecordInput(
+        kind="episode", title="landscape photo", content="她发了一张风景照片来",
+        scope=SCOPE, source_ids=[inbound_sid], evidence_ids=[inbound_root], confirmation="explicit",
+    ), "landscape-photo-ep")
+
+    cfg = {"root": str(engine.db.root), "scope": SCOPE.model_dump(), "agent_version": "fixture-v1", "session_id": "s-file"}
+    res_obs = host.dispatch(cfg, "runtime-event", {
+        "id": "obs-in-0", "kind": "artifact-observed", "at": mind.clock(),
+        "input_source_ids": [inbound_sid], "artifact": {"path": str(inbound_file)},
+        "text": f"收到图片：{inbound_file}", "no_appraisal": True,
+    })
+    assert "appraisal" not in res_obs
+    res_crt = host.dispatch(cfg, "runtime-event", {
+        "id": "crt-edit-0", "kind": "artifact-created", "at": mind.clock(), "task_id": "synthetic-edit",
+        "artifact": {"path": str(edited_file)}, "text": "合成示例海报", "no_appraisal": True,
+    })
+    assert "appraisal" not in res_crt
+    with engine.db.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM mind_appraisals").fetchone()[0] == 0
+
+    built = Contexts(mind).build(query="风景 inbound_photo edited_poster", purpose="read", mode="deep",
+                                allow_model=False, budget=4000)
+    assert str(inbound_file) in built["text"]
+    assert str(edited_file) in built["text"]
+    chat_built = Contexts(mind).build(query="风景 inbound_photo edited_poster", purpose="chat", mode="light", budget=4000)
+    assert str(inbound_file) in chat_built["rendered_text"]
+    assert str(edited_file) in chat_built["rendered_text"]
+    with engine.db.connect() as conn:
+        facts = source_facts(conn, SCOPE.key(), [inbound_sid], mind.clock())
+    assert facts.get("artifact_paths") == [str(inbound_file)]
+
+    engine.delete(inbound_sid)
+    with engine.db.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM records WHERE id=?", (ep["id"],)).fetchone()[0] == 0
+        after_erase = source_facts(conn, SCOPE.key(), [inbound_sid], mind.clock())
+    assert after_erase == {}

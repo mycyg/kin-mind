@@ -116,7 +116,7 @@ class ContinuityManifest:
             facts = {k: event[k] for k in ('kind', 'at', 'task_id', 'tool_call_id', 'state', 'operation_status', 'account_basis') if k in event}
             if event['kind'] == 'task-result':
                 facts['public_result'] = event.get('text', '')
-            facts['artifact'] = {k: artifact[k] for k in ('id', 'artifact_id', 'name', 'bytes', 'media_type', 'work_id') if k in artifact}
+            facts['artifact'] = {k: artifact[k] for k in ('id', 'artifact_id', 'name', 'path', 'bytes', 'media_type', 'work_id') if k in artifact}
             facts['created_by'] = event.get('actor', 'Kin') if event['kind'] == 'artifact-created' else 'unknown'
             facts['journal_state'] = 'pending-semantic-ingestion'
             item = {'id': 'journal:' + event['id'], 'revision': event.get('seq', event.get('revision', 1)), 'text': dumps(facts),

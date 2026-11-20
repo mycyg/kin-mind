@@ -10,7 +10,7 @@
  */
 import type { AssistantStreamFrame } from '@deepseek-ai/dsh-agent'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { basename, extname, relative, resolve, sep } from 'node:path'
 import type { Part, Transport, Transports } from '../channels/transport.js'
 import type { Host } from '../index.js'
@@ -57,8 +57,8 @@ export interface ContactService {
   voice(sessionId: string, callId: string, text: string, style?: string): Promise<string>
   /** The sticker from her meme library that best fits `meaning`, in the conversation she is in. */
   sticker(sessionId: string, callId: string, meaning: string): Promise<string>
-  /** Her other conversations from the one she is in (look.ts): all of them, or the latest said in those with `who`. */
-  look(sessionId: string, who?: string): Promise<string>
+  /** Her other conversations from the one she is in (look.ts): all of them, or what was said and shared with `who`. */
+  look(sessionId: string, who?: string, query?: string, limit?: number): Promise<string>
   /** The people and groups she can tell things to. */
   names(): string[]
   /** Bound destinations and agendas for her main heartbeat review. */
@@ -105,11 +105,24 @@ export function contact(host: Host) {
     ctx.effect(() => () => { transports = undefined }, 'kin transports gone')
   })
 
+  const existingFileOf = (delivery: Delivery) => {
+    for (const part of delivery.parts) {
+      if ('file' in part) {
+        try { if (existsSync(part.file) && statSync(part.file).isFile()) return part.file } catch {}
+      }
+    }
+  }
+
   /** A delivery that is no longer pending: Core settles its attempt, her memory and the conversation hear what she sent. */
   async function settled(delivery: Delivery) {
     const accepted = delivery.sent.filter((sent) => sent.state === 'accepted')
     const ids = accepted.map((sent, index) => sent.platformId ?? `${delivery.id}:${index}`)
-    const words = delivery.parts.slice(0, accepted.length).map((part, index) => ('text' in part ? part.text : `[${PART_WORDS[part.kind]}：${basename(part.file)}${accepted[index]?.preview ? '，缩小的预览' : ''}]`)).join('\n\n')
+    const formatParts = (parts: Delivery['parts'], receipts?: Delivery['sent']) => parts.map((part, index) => (
+      'text' in part ? part.text
+        : `[${PART_WORDS[part.kind]}：${basename(part.file)}${receipts?.[index]?.preview ? '，缩小的预览' : ''}] ${part.file}`
+    )).join('\n\n')
+    const words = formatParts(delivery.parts.slice(0, accepted.length), accepted)
+    const filePath = existingFileOf(delivery)
     const scope = { recipient_person_id: delivery.recipient, conversation_key: delivery.key }
     const told = delivery.state === 'accepted' || (delivery.state === 'needs-review' && accepted.length > 0)
     if (delivery.kind === 'contact') {
@@ -128,7 +141,8 @@ export function contact(host: Host) {
         if (delivery.kind === 'reply' && delivery.parts.some(part => 'file' in part)) {
           await host.mind.call('runtime-event', {
             id: delivery.id, kind: 'delivery', at: delivery.at, text: words, state: 'accepted', message_id: ids[0], message_ids: ids,
-            channel: delivery.transport, delivery_id: delivery.id, origin: 'reply', expected_bubbles: delivery.parts.length, ...scope,
+            channel: delivery.transport, delivery_id: delivery.id, origin: 'reply', expected_bubbles: delivery.parts.length,
+            ...(filePath ? { artifact: { path: filePath } } : {}), ...scope,
           })
         }
       }
@@ -140,7 +154,8 @@ export function contact(host: Host) {
         // Her words are hers in memory, and the conversation they went to knows she said them.
         await host.mind.call('runtime-event', {
           id: delivery.id, kind: 'delivery', at: delivery.at, text: words, state: 'accepted', message_id: ids[0], message_ids: ids,
-          channel: delivery.transport, delivery_id: delivery.id, origin: delivery.kind, expected_bubbles: delivery.parts.length, ...scope,
+          channel: delivery.transport, delivery_id: delivery.id, origin: delivery.kind, expected_bubbles: delivery.parts.length,
+          ...(filePath ? { artifact: { path: filePath } } : {}), ...scope,
         })
         // A conversation not opened in this home yet (a delivery carried over from an old one) has no session to tell.
         const session = host.conversations()[delivery.key]?.sessionId
@@ -149,6 +164,23 @@ export function contact(host: Host) {
         }
         // After a send her review looks again.
         host.heartbeat.nudge()
+      }
+    } else if (!told && delivery.kind === 'relay' && (delivery.state === 'cancelled' || delivery.state === 'needs-review')) {
+      const failedText = formatParts(delivery.parts)
+      await host.mind.call('runtime-event', {
+        id: delivery.id, kind: 'delivery', at: delivery.at,
+        text: `${failedText}\n（发送失败：${delivery.reason ?? '平台拒收'}）`, state: 'canceled',
+        channel: delivery.transport, delivery_id: delivery.id, origin: 'relay', expected_bubbles: delivery.parts.length,
+        ...(filePath ? { artifact: { path: filePath } } : {}), no_appraisal: true, ...scope,
+      })
+      const targetSession = host.conversations()[delivery.key]?.sessionId
+      if (delivery.fromSession && delivery.fromSession !== targetSession) {
+        await conversations.say(
+          delivery.fromSession,
+          'failed:' + delivery.id,
+          failedText,
+          `你转给${nameOf(find(delivery.recipient))}（${whereOf(delivery.transport)}）的内容多次重试后未能送达（${delivery.reason ?? '平台拒收'}），如需补发可换对方其他可用渠道或稍后再试`,
+        ).catch((error: Error) => host.log(`contact: relay failure not told: ${error.message}`))
       }
     }
     if ((delivery.kind === 'reply' || delivery.kind === 'relay') && delivery.recipient === OWNER && delivery.transport !== 'app') {
@@ -216,14 +248,18 @@ export function contact(host: Host) {
       && (row.state === 'pending' || row.state === 'unknown') && row.parts.some(p => 'file' in p && p.file === part.file && Boolean(p.original) === Boolean(part.original)))
     const delivery = pending || deliveries.open({
       id, kind: relay ? 'relay' : 'reply', key, recipient: target?.recipient ?? scope.recipient_person_id, transport: conversation.channel,
-      to: conversation.address, parts: [part], ...(relay && quiet(rules) ? { notBefore: quietEnds(rules).toISOString() } : {}),
+      to: conversation.address, parts: [part], ...(relay ? { fromSession: sessionId } : {}),
+      ...(relay && quiet(rules) ? { notBefore: quietEnds(rules).toISOString() } : {}),
     })
     const sent = pending || await conversations.queue(key, () => deliveries.send(delivery.id, () => reaching.may(delivery))) as Delivery
     if (sent.state === 'accepted' || sent.state === 'unknown') void remember()
     if (sent.state === 'accepted') return sent.sent[0]?.preview ? '微信已接收缩小的 JPEG 预览，原图仍在本机。' : '发过去了。'
     if (sent.state === 'unknown') return '发出去了，但还没确认对方收到；会按原来的编号核对，不用再发。'
     if (sent.state === 'pending' && !sent.reason) return '附件还在投递队列里，等渠道可用、允许投递时再发。'
-    throw new Error(`附件未发出：${sent.reason ?? '平台拒收'}${sent.state === 'pending' ? '。原投递会自动重试，无需再提交。' : ''}`)
+    const recipientId = target?.recipient ?? scope.recipient_person_id
+    const alts = placesOf(recipientId).filter((p) => p.channel !== 'app' && p.channel !== conversation.channel).map((p) => whereOf(p.channel))
+    const altHint = alts.length ? `；${nameOf(find(recipientId))}还有可用渠道：${alts.join('、')}，如急需送达可直接指定 via="${alts[0]}" 重发` : ''
+    throw new Error(`附件未发出：${sent.reason ?? '平台拒收'}${sent.state === 'pending' ? '。原投递会自动退避重试' : ''}${altHint}`)
   }
 
   /** The names she can tell things to: every person and group, as the owner named them. */
@@ -274,7 +310,7 @@ export function contact(host: Host) {
       if (host.heartbeat.frozen && from.channel === 'own') return '小光把你的后台冻结了，这会儿不往外发；等解冻以后再说。'
       const delivery = deliveries.open({
         id: `relay:${sessionId}:${callId}`, kind: 'relay', key: place.key, recipient: target.id, transport: place.channel, to: place.address,
-        parts: partsOf(text), ...(quiet(rules) ? { notBefore: quietEnds(rules).toISOString() } : {}),
+        parts: partsOf(text), fromSession: sessionId, ...(quiet(rules) ? { notBefore: quietEnds(rules).toISOString() } : {}),
       })
       const sent = await conversations.queue(place.key, () => deliveries.send(delivery.id, () => reaching.may(delivery))) as Delivery
       if (sent.state === 'accepted') return `已经告诉${nameOf(target)}了。`
@@ -340,7 +376,7 @@ export function contact(host: Host) {
       const until = asked(activity(recipient))
       return until && clock(until)
     },
-    look: (sessionId, who) => look(host, people, sessionId, who, deliveries.list()),
+    look: (sessionId, who, query, limit) => look(host, people, sessionId, who, deliveries.list(), query, limit),
     names: () => everyone().map(nameOf),
   } satisfies ContactService)
 

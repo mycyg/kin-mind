@@ -19,6 +19,8 @@ interface Facts {
   occurred_at?: string
   /** `imagined` for a dream: never something that happened. */
   content_class?: string
+  artifact_paths?: string[]
+  path?: string
   sources?: Source[]
 }
 
@@ -94,7 +96,11 @@ export function memoriesOf(answer: Answer, name: Names): Memory[] {
     // A message from someone else is kept with their name in front ("小美：…"); who said it says that already.
     const words = wordsOf(item)
     const named = speakers.length === 1 ? name(speakers[0]!) + '：' : ''
-    const text = named && words.startsWith(named) ? words.slice(named.length) : words
+    const rawText = named && words.startsWith(named) ? words.slice(named.length) : words
+    const extraPaths = [...new Set([...(facts?.artifact_paths ?? []), ...(facts?.path ? [facts.path] : [])])]
+      .filter((p) => p && !rawText.includes(p))
+    const text = rawText && extraPaths.length ? `${rawText}（文件路径：${extraPaths.join('；')}）`
+      : rawText || (extraPaths.length ? `文件路径：${extraPaths.join('；')}` : '')
     const basis = facts?.content_class === 'imagined' ? 'imagined' : item.basis ?? item.evidence?.[0]?.basis ?? null
     return text ? [{ id: item.id ?? null, text, at: atOf(facts), who: whoOf(facts, name), basis }] : []
   })
@@ -108,7 +114,7 @@ function strings(value: unknown, any = false): string[] {
   if (typeof value === 'string') return any && value.trim() ? [value.trim()] : []
   if (Array.isArray(value)) return value.flatMap((entry) => strings(entry, any || typeof entry === 'string'))
   if (!value || typeof value !== 'object') return []
-  return Object.entries(value).flatMap(([key, entry]) => strings(entry, any || ['text', 'content', 'title', 'summary', 'instruction', 'goal', 'topic'].includes(key)))
+  return Object.entries(value).flatMap(([key, entry]) => strings(entry, any || ['text', 'content', 'title', 'summary', 'instruction', 'goal', 'topic', 'path'].includes(key)))
 }
 
 /** The words of a value whose shape is not one read here, so nothing Core gave is dropped unseen: its texts, else every string in it. */

@@ -336,7 +336,7 @@ def _store_key(path):
 
 
 def search_text(node):
-    text = " ".join(str(node.get(k, "")) for k in ("title", "topic", "summary", "name", "task_ids", "about_ids"))
+    text = " ".join(str(node.get(k, "")) for k in ("title", "topic", "summary", "name", "path", "task_ids", "about_ids"))
     return text + " " + " ".join(b.get("text", "") for b in (node.get("bubbles") or {}).values() if isinstance(b, dict))
 
 

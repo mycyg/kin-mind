@@ -18,6 +18,7 @@ import type { ImageMediaType } from '@deepseek-ai/dsh-attachment'
 import { createUserMessage, type ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import { SessionSeq } from '@deepseek-ai/dsh-session'
+import { existsSync, statSync } from 'node:fs'
 import { open, readFile } from 'node:fs/promises'
 import { imageType } from '../channels/store.js'
 import { extname } from 'node:path'
@@ -214,6 +215,21 @@ export class Conversations {
       recipient_person_id: recipient.id, conversation_key: key, conversation_kind: group ? 'group' : 'p2p',
       ...(speaker ? { speaker_person_id: speaker.id } : {}),
     })
+    for (const [idx, file] of (message.files ?? []).entries()) {
+      if (file.kind === 'voice') continue
+      let regular = false
+      try { regular = existsSync(file.path) && statSync(file.path).isFile() } catch {}
+      if (!regular) continue
+      await this.host.mind.call('runtime-event', {
+        id: `${mark}:file:${idx}`, kind: 'artifact-observed', at: message.at, session: conversation.sessionId,
+        channel: message.transport, conversation_key: key, conversation_kind: group ? 'group' : 'p2p',
+        recipient_person_id: recipient.id, ...(speaker ? { speaker_person_id: speaker.id, actor: speaker.id } : {}),
+        input_source_ids: [remembered.source_id],
+        artifact: { path: file.path, ...(file.name ? { name: file.name } : {}) },
+        text: `${speaker ? nameOf(speaker) : message.senderName || '对方'}发来${PART_WORDS[file.kind]}${file.name ? '（' + file.name + '）' : ''}：${file.path}${message.text?.trim() ? ' — ' + message.text.trim() : ''}`,
+        no_appraisal: true,
+      }).catch((error: Error) => this.host.log(`contact: file observation not recorded: ${error.message}`))
+    }
     this.inbox.seen = [...this.inbox.seen, mark].slice(-500)
     this.heard(recipient.id, message.at, key)
     const images = (message.files ?? []).flatMap((file) => (file.kind === 'image' ? [file.preview ?? file.path] : []))

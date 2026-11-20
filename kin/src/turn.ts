@@ -14,9 +14,42 @@ export function textOf(message: { role?: string; content: readonly { type: strin
   return message.content.flatMap((block) => (block.type === 'text' && block.text ? [message.role === 'assistant' ? answerText(block.text) : block.text] : [])).join('\n').trim()
 }
 
-/** What the owner typed in the app, with a word for each picture or file sent along; a platform's arrivals name theirs already. */
-export function typed(message: UserMessage): string {
-  const sent = message.content.flatMap((block) => (block.type === 'image' ? ['[图片]'] : block.type === 'file' ? [`[文件：${block.attachment.name}]`] : []))
+export interface AttachmentPaths {
+  imageHostPath(attachment: any): string | undefined
+  fileHostPath(attachment: any): string | undefined
+}
+
+export function attachmentPathsOf(
+  content: readonly { type: string; attachment?: any }[],
+  store?: AttachmentPaths,
+): { kind: 'image' | 'file'; path: string; name?: string }[] {
+  if (!store) return []
+  return content.flatMap<{ kind: 'image' | 'file'; path: string; name?: string }>((block) => {
+    if (block.type === 'image' && block.attachment) {
+      const path = store.imageHostPath(block.attachment)
+      return path ? [{ kind: 'image' as const, path }] : []
+    }
+    if (block.type === 'file' && block.attachment) {
+      const path = store.fileHostPath(block.attachment)
+      return path ? [{ kind: 'file' as const, path, ...(block.attachment.name ? { name: String(block.attachment.name) } : {}) }] : []
+    }
+    return []
+  })
+}
+
+/** What the owner typed in the app, with a word (and host path when available) for each picture or file sent along; a platform's arrivals name theirs already. */
+export function typed(message: UserMessage, store?: AttachmentPaths): string {
+  const sent = message.content.flatMap((block) => {
+    if (block.type === 'image') {
+      const path = store?.imageHostPath(block.attachment)
+      return [path ? `[图片] ${path}` : '[图片]']
+    }
+    if (block.type === 'file') {
+      const path = store?.fileHostPath(block.attachment)
+      return [path ? `[文件：${block.attachment.name}] ${path}` : `[文件：${block.attachment.name}]`]
+    }
+    return []
+  })
   return [textOf(message), ...sent].filter(Boolean).join('\n')
 }
 
@@ -48,11 +81,11 @@ export function lastTurn(agent: Agent) {
  * id (preset.ts records it as the turn starts), what came from a channel by each arrival's (contact/conversations.ts).
  * Once she has answered and more was said mid-turn, it is what came after her last words.
  */
-export function heard(agent: Agent): { id: string; text: string }[] {
+export function heard(agent: Agent, store?: AttachmentPaths): { id: string; text: string }[] {
   const said = (events: ReturnType<typeof lastTurn>) => events.flatMap((event) => {
     if (event.type !== 'user/message' || !spoken(event.data)) return []
     const { source } = event.data
-    const text = source.kind === 'kin-channel' ? textOf(event.data) : typed(event.data)
+    const text = source.kind === 'kin-channel' ? textOf(event.data) : typed(event.data, store)
     if (!text) return []
     return source.kind === 'kin-channel' ? source.inputs.map((id) => ({ id, text })) : [{ id: event.data.id as string, text }]
   })

@@ -4,11 +4,13 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type {} from '@deepseek-ai/dsh-attachment'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-compaction'
 import { createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionSeq, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { existsSync, statSync } from 'node:fs'
 import type {} from './index.js'
 import { agenda } from './calendar.js'
 import * as calendarTools from './calendar-tools.js'
@@ -23,7 +25,7 @@ import { PROVIDER } from './models.js'
 import { RECALL, renderContext, stamp, when } from './render.js'
 import * as steward from './steward/preset.js'
 import * as talk from './talk/preset.js'
-import { heard, spoken, textOf, typed } from './turn.js'
+import { attachmentPathsOf, heard, spoken, textOf, typed } from './turn.js'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -98,7 +100,7 @@ export function apply(ctx: Context) {
   ctx.effect(() => ctx.systemPrompt.section({ name: 'kin-reply-envelope', order: ctx.systemPrompt.getSectionOrder('TOOL_SUBAGENT'), text: REPLY_INSTRUCTION }), 'kin reply envelope')
   ctx.on('agent/request', async ({ agent, turn, step }, next) => {
     const request = await next()
-    const input = heard(agent).at(-1)
+    const input = heard(agent, ctx.get('attachments')).at(-1)
     const sourceIds = [...restsOf(agent.session)].filter(id => !kin.erased.has(id) && /^(?:src|mem)_/.test(id)).slice(-200)
     kin.replyTargets.set(agent.session.id, {
       id: `note:${agent.session.id}:${turn}:${step}`,
@@ -319,20 +321,42 @@ export function apply(ctx: Context) {
   // Messages heard as their turn started (by message id, which is how Core knows them), not to be taken in twice.
   const taken = new Set<string>()
 
+  const isRegularFile = (filePath: string) => {
+    try { return existsSync(filePath) && statSync(filePath).isFile() } catch { return false }
+  }
+
+  const recordMessageAttachments = (
+    session: string, messageId: string, at: string, sourceId: string,
+    content: readonly { type: string; attachment?: any }[],
+  ) => {
+    const scope = kin.scopeOf(session)
+    for (const [idx, att] of attachmentPathsOf(content, ctx.get('attachments')).entries()) {
+      if (!isRegularFile(att.path)) continue
+      void kin.mind.call('runtime-event', {
+        id: `${messageId}:file:${idx}`, kind: 'artifact-observed', at, session,
+        speaker_person_id: OWNER, actor: OWNER, input_source_ids: [sourceId],
+        artifact: { path: att.path, ...(att.name ? { name: att.name } : {}) },
+        text: `收到${att.kind === 'image' ? '图片' : '文件'}：${att.path}`, no_appraisal: true, ...scope,
+      }).catch(warn('attachment observation not recorded'))
+    }
+  }
+
   /** The owner's words join her memory; what came from a channel already did as it arrived. */
   async function hear(session: string, messages: UserMessage[]) {
     let source = ''
+    const store = ctx.get('attachments')
     for (const message of messages) {
       if (message.source.kind === 'kin-channel') {
         source = message.source.source
         continue
       }
-      const text = spoken(message) ? typed(message) : ''
+      const text = spoken(message) ? typed(message, store) : ''
       if (!text) continue
       const at = new Date().toISOString()
       ;({ source_id: source } = await kin.mind.call('ingest', {
         id: message.id, text, at, session, speaker_person_id: OWNER, ...kin.scopeOf(session),
       }))
+      recordMessageAttachments(session, message.id, at, source, message.content)
       taken.add(message.id)
     }
     return source
@@ -342,14 +366,25 @@ export function apply(ctx: Context) {
     const session = agent.session
     const end = Number(session.seq)
     const scope = kin.scopeOf(session.id)
+    const store = ctx.get('attachments')
     for (let seq = kin.recorded(session.id); seq < end; seq++) {
       const event = session.eventAt(SessionSeq(seq))
       const at = event && new Date(event.time).toISOString()
       const id = `${session.id}:${seq}`
       if (event?.type === 'user/message' && event.data.source.kind === 'user') {
-        const text = typed(event.data)
+        const text = typed(event.data, store)
         if (text && !taken.delete(event.data.id)) {
-          await kin.mind.call('ingest', { id: event.data.id, text, at, session: session.id, speaker_person_id: OWNER, ...scope })
+          const { source_id } = await kin.mind.call<{ source_id: string }>('ingest', { id: event.data.id, text, at, session: session.id, speaker_person_id: OWNER, ...scope })
+          recordMessageAttachments(session.id, event.data.id, at!, source_id, event.data.content)
+        }
+      } else if (event?.type === 'tool/result' && !event.data.message.isError) {
+        const found = attachmentPathsOf(event.data.message.content, store).filter((att) => isRegularFile(att.path))
+        for (const [idx, att] of found.entries()) {
+          await kin.mind.call('runtime-event', {
+            id: `${id}:artifact:${idx}`, kind: 'artifact-created', at, session: session.id,
+            artifact: { path: att.path, ...(att.name ? { name: att.name } : {}) },
+            text: `对话工具生成的${att.kind === 'image' ? '图片' : '文件'}：${att.path}`, no_appraisal: true, ...scope,
+          }).catch(warn('tool artifact not recorded'))
         }
       } else if (event?.type === 'user/message' && event.data.source.kind === 'kin-context' && event.data.source.receipt) {
         // A receipt Core itself refuses (its window has moved on, the record is gone) is let go; one her mind

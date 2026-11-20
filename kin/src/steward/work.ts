@@ -23,17 +23,19 @@
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import type {} from '@deepseek-ai/dsh-agent-team'
+import type {} from '@deepseek-ai/dsh-attachment'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionSeq, type Session, type SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-projection'
 import type {} from '@deepseek-ai/dsh-subagent'
 import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync, type Dirent } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { isAbsolute, join, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { Host } from '../index.js'
 import { PROVIDER } from '../models.js'
+import { attachmentPathsOf } from '../turn.js'
 import { WORKER_PRESET, textOf } from './helpers.js'
 import type { Permit } from './permission.js'
 
@@ -68,6 +70,8 @@ export interface Work {
   told?: string[]
   /** The worker's closing message. */
   result?: string
+  /** Local paths of files/images created or returned by this work (persisted for scratch tasks). */
+  files?: string[]
   /** What its ending still owes: its place in her memory (how it ended, in Core's word) and word of it in the conversation that asked. */
   owed?: { memory?: string; word?: true }
   /** For running work: the last thing the worker said or did. */
@@ -207,12 +211,86 @@ export function work(host: Host, permit: Permit) {
     for (const timer of [...quiet.values(), ...asking.values()]) clearTimeout(timer)
   }, 'kin steward waits')
 
+  const isRegularFile = (filePath: string) => {
+    try { return existsSync(filePath) && statSync(filePath).isFile() } catch { return false }
+  }
+
+  /** Collect tool-returned attachments and persist non-empty scratch outputs before the temp folder is removed. */
+  const harvestFiles = (item: Work, session: Session): string[] => {
+    const out: string[] = []
+    const store = ctx.get('attachments')
+    const sessions: Session[] = [session]
+    for (const member of roster(item)) {
+      if (member.role === 'teammate') {
+        const sub = live(member.id)?.session
+        if (sub) sessions.push(sub)
+      }
+    }
+    for (const s of sessions) {
+      for (let seq = 0; seq < Number(s.seq); seq++) {
+        const event = s.eventAt(SessionSeq(seq))
+        if (event?.type === 'tool/result' && !event.data.message.isError) {
+          for (const att of attachmentPathsOf(event.data.message.content, store)) {
+            if (isRegularFile(att.path)) out.push(att.path)
+          }
+        }
+      }
+    }
+    if (item.scratch && existsSync(item.folder)) {
+      const scratchFiles: string[] = []
+      const walk = (dir: string, depth: number) => {
+        if (depth > 3 || scratchFiles.length >= 12) return
+        let entries: Dirent<string>[]
+        try { entries = readdirSync(dir, { withFileTypes: true }) } catch { return }
+        for (const entry of entries) {
+          if (entry.name.startsWith('.')) continue
+          const full = join(dir, entry.name)
+          if (entry.isDirectory()) walk(full, depth + 1)
+          else if (entry.isFile()) {
+            try {
+              const st = statSync(full)
+              if (st.size > 0 && st.size <= 50 * 1024 * 1024) scratchFiles.push(full)
+            } catch {}
+          }
+          if (scratchFiles.length >= 12) break
+        }
+      }
+      walk(item.folder, 0)
+      if (scratchFiles.length) {
+        const destBase = join(host.file('works'), item.id)
+        for (const src of scratchFiles) {
+          try {
+            const dest = join(destBase, relative(item.folder, src))
+            mkdirSync(dirname(dest), { recursive: true, mode: 0o700 })
+            copyFileSync(src, dest)
+            if (isRegularFile(dest)) out.push(dest)
+          } catch {}
+        }
+      }
+    }
+    return [...new Set(out)].slice(0, 16)
+  }
+
   /** The outcome joins her memory as something that happened. */
-  const remember = (item: Work, status: string) => mind.call('runtime-event', {
-    id: `work:${item.id}:${item.ended}`, kind: 'task-result', at: item.ended, task_id: item.id, session: item.session,
-    ...ctx.get('kin')?.scopeOf(item.session), operation_status: status, account_basis: 'model',
-    label: item.label, folder: item.folder, text: item.result || item.label,
-  })
+  const remember = async (item: Work, status: string) => {
+    const scope = ctx.get('kin')?.scopeOf(item.session)
+    const files = (item.files ?? []).filter(isRegularFile)
+    for (const [idx, fp] of files.entries()) {
+      await mind.call('runtime-event', {
+        id: `work:${item.id}:artifact:${idx}`, kind: 'artifact-created', at: item.ended,
+        task_id: item.id, session: item.session, ...scope,
+        artifact: { path: fp }, text: `帮手「${item.label}」产出的文件：${fp}`, no_appraisal: true,
+      }).catch(() => {})
+    }
+    const base = item.result || item.label
+    const text = files.length ? `${base}\n产出的文件路径：${files.join('；')}` : base
+    return mind.call('runtime-event', {
+      id: `work:${item.id}:${item.ended}`, kind: 'task-result', at: item.ended, task_id: item.id, session: item.session,
+      ...scope, operation_status: status, account_basis: 'model',
+      label: item.label, folder: item.folder, text,
+      ...(files[0] ? { artifact: { path: files[0] } } : {}),
+    })
+  }
 
   /** She hears of it in the conversation that asked (how it ended, unless said otherwise), and says it in her own words. */
   const tellHer = async (item: Work, what: string, summary = SAID[item.state]) => {
@@ -225,9 +303,13 @@ export function work(host: Host, permit: Permit) {
   }
 
   /** How an ending is told to her. */
-  const closing = (item: Work) => (item.state === 'interrupted'
-    ? '因为 DSH 重启停在了半路，没有做完。要它接着做，用 kin_work_tell 跟它说一声；要不要接着做、要不要告诉对方，你来定。'
-    : `${SAID[item.state]}。${item.result ? `它最后说：\n${item.result}` : '它没留下话。'}`)
+  const closing = (item: Work) => {
+    if (item.state === 'interrupted') {
+      return '因为 DSH 重启停在了半路，没有做完。要它接着做，用 kin_work_tell 跟它说一声；要不要接着做、要不要告诉对方，你来定。'
+    }
+    const extra = item.files?.length ? '\n产出的文件路径：\n' + item.files.map((f) => `- ${f}`).join('\n') : ''
+    return `${SAID[item.state]}。${item.result ? `它最后说：\n${item.result}` : '它没留下话。'}${extra}`
+  }
 
   // An ending reaches her memory and the conversation that asked. What did not get through (her mind away, the
   // conversation not open) stays owed on the work itself and is tried again each minute, for a day.
@@ -260,10 +342,12 @@ export function work(host: Host, permit: Permit) {
     briefed.delete(item.id)
     const ending = lastTurn(session)
     const teamFailed = item.team && roster(item).some((member) => member.status === 'failed') && !ending?.said.trim()
+    const files = harvestFiles(item, session)
     Object.assign(item, {
       // A stopped team's lead may have ended its own last turn well before the stop.
       state: stopping.delete(item.id) ? 'stopped' : teamFailed ? 'failed' : ENDINGS[ending?.reason.kind ?? ''] ?? 'failed', ended: new Date().toISOString(),
-      result: ending?.said.slice(0, 2000) || undefined, owed: { memory: teamFailed ? 'failed' : ending?.reason.kind ?? 'unknown', word: true },
+      result: ending?.said.slice(0, 2000) || undefined, ...(files.length ? { files } : {}),
+      owed: { memory: teamFailed ? 'failed' : ending?.reason.kind ?? 'unknown', word: true },
     })
     if (item.scratch && item.folder.startsWith(join(tmpdir(), 'kin-bg'))) {
       try { rmSync(item.folder, { recursive: true, force: true }) } catch {}

@@ -520,9 +520,10 @@ def _dispatch(config, action, request):
     if action == "configure-memory":
         return memory.configure(request)
     if action == "runtime-event":
+        no_appraisal = bool(request.pop("no_appraisal", False))
         result = memory.ingest(request)
         # What she said in a group is remembered; no review waits for it there (as with group talk, `ingest`).
-        if result.get("source_id") and memory.settings()["semantic"] and not request.get("historical") and not _conversation(request, None).get("conversation_kind") == "group":
+        if not no_appraisal and result.get("source_id") and memory.settings()["semantic"] and not request.get("historical") and not _conversation(request, None).get("conversation_kind") == "group":
             result["appraisal"] = jobs.enqueue([result["source_id"]], config["agent_version"], origin="reflection", stimulus="delivery" if request["kind"] == "delivery" else "runtime-result")
         return result
     if action == "memory-context":
