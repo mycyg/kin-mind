@@ -318,10 +318,16 @@ def _store(conn, scope, state, identifier, decision, at):
     mutation runs before its own revision is taken. In a document whose references are kept slim
     (evidence_refs), the archived decision's are kept the same way."""
     from .evidence_refs import marked, slimmed
-    conn.execute(f"INSERT INTO {TABLE} VALUES(?,?,?,?,?,?,?,?)",
-                 (scope, identifier, decision.get("decision") or "", decision.get("revision") or 0,
-                  decision.get("updated_at") or "", at, state["revision"] + 1,
-                  dumps(slimmed(decision) if marked(state) else decision)))
+    conn.execute(
+        f"INSERT INTO {TABLE}(scope,id,decision,revision,updated_at,archived_at,archived_revision,data) "
+        "VALUES(?,?,?,?,?,?,?,?) "
+        "ON CONFLICT(scope,id) DO UPDATE SET "
+        "decision=excluded.decision, revision=excluded.revision, updated_at=excluded.updated_at, "
+        "archived_at=excluded.archived_at, archived_revision=excluded.archived_revision, data=excluded.data",
+        (scope, identifier, decision.get("decision") or "", decision.get("revision") or 0,
+         decision.get("updated_at") or "", at, state["revision"] + 1,
+         dumps(slimmed(decision) if marked(state) else decision)),
+    )
 
 
 def _counted(conn, scope, state):

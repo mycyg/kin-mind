@@ -596,3 +596,26 @@ def test_reconsidered_decision_memory_still_depends_on_the_copied_result(setup, 
     settle(mind.engine)
     assert all(row["deleted"] for row in entries(mind).values())
     assert texts_everywhere(mind.engine, MARKER) == set()
+
+
+def test_archiving_decision_already_present_in_archive_upserts_cleanly(setup):
+    """If an exploration decision id already exists in the archive table (e.g. legacy overlap),
+    archiving updates the existing row in place instead of failing with IntegrityError."""
+    mind, _, clock = setup
+    decided(mind, clock, "explore_overlap", "keep")
+    # Seed a stale pre-existing archive row with the same (scope, id).
+    with mind.engine.db.connect(write=True) as conn:
+        conn.execute(
+            f"INSERT INTO {decisions.TABLE}(scope,id,decision,revision,updated_at,archived_at,archived_revision,data) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (mind.scope.key(), "explore_overlap", "defer", 0, clock[0].isoformat(), clock[0].isoformat(), 1, "{}"),
+        )
+    for index in range(VIEW):
+        decided(mind, clock, f"explore_newer_ov_{index:02d}")
+    clock[0] += timedelta(days=10)
+    switch(mind)
+    report = decisions.archive(mind, apply=True)
+    assert report["state"] == "archived" and "explore_overlap" in report["moved"]
+    assert "explore_overlap" not in document(mind)["exploration_decisions"]
+    stored = decisions.load_archived(mind, "explore_overlap")
+    assert stored is not None and stored["decision"] == "keep" and stored["revision"] >= 1

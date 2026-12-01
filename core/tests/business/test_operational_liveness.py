@@ -59,7 +59,11 @@ def store(tmp_path):
         conn.execute("INSERT INTO mind_explorations VALUES('explore_1',?,'complete',?,'{}')", (scope.key(), iso(hours=100)))
         conn.execute("INSERT INTO mind_contacts VALUES('contact_1',?,'accepted',?)", (scope.key(), dumps({"updated_at": iso(hours=58)})))
         conn.execute("INSERT INTO mind_contacts VALUES('contact_2',?,'canceled',?)", (scope.key(), dumps({"updated_at": iso(hours=1)})))
-    return engine, scope, mind, tmp_path / "memory"
+    engine.db.close_pooled()
+    try:
+        yield engine, scope, mind, tmp_path / "memory"
+    finally:
+        engine.db.close_pooled()
 
 
 def test_the_store_says_whether_the_work_is_moving_through_a_connection_that_cannot_write(store):
