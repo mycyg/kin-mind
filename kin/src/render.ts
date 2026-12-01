@@ -120,7 +120,24 @@ export function memoriesOf(answer: Answer, name: Names, excludeSources?: Readonl
 }
 
 /** What stands for now rather than something remembered: Core gives these with every context, not once a session. */
-const STANDING = new Set(['affect', 'conversation-habits', 'self-traits', 'trait-corrections', 'expression', 'current-intent', 'host-runtime', 'current-reply-context', 'activity-query-result'])
+const STANDING = new Set(['affect', 'conversation-habits', 'self-traits', 'trait-corrections', 'person-impressions', 'expression', 'current-intent', 'host-runtime', 'current-reply-context', 'activity-query-result'])
+
+/** One person's rendered impression card inside Core's `person-impressions` standing item. */
+interface PersonImpressionEntry {
+  person_id?: string
+  revision?: number
+  char_count?: number
+  budget?: number
+  refreshed_at?: string | null
+  rendered?: string
+  source_ids?: string[]
+  record_ids?: string[]
+}
+
+interface PersonImpressionsPayload {
+  version?: number
+  people?: PersonImpressionEntry[]
+}
 
 /** The strings a value holds: those under a key that names words (and bare ones in a list), or with `any` every string. */
 function strings(value: unknown, any = false): string[] {
@@ -136,7 +153,7 @@ const wordsIn = (value: unknown) => (strings(value).length ? strings(value) : st
 /** Her standing state besides her mood, a line each: the owner's habits with her, her traits, what the owner set right. 你 is Kin. */
 function standing(items: ContextItem[], affect: Affect | undefined): string[] {
   return items.flatMap((item) => {
-    if (!item.text || item.id === 'affect' || !STANDING.has(item.id ?? '')) return []
+    if (!item.text || item.id === 'affect' || item.id === 'person-impressions' || !STANDING.has(item.id ?? '')) return []
     let value: any
     try { value = JSON.parse(item.text) } catch { return [item.text] }
     const texts = (list: unknown) => strings(list).join('；')
@@ -227,17 +244,78 @@ function wordsOf(item: ContextItem): string {
 /** What a memory is when it is not something that happened or was said, as she is told it. */
 const KNOWING: Record<string, string> = { imagined: '（做过的梦）', internal_thought: '（自己当时的想法）' }
 
+/** Extract and deduplicate per-person standing impressions separately from traits/mood, keeping emitted erasure refs. */
+function extractPersonImpressions(
+  items: ContextItem[],
+  name: Names,
+  shownImpressions?: ReadonlyMap<string, string>,
+  impressionKey?: (rendered: string) => string,
+) {
+  const personImpressions = new Map<string, string>()
+  const emittedImpressions = new Map<string, string>()
+  const emittedBlocks: string[] = []
+  const emittedRestsByItem = new Map<ContextItem, string[]>()
+  const seenEmitted = new Set<string>()
+  for (const item of items) {
+    if (item.id !== 'person-impressions' || !item.text) continue
+    let payload: PersonImpressionsPayload | undefined
+    try { payload = JSON.parse(item.text) as PersonImpressionsPayload } catch { continue }
+    const people = Array.isArray(payload?.people) ? payload.people : []
+    const hasPerPersonRefs = people.some((entry) => Array.isArray(entry?.source_ids) || Array.isArray(entry?.record_ids))
+    const itemEmitted: PersonImpressionEntry[] = []
+    for (const entry of people) {
+      const personId = typeof entry?.person_id === 'string' ? entry.person_id.trim() : ''
+      const rendered = typeof entry?.rendered === 'string' ? entry.rendered.trim() : ''
+      if (!personId || !rendered) continue
+      personImpressions.set(personId, rendered)
+      const prev = shownImpressions?.get(personId)
+      const key = impressionKey ? impressionKey(rendered) : rendered
+      if (prev !== undefined && (prev === rendered || prev === key)) continue
+      if (seenEmitted.has(personId)) continue
+      seenEmitted.add(personId)
+      itemEmitted.push(entry)
+      emittedImpressions.set(personId, rendered)
+      emittedBlocks.push(`【${name(personId)}】\n${rendered}`)
+    }
+    if (itemEmitted.length) {
+      const refs = hasPerPersonRefs
+        ? itemEmitted.flatMap((entry) => [
+            ...(Array.isArray(entry.source_ids) ? entry.source_ids : []),
+            ...(Array.isArray(entry.record_ids) ? entry.record_ids : []),
+          ])
+        : [...(item.source_ids ?? []), ...(item.record_ids ?? [])]
+      emittedRestsByItem.set(item, refs.filter((id): id is string => typeof id === 'string' && Boolean(id)))
+    } else {
+      emittedRestsByItem.set(item, [])
+    }
+  }
+  const impressionText = emittedBlocks.length
+    ? '你心里对大家的大致印象（背景参考，具体原话或更早的旧事记不清就用 kin_recall 查）：\n' + emittedBlocks.join('\n')
+    : ''
+  return { impressionText, personImpressions, emittedImpressions, emittedRestsByItem }
+}
+
 /**
  * The block KIN reads before replying. `feeling` is her standing state, her mood first and then what else
  * stands (the owner's habits with her, her traits, what the owner set right); a caller that already showed her
  * that same state this conversation passes it as `shown` and it is left out, so a quiet chat does not repeat it
- * every turn. Memories Core already gave this session do not come back. A dream is marked as one, and when
- * Core could not fit everything related she is told this is not all of it.
+ * every turn. Person impressions are deduplicated per person via `shownImpressions`, independently of mood and
+ * traits so an unrelated trait change never re-injects unchanged impressions. Memories Core already gave this
+ * session do not come back. A dream is marked as one, and when Core could not fit everything related she is told
+ * this is not all of it.
  * With `ids`, each memory carries Core's id for it, for her tools that read further or set it right.
  * `rests`: the memories and sources the block's words rest on, for taking it down when one of them is deleted.
  */
 export function renderContext(answer: Answer, dimensions: Record<string, Dimension>, name: Names,
-  { now = Date.now(), shown, shownStanding, ids, excludeSources }: { now?: number; shown?: string; shownStanding?: string; ids?: boolean; excludeSources?: ReadonlySet<string> } = {}) {
+  { now = Date.now(), shown, shownStanding, shownImpressions, impressionKey, ids, excludeSources }: {
+    now?: number
+    shown?: string
+    shownStanding?: string
+    shownImpressions?: ReadonlyMap<string, string>
+    impressionKey?: (rendered: string) => string
+    ids?: boolean
+    excludeSources?: ReadonlySet<string>
+  } = {}) {
   const items = itemsOf(answer)
   const affect = items.find((item) => item.id === 'affect')
   const mood = affect?.text ? JSON.parse(affect.text) as Affect : undefined
@@ -245,12 +323,16 @@ export function renderContext(answer: Answer, dimensions: Record<string, Dimensi
     || (mood ? renderAffect(mood, dimensions) : '')
   const standingText = standing(items, mood).filter(Boolean).join('\n')
   const feeling = [moodLine, standingText].filter(Boolean).join('\n')
+  const { impressionText, personImpressions, emittedImpressions, emittedRestsByItem } = extractPersonImpressions(
+    items, name, shownImpressions, impressionKey,
+  )
   const sections: string[] = shownStanding === undefined
     ? (feeling && feeling !== shown ? [feeling] : [])
     : [
         ...(moodLine && moodLine !== shown ? [moodLine] : []),
         ...(standingText && standingText !== shownStanding ? [standingText] : []),
       ]
+  if (impressionText) sections.push(impressionText)
   const memories = memoriesOf(answer, name, excludeSources)
   if (memories.length) {
     sections.push('想起来的事：\n' + memories.map((memory) => {
@@ -262,12 +344,15 @@ export function renderContext(answer: Answer, dimensions: Record<string, Dimensi
     sections.push(`（${sections.length ? '还有' : '有'} ${answer.omitted_ids.length} 条相关记忆未展开，需要细节可用 kin_recall）`)
   }
   const text = sections.join('\n')
-  const rests = [...new Set(items.filter((item) => item.id !== 'affect').flatMap((item) => [
-    STANDING.has(item.id ?? '') ? '' : (item.id ?? ''),
-    ...(item.source_ids ?? []), ...(item.record_ids ?? []),
-    ...[item.facts, ...(item.evidence ?? [])].flatMap((facts) => (facts?.sources ?? []).flatMap((source) => source.source_id ?? [])),
-  ]).filter((id) => Boolean(id) && !STANDING.has(id)))]
-  return { text, feeling, moodLine, standingText, rests }
+  const rests = [...new Set(items.filter((item) => item.id !== 'affect').flatMap((item) => {
+    if (item.id === 'person-impressions') return emittedRestsByItem.get(item) ?? []
+    return [
+      STANDING.has(item.id ?? '') ? '' : (item.id ?? ''),
+      ...(item.source_ids ?? []), ...(item.record_ids ?? []),
+      ...[item.facts, ...(item.evidence ?? [])].flatMap((facts) => (facts?.sources ?? []).flatMap((source) => source.source_id ?? [])),
+    ]
+  }).filter((id) => Boolean(id) && !STANDING.has(id)))]
+  return { text, feeling, moodLine, standingText, impressionText, personImpressions, emittedImpressions, rests }
 }
 
 /**

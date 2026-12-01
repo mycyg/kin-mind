@@ -4,8 +4,9 @@
  * someone who wrote to her and is not placed yet can be added from here.
  */
 import { useEffect, useRef, useState } from 'react'
-import { api, invalidateApi, useApi } from './api.js'
+import { api, invalidateApi, useApi, type ImpressionsResponse } from './api.js'
 import { Close } from './icons.js'
+import { PersonImpressionDrawer } from './PersonImpressions.js'
 import { StaleBanner } from './StaleBanner.js'
 import { ago } from './time.js'
 
@@ -26,6 +27,7 @@ export interface Rules {
 
 export function People() {
   const { data, error, reload } = useApi<Directory>('api/kin/people')
+  const impressions = useApi<ImpressionsResponse>('api/kin/impressions')
   const [draft, setDraft] = useState<Pick<Directory, 'people' | 'groups'> | undefined>(() => (data ? { people: data.people, groups: data.groups } : undefined))
   const [saving, setSaving] = useState(false)
   const [state, setState] = useState<string>()
@@ -82,12 +84,23 @@ export function People() {
         invalidateApi('api/kin/people')
         invalidateApi('api/kin/contact')
         invalidateApi('api/kin/calendar')
+        invalidateApi('api/kin/impressions')
+        invalidateApi('api/kin/world/summary')
         void reload()
+        void impressions.reload()
       })
       .catch((reason: Error) => setState(reason.message))
       .finally(() => setSaving(false))
   }
   const isError = Boolean(state && state !== 'saved')
+  const impressionByPerson = new Map((impressions.data?.people ?? []).map((item) => [item.personId, item]))
+  const impressionsEnabled = impressions.data?.enabled !== false
+  const impressionsBudget = impressions.data?.budget ?? 800
+  const reloadImpressions = () => {
+    invalidateApi('api/kin/impressions')
+    invalidateApi('api/kin/world/summary')
+    void impressions.reload()
+  }
 
   return (
     <section className="kin-card kin-people">
@@ -113,6 +126,18 @@ export function People() {
               ))}
             </div>
             <Toggle label="她可以主动找" checked={entry.proactive} onChange={(proactive) => person(index, { proactive })} />
+            {entry.id ? (
+              <PersonImpressionDrawer
+                personId={entry.id}
+                name={entry.name || entry.id}
+                card={impressionByPerson.get(entry.id)}
+                enabled={impressionsEnabled}
+                budget={impressionsBudget}
+                loading={!impressions.data && !impressions.error}
+                error={impressions.error}
+                onChanged={reloadImpressions}
+              />
+            ) : null}
           </li>
         ))}
         {draft.groups.map((entry, index) => (

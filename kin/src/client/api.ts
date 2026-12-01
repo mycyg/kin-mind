@@ -124,6 +124,36 @@ export interface WorldSummary {
   creations?: { count: number; fresh: boolean }
   windowNotes?: { count: number; enabled: boolean }
   memes?: { count: number }
+  impressions?: { count: number; peopleCount: number; enabled: boolean }
+}
+
+export type ImpressionBucket = 'fact' | 'preference' | 'dated_cue' | 'recent'
+export interface ImpressionItem {
+  id: string
+  personId: string
+  bucket: ImpressionBucket
+  text: string
+  asOf?: string | null
+  expiresAt?: string | null
+  recallHint?: string | null
+  basis: string
+  updatedAt: string
+}
+export interface PersonImpressionCard {
+  personId: string
+  name: string
+  revision: number
+  refreshedAt: string | null
+  dirty: boolean
+  charCount: number
+  budget: number
+  rendered: string
+  items: ImpressionItem[]
+}
+export interface ImpressionsResponse {
+  enabled: boolean
+  budget: number
+  people: PersonImpressionCard[]
 }
 
 export interface MemeItem {
@@ -300,7 +330,7 @@ export interface LaneState {
 }
 export interface Settings {
   persona: string
-  features: Record<Feature, boolean>
+  features: Partial<Record<Feature, boolean>>
   models: {
     budget?: { inputWindow: number; compactAt: number; idleCompactAt?: number; outputBudget: number; headroom: number }
     lanes: { chat: LaneState; task: LaneState }
@@ -308,7 +338,7 @@ export interface Settings {
   }
   dataDir: string
 }
-export type Feature = 'dreams' | 'diary_replies' | 'sealed_entries' | 'anniversaries' | 'window_notes' | 'recall_admission'
+export type Feature = 'dreams' | 'diary_replies' | 'sealed_entries' | 'anniversaries' | 'window_notes' | 'recall_admission' | 'person_impressions'
 
 /** Concerns and wishes that are still with her. */
 export const openConcern = (concern: Concern) => !['resolved', 'archived'].includes(concern.status ?? '')

@@ -221,7 +221,7 @@ def test_the_guide_and_the_repair_say_which_process_rows_lose_their_words_to_any
     assert "loses its words to any delete, its ids, state and receipts kept" in guide and "`unnamed:<table>`" in guide
     assert "`unnamed:<table>`" in " ".join((repair.__doc__ or "").split())
     assert "a run whose words were taken shows its id and state, and the summary of its report while the report stands" in guide
-    assert set(erasure.UNNAMED) == {"mind_appraisals", "mind_daily_reviews", "mind_contacts", "mind_explorations", "mind_plan_runs"}
+    assert set(erasure.UNNAMED) == {"mind_appraisals", "mind_daily_reviews", "mind_contacts", "mind_explorations", "mind_plan_runs", "mind_person_impression_runs"}
 
 
 def test_a_run_whose_words_were_taken_is_shown_by_its_report_while_the_report_stands(setup):

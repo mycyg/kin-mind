@@ -29,13 +29,19 @@ const LANES: { lane: Lane; title: string; hint: string; answered: string }[] = [
 // How hard a route thinks before answering. Unset, the chat lane thinks lightly (models.ts).
 const EFFORTS: Record<string, string> = { off: '不想', low: '少想', medium: '想一想', high: '多想', max: '使劲想' }
 
-const FEATURES: { key: Feature; title: string; hint: string }[] = [
+const FEATURES: { key: Feature; title: string; hint: string; defaultOn?: boolean }[] = [
   { key: 'dreams', title: '会做梦', hint: '安静的夜里她也许会做个梦，第二天还记得' },
   { key: 'diary_replies', title: '日记可以回复', hint: '你可以在她的日记下面回她，她会读到' },
   { key: 'sealed_entries', title: '时光信与暗房', hint: '写一封到某天才能拆的信；她也能把日记锁到某天' },
   { key: 'anniversaries', title: '记得纪念日', hint: '记得你们之间重要的日子' },
   { key: 'window_notes', title: '这一段的我们', hint: '一段聊天过去后，她给这一段写个小记' },
   { key: 'recall_admission', title: '记忆精准把关', hint: '用本地向量与精排模型筛掉不沾边的旧事，每轮只带最相关的几条' },
+  {
+    key: 'person_impressions',
+    title: '人物印象卡',
+    hint: '后台为每个人整理 800 字以内的常驻印象（持久事实、关键日期、近期状态与检索线索），新会话首轮带入不重复占上下文；更多旧事仍去记忆库找',
+    defaultOn: true,
+  },
 ]
 
 export function Settings({ tabRequest }: { tabRequest?: { tab: SettingsTab; id: number } } = {}) {
@@ -574,14 +580,19 @@ function Effort({ lane, route, catalog, onChange }: {
   )
 }
 
-function Features({ features, onSaved }: { features: Record<Feature, boolean>; onSaved: () => void }) {
+function featureOn(map: Partial<Record<Feature, boolean>>, key: Feature, defaultOn?: boolean): boolean {
+  return defaultOn ? map[key] !== false : Boolean(map[key])
+}
+
+function Features({ features, onSaved }: { features: Partial<Record<Feature, boolean>>; onSaved: () => void }) {
   const [state, setState] = useState(features)
   const [problem, setProblem] = useState<string>()
   const stateRef = useRef(state)
   stateRef.current = state
   useEffect(() => setState(features), [features])
-  const flip = (key: Feature) => {
-    const value = !stateRef.current[key]
+  const flip = (key: Feature, defaultOn?: boolean) => {
+    const prev = featureOn(stateRef.current, key, defaultOn)
+    const value = !prev
     setState((now) => ({ ...now, [key]: value }))
     setProblem(undefined)
     void api('api/kin/features', { [key]: value })
@@ -590,20 +601,22 @@ function Features({ features, onSaved }: { features: Record<Feature, boolean>; o
         invalidateApi('api/kin/dreams')
         invalidateApi('api/kin/letters')
         invalidateApi('api/kin/diary')
+        invalidateApi('api/kin/impressions')
+        invalidateApi('api/kin/world/summary')
         onSaved()
       })
       .catch((reason: Error) => {
-        setState((now) => ({ ...now, [key]: !value }))
+        setState((now) => ({ ...now, [key]: prev }))
         setProblem(reason.message)
       })
   }
   return (
     <section className="kin-card">
       <h3 className="kin-card-title">她的内心</h3>
-      {FEATURES.map(({ key, title, hint }) => (
+      {FEATURES.map(({ key, title, hint, defaultOn }) => (
         <div key={key} className="kin-switch-row">
           <div><p>{title}</p><span className="kin-dim">{hint}</span></div>
-          <button type="button" role="switch" aria-checked={state[key]} aria-label={title} className="kin-switch" onClick={() => flip(key)} />
+          <button type="button" role="switch" aria-checked={featureOn(state, key, defaultOn)} aria-label={title} className="kin-switch" onClick={() => flip(key, defaultOn)} />
         </div>
       ))}
       {problem ? <p className="kin-error">{problem}</p> : null}

@@ -15,11 +15,11 @@ import { calendar } from './calendar.js'
 import { channels } from './channels/index.js'
 import type { Address } from './channels/transport.js'
 import { contact } from './contact/index.js'
-import { callOf, EMPTY, OWNER, rosterOf, type People } from './contact/people.js'
+import { callOf, EMPTY, nameOf as personNameOf, OWNER, rosterOf, type People } from './contact/people.js'
 import { health } from './health/index.js'
 import { Heartbeat } from './heartbeat.js'
 import { createRotatingLog } from './log.js'
-import { Mind } from './mind.js'
+import { Mind, MindError } from './mind.js'
 import { CONTEXT_WINDOW, IDLE_COMPACT_TOKENS, PRESSURE_RATIO, HEADROOM_TOKENS, OUTPUT_BUDGET } from './model-budget.js'
 import { KinModel, LANES, PROVIDER, type Lane, type Route } from './models.js'
 import { KIN, memoriesOf, RECALL, type Dimension } from './render.js'
@@ -167,7 +167,7 @@ export const name = 'kin'
 export const inject = ['connection', 'llm', 'workspaceRegistry']
 
 /** The inner-life switches the settings page offers; each is a Core memory setting. */
-const FEATURES = ['dreams', 'diary_replies', 'sealed_entries', 'anniversaries', 'window_notes', 'recall_admission'] as const
+const FEATURES = ['dreams', 'diary_replies', 'sealed_entries', 'anniversaries', 'window_notes', 'recall_admission', 'person_impressions'] as const
 /** Diagnostic and emergency-control routes that must stay reachable even when startup fails. */
 const READY_EXEMPT_ROUTES = new Set(['/api/kin/health', '/api/kin/health/freeze'])
 
@@ -657,15 +657,106 @@ export function apply(ctx: Context, config: Config) {
     try { return JSON.parse(text) } catch { return null }
   }
 
+  const IMPRESSION_BUCKETS = new Set(['fact', 'preference', 'dated_cue', 'recent'])
+  const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
+  const isValidIsoDate = (value: string) => {
+    if (!ISO_DATE_RE.test(value)) return false
+    const [year, month, day] = value.split('-').map(Number)
+    const date = new Date(Date.UTC(year!, month! - 1, day!))
+    return date.getUTCFullYear() === year && date.getUTCMonth() === month! - 1 && date.getUTCDate() === day
+  }
+  const impressionPeopleArg = () => people.people.map((person) => ({ id: person.id, name: personNameOf(person) }))
+  const normalizeImpressionItem = (raw: unknown, fallbackPersonId: string) => {
+    const item = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
+    const rawBucket = typeof item.bucket === 'string' ? item.bucket : ''
+    const bucket = IMPRESSION_BUCKETS.has(rawBucket) ? rawBucket as 'fact' | 'preference' | 'dated_cue' | 'recent' : 'fact'
+    const asOf = typeof item.as_of === 'string' && item.as_of.trim()
+      ? item.as_of.trim()
+      : typeof item.asOf === 'string' && item.asOf.trim()
+        ? item.asOf.trim()
+        : null
+    const expiresAt = typeof item.expires_at === 'string' && item.expires_at.trim()
+      ? item.expires_at.trim()
+      : typeof item.expiresAt === 'string' && item.expiresAt.trim()
+        ? item.expiresAt.trim()
+        : null
+    const recallHint = typeof item.recall_hint === 'string' && item.recall_hint.trim()
+      ? item.recall_hint.trim()
+      : typeof item.recallHint === 'string' && item.recallHint.trim()
+        ? item.recallHint.trim()
+        : null
+    return {
+      id: String(item.id ?? ''),
+      personId: String(item.person_id ?? item.personId ?? fallbackPersonId),
+      bucket,
+      text: typeof item.text === 'string' ? item.text : '',
+      asOf,
+      expiresAt,
+      recallHint,
+      basis: typeof item.basis === 'string' && item.basis ? item.basis : 'observed',
+      updatedAt: typeof item.updated_at === 'string'
+        ? item.updated_at
+        : typeof item.updatedAt === 'string'
+          ? item.updatedAt
+          : '',
+    }
+  }
+  const normalizePersonImpression = (raw: unknown, fallbackBudget = 800, fallbackPersonId = '') => {
+    const entry = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
+    const personId = String(entry.person_id ?? entry.personId ?? fallbackPersonId)
+    const rendered = typeof entry.rendered === 'string' ? entry.rendered : ''
+    const rawItems = Array.isArray(entry.items) ? entry.items : []
+    return {
+      personId,
+      name: typeof entry.name === 'string' && entry.name.trim() ? entry.name.trim() : callOf(people, personId),
+      revision: typeof entry.revision === 'number' && Number.isFinite(entry.revision) ? entry.revision : 0,
+      refreshedAt: typeof entry.refreshed_at === 'string'
+        ? entry.refreshed_at
+        : typeof entry.refreshedAt === 'string'
+          ? entry.refreshedAt
+          : null,
+      dirty: Boolean(entry.dirty),
+      charCount: typeof entry.char_count === 'number' && Number.isFinite(entry.char_count)
+        ? entry.char_count
+        : typeof entry.charCount === 'number' && Number.isFinite(entry.charCount)
+          ? entry.charCount
+          : rendered.length,
+      budget: typeof entry.budget === 'number' && Number.isFinite(entry.budget) ? entry.budget : fallbackBudget,
+      rendered,
+      items: rawItems.map((item) => normalizeImpressionItem(item, personId)),
+    }
+  }
+  const normalizeImpressionsResponse = (raw: unknown) => {
+    const rec = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
+    const budget = typeof rec.budget === 'number' && Number.isFinite(rec.budget) ? rec.budget : 800
+    const rawPeople = Array.isArray(rec.people) ? rec.people : []
+    return {
+      enabled: typeof rec.enabled === 'boolean' ? rec.enabled : true,
+      budget,
+      people: rawPeople.map((entry) => normalizePersonImpression(entry, budget)),
+    }
+  }
+  const fetchImpressions = async () => {
+    try {
+      const raw = await mind.call('person-impressions-list', { people: impressionPeopleArg() })
+      if (!raw || typeof raw !== 'object' || !Array.isArray((raw as { people?: unknown }).people)) return null
+      return normalizeImpressionsResponse(raw)
+    } catch (error) {
+      if (isUnknownAction(error)) return null
+      throw error
+    }
+  }
+
   route('/api/kin/world/summary', {
     GET: async () => {
-      const [diaryRes, dreamsRes, lettersRes, wanderRes, creationsRes, windowNotesRes] = await Promise.allSettled([
+      const [diaryRes, dreamsRes, lettersRes, wanderRes, creationsRes, windowNotesRes, impressionsRes] = await Promise.allSettled([
         mind.call('diary', { limit: 1, cursor: 0 }),
         mind.call('dreams', { limit: 1, cursor: 0 }),
         mind.call('letters'),
         mind.call('explorations', { limit: 1, cursor: 0 }),
         mind.call('creations', { limit: 24 }),
         fetchWindowNotes(1),
+        fetchImpressions().catch(() => null),
       ])
       const summary: Record<string, unknown> = {
         memes: { count: countMemes() },
@@ -721,7 +812,151 @@ export function apply(ctx: Context, config: Config) {
       if (windowNotesRes.status === 'fulfilled' && windowNotesRes.value) {
         summary.windowNotes = { count: windowNotesRes.value.total, enabled: windowNotesRes.value.enabled }
       }
+      if (impressionsRes.status === 'fulfilled' && impressionsRes.value) {
+        const imp = impressionsRes.value
+        const count = imp.people.reduce((sum, person) => sum + person.items.length, 0)
+        const peopleCount = imp.people.filter((person) => person.items.length > 0 || person.rendered.trim().length > 0).length
+        summary.impressions = { count, peopleCount, enabled: imp.enabled }
+      }
       return summary
+    },
+  })
+  route('/api/kin/impressions', {
+    GET: async () => {
+      const result = await fetchImpressions()
+      return result ?? { enabled: false, budget: 800, people: [] }
+    },
+  })
+  route('/api/kin/impressions/edit', {
+    POST: async (request) => {
+      const payload = await body<{
+        action?: 'upsert' | 'delete'
+        personId?: string
+        id?: string
+        bucket?: 'fact' | 'preference' | 'dated_cue' | 'recent'
+        text?: string
+        asOf?: string | null
+        expiresAt?: string | null
+        recallHint?: string | null
+      }>(request)
+      const action = payload.action
+      if (action !== 'upsert' && action !== 'delete') {
+        throw new BadRequestError('不支持的印象操作')
+      }
+      const personId = typeof payload.personId === 'string' ? payload.personId.trim() : ''
+      if (!personId || personId.length > 80) {
+        throw new BadRequestError('缺少有效的联系人编号')
+      }
+      const runEdit = (args: Record<string, unknown>) => mind.call('person-impressions-edit', args).catch((error: unknown) => {
+        if (error instanceof MindError && error.detail.error === 'ValueError' && !/unknown host action/i.test(error.message)) {
+          throw new BadRequestError(error.detail.code || error.message)
+        }
+        throw error
+      })
+      if (action === 'delete') {
+        const cleanId = typeof payload.id === 'string' ? payload.id.trim() : ''
+        if (!cleanId) throw new BadRequestError('缺少要删除的印象编号')
+        const answer = await runEdit({
+          action: 'delete',
+          person_id: personId,
+          id: cleanId,
+          name: callOf(people, personId),
+        })
+        const rawPerson = answer && typeof answer === 'object' && 'person' in answer && (answer as { person?: unknown }).person
+          ? (answer as { person: unknown }).person
+          : answer
+        return { ok: true, person: normalizePersonImpression(rawPerson, 800, personId) }
+      }
+      const bucket = typeof payload.bucket === 'string' ? payload.bucket : ''
+      if (!IMPRESSION_BUCKETS.has(bucket)) {
+        throw new BadRequestError('印象分类必须是 fact、preference、dated_cue 或 recent')
+      }
+      if (typeof payload.text !== 'string') {
+        throw new BadRequestError('印象内容不能为空')
+      }
+      const cleanText = payload.text.trim()
+      if (!cleanText || cleanText.length > 300) {
+        throw new BadRequestError('印象内容不能为空且不超过 300 字')
+      }
+      let cleanId: string | undefined
+      if (payload.id !== undefined && payload.id !== null) {
+        if (typeof payload.id !== 'string') throw new BadRequestError('印象编号格式不对')
+        cleanId = payload.id.trim() || undefined
+      }
+      let cleanAsOf: string | null | undefined
+      if (payload.asOf !== undefined) {
+        if (payload.asOf === null) cleanAsOf = null
+        else if (typeof payload.asOf !== 'string') throw new BadRequestError('日期格式需为 YYYY-MM-DD')
+        else {
+          const trimmed = payload.asOf.trim()
+          if (trimmed && !isValidIsoDate(trimmed)) throw new BadRequestError('日期格式需为 YYYY-MM-DD')
+          cleanAsOf = trimmed || null
+        }
+      }
+      let cleanExpiresAt: string | null | undefined
+      if (payload.expiresAt !== undefined) {
+        if (payload.expiresAt === null) cleanExpiresAt = null
+        else if (typeof payload.expiresAt !== 'string') throw new BadRequestError('过期日期格式需为 YYYY-MM-DD')
+        else {
+          const trimmed = payload.expiresAt.trim()
+          if (trimmed && !isValidIsoDate(trimmed)) throw new BadRequestError('过期日期格式需为 YYYY-MM-DD')
+          cleanExpiresAt = trimmed || null
+        }
+      }
+      let cleanRecallHint: string | null | undefined
+      if (payload.recallHint !== undefined) {
+        if (payload.recallHint === null) cleanRecallHint = null
+        else if (typeof payload.recallHint !== 'string') throw new BadRequestError('检索线索格式不对')
+        else {
+          const trimmed = payload.recallHint.trim()
+          if (trimmed.length > 80) throw new BadRequestError('检索线索不能超过 80 字')
+          cleanRecallHint = trimmed || null
+        }
+      }
+      const answer = await runEdit({
+        action: 'upsert',
+        person_id: personId,
+        name: callOf(people, personId),
+        bucket,
+        text: cleanText,
+        ...(cleanId ? { id: cleanId } : {}),
+        ...(cleanAsOf !== undefined ? { as_of: cleanAsOf } : {}),
+        ...(cleanExpiresAt !== undefined ? { expires_at: cleanExpiresAt } : {}),
+        ...(cleanRecallHint !== undefined ? { recall_hint: cleanRecallHint } : {}),
+      })
+      const rawPerson = answer && typeof answer === 'object' && 'person' in answer && (answer as { person?: unknown }).person
+        ? (answer as { person: unknown }).person
+        : answer
+      return { ok: true, person: normalizePersonImpression(rawPerson, 800, personId) }
+    },
+  })
+  route('/api/kin/impressions/refresh', {
+    POST: async (request) => {
+      const raw = await request.text()
+      let payload: Partial<{ personId?: string }> = {}
+      if (raw.trim()) {
+        let parsed: unknown
+        try { parsed = JSON.parse(raw) } catch { throw new BadRequestError('请求体不是合法的 JSON') }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new BadRequestError('请求体需要是一个 JSON 对象')
+        }
+        payload = parsed as Partial<{ personId?: string }>
+      }
+      let personId: string | undefined
+      if (payload.personId !== undefined && payload.personId !== null && payload.personId !== '') {
+        if (typeof payload.personId !== 'string' || !payload.personId.trim() || payload.personId.trim().length > 80) {
+          throw new BadRequestError('联系人编号格式不对')
+        }
+        personId = payload.personId.trim()
+      }
+      const answer = await mind.run<{ refreshed?: unknown; skipped?: unknown }>('person-impressions-refresh', {
+        ...(personId ? { person_id: personId } : {}),
+        people: impressionPeopleArg(),
+        force: true,
+      })
+      const refreshed = Array.isArray(answer?.refreshed) ? answer.refreshed.map(String) : []
+      const skipped = Array.isArray(answer?.skipped) ? answer.skipped.map(String) : []
+      return { ok: true, refreshed, skipped }
     },
   })
   route('/api/kin/window-notes', {
@@ -1054,7 +1289,14 @@ export function apply(ctx: Context, config: Config) {
       const settings = (read.memory?.settings ?? {}) as Record<string, unknown>
       return {
         persona: personaText(persona),
-        features: Object.fromEntries(FEATURES.map((key) => [key, key === 'recall_admission' ? settings[key] === 'on' : settings[key] === true])),
+        features: Object.fromEntries(FEATURES.map((key) => [
+          key,
+          key === 'recall_admission'
+            ? settings[key] === 'on'
+            : key === 'person_impressions'
+              ? settings[key] !== false
+              : settings[key] === true,
+        ])),
         models: {
           budget: {
             inputWindow: CONTEXT_WINDOW, compactAt: Math.floor(CONTEXT_WINDOW * PRESSURE_RATIO),

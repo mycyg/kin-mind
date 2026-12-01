@@ -1269,7 +1269,7 @@ def test_no_committed_entry_goes_with_what_the_fork_that_wrote_it_only_read():
         assert not erasure.cites(entry, gone), kind
         assert erasure.scrub(entry, gone) is entry, kind
         assert erasure.scrub({"desires": {"d": entry}}, gone)["desires"]["d"] is entry, kind
-    assert erasure.PROCESS_TABLES == {"mind_appraisals", "mind_contacts", "mind_daily_reviews"}
+    assert erasure.PROCESS_TABLES == {"mind_appraisals", "mind_contacts", "mind_daily_reviews", "mind_person_impression_runs"}
     rows = {
         "queue row": {"proposed_result": {"reason": "想起那条笔记"}, "evidence_ids": [CITED], "receipt": FORK},
         "enrichment row": {"seed_memory": {"items": [{"content": "记下那条笔记"}]}, "seed_receipt": FORK},

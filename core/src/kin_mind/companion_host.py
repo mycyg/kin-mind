@@ -105,6 +105,12 @@ def dispatch_companion(engine, config, action, request):
             'text':request['text'],'session':identity['conversation_key'],'conversation_key':identity['conversation_key'],
             'recipient_person_id':identity['route'].get('person_id',speaker),'actor':speaker,'speaker_person_id':speaker,'channel':'feishu','conversation_id':identity['route']['chat_id'],
             'message_id':identity['source_message_id'],**{k:v for k,v in request.get('reply_context',{}).items() if k in {'reply_to_message_id','root_message_id','thread_id'}},'received_at':received,'time_basis':'platform' if at else 'receipt-only'})
+        from . import person_impressions
+        from .companions import is_person as _is_person
+        if _is_person(speaker):
+            with engine.db.connect(write=True) as conn:
+                if person_impressions.is_enabled(conn, scope.key()):
+                    person_impressions.mark_dirty(conn, scope.key(), speaker, immediate=False, now=person_impressions._now(mind))
         if identity.get('chat_type','p2p')=='p2p':
             from .appraisal import Appraisals
             from .companion_view import CompanionView, companion_scope

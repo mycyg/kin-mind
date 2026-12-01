@@ -11,13 +11,14 @@ import {
 import { CalendarView, dayKey, useWeek } from './Calendar.js'
 import { Back, Bubble, Craft, Mail, Moon, Search, Sparkle } from './icons.js'
 import { MemesView } from './Memes.js'
+import { ImpressionsView } from './PersonImpressions.js'
 import { RichText } from './RichText.js'
 import { Outing } from './steward/Outing.js'
 import { StaleBanner } from './StaleBanner.js'
 import { stamp } from '../render.js'
 import { ago, calendarDay, clock, day, isoDay, night } from './time.js'
 
-export type Place = 'dreams' | 'letters' | 'diary' | 'wishes' | 'wander' | 'memories' | 'calendar' | 'window-notes' | 'memes'
+export type Place = 'dreams' | 'letters' | 'diary' | 'wishes' | 'wander' | 'memories' | 'calendar' | 'window-notes' | 'memes' | 'impressions'
 
 const PLACES: Record<Place, { title: string; sub: string }> = {
   calendar: { title: 'Calendar', sub: '等在前面的，还没做的，和过去的日子留下的' },
@@ -29,6 +30,7 @@ const PLACES: Record<Place, { title: string; sub: string }> = {
   memories: { title: 'Memories', sub: '问问她记不记得，也可以帮她整理记忆' },
   'window-notes': { title: 'Moments', sub: '这一段的我们，聊完留下的片段小记' },
   memes: { title: 'Stickers', sub: '她的表情包，收藏、搜索和整理' },
+  impressions: { title: 'Impressions', sub: '人物印象 · 她心里对每个人的大致印象' },
 }
 
 export const CONCERN_KINDS: Record<string, string> = { care: '牵挂', anticipation: '期待', curiosity: '好奇', distress: '难受', shared_plan: '约好的' }
@@ -67,6 +69,7 @@ export function World({ home, place, go, openSettings, talk }: {
       {place === 'calendar' ? <CalendarView go={go} day={day} talk={talk} /> : null}
       {place === 'window-notes' ? <WindowNotesView openSettings={openSettings} /> : null}
       {place === 'memes' ? <MemesView /> : null}
+      {place === 'impressions' ? <ImpressionsView openSettings={openSettings} /> : null}
     </div>
   )
 }
@@ -101,6 +104,12 @@ function Collection({ home, open }: { home: Home | undefined; open: (place: Plac
   const notesCount = sum?.windowNotes?.count ?? 0
   const notesEnabled = sum?.windowNotes?.enabled
   const memesCount = sum?.memes?.count ?? 0
+  const imp = sum?.impressions
+  const impressionsNote = imp?.enabled === false
+    ? '人物印象 · 在设置里开启'
+    : imp?.count
+      ? `人物印象 · ${imp.peopleCount ? `${imp.peopleCount} 人 ` : ''}${imp.count} 条`
+      : '人物印象 · 她心里对大家的印象'
 
   const tile = (place: Place, note: ReactNode, art?: ReactNode, fresh?: boolean) => (
     <button type="button" className="kin-tile" data-tile={place} onClick={() => open(place)} aria-label={PLACES[place].sub}>
@@ -131,6 +140,7 @@ function Collection({ home, open }: { home: Home | undefined; open: (place: Plac
         {tile('calendar', week.note, week.art)}
         {tile('window-notes', notesEnabled === false ? '在设置里开启' : notesCount ? `${notesCount} 段小记` : '这一段的我们')}
         {tile('memes', memesCount ? `${memesCount} 张表情` : '收集和整理表情包')}
+        {tile('impressions', impressionsNote, <i className="kin-art-impressions" />)}
       </div>
     </div>
   )

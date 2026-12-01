@@ -811,6 +811,15 @@ def _dispatch(config, action, request):
         speaker = request.get("speaker_person_id")
         actor = {"actor": speaker} if speaker and speaker != "person:person_a" else {}
         memory.ingest({**request, **_conversation(request, speaker), **actor, "kind": "owner-message", "source_id": source["id"], "session": request.get("session") or config["session_id"]})
+        from . import person_impressions
+        from .companions import is_person, person_a as _owner_person
+        _dirty_person = speaker if is_person(speaker) else _owner_person
+        with engine.db.connect(write=True) as conn:
+            if person_impressions.is_enabled(conn, mind.scope.key()):
+                person_impressions.mark_dirty(
+                    conn, mind.scope.key(), _dirty_person,
+                    immediate=False, now=person_impressions._now(mind),
+                )
         # A resident action only stores (CR4-MM-05): whatever the request asks, `ingest` prepares no
         # context. A context that may call a model -- a deep recall, an embedding -- is prepared by
         # `memory-context`, a worker of its own under the model lanes' admission. With the context
@@ -893,6 +902,43 @@ def _dispatch(config, action, request):
             "exploration_cadence": cadence.status(),
             "memory": {"settings": memory.settings(), "review": memory.semantic_context(event_limit=1)["next_review"]} if memory.settings()["records"] else {"state": "disabled"},
         }
+    if action in {"person-impressions-list", "person-impressions-edit", "person-impressions-refresh"}:
+        from . import person_impressions
+        if action == "person-impressions-list":
+            return person_impressions.list_impressions(mind, people=request.get("people"))
+        if action == "person-impressions-edit":
+            op = str(request.get("action") or "upsert").strip()
+            pid = request.get("person_id") or request.get("personId")
+            item_id = request.get("id") or request.get("item_id") or request.get("itemId")
+            if op == "delete":
+                return person_impressions.delete_item(mind, person_id=pid, item_id=item_id, name=request.get("name"))
+            if op != "upsert":
+                raise ValueError("person-impressions-edit action must be upsert or delete")
+            return person_impressions.edit_item(
+                mind,
+                person_id=pid,
+                item_id=item_id,
+                bucket=request.get("bucket"),
+                text=request.get("text"),
+                as_of=request.get("as_of") if "as_of" in request else request.get("asOf"),
+                expires_at=request.get("expires_at") if "expires_at" in request else request.get("expiresAt"),
+                recall_hint=request.get("recall_hint") if "recall_hint" in request else request.get("recallHint"),
+                topic_key=request.get("topic_key") if "topic_key" in request else request.get("topicKey"),
+                name=request.get("name"),
+            )
+        provider = (
+            review_provider()
+            if request.get("native_review_profile")
+            else DeepSeek.from_engine(engine, role="memoryMaintenance")
+        )
+        with declared("user-work", "person-impressions-refresh"):
+            return person_impressions.run(
+                mind,
+                provider,
+                person_id=request.get("person_id") or request.get("personId"),
+                people=request.get("people"),
+                force=bool(request.get("force", True)),
+            )
     if action in {"traits", "trait-revoke", "traits-migrate", "traits-consolidate"}:
         from .traits import Traits
         ledger = Traits(mind)
@@ -939,6 +985,9 @@ def _dispatch(config, action, request):
                 provider = DeepSeek.from_engine(engine)
                 provider.background = True
                 return Traits(mind).consolidate(provider, force=False)
+            from . import person_impressions
+            if person_impressions.due(mind) > 0:
+                return person_impressions.run(mind, background_provider(), limit=1)
         return jobs.run_one(background_provider(), lane="enrichment", job_id=request.get("job_id"))
     def review_pause():
         if config.get("review_paused"):
@@ -1044,9 +1093,15 @@ def _dispatch(config, action, request):
         if not due["enrichment"] and memory.settings()["operational_lanes"]:
             # The memories of archived records are the background lane's work too (archive_memory).
             from .archive_memory import due as memories_due
+            from .person_impressions import due as impressions_due
             from .window_notes import due as notes_due
             from .traits import Traits
-            due["enrichment"] = memories_due(mind) > 0 or notes_due(mind) > 0 or Traits(mind).consolidation_due()
+            due["enrichment"] = (
+                memories_due(mind) > 0
+                or notes_due(mind) > 0
+                or Traits(mind).consolidation_due()
+                or impressions_due(mind) > 0
+            )
         # The day's review has a gate of its own now: the host starts it only when there is something
         # to merge or evaluate, never to be told again that it is still waiting.
         return {"state": "due" if any(due.values()) else "idle", **due, "daily": DailyReview(mind).due()}
@@ -1233,6 +1288,7 @@ RESIDENT_ACTIONS = frozenset({
     # Her chat tools (chat_tools: plans, store reads and writes, no model) and the owner's choices on her page.
     "chat-tools", "chat-tool", "owner-habit", "compact-db", "concern-archive",
     "window-notes-list", "explore-controls", "erase-memory",
+    "person-impressions-list", "person-impressions-edit",
 })
 
 

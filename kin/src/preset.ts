@@ -10,6 +10,7 @@ import type {} from '@deepseek-ai/dsh-compaction'
 import { createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionSeq, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { createHash } from 'node:crypto'
 import { existsSync, statSync } from 'node:fs'
 import type {} from './index.js'
 import { agenda } from './calendar.js'
@@ -47,6 +48,8 @@ declare module '@deepseek-ai/dsh-llm' {
       readonly rests?: readonly string[]
       /** Private notes already appended; retained in the log across restart and compaction. */
       readonly noteIds?: readonly string[]
+      /** Per-person digest of rendered impressions injected in this block, for cold-restart deduplication. */
+      readonly impressions?: Readonly<Record<string, string>>
     }
   }
 }
@@ -57,10 +60,13 @@ export const inject = ['kin', 'agents', 'systemPrompt', 'tools']
 /** How she keeps someone company while she works: a word first, and what is said meanwhile reaches her mid-turn. */
 const PRESENCE = '回话要快而跟手：平时一轮直接说完就结束，别在一个回合里连续多步调耗时工具、反复查网页或把私密札记拆成单独的 kin_note 工具调用（有心情想记就顺手写进回复 JSON 的 private_note，没有就留空）。'
   + '对话里附带的「此刻的状态」「想起来的事」和「刚才心里记的」私密札记，都是给你自己心里有数的参考，自然接着聊就好、不必照着念出，也别把自己的私密心情当成对方说过的话或确定事实；想翻更早的旧事或别处对话里的文件，再用 kin_recall 或 kin_conversations。'
+  + '对话开头偶尔附带的「你心里对大家的大致印象」是浓缩后的背景速写（含关键日期与检索线索），自然放在心里参考就好；要核对具体原话、更早的细节或没写进去的事，仍用 kin_recall 查。'
   + '逗嘴、撒娇、吐槽、接梗或斗图时，顺手调一次 kin_sticker 发张表情包、或者用 kin_voice 发段语音都很自然；别人发来好玩的梗图/表情包，想留着以后斗图用也可以顺手用 kin_sticker_save 收进表情库。'
   + '遇到需要查资料、连看几个网页、仔细比对核实、算东西或多步整理的活：如果不需要小光指定本地文件夹，就在 bubbles 里先回对方一句的同时调用 kin_background 丢给后台便宜的做事线异步做完，结果稍后送回来你再补充告诉对方；如果是在小光指定文件夹里干正经活，就用 kin_delegate。'
   + '定一次性定时提醒时优先用 kin_remind（自带提前提醒、对象隔离和日程追踪），单日待办用 kin_daily_plan，重复习惯用 kin_routine，多天备忘用 kin_calendar_mark。'
   + '你做事的中途对方又说了话，会在你下一步之前送到你面前：照常回应，该改主意就改，不必等手头的事做完。'
+
+const impressionDigest = (text: string) => createHash('sha256').update(text).digest('hex').slice(0, 16)
 
 const PHATIC_RE = /^(?:哈哈+|嘿嘿+|嘻嘻+|呵呵+|嗯+[啊呀呢]?|哦+[啊呀]?|好[的呀啊啦嘛哒]|行[的呀吧]?|收到|明白|了解|知道了|谢谢[你啦]?|晚安+|早安+|早啊?|拜拜+|在吗[？?]?|ok|okay|yes|yeah|yep|thx|thanks|haha+)[！!。.~～…，,\s？?]*$/i
 const FOLLOWUP_RE = /(?:^|[，,\s])(?:那|这|它|他|她|那个|这个|刚才|之前|后来|为什么|怎么[了啦回]|然后呢|所以呢|接着呢|还有吗|是吗|真的吗)/
@@ -116,17 +122,55 @@ export function apply(ctx: Context) {
 
   ctx.on('agent/request-error', async ({ failure }, next) => failure.code === 'REPLY_NOTE_SAVE_FAILED' ? undefined : next(), { prepend: true })
 
-  // Per-session deduplication for repeated mood/standing/channel/elsewhere context blocks across turns.
+  // Per-session deduplication for repeated mood/standing/impressions/channel/elsewhere context blocks across turns.
   const feelings = new Map<string, string>()
   const standings = new Map<string, string>()
+  const shownImpressions = new Map<string, Map<string, string>>()
   const shownHere = new Set<string>()
   const shownElsewhere = new Map<string, Set<string>>()
-  const showing = new Map<string, { message: string; feeling?: string; standing?: string; here?: boolean; elsewhereIds?: string[] }>()
+  const showing = new Map<string, {
+    message: string
+    feeling?: string
+    standing?: string
+    impressions?: Record<string, string>
+    here?: boolean
+    elsewhereIds?: string[]
+  }>()
   const resetSessionHints = (id: string) => {
     feelings.delete(id)
     standings.delete(id)
+    shownImpressions.delete(id)
     shownHere.delete(id)
     shownElsewhere.delete(id)
+  }
+
+  // Hydrate per-person impression digests from the current compaction window on cold restart so warm sessions
+  // never re-inject unchanged impression cards after an app restart.
+  const hydrateImpressions = (session: Session): Map<string, string> => {
+    const existing = shownImpressions.get(session.id)
+    if (existing) return existing
+    const hydrated = new Map<string, string>()
+    const end = Number(session.seq)
+    let startSeq = 0
+    for (let seq = end - 1; seq >= 0; seq--) {
+      const event = session.eventAt(SessionSeq(seq))
+      if (event?.type === 'compaction/end' && !event.data.error) {
+        startSeq = seq + 1
+        break
+      }
+    }
+    for (let seq = startSeq; seq < end; seq++) {
+      const event = session.eventAt(SessionSeq(seq))
+      if (event?.type !== 'user/message' || event.data.source.kind !== 'kin-context') continue
+      const source = event.data.source
+      if (source.rests?.some((id) => kin.erased?.has(id))) continue
+      if (!source.impressions) continue
+      for (const [personId, digest] of Object.entries(source.impressions)) {
+        if (typeof digest === 'string' && digest) hydrated.set(personId, digest)
+      }
+    }
+    shownImpressions.set(session.id, hydrated)
+    return hydrated
   }
 
   // Compaction ids whose session hints were already reset on the live `session/event`, so replaying
@@ -192,6 +236,7 @@ export function apply(ctx: Context) {
     let rests: string[] = []
     let feeling: string | undefined
     let standingText: string | undefined
+    let emittedImpressions: Record<string, string> | undefined
     let elsewhere: DialogueTurn[] = []
     const seenElsewhere = shownElsewhere.get(session)
     const excludeSources = [...new Set([
@@ -215,10 +260,17 @@ export function apply(ctx: Context) {
           const rendered = renderContext(answer, kin.dimensions(), kin.nameOf, {
             shown: feelings.get(session),
             shownStanding: standings.get(session) ?? '',
+            shownImpressions: hydrateImpressions(agent.session),
+            impressionKey: impressionDigest,
             ...(excludeSet ? { excludeSources: excludeSet } : {}),
           })
           feeling = rendered.moodLine
           standingText = rendered.standingText
+          if (rendered.emittedImpressions.size) {
+            emittedImpressions = Object.fromEntries(
+              [...rendered.emittedImpressions.entries()].map(([personId, text]) => [personId, impressionDigest(text)]),
+            )
+          }
           rests = rendered.rests
           return rendered.text
         })
@@ -256,13 +308,16 @@ export function apply(ctx: Context) {
       content: [{ type: 'text', text }],
       source: {
         kind: 'kin-context', form: 'snapshot', sections: [{ name: 'kin-context', text }],
-        ...(recalled && receipt ? { receipt } : {}), ...((rests.length || elsewhere.length) ? { rests: [...rests, ...elsewhere.map(turn => turn.source_id)] } : {}),
+        ...(recalled && receipt ? { receipt } : {}),
+        ...((rests.length || elsewhere.length) ? { rests: [...rests, ...elsewhere.map(turn => turn.source_id)] } : {}),
+        ...(recalled && emittedImpressions ? { impressions: emittedImpressions } : {}),
       },
     })
     showing.set(session, {
       message: block.id,
       ...(recalled && feeling ? { feeling } : {}),
       ...(recalled && standingText !== undefined ? { standing: standingText } : {}),
+      ...(recalled && emittedImpressions ? { impressions: emittedImpressions } : {}),
       ...(needHere ? { here: true } : {}),
       ...(elsewhere.length ? { elsewhereIds: elsewhere.map(t => t.source_id) } : {}),
     })
@@ -287,6 +342,11 @@ export function apply(ctx: Context) {
     if (shown && shown.message === event.data.id) {
       if (shown.feeling) feelings.set(session.id, shown.feeling)
       if (shown.standing !== undefined) standings.set(session.id, shown.standing)
+      if (shown.impressions) {
+        let seen = shownImpressions.get(session.id)
+        if (!seen) shownImpressions.set(session.id, seen = new Map())
+        for (const [personId, digest] of Object.entries(shown.impressions)) seen.set(personId, digest)
+      }
       if (shown.here) shownHere.add(session.id)
       if (shown.elsewhereIds?.length) {
         let seen = shownElsewhere.get(session.id)
@@ -433,7 +493,11 @@ export function apply(ctx: Context) {
         kin.mind.call<{ notes: { at: string; text: string }[] }>('private-notes', { query: args.about, limit: 3, ...scope }),
       ])
       const mine = notes.map((note) => `- ${stamp(note.at)}：${note.text}`)
-      return [renderContext(answer, kin.dimensions(), kin.nameOf, { ids: true }).text, mine.length ? '你当时心里记下的（只有你自己知道）：\n' + mine.join('\n') : '']
+      const recallShown = exec.agent?.session ? hydrateImpressions(exec.agent.session) : undefined
+      return [renderContext(answer, kin.dimensions(), kin.nameOf, {
+        ids: true,
+        ...(recallShown ? { shownImpressions: recallShown, impressionKey: impressionDigest } : {}),
+      }).text, mine.length ? '你当时心里记下的（只有你自己知道）：\n' + mine.join('\n') : '']
         .filter(Boolean).join('\n') || '没想起什么相关的。'
     },
   }))

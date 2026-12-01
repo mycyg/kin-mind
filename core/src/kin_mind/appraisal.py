@@ -1061,6 +1061,7 @@ def _appraisal_context(context):
     if context.get("stimulus") in {"memory-backfill", "memory-enrichment"}:
         # Backfill interprets recorded history; current mood and the complete
         # wish inventory are neither evidence for it nor targets of this pass.
+        result.pop("person_impressions", None)
         result["state"] = {k: original[k] for k in ("scope", "agent_version", "revision", "persona_contract") if k in original}
         result["definitions"] = {}
         result["context_projection"] = "memory-history-v1"
@@ -1170,7 +1171,15 @@ def _appraisal_context(context):
     result["context_projection"] = "affect-decision-v4"
     stimulus = context.get("stimulus")
     if stimulus in {"delivery", FOLLOW_UP, "wish-review", "expired-wish-review"}:
+        result.pop("person_impressions", None)
         _compact_followup_memory(result, stimulus)
+    elif isinstance(result.get("person_impressions"), dict):
+        # Full action appraisals carry compact deterministic impressions in the static prefix block;
+        # backing source/record IDs stay on model_context for `erasure.shown_ids` and are stripped here.
+        pi = result["person_impressions"]
+        result["person_impressions"] = {
+            k: pi[k] for k in ("notice", "people") if k in pi
+        }
     if stimulus == "delivery":
         # Receipt settlement cannot modify concerns or rhythm. Keep the actual
         # sent content, current drives and wishes; unrelated concern history is
@@ -3162,6 +3171,11 @@ class Appraisals:
                     model_context["recent_reflections"] = self.memory.recent_reflections()
                     from .private_notes import PrivateNotes
                     model_context["private_role_notes"] = PrivateNotes(self.mind).appraisal_context()
+                    if data.get("stimulus") not in {"delivery", FOLLOW_UP, "wish-review", "expired-wish-review"}:
+                        from . import person_impressions
+                        impressions = person_impressions.appraisal_context(self.mind)
+                        if impressions:
+                            model_context["person_impressions"] = impressions
                     if settings.get("dreams") is True and {"idle-review", "rhythm-review"}.intersection(data.get("stimuli") or [data.get("stimulus")]):
                         # The latest dream, never as evidence: whether 用户甲 hears of it is a contact wish
                         # this quiet/rhythm review may make (dreams.py). Shown, so the queue row names it below.

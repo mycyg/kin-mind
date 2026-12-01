@@ -387,9 +387,9 @@ def test_p0_1_schema_guard_all_model_free_text_fields_scrubbed():
         "evidenceIds", "evidence_ids", "fade_ids", "ids", "input_ids", "item_ids",
         "member_ids", "observation_refs", "omitted_ids", "previous_share_ids",
         "prior_record_ids", "procedure_ids", "protected_ids", "record_ids", "result_ids",
-        "trait_refs",
+        "retire_ids", "trait_refs",
         # Timestamps & calendar dates/times
-        "at", "day", "expires_at", "from_day", "next_review_at", "not_after", "not_before",
+        "as_of", "at", "day", "expires_at", "from_day", "next_review_at", "not_after", "not_before",
         "occurred_at", "surface_after", "surface_until", "time", "to_day", "unlock_at",
         "valid_from", "valid_until",
         # Runtime / provider / technical codes, paths, URLs, and schema metadata
@@ -455,6 +455,9 @@ def test_p0_1_schema_guard_all_model_free_text_fields_scrubbed():
         "text_excerpt": f"e {MARKER}",
         "selected_brief": f"b {MARKER}",
         "reply_text": f"rt {MARKER}",
+        "recall_hint": f"rh {MARKER}",
+        "topic_key": f"tk {MARKER}",
+        "rendered": f"rd {MARKER}",
         "bubbles": [f"b1 {MARKER}", f"b2 {MARKER}"],
     }
     full = {**probe_payload, **extra_stored}

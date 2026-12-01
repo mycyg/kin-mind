@@ -1,3 +1,14 @@
+## 2026-12-01 — Structured Person Impressions (`person_impressions`) across Core, Runtime, and Desktop UI
+
+- **Core structured impressions ledger, incremental synthesis & erasure reach** (`core/src/kin_mind/{person_impressions,context,appraisal,corrections,erasure,companion_host,host,memory}.py`):
+  - Add per-person standing impressions (`person_impressions`, enabled by default) organized into four buckets (`fact`, `preference`, `dated_cue` with explicit `YYYY-MM-DD` dates, and 14-day expiring `recent` items) with optional `recall_hint` keywords and a natural Chinese renderer bounded to `<= 800` characters per person (`<= 2400` characters across multi-person standing context).
+  - Synthesize and update impressions incrementally in the background enrichment lane with bounded delta inputs, strict verification of cited `evidence_ids` against active database sources/records, 6-hour per-person cooldown (with immediate refresh on factual corrections), `owner_edited` protection, deterministic static-prefix injection for full action appraisals, complete `erasure.py` reach across impression items/runs/context receipts, and host actions (`person-impressions-list`, `person-impressions-edit`, `person-impressions-refresh`).
+- **Runtime zero-duplicate standing injection & HTTP APIs** (`kin/src/{render,preset,index}.ts`):
+  - Deduplicate `person-impressions` per person independently of mood and standing traits in `renderContext` and `preset.ts` (including cold-restart digest hydration from the current compaction window) so impressions appear once at session head, emit zero repeated impression text on subsequent turns to preserve KV prefix caching, and track per-person backing `source_ids`/`record_ids` in `rests` for immediate erasure redaction.
+  - Add `/api/kin/impressions`, `/api/kin/impressions/edit`, and `/api/kin/impressions/refresh` endpoints, include `impressions` counts in `/api/kin/world/summary`, and expose `person_impressions` in `/api/kin/settings`.
+- **Desktop UI character cards & manager** (`kin/src/client/{PersonImpressions,People,World,Settings,api}.ts*`, `kin/src/client/kin.css`):
+  - Add collapsible `"她对 TA 的印象"` drawers in `Settings -> People`, a dedicated `Her World -> Impressions` (`人物印象`) tile and full-page manager (`ImpressionsView`) with character-budget gauges, inline add/edit/two-step delete, single/all refresh, `StaleBanner` draft preservation, and the `"人物印象卡"` feature toggle in `Settings`.
+
 ## 2026-12-01 — Full-stack reliability, security, prompt-cache cost, DB/recall performance, and Wave 4 feature upgrades
 
 - **Core reliability, erasure reach, prompt-cache & DB/recall performance**:

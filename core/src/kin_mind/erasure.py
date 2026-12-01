@@ -48,9 +48,9 @@ TEXT_KEYS = frozenset({
     "selected_brief",
     # A contact draft's text as its attempt row keeps it, for a send of unknown outcome (CL6D-MM-01).
     "text_excerpt",
-    # Exploration / trait / reply-review / rhythm free-text fields that also carry copied words.
+    # Exploration / trait / reply-review / rhythm / person-impression free-text fields that also carry copied words.
     "snippet", "response_excerpt", "citation_title", "semantic_note", "public_text", "remainder_owed",
-    "current_activity", "enjoyment", "reply_text",
+    "current_activity", "enjoyment", "reply_text", "recall_hint", "topic_key", "rendered",
 })
 # Keys whose value is a list of such words: each string goes, and a structured item keeps its ids
 # (a session advice's findings are records with a source id; an exploration's are sentences).
@@ -112,7 +112,9 @@ SPECIAL = frozenset({"mind_events", "mind_graph_nodes", "mind_graph_edges", "min
                      # A deferred event route goes whole with what it names (event_deferrals).
                      "mind_event_deferrals", "mind_sealed_entries",
                      # Handled whole in _recall_rows: a mark goes with its item and with the message it cites.
-                     "mind_recall_observations", "mind_recall_quiet", "mind_private_notes"})
+                     "mind_recall_observations", "mind_recall_quiet", "mind_private_notes",
+                     # Handled in _erase_person_impressions: cited items are deleted and affected persons marked dirty.
+                     "mind_person_impressions", "mind_person_impression_items"})
 # What was, or was about to be, put into a native window: a delivery (its body `text` and its
 # `items`, which name what they rest on as `id`, `dependencies[].id` and the like) and a window's
 # stored receipts (`text`, `rendered_text`, `index[].id`). Handled by name below (CR-MEM-02).
@@ -194,7 +196,7 @@ def cites(value, ids):
 # had its tool reads before it, and a row written before this release names those reads only in its
 # receipts (CL6D-MM-01). Nowhere else: a wish, a plan, a trait keeps the receipt of the appraisal that
 # wrote it and goes only with what it cites (CL6E-MM-01).
-PROCESS_TABLES = frozenset({"mind_appraisals", "mind_contacts", "mind_daily_reviews"})
+PROCESS_TABLES = frozenset({"mind_appraisals", "mind_contacts", "mind_daily_reviews", "mind_person_impression_runs"})
 # Within such a row, the parts that keep a receipt of their own call: a proposal kept for reuse, an
 # earlier attempt's rejected result.
 PROCESS_PARTS = ("reuse", "rejected_results")
@@ -216,6 +218,7 @@ UNNAMED = {
     "mind_contacts": ("evaluated_ids", frozenset({"drafting", "pending", "unconfirmed"})),
     "mind_explorations": ("evaluated_sources", frozenset({"running"})),
     "mind_plan_runs": ("shown", frozenset({"running", "unconfirmed"})),
+    "mind_person_impression_runs": ("evaluated_ids", frozenset({"running"})),
 }
 # Written on such a row once it has been through: a later delete does not read it again.
 UNNAMED_MARK = "unnamed_erased"
@@ -685,6 +688,7 @@ def erase(conn, records, sources, at, *, write=True, again=False, stopped=False)
     # source goes whole, and a mark goes with every source it named, its reason with it.
     from .memory_formation import erase as erase_formation
     counts["memory_formation"] = erase_formation(conn, ids, write=write)
+    counts["mind_person_impression_items"] = _erase_person_impressions(conn, ids | touched | frozenset(nodes), at, write=write)
     # A cache that summarised a graph item the erase took words from holds those words too.
     for table in CACHES:
         every = table in GENERATION_CACHES and write and not again
@@ -851,6 +855,52 @@ def _recall_rows(conn, erased, doomed, *, write=True):
                 conn.execute(f"DELETE FROM {RECALL_VECTORS} WHERE rowid=?", (key,))
             vectors += len(found)
     return observations, marks, vectors, private_notes
+
+
+def _erase_person_impressions(conn, doomed, at, *, write=True):
+    """Delete any `mind_person_impression_items` rows citing anything in `doomed`, bump the
+    affected person's revision, and mark them immediately dirty (`dirty=1, next_at=0`)."""
+    if not doomed or not _table(conn, "mind_person_impression_items"):
+        return 0
+    matched_keys = []
+    affected = set()
+    for row in mentions(conn, "mind_person_impression_items", doomed, "rowid AS key,scope,person_id,data"):
+        try:
+            data = json.loads(row["data"]) if row["data"] else {}
+        except ValueError:
+            continue
+        if isinstance(data, dict) and cites(data, doomed):
+            matched_keys.append(row["key"])
+            affected.add((row["scope"], row["person_id"]))
+    if not matched_keys:
+        return 0
+    if write:
+        for key in matched_keys:
+            conn.execute("DELETE FROM mind_person_impression_items WHERE rowid=?", (key,))
+        if _table(conn, "mind_person_impressions"):
+            for scope, person_id in sorted(affected):
+                existing = conn.execute(
+                    "SELECT data FROM mind_person_impressions WHERE scope=? AND person_id=?",
+                    (scope, person_id),
+                ).fetchone()
+                if existing is not None:
+                    try:
+                        mdata = json.loads(existing["data"]) if existing["data"] else {}
+                    except ValueError:
+                        mdata = {}
+                    mdata["erased_dirty"] = True
+                    mdata["last_erased_at"] = at
+                    conn.execute(
+                        "UPDATE mind_person_impressions SET revision=revision+1, dirty=1, next_at=0.0, attempts=0, data=?"
+                        " WHERE scope=? AND person_id=?",
+                        (dumps(mdata), scope, person_id),
+                    )
+                else:
+                    conn.execute(
+                        "INSERT INTO mind_person_impressions VALUES(?,?,?,?,?,?,?,?,?)",
+                        (scope, person_id, 1, 1, None, None, 0.0, 0, dumps({"erased_dirty": True, "last_erased_at": at})),
+                    )
+    return len(matched_keys)
 
 
 def _drop_cache(conn, table, ids, *, write=True):

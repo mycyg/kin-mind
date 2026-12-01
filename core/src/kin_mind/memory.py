@@ -147,6 +147,9 @@ DEFAULTS = {"native_window_context": False, "records": False, "semantic": False,
             # short memory in Kin's own voice, written by DeepSeek in the background
             # (archive_memory). Off, nothing is sent and the queue waits.
             "archive_memory": True,
+            # Default on, read through autonomy_schema.optimized(): structured, source-backed
+            # standing impressions per person (<= 800 chars, kin_mind.person_impressions).
+            "person_impressions": True,
             # Settled exploration decisions leave the document for mind_exploration_decision_archive
             # (exploration_decision_archive.py). Off by default; on, the review minute moves what
             # nothing holds any more.
@@ -406,6 +409,7 @@ class MemoryContinuity:
                     "wish_version_review",
                     "evidence_key_index", "history_legacy_guard", "liveness_checks",
                     "history_patches", "desire_archive", "concern_archive", "archive_memory",
+                    "person_impressions",
                     "exploration_decision_archive", "sealed_entries",
                     "context_cache_sweep", "metrics_name_ring", "vector_optimize", "deferred_routes",
                     "checkpoint_texture", "window_notes", "timed_concerns", "anti_retreat", "dreams", "diary_replies", "anniversaries",

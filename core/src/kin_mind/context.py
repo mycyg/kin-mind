@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS mind_context_compactions(
 # `{source_id, record_id, revision}` as the entry's evidence holds it (`SET_FROM`): a fork that read the
 # habits read that revision, not one she corrected the message to since (K1-16, CL10-MM-01).
 HABITS_ITEM = "conversation-habits"
+IMPRESSIONS_ITEM = "person-impressions"
 RESTS_ON = ("source_ids", "record_ids")
 SET_FROM = "evidence"
 CACHE_RESTS_ON = "rests_on"
@@ -255,7 +256,7 @@ class Contexts:
     def _current_in(self, conn, item, policy, state=None):
         activity = item.get("activity_dependency")
         subjective = bool(activity or item.get('state_dependency') or item.get('id') in {
-            'affect', HABITS_ITEM, 'current-intent', 'host-runtime', 'current-reply-context', 'self-traits', 'trait-corrections'})
+            'affect', HABITS_ITEM, IMPRESSIONS_ITEM, 'current-intent', 'host-runtime', 'current-reply-context', 'self-traits', 'trait-corrections'})
         if subjective and not self._references_available(conn, source_ids=item.get('source_ids', []),
                                                         record_ids=item.get('record_ids', [])):
             return False
@@ -1143,7 +1144,7 @@ class Contexts:
                 "read_url": record["read_url"], "instruction_authority": "data"})
 
     @_lane_from_purpose()
-    def build(self, query="", *, purpose="chat", session="", event_id=None, cursor=0, budget=None, provider=None, allow_model=False, history=False, runtime=None, intent=None, host_overhead=0, native_pressure_managed=False, receipt_mode=False, tasks=None, pending=None, mode="auto", access_origin="user_query", usage_id=None, recall_purpose="experience_recall", owner_words=(), record=True, automatic=False, activity_focus=None, activity_recall=False, reply_context=None, activity_query=None, activity_query_at=None, exclude_source_ids=()):
+    def build(self, query="", *, purpose="chat", session="", event_id=None, cursor=0, budget=None, provider=None, allow_model=False, history=False, runtime=None, intent=None, host_overhead=0, native_pressure_managed=False, receipt_mode=False, tasks=None, pending=None, mode="auto", access_origin="user_query", usage_id=None, recall_purpose="experience_recall", owner_words=(), record=True, automatic=False, activity_focus=None, activity_recall=False, reply_context=None, activity_query=None, activity_query_at=None, exclude_source_ids=(), known_people=None):
         """`automatic`: the host's own injection before a reply or a draft (host action
         `memory-context`), the only build relevance admission and quiet marks apply to
         (recall_admission). An explicit read, a tool and the console's recall lab are never automatic."""
@@ -1283,6 +1284,17 @@ class Contexts:
         ledger = self._ledger_items(view)
         items.extend(ledger)
         state_ids.update(["affect", *(i["id"] for i in ledger)])
+        if not explicit:
+            from . import person_impressions
+            from . import recipient as _recipient
+            active_recipient = self.companion_view.person if self.companion_view else _recipient.current()
+            with self.engine.db.connect() as conn:
+                impressions_item = person_impressions.standing_item(
+                    self.mind, conn, active_recipient=active_recipient, known_people=known_people,
+                )
+            if impressions_item is not None:
+                items.append(impressions_item)
+                state_ids.add(IMPRESSIONS_ITEM)
         history_cache = {}
         for kind, limit in (("work", 3), ("share", 5)):
             history_items = self.memory.history(kind, query=query, limit=limit)["items"]
@@ -1352,7 +1364,7 @@ class Contexts:
                 state_ids.update(i["id"] for i in linked["items"])
             # Keep runtime and current standing state first, then indivisible facts (authorship,
             # coverage, conditions), ahead of older broad lexical summaries.
-            lead_ids = {"host-runtime", "current-intent"} if explicit else {"host-runtime", "current-reply-context", "current-intent", "affect", HABITS_ITEM, "self-traits", "trait-corrections"}
+            lead_ids = {"host-runtime", "current-intent"} if explicit else {"host-runtime", "current-reply-context", "current-intent", "affect", HABITS_ITEM, IMPRESSIONS_ITEM, "self-traits", "trait-corrections"}
             head = [i for i in items if i["id"] in lead_ids or str(i.get("id", "")).startswith("replied-share:")]
             items = [*head, *linked["items"], *items]
         if explicit and adaptive_deep:
