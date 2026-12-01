@@ -11,7 +11,7 @@ from .drives import OWNER, owner_private, view as drives_view
 from .rhythm import stamp
 
 # Model-facing (NEEDS 用户甲 OK).
-HEADER = "此刻的状态（宿主根据精力、驱力和情绪分数推导的倾向，不是台词；怎么说由你判断）："
+HEADER = "此刻的状态（供你感受参考，不是台词，怎么说话由你自己决定）："
 ENERGY = {
     "low": "精力很低（{value}/100），又困又累。可以只回很短的话，或懒懒地应一句「好困」「好累」；也可以先不回："
            "用 choose_reply 选 defer，这条会记成休息时没回，缓过来后再接。紧急、和安全有关或明确交代的事照常认真回，由你判断。",

@@ -130,20 +130,36 @@ function standing(items: ContextItem[], affect: Affect | undefined): string[] {
     switch (item.id) {
       case 'conversation-habits': {
         const { reply_choice, exploration_paused, exploration_directions, exploration_frequency, exploration_min_interval_minutes, ...rest } = value ?? {}
+        const clean = (text: string) => text.trim().replace(/[。；;]+$/u, '')
         const habits = [
-          reply_choice === 'autonomous' ? '回不回、什么时候回，交给你自己定' : '',
-          exploration_paused ? '先别出门探索' : '',
-          exploration_directions?.length ? `出门时多看看：${texts(exploration_directions)}` : '',
-          exploration_frequency && exploration_frequency !== 'emotion-driven' ? `出门的节奏：${exploration_frequency}` : '',
+          reply_choice === 'autonomous' ? '闲聊时回不回、什么时候回，由你自己定' : '',
+          exploration_paused ? '这阵子先别出门探索' : '',
+          exploration_directions?.length ? `出门逛时可以多看看：${exploration_directions.map((entry: unknown) => clean(String(entry ?? ''))).filter(Boolean).join('、')}` : '',
+          exploration_frequency && exploration_frequency !== 'emotion-driven' ? `出门节奏：${clean(String(exploration_frequency))}` : '',
           exploration_min_interval_minutes ? `两次出门至少隔 ${exploration_min_interval_minutes} 分钟` : '',
-          ...Object.entries(rest).map(([key, entry]) => `${key}：${typeof entry === 'string' ? entry : JSON.stringify(entry)}`),
+          ...Object.entries(rest).map(([key, entry]) => `${key}：${typeof entry === 'string' ? clean(entry) : JSON.stringify(entry)}`),
         ].filter(Boolean)
-        return habits.length ? [`小光给你定下的习惯：${habits.join('；')}。`] : []
+        return habits.length ? [`平时和小光的相处习惯：${habits.join('；')}。`] : []
       }
       case 'self-traits':
-        return [value?.established?.length ? `你身上已经成形的特质：${texts(value.established)}。` : '', value?.candidate?.length ? `还在成形的：${texts(value.candidate)}。` : ''].filter(Boolean)
-      case 'trait-corrections':
-        return texts(value?.items) ? [`小光纠正过你的：${texts(value.items)}。`] : []
+        return [value?.established?.length ? `你眼中的自己：${texts(value.established)}。` : '', value?.candidate?.length ? `最近刚冒头的小倾向：${texts(value.candidate)}。` : ''].filter(Boolean)
+      case 'trait-corrections': {
+        const list = Array.isArray(value?.items) ? value.items : []
+        const removed: string[] = []
+        const noted: string[] = []
+        for (const entry of list) {
+          const text = typeof entry?.text === 'string' ? entry.text.trim() : ''
+          const quote = typeof entry?.quote === 'string' ? entry.quote.trim() : ''
+          const reason = typeof entry?.reason === 'string' ? entry.reason.trim() : ''
+          if (!text && !quote) continue
+          if (!quote && reason.includes('不太像现在的我')) removed.push(text)
+          else noted.push(quote || text)
+        }
+        return [
+          noted.length ? `小光提醒过你的：${noted.join('；')}。` : '',
+          removed.length ? `小光划掉过、觉得不太像现在你的旧标签（不必照着演）：${removed.join('；')}。` : '',
+        ].filter(Boolean)
+      }
       case 'expression':
         return !affect?.expression?.length && texts(value) ? [`你想这样在场：${texts(value)}。`] : []
       default:

@@ -13,7 +13,7 @@ import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import type {} from '@deepseek-ai/dsh-credentials'
 import type { Host } from '../index.js'
 import { Feishu, type FeishuAccount } from './feishu.js'
-import { markUsed, stickers } from './stickers.js'
+import { markUsed, saveSticker, stickers } from './stickers.js'
 import type { Inbound, Transport, Transports } from './transport.js'
 import { hearDeepSeek, resolveFfmpeg, speakDeepSeek, sweepVoice, synthesizeDeepSeekWav, Voice, type VoiceConfig } from './voice.js'
 import { WeChat, type WeChatAccount } from './wechat.js'
@@ -145,6 +145,7 @@ export function channels(host: Host) {
     },
     stickers: (words) => stickers(host.file('memes'), words),
     usedSticker: (id) => markUsed(host.file('memes'), id),
+    saveSticker: (input) => saveSticker(host.file('memes'), input),
   } satisfies Transports
   host.ctx.provide('kinTransports', transports)
 

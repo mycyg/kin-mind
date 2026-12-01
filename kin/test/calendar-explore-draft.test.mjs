@@ -1,7 +1,7 @@
 import { describe, it, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { build } from 'esbuild'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
@@ -15,6 +15,8 @@ let draftMod
 let exploreMod
 let heartbeatMod
 let proactiveMod
+let renderMod
+let stickersMod
 
 before(async () => {
   await build({
@@ -25,6 +27,8 @@ before(async () => {
       join(kinRoot, 'src/contact/proactive.ts'),
       join(kinRoot, 'src/steward/explore.ts'),
       join(kinRoot, 'src/heartbeat.ts'),
+      join(kinRoot, 'src/render.ts'),
+      join(kinRoot, 'src/channels/stickers.ts'),
     ],
     outdir: outDir,
     format: 'esm',
@@ -38,6 +42,8 @@ before(async () => {
   proactiveMod = await import(pathToFileURL(join(outDir, 'contact/proactive.js')).href)
   exploreMod = await import(pathToFileURL(join(outDir, 'steward/explore.js')).href)
   heartbeatMod = await import(pathToFileURL(join(outDir, 'heartbeat.js')).href)
+  renderMod = await import(pathToFileURL(join(outDir, 'render.js')).href)
+  stickersMod = await import(pathToFileURL(join(outDir, 'channels/stickers.js')).href)
 })
 
 after(() => {
@@ -691,4 +697,84 @@ describe('contact/proactive.ts — reviewTargets calendar context & othersReview
     assert.equal(env.cal.daily(today)[0].done, true)
   })
 })
+
+describe('channels/stickers.ts, render.ts & draft.ts sticker', () => {
+  it('saves incoming memes with sha256 dedupe, increments useCount, and matches queries', () => {
+    const memeDir = mkdtempSync(join(tempRoot, 'memes-'))
+    const sampleImg = join(tempRoot, 'sample-meme.png')
+    writeFileSync(sampleImg, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]))
+
+    const first = stickersMod.saveSticker(memeDir, {
+      file: sampleImg,
+      description: '一只猫猫得意偷笑',
+      tags: ['偷笑', '得意'],
+      emotions: ['开心'],
+      contexts: ['斗图时'],
+      sourceChannel: 'wechat',
+      sourceId: 'sess_sample',
+    })
+    assert.equal(first.existed, false)
+    assert.equal(existsSync(first.sticker.file), true)
+
+    // Saving the same image again dedupes and merges new tags
+    const second = stickersMod.saveSticker(memeDir, {
+      file: sampleImg,
+      description: '一只猫猫得意偷笑',
+      tags: ['猫猫'],
+      sourceChannel: 'wechat',
+      sourceId: 'sess_sample',
+    })
+    assert.equal(second.existed, true)
+    assert.equal(second.sticker.id, first.sticker.id)
+
+    const hits = stickersMod.stickers(memeDir, '得意偷笑')
+    assert.equal(hits.length, 1)
+    assert.equal(hits[0].id, first.sticker.id)
+
+    stickersMod.markUsed(memeDir, first.sticker.id)
+    const index = JSON.parse(readFileSync(join(memeDir, 'index.json'), 'utf8'))
+    assert.equal(index.items[first.sticker.id].useCount, 1)
+    assert.ok(index.items[first.sticker.id].lastUsedAt > 0)
+  })
+
+  it('renders humanized conversation-habits without double periods and separates revoked self-labels in trait-corrections', () => {
+    const rendered = renderMod.renderContext({
+      rendered_text: [
+        JSON.stringify({
+          id: 'conversation-habits',
+          text: JSON.stringify({
+            reply_choice: 'autonomous',
+            exploration_directions: ['有意思的科学话题。', '怪问题'],
+            exploration_frequency: '闲着的时候自己逛逛。',
+          }),
+        }),
+        JSON.stringify({
+          id: 'trait-corrections',
+          text: JSON.stringify({
+            items: [
+              { text: '爱写长条条', reason: '我觉得这条不太像现在的我', quote: null },
+              { text: '别太正经', reason: '说话自然点', quote: '别太板正啦' },
+            ],
+          }),
+        }),
+      ].join('\n'),
+    }, {}, (id) => (id === 'person:person_a' ? '小光' : id))
+    assert.doesNotMatch(rendered.standingText, /。。/)
+    assert.match(rendered.standingText, /平时和小光的相处习惯：/)
+    assert.match(rendered.standingText, /小光提醒过你的：别太板正啦。/)
+    assert.match(rendered.standingText, /小光划掉过、觉得不太像现在你的旧标签（不必照着演）：爱写长条条。/)
+  })
+
+  it('decide() preserves optional sticker meaning on send decisions', () => {
+    const decision = draftMod.decide(JSON.stringify({
+      action: 'send',
+      bubbles: ['刚看到一个好玩的点子'],
+      sticker: '得意偷笑',
+      reason: '分享趣事顺手配张图',
+    }))
+    assert.equal(decision.action, 'send')
+    assert.equal(decision.sticker, '得意偷笑')
+  })
+})
+
 

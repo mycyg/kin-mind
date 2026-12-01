@@ -32,6 +32,8 @@ export interface Decision {
   retry_after_seconds?: number
   /** What she shares that Core keeps a record of (findings), as the sharing ledger names it. */
   references?: unknown[]
+  /** Optional sticker meaning to attach one matching sticker from her meme library. */
+  sticker?: string
 }
 
 export interface Occasion {
@@ -55,9 +57,10 @@ export const INSTRUCTIONS = `眼下没人在等你回话。下面有你此刻的
 如果眼下并没有真想说的话，或者还没到合适的时候，直接选 wait 先等等：定个时间过会再想（condition 写 time，并写 retry_after_seconds），等对方先开口（owner_reply），等有新动静（new_evidence），或者下次再看（review）。
 真不想做这件事了，也可以直接放下（abandon）。
 如果这次分享了愿望里带着 activity_ref 的出门发现/活动，或明确提到的 finding（unit_id 与 version），可在 send 里附上可选的 "references" 字段以便记录已分享内容；没用到就不写。
+如果想顺手配一张表情包（逗嘴、撒娇、得意、委屈、摸鱼、抱抱等），可以在 send 里加可选的 "sticker" 字段写一句表情意思；不必每次都带。
 
 最后只输出一个 JSON 对象：
-{"action":"send","bubbles":["……"],"desire_ids":["你这次回应的愿望 id，不写表示全部"],"references":[{"activity_ref":{}}]}
+{"action":"send","bubbles":["……"],"desire_ids":["你这次回应的愿望 id，不写表示全部"],"references":[{"activity_ref":{}}],"sticker":"可选表情意思"}
 {"action":"wait","condition":"review","reason":"……"}
 {"action":"abandon","reason":"……"}`
 
@@ -129,7 +132,8 @@ export function decide(text: string): Decision | undefined {
           return hasActivity || hasUnit
         })
       : []
-    return { action: 'send', bubbles, ...common, ...(references.length ? { references } : {}) }
+    const sticker = typeof value.sticker === 'string' && value.sticker.trim() ? value.sticker.trim().slice(0, 80) : undefined
+    return { action: 'send', bubbles, ...common, ...(references.length ? { references } : {}), ...(sticker ? { sticker } : {}) }
   }
   if (value.action === 'abandon') return { action: 'abandon', bubbles: [], ...common }
   const condition = ['time', 'new_evidence', 'owner_reply', 'review'].includes(value.condition as string) ? value.condition : 'review'

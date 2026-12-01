@@ -86,4 +86,6 @@ export interface Transports {
   stickers(words: string): Sticker[]
   /** A sticker she sent: among equally fitting ones, the least recently used goes first. */
   usedSticker(id: string): void
+  /** Save an incoming image/meme into her meme library so she can reuse it later. */
+  saveSticker?(input: { file: string; description: string; tags?: string[]; emotions?: string[]; contexts?: string[]; ocr?: string; sourceChannel?: string; sourceId?: string }): { sticker: Sticker; existed: boolean }
 }

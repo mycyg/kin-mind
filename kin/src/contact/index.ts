@@ -57,6 +57,8 @@ export interface ContactService {
   voice(sessionId: string, callId: string, text: string, style?: string): Promise<string>
   /** The sticker from her meme library that best fits `meaning`, in the conversation she is in. */
   sticker(sessionId: string, callId: string, meaning: string): Promise<string>
+  /** Save a received image/meme into her meme library so she can reuse it later. */
+  saveSticker(sessionId: string, input: { file: string; description: string; tags?: string[]; emotions?: string[]; contexts?: string[]; ocr?: string }): string
   /** Her other conversations from the one she is in (look.ts): all of them, or what was said and shared with `who`. */
   look(sessionId: string, who?: string, query?: string, limit?: number): Promise<string>
   /** The people and groups she can tell things to. */
@@ -353,6 +355,14 @@ export function contact(host: Host) {
         { words: `[表情：${best.description}]`, media: 'image' })
       transports?.usedSticker(best.id)
       return `${answer}（${best.description}）`
+    },
+    saveSticker(sessionId, input) {
+      if (!transports?.saveSticker) return '表情库眼下存不了图。'
+      const scope = host.ctx.get('kin')!.scopeOf(sessionId)
+      const saved = transports.saveSticker({ ...input, sourceChannel: scope.channel, sourceId: sessionId })
+      return saved.existed
+        ? `这张表情包库里已经有了，顺手把描述和标签补全了（${saved.sticker.id}：${saved.sticker.description}）。`
+        : `收进表情库啦（${saved.sticker.id}：${saved.sticker.description}），以后斗图时直接用 kin_sticker 就能发。`
     },
     heardFrom(recipient) {
       const { heard, via } = activity(recipient)

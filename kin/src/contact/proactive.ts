@@ -197,10 +197,15 @@ export class Reaching {
       await call('sharing-preflight', { draft_id: attempt.id, recipient: target.id, references: decision.references })
     }
     // Kept before Core hears of it, so a restart finishes it; the minute that keeps deliveries waits for Core's answer.
+    const transports = this.host.ctx.get('kinTransports')
+    const pickedSticker = decision.sticker ? transports?.stickers(decision.sticker)[0] : undefined
     const [delivery, pending] = await this.deliveries.prepare(attempt.id, async () => {
       const delivery = this.deliveries.open({
         id: attempt.id, kind: 'contact', key: place.key, recipient: target.id, transport: place.channel,
-        to: place.address, parts: decision.bubbles.map((bubble) => ({ text: bubble })),
+        to: place.address, parts: [
+          ...decision.bubbles.map((bubble) => ({ text: bubble })),
+          ...(pickedSticker ? [{ file: pickedSticker.file, kind: 'image' as const }] : []),
+        ],
       })
       const pending = await call('settle', { attempt_id: attempt.id, state: 'pending', ...chosen, ...read, text, outbound: { id: attempt.id, text, bubbles: decision.bubbles } })
       if (pending.state === 'canceled') this.deliveries.mark(delivery.id, { state: 'cancelled', remembered: true, reason: pending.reason })
@@ -208,6 +213,7 @@ export class Reaching {
     })
     if (pending.state === 'canceled') return { state: 'idle', reason: pending.reason }
     const sent = await this.conversations.queue(place.key, () => this.deliveries.send(delivery.id, () => this.may(delivery))) as Delivery
+    if (pickedSticker && sent.state === 'accepted') transports?.usedSticker(pickedSticker.id)
     return { state: sent.state === 'accepted' ? 'complete' : sent.state, reason: sent.reason }
   }
 

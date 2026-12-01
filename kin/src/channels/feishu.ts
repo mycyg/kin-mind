@@ -228,7 +228,9 @@ export class Feishu implements Transport {
       } catch (error) {
         // The message still goes in; this attachment is named as missing.
         this.log(`feishu attachment not downloaded: ${(error as Error).message}`)
-        notes.push(`[${{ image: '图片', voice: '语音', video: '视频', file: '文件' }[resource.kind]}没下载下来${resource.name ? '：' + resource.name : ''}]`)
+        notes.push(resource.name === 'sticker.png'
+          ? '[表情]'
+          : `[${{ image: '图片', voice: '语音', video: '视频', file: '文件' }[resource.kind]}没下载下来${resource.name ? '：' + resource.name : ''}]`)
       }
     }
     const said = [text, ...notes].filter(Boolean).join('\n')
@@ -266,7 +268,10 @@ export class Feishu implements Transport {
       case 'file': resources.push({ key: content.file_key, type: 'file', kind: 'file', name: content.file_name }); break
       case 'audio': resources.push({ key: content.file_key, type: 'file', kind: 'voice', name: 'voice.opus' }); break
       case 'media': resources.push({ key: content.file_key, type: 'file', kind: 'video', name: content.file_name ?? 'video.mp4' }); break
-      case 'sticker': text = '[表情]'; break
+      case 'sticker':
+        if (content.file_key) resources.push({ key: content.file_key, type: 'image', kind: 'image', name: 'sticker.png' })
+        else text = '[表情]'
+        break
       default: text = `[${message.type}]`
     }
     // Without her own id (Feishu not answering) a mention of her reads as @name; the message still comes in.
