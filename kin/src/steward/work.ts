@@ -467,7 +467,7 @@ export function work(host: Host, permit: Permit) {
   ctx.provide('kinSteward', {
     async delegate({ session, label, task, folder, team }) {
       if (!isAbsolute(folder) || !existsSync(folder) || !statSync(folder).isDirectory()) {
-        throw new Error(`没有「${folder}」这个文件夹。问清楚主人要在哪个文件夹做（绝对路径）再交出去。`)
+        throw new Error(`没有「${folder}」这个文件夹。问清楚小光要在哪个文件夹做（绝对路径）再交出去。`)
       }
       const realData = realpathSync(host.config.dataDir)
       const realFolder = realpathSync(resolve(folder))

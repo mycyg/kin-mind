@@ -46,6 +46,7 @@ export interface Talk {
   /** Core's chat tools; none when her mind could not say. */
   readonly tools: Promise<CoreTool[]>
   hold(reply: Held): void
+  readPersona(): string
   savePersona(text: string): Promise<void>
 }
 
@@ -75,6 +76,7 @@ export function talk(host: Host) {
       held.push(reply)
       host.save('replies.json', held)
     },
+    readPersona: () => host.persona(),
     savePersona: (text) => host.savePersona(text),
   } satisfies Talk)
 

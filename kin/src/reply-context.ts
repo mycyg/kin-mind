@@ -29,7 +29,7 @@ export async function replyNoteContext(session: Session, read: (id: string) => P
   const notes = (await Promise.all([...ids].filter(id => !seen.has(id)).map(read))).flatMap(answer => answer.notes)
   if (!notes.length) return undefined
   const rests = new Set(notes.flatMap(note => note.evidence_ids ?? []))
-  const text = '（这是我刚才留下的私密心情札记／role_note，只是我自己的心情而不是用户事实；自然接住刚才的感觉往下聊就好，不用原样背出来。）\n'
+  const text = '（这是我刚才留下的私密心情札记，只是我自己的心情而不是对方说过的话或确定事实；自然接住刚才的感觉往下聊就好，不用原样背出来。）\n'
     + notes.map(note => `[${note.at}] ${note.text}`).join('\n')
   return createUserMessage({ content: [{ type: 'text', text }], source: {
     kind: 'kin-context', form: 'snapshot', sections: [], noteIds: notes.map(note => note.id),

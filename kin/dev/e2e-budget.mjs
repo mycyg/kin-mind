@@ -17,8 +17,8 @@ const out = mkdtempSync(join(import.meta.dirname, '../.budget-'))
 await build({ entryPoints: [process.env.KIN_MODEL_SOURCE || join(import.meta.dirname, '../src/models.ts')], outfile: join(out, 'models.mjs'), bundle: true, packages: 'external', format: 'esm', platform: 'node' })
 const { KinModel } = await import(join(out, 'models.mjs'))
 await build({ entryPoints: [process.env.KIN_COMPACTION_SOURCE || join(import.meta.dirname, '../src/compaction.ts')], outfile: join(out, 'compaction.mjs'), bundle: true, packages: 'external', format: 'esm', platform: 'node' })
-const { default: KinCompaction } = await import(join(out, 'compaction.mjs'))
-const sections = ['Primary Request and Intent', 'Key Technical Concepts', 'Files and Code', 'Errors and Fixes', 'Pending Jobs', 'Current Work', 'Next Step', 'Critical Context']
+const { default: KinCompaction, CHECKPOINT_SECTIONS } = await import(join(out, 'compaction.mjs'))
+const sections = [...CHECKPOINT_SECTIONS]
 const summary = sections.map(s => `## ${s}\n- Synthetic retained fact.`).join('\n\n')
 let requests = [], partial = false
 class Synthetic extends LlmAdapter {

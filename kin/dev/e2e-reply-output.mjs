@@ -22,10 +22,16 @@ async function collect(chunks, options = {}) {
   return { output, notes, empty, blocks: a.blocks(), replay: a.replayState, finish: a.finish }
 }
 try {
-  await check('strict objects reject missing fields, strings, extra bubble fields and text outside JSON', async () => {
+  await check('strict objects reject missing fields, strings, extra bubble fields and text outside JSON while allowing empty private_note on light sends', async () => {
     assert.equal(parseReply(envelope()).bubbles[0].text, '来啦。')
+    const light = parseReply(envelope('', ['好呀。']))
+    assert.equal(light.private_note, '')
+    assert.equal(light.bubbles[0].text, '好呀。')
+    const lightResult = await collect([...text(envelope('', ['好呀。'])), stop])
+    assert.equal(lightResult.notes.length, 0)
+    assert.equal(lightResult.blocks[0].text, '好呀。')
     for (const value of [envelope() + '\n旁白', 'Thinking Process\n' + envelope(), '```json\n' + envelope() + '\n```',
-      envelope(''), '{}', '{"action":"send","bubbles":[{"text":"公开"}]}',
+      '{}', '{"action":"send","bubbles":[{"text":"公开"}]}',
       '{"private_note":"","action":"send","bubbles":["公开"]}',
       '{"private_note":"","action":"send","bubbles":[{"text":"公开","note":"私密"}]}',
       '{"private_note":"","action":"silent","bubbles":[{"text":"公开"}]}',

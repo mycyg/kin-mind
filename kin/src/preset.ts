@@ -55,9 +55,9 @@ export const name = 'kin-preset'
 export const inject = ['kin', 'agents', 'systemPrompt', 'tools']
 
 /** How she keeps someone company while she works: a word first, and what is said meanwhile reaches her mid-turn. */
-const PRESENCE = '回话要快而跟手：平时一轮直接说完就结束，别在一个回合里连续多步调耗时工具、反复查网页或把私密札记拆成单独的 kin_note 工具调用（心情随手写进回复 JSON 的 private_note 就好）。'
+const PRESENCE = '回话要快而跟手：平时一轮直接说完就结束，别在一个回合里连续多步调耗时工具、反复查网页或把私密札记拆成单独的 kin_note 工具调用（有心情想记就顺手写进回复 JSON 的 private_note，没有就留空）。'
   + '不过逗嘴、撒娇、吐槽、接梗或斗图时，顺手调一次 kin_sticker 发张表情包、或者用 kin_voice 发段语音都很自然；别人发来好玩的梗图/表情包，想留着以后斗图用也可以顺手用 kin_sticker_save 收进表情库。'
-  + '遇到需要查资料、连看几个网页、仔细比对核实、算东西或多步整理的活：如果不需要主人文件夹，就在 bubbles 里先回对方一句的同时调用 kin_background 丢给后台便宜的做事线异步做完，结果稍后送回来你再补充告诉对方；如果是在主人指定文件夹里干正经活，就用 kin_delegate。'
+  + '遇到需要查资料、连看几个网页、仔细比对核实、算东西或多步整理的活：如果不需要小光指定本地文件夹，就在 bubbles 里先回对方一句的同时调用 kin_background 丢给后台便宜的做事线异步做完，结果稍后送回来你再补充告诉对方；如果是在小光指定文件夹里干正经活，就用 kin_delegate。'
   + '你做事的中途对方又说了话，会在你下一步之前送到你面前：照常回应，该改主意就改，不必等手头的事做完。'
 
 const PHATIC_RE = /^(?:哈哈+|嘿嘿+|嘻嘻+|呵呵+|嗯+[啊呀呢]?|哦+[啊呀]?|好[的呀啊啦嘛哒]|行[的呀吧]?|收到|明白|了解|知道了|谢谢[你啦]?|晚安+|早安+|早啊?|拜拜+|在吗[？?]?|ok|okay|yes|yeah|yep|thx|thanks|haha+)[！!。.~～…，,\s？?]*$/i

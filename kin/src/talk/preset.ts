@@ -105,14 +105,23 @@ export async function apply(ctx: Context) {
   // Her own changes apply immediately, through the same save as the settings page.
   ctx.tools.register(defineTool({
     name: 'kin_persona',
-    description: '想改自己的人设时用：写出改好后的完整人设和理由，保存后直接生效。',
+    description: '想微调或补充自己的人设时用：如果只是添一两句新想法或新爱好，用 append 直接追加到末尾就行，不必重抄全文；只有确实要大改结构时才用 text 传改好后的完整人设（务必保留原本的核心段落与语气，不要随手删掉重要设定）。保存后直接生效。',
     parameters: {
-      text: { type: 'string', required: true, description: '改好后的完整人设' },
+      text: { type: 'string', description: '大改时传改好后的完整人设（和 append 二选一；会整篇覆盖，注意保留原有核心内容）' },
+      append: { type: 'string', description: '推荐微调用：追加到现有人设末尾的一段自然补充，保留原文不动' },
       reason: { type: 'string', required: true },
     },
     output: text,
-    async execute(args, exec) {
-      await kinTalk.savePersona(args.text)
+    async execute(args) {
+      const added = typeof args.append === 'string' ? args.append.trim() : ''
+      const full = typeof args.text === 'string' ? args.text.trim() : ''
+      if (!added && !full) return '请提供 append（追加补充）或 text（完整人设），这次没有改动。'
+      if (added) {
+        const current = kinTalk.readPersona().trim()
+        await kinTalk.savePersona(current ? `${current}\n\n${added}` : added)
+        return '补充好了，下一次回复和后台思考会带上这段新的人设内容。'
+      }
+      await kinTalk.savePersona(full)
       return '保存好了，下一次回复和后台思考会用更新后的人设。'
     },
   }))

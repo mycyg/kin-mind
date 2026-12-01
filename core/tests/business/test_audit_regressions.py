@@ -367,3 +367,25 @@ def test_affectionate_direct_style_only_renders_in_owner_private_moment(tmp_path
         with companion_scope(CompanionView(mind.engine, mind.scope, person, chat)):
             other_block = moment.current(mind, view, record=False)
         assert "亲昵互动：" not in other_block and "色色" not in other_block and "彻底放开" not in other_block
+
+
+def test_trait_compression_and_owner_intimacy_prompts_keep_natural_voice_and_scope():
+    from kin_mind import appraisal, context, recipient, traits
+
+    assert "自然口语" in appraisal.TRAIT_OBSERVATIONS_PROMPT
+    assert "自然口语" in appraisal.TRAIT_DECISIONS_PROMPT
+    assert "自然中文口语" in traits.CONSOLIDATE_SYSTEM and "90 字" in traits.CONSOLIDATE_SYSTEM
+    assert "公文总结腔" in context.COMPRESSION_SYSTEM
+    assert "日常闲聊" in appraisal.SYSTEM and "procedure_candidates" in appraisal.SYSTEM
+    assert "记忆与情绪评估器" not in appraisal.SYSTEM
+
+    provider = appraisal.DeepSeek.__new__(appraisal.DeepSeek)
+    provider.audit_sections = ("expression_intent",)
+    ctx = {"stimulus": "owner-message", "state": {}}
+    with recipient.target_scope(None, recipient.person_a):
+        owner_sys = provider._system(ctx, None)
+    with recipient.target_scope(None, "person:companion_b"):
+        other_sys = provider._system(ctx, None)
+    assert appraisal.OWNER_INTIMACY_APPRAISAL_PROMPT in owner_sys
+    assert appraisal.OWNER_INTIMACY_APPRAISAL_PROMPT not in other_sys
+    assert "绝不主动煞车降温" not in other_sys

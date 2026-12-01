@@ -141,8 +141,13 @@ function standing(items: ContextItem[], affect: Affect | undefined): string[] {
         ].filter(Boolean)
         return habits.length ? [`平时和小光的相处习惯：${habits.join('；')}。`] : []
       }
-      case 'self-traits':
-        return [value?.established?.length ? `你眼中的自己：${texts(value.established)}。` : '', value?.candidate?.length ? `最近刚冒头的小倾向：${texts(value.candidate)}。` : ''].filter(Boolean)
+      case 'self-traits': {
+        const bullets = (list: unknown) => strings(list).map((line) => `- ${line}`).join('\n')
+        return [
+          value?.established?.length ? `你眼中的自己：\n${bullets(value.established)}` : '',
+          value?.candidate?.length ? `最近刚冒头的小倾向：\n${bullets(value.candidate)}` : '',
+        ].filter(Boolean)
+      }
       case 'trait-corrections': {
         const list = Array.isArray(value?.items) ? value.items : []
         const removed: string[] = []

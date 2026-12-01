@@ -208,3 +208,24 @@ def test_background_model_slots_are_shared_and_foreground_bypasses(env):
             f.result()
     with mind.engine.db.connect() as conn:
         assert conn.execute("SELECT COUNT(*) FROM mind_model_leases").fetchone()[0] == 0
+
+
+def test_plain_chat_delivery_is_rejected_as_procedure_outcome(env):
+    mind, _, _, _, initial = env
+    memory = MemoryContinuity(mind)
+    memory.configure({"procedure_learning": True})
+    delivery = memory.ingest({
+        "id": "delivery-chat-1", "kind": "delivery", "delivery_id": "deliv-1",
+        "state": "accepted", "message_id": "msg-1", "at": mind.clock(),
+        "text": "普通聊天回复已送达",
+    })
+    methods = Procedures(mind)
+    with mind.engine.db.connect(write=True) as conn:
+        refs = mind._evidence(conn, [initial])
+        with pytest.raises(Conflict, match="verified result"):
+            methods.propose(conn, {
+                "key": "chat-sop", "title": "闲聊回应流程", "applicable_when": "日常聊天",
+                "steps": ["回复一句话"], "tools": [], "environment": {},
+                "success_criteria": "收到 accepted 回执", "evidence_ids": [initial],
+                "result_ids": [delivery["id"]], "reason": "尝试把聊天回执当流程",
+            }, "method-chat-1", {"provider": "synthetic"}, refs)

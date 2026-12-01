@@ -6,10 +6,10 @@ import SessionStore, { Session, SessionId } from '@deepseek-ai/dsh-session'
 import { CompactionId } from '@deepseek-ai/dsh-compaction'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import Basic from '@deepseek-ai/dsh-compaction-basic'
-import Kin from '../lib/compaction.js'
+import Kin, { CHECKPOINT_SECTIONS } from '../lib/compaction.js'
 const Engine = process.env.KIN_COMPACTION_BASELINE ? Basic : Kin
-const sections = ['Primary Request and Intent', 'Key Technical Concepts', 'Files and Code', 'Errors and Fixes', 'Pending Jobs', 'Current Work', 'Next Step', 'Critical Context']
-const valid = sections.map((s, i) => `## ${s}\n- ${i === 0 ? 'Earlier promise: bring the blue notebook on Friday. New correction: meeting is Saturday.' : i === 7 ? 'The speaker prefers quiet mornings; the latest topic was tea.' : '(none)'}`).join('\n\n')
+const sections = [...CHECKPOINT_SECTIONS]
+const valid = sections.map((s, i) => `## ${s}\n- ${i === 2 ? 'Earlier promise: bring the blue notebook on Friday. New correction: meeting is Saturday.' : i === 1 ? 'The speaker prefers quiet mornings; the latest topic was tea.' : '（无）'}`).join('\n\n')
 let response = valid, finish = 'stop', requests = [], failures = 0, toolOutput = false
 class Synthetic extends LlmAdapter {
   async resolveModel(provider, id) { return { provider, id, name: id, context: { contextWindow: 100000 } } }
@@ -75,9 +75,9 @@ await check('cumulative checkpoint and untouched tail survive replacement and se
     const request = requests.at(-1)
     assert.equal(request.tools, undefined); assert.equal(request.toolHistory, undefined)
     assert.equal(request.messages[0].role, 'system')
-    assert.match(request.messages[0].content[0].text, /archivist/)
-    assert.match(request.messages[0].content[0].text, /role_note are Kin's subjective feelings and guesses, not the user's statements or verified facts/)
-    assert.match(request.messages[0].content[0].text, /Preserve their speaker and uncertainty/)
+    assert.match(request.messages[0].content[0].text, /对话归档员/)
+    assert.match(request.messages[0].content[0].text, /私密心情札记.*主观感受和猜想，不是对方说的话或已核实事实/)
+    assert.match(request.messages[0].content[0].text, /保留说话人与主观不确定性/)
     assert.ok(request.messages.slice(1).every(message => message.role === 'user'))
     const source = JSON.stringify(request.messages)
     assert.match(source, /blue notebook/); assert.match(source, /meeting is Saturday/)
@@ -90,7 +90,7 @@ await check('cumulative checkpoint and untouched tail survive replacement and se
   } finally { await ctx.fiber.dispose() }
 })
 await check('missing sections, empty checkpoints and truncated output never replace the surface', async () => {
-  for (const [text, reason] of [[valid.replace('## Current Work', '## Wrong'), 'stop'], [sections.map(s => `## ${s}\n- (none)`).join('\n'), 'stop'], [valid, 'max-tokens']]) {
+  for (const [text, reason] of [[valid.replace(`## ${sections[3]}`, '## Wrong'), 'stop'], [sections.map(s => `## ${s}\n- （无）`).join('\n'), 'stop'], [valid, 'max-tokens']]) {
     const { ctx, engine, session, agent } = harness()
     try { response = text; finish = reason; const before = session.deriveMessages(); await assert.rejects(engine.compactNow(agent, new AbortController().signal)); assert.deepEqual(session.deriveMessages(), before) }
     finally { finish = 'stop'; await ctx.fiber.dispose() }

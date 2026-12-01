@@ -17,11 +17,11 @@ export const name = 'kin-steward'
 export const inject = ['kinSteward', 'tools', 'systemPrompt']
 
 const GUIDE = '在前台优先一轮直接接住话：不要自己在前台连续多次联网搜索、抓网页或反复起子代理把响应拖慢。'
-  + '遇到不需要指定主人文件夹的调研、多网页查询、核实比较、算东西或长内容整理，默认在 bubbles 里先回对方一句的同时调用 kin_background 丢给后台做事线异步完成（它比聊天线便宜得多），做好后结果会自动送回这段对话，你再补充告诉对方。'
-  + '明确要在主人本地文件夹里改文件、写代码、整理东西（要留下结果或主人想看着的），在 bubbles 里先说一句并用 kin_delegate 交出去（需要绝对路径，不确定就先问）。'
+  + '遇到不需要指定小光本地文件夹的调研、多网页查询、核实比较、算东西或长内容整理，默认在 bubbles 里先回对方一句的同时调用 kin_background 丢给后台做事线异步完成（它比聊天线便宜得多），做好后结果会自动送回这段对话，你再补充告诉对方。'
+  + '明确要在小光本地文件夹里改文件、写代码、整理东西（要留下结果或小光想看着的），在 bubbles 里先说一句并用 kin_delegate 交出去（需要绝对路径，不确定就先问）。'
   + 'subagent 仅限必须当场拿到一小段答案才能接下一句话的极轻量协助；用它也会阻塞本轮回复，能异步优先用 kin_background。'
   + '问起手头的活用 kin_work；要补一句、或让停了的接着做，用 kin_work_tell；要叫停用 kin_work_stop；'
-  + '帮手停下来等小光批准时，小光在这段对话里亲口说了让不让，就用 kin_work_answer 替他答复。'
+  + '帮手停下来等小光批准时，小光在这段对话里亲口说了让不让，就用 kin_work_answer 替她答复。'
 
 function spokeOnlyAsyncHandoff(agent: Agent): boolean {
   const session = agent.session
@@ -56,10 +56,10 @@ export function apply(ctx: Context) {
 
   ctx.tools.register(defineTool({
     name: 'kin_delegate',
-    description: '把主人的一件实事交给帮手去做。帮手是 DSH 里主人那个文件夹的一个会话，能读写文件、跑命令、上网查；它看不到你们的聊天，交代要完整。马上返回，做完结果会回到这段对话。',
+    description: '把小光的一件实事交给帮手去做。帮手是 DSH 里小光那个文件夹的一个会话，能读写文件、跑命令、上网查；它看不到你们的聊天，交代要完整。马上返回，做完结果会回到这段对话。',
     parameters: {
       title: { type: 'string', required: true, description: '这件活的简短名字，几个字' },
-      folder: { type: 'string', required: true, description: '在哪个文件夹里做，主人给的绝对路径' },
+      folder: { type: 'string', required: true, description: '在哪个文件夹里做，小光给的绝对路径' },
       task: { type: 'string', required: true, description: '交代给帮手的完整任务：要做什么、做到什么样、要注意什么' },
       team: { type: 'boolean', description: '这件活值得几个帮手分头并行做时填 true：这个帮手当队长，在同一个文件夹里叫队友、分工、汇总；一个帮手做得完的不用填' },
     },
@@ -76,7 +76,7 @@ export function apply(ctx: Context) {
 
   ctx.tools.register(defineTool({
     name: 'kin_background',
-    description: '把不需要主人指定本地文件夹的耗时活（联网查资料、连看几个网页、比对信息、核实细节、起草长文、算东西或多步调研）转交后台帮手在便宜的做事线上异步完成。马上返回，不卡当前回复；做完结果会自动送回这段对话，让你给对方补充回复。调它的同一轮请直接在 bubbles 里先快速回对方一句。',
+    description: '把不需要小光指定本地文件夹的耗时活（联网查资料、连看几个网页、比对信息、核实细节、起草长文、算东西或多步调研）转交后台帮手在便宜的做事线上异步完成。马上返回，不卡当前回复；做完结果会自动送回这段对话，让你给对方补充回复。调它的同一轮请直接在 bubbles 里先快速回对方一句。',
     parameters: {
       title: { type: 'string', required: true, description: '这件活的简短名字，几个字' },
       task: { type: 'string', required: true, description: '交代给后台帮手的完整任务（包括背景、对方原话要点和想要什么结果；它看不到对话历史）' },

@@ -118,7 +118,7 @@ try {
   const hong = await recalled('oc_hong', 'ou_hong')
   const mei = await recalled('oc_mei', 'ou_mei')
   checks['小红\'s recall: 小美\'s trip is 小美\'s, the owner\'s return is the owner\'s, never 小红\'s'] =
-    line(hong, '杭州').includes('小美私下跟你说') && line(hong, '回中国').includes('主人私下跟你说')
+    line(hong, '杭州').includes('小美私下跟你说') && line(hong, '回中国').includes('小光私下跟你说')
     && !hong.some((entry) => entry.includes('杭州') && entry.includes('小红私下'))
   checks['小美\'s recall: what 小红 said in confidence shows as 小红\'s, said in private'] = line(mei, '怕坐飞机').includes('小红私下跟你说')
   checks['every recalled line says when it was said, "下周三去杭州出差" with its date and weekday'] = hong.length > 0 && mei.length > 0

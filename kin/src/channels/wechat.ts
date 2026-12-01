@@ -148,7 +148,7 @@ export class WeChat implements Transport {
     const fail = (reason: string) => (retryUnknown && prior?.state === 'unknown'
       ? this.store.settle(id, { ...prior, reason })
       : this.store.settle(id, { chat: to.chat, at, state: 'failed', reason }))
-    if ('file' in part && (part.kind === 'file' || part.kind === 'video') && !part.named) return fail('微信上只发主人点名要的文件')
+    if ('file' in part && (part.kind === 'file' || part.kind === 'video') && !part.named) return fail('微信上只发对方点名要的文件')
     const context = this.store.value.contexts[to.chat]
     if (!context) return fail('对方还没在微信上找过她：微信不让她先开口')
     let item: Item

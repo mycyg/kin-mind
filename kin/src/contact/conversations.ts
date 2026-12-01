@@ -525,7 +525,7 @@ export class Conversations {
       const { sessionId } = await this.host.conversation('app', { channel: 'app', title: '和 KIN 的聊天' })
       const text = 'text' in part ? part.text : part.file
       try {
-        return { state: 'accepted', platformId: await this.say(sessionId, id, text, '你主动发给主人的消息') }
+        return { state: 'accepted', platformId: await this.say(sessionId, id, text, '你主动发给小光的消息') }
       } catch (error) {
         if (error instanceof ReceiptSurfaceNotReadyError) return { state: 'failed', reason: error.message }
         throw error

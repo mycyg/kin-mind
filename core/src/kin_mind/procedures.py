@@ -53,13 +53,14 @@ class Procedures:
         row = conn.execute("SELECT data FROM mind_plan_runs WHERE scope=? AND id=? AND state='completed'", (self.scope, identifier)).fetchone()
         if row:
             data = json.loads(row[0])
-            if data.get("result", {}).get("verified"):
-                return {"case_id": data["plan_id"], "source_id": data["result"]["source_id"], "external": data["actor"] == "contact"}
+            if data.get("result", {}).get("verified") and data.get("actor") != "contact":
+                return {"case_id": data["plan_id"], "source_id": data["result"]["source_id"], "external": False}
         if conn.execute("SELECT 1 FROM sqlite_master WHERE name='mind_runtime_events'").fetchone():
             # The model is shown each event's own host id; the table is keyed by the hashed one.
             # Both resolve to the same row, so citing what was shown is not a forged result.
+            # Plain message deliveries are casual chat, never repeatable work procedures.
             scoped = "runtime_" + digest([self.scope, identifier])[:32]
-            row = conn.execute("SELECT data FROM mind_runtime_events WHERE scope=? AND id IN (?,?) AND kind IN ('task-result','artifact-created','delivery')", (self.scope, identifier, scoped)).fetchone()
+            row = conn.execute("SELECT data FROM mind_runtime_events WHERE scope=? AND id IN (?,?) AND kind IN ('task-result','artifact-created')", (self.scope, identifier, scoped)).fetchone()
             if row:
                 data = json.loads(row[0])
                 if data.get("kind") == "artifact-created":
@@ -70,11 +71,10 @@ class Procedures:
                         raise Conflict("Artifact presence alone does not verify a method outcome")
                     data = json.loads(completion[0])
                 from .behavior_chain import settled_task
-                if (data.get("kind") == "delivery" and data.get("state") == "accepted" and data.get("message_id")) or (
-                    data.get("kind") == "artifact-created" and data.get("artifact", {}).get("artifact_id")) or (
+                if (data.get("kind") == "artifact-created" and data.get("artifact", {}).get("artifact_id")) or (
                     data.get("kind") == "task-result" and data.get("verified") is True and settled_task(conn, self.scope, data)):
-                    return {"case_id": self._case(conn, data.get("task_id")) or data.get("delivery_id") or identifier,
-                            "source_id": data["source_id"], "external": data.get("kind") == "delivery"}
+                    return {"case_id": self._case(conn, data.get("task_id")) or identifier,
+                            "source_id": data["source_id"], "external": False}
         raise Conflict("Method learning requires an actual verified result")
 
     def propose(self, conn, proposal, command, receipt, allowed):

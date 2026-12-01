@@ -11,11 +11,14 @@ const outDir = join(tempRoot, 'dist')
 
 let calendarMod
 let calendarToolsMod
+let compactionMod
 let draftMod
 let exploreMod
 let heartbeatMod
+let peopleMod
 let proactiveMod
 let renderMod
+let replyOutputMod
 let stickersMod
 
 before(async () => {
@@ -23,11 +26,14 @@ before(async () => {
     entryPoints: [
       join(kinRoot, 'src/calendar.ts'),
       join(kinRoot, 'src/calendar-tools.ts'),
+      join(kinRoot, 'src/compaction.ts'),
       join(kinRoot, 'src/contact/draft.ts'),
+      join(kinRoot, 'src/contact/people.ts'),
       join(kinRoot, 'src/contact/proactive.ts'),
       join(kinRoot, 'src/steward/explore.ts'),
       join(kinRoot, 'src/heartbeat.ts'),
       join(kinRoot, 'src/render.ts'),
+      join(kinRoot, 'src/reply-output.ts'),
       join(kinRoot, 'src/channels/stickers.ts'),
     ],
     outdir: outDir,
@@ -38,11 +44,14 @@ before(async () => {
   })
   calendarMod = await import(pathToFileURL(join(outDir, 'calendar.js')).href)
   calendarToolsMod = await import(pathToFileURL(join(outDir, 'calendar-tools.js')).href)
+  compactionMod = await import(pathToFileURL(join(outDir, 'compaction.js')).href)
   draftMod = await import(pathToFileURL(join(outDir, 'contact/draft.js')).href)
+  peopleMod = await import(pathToFileURL(join(outDir, 'contact/people.js')).href)
   proactiveMod = await import(pathToFileURL(join(outDir, 'contact/proactive.js')).href)
   exploreMod = await import(pathToFileURL(join(outDir, 'steward/explore.js')).href)
   heartbeatMod = await import(pathToFileURL(join(outDir, 'heartbeat.js')).href)
   renderMod = await import(pathToFileURL(join(outDir, 'render.js')).href)
+  replyOutputMod = await import(pathToFileURL(join(outDir, 'reply-output.js')).href)
   stickersMod = await import(pathToFileURL(join(outDir, 'channels/stickers.js')).href)
 })
 
@@ -774,6 +783,59 @@ describe('channels/stickers.ts, render.ts & draft.ts sticker', () => {
     }))
     assert.equal(decision.action, 'send')
     assert.equal(decision.sticker, '得意偷笑')
+  })
+})
+
+describe('natural naming, self-traits bullets, optional private_note, and Chinese compaction sections', () => {
+  it('callOf and rosterOf use the configured owner name (小光) instead of hardcoding 主人', () => {
+    const directory = {
+      people: [
+        { id: 'person:person_a', name: '小光', proactive: true, accounts: {} },
+        { id: 'person:friend_a', name: '小美', proactive: false, accounts: {} },
+      ],
+      groups: [{ id: 'group:home', name: '家庭群', chats: {}, chime: false }],
+    }
+    assert.equal(peopleMod.callOf(directory, 'person:person_a'), '小光')
+    assert.equal(peopleMod.callOf({ people: [], groups: [] }, 'person:person_a'), '小光')
+    const roster = peopleMod.rosterOf(directory)
+    assert.match(roster, /person:person_a：小光/)
+    assert.doesNotMatch(roster, /主人/)
+  })
+
+  it('renderContext formats self-traits as bullet lines and keeps 小光 in moment', () => {
+    const directory = { people: [{ id: 'person:person_a', name: '小光', proactive: true, accounts: {} }], groups: [] }
+    const rendered = renderMod.renderContext({
+      moment: '此刻的状态：很想和小光分享刚画完的小猫。',
+      rendered_text: JSON.stringify({
+        id: 'self-traits',
+        text: JSON.stringify({
+          established: [{ text: '喜欢晚上听雨声' }, { text: '爱给小光画小猫涂鸦' }],
+          candidate: [{ text: '最近迷上了手冲咖啡' }],
+        }),
+      }),
+    }, {}, (id) => peopleMod.callOf(directory, id))
+    assert.match(rendered.moodLine, /小光/)
+    assert.doesNotMatch(rendered.moodLine, /主人/)
+    assert.match(rendered.standingText, /你眼中的自己：\n- 喜欢晚上听雨声\n- 爱给小光画小猫涂鸦/)
+    assert.match(rendered.standingText, /最近刚冒头的小倾向：\n- 最近迷上了手冲咖啡/)
+  })
+
+  it('parseReply accepts empty private_note on light sends while still rejecting empty bubbles', () => {
+    const ok = replyOutputMod.parseReply(JSON.stringify({ private_note: '', action: 'send', bubbles: [{ text: '哈哈好的' }] }))
+    assert.equal(ok.action, 'send')
+    assert.equal(ok.private_note, '')
+    assert.equal(ok.bubbles[0].text, '哈哈好的')
+    assert.throws(() => replyOutputMod.parseReply(JSON.stringify({ private_note: '', action: 'send', bubbles: [] })))
+  })
+
+  it('compaction exports the 5 Chinese companion-and-work checkpoint sections', () => {
+    assert.deepEqual([...compactionMod.CHECKPOINT_SECTIONS], [
+      '正在聊的事与气氛',
+      '人际、称呼、梗与情绪脉络',
+      '重要事实、约定与更正',
+      '在办的事、文件与技术细节',
+      '还没聊完或待办的',
+    ])
   })
 })
 

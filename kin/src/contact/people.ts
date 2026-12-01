@@ -44,22 +44,22 @@ export function placeOf(directory: People, message: Inbound): { recipient: Perso
 }
 
 /** How she calls someone in her notes to herself. */
-export const nameOf = (entry: Person | Group | undefined) => entry?.name.trim() || (entry?.id === OWNER ? '主人' : '对方')
+export const nameOf = (entry: Person | Group | undefined) => entry?.name.trim() || (entry?.id === OWNER ? '小光' : '对方')
 
 export const isGroup = (id: string) => id.startsWith('group:')
 
-/** How she calls whoever an id names in her memories (Core's speaker and recipient): the owner is 主人. */
+/** How she calls whoever an id names in her memories (Core's speaker and recipient). */
 export function callOf(directory: People, id: string): string {
-  if (id === OWNER) return '主人'
   const entry = [...directory.people, ...directory.groups].find((e) => e.id === id)
-  return entry ? nameOf(entry) : isGroup(id) ? '一个群' : '有人'
+  if (entry) return nameOf(entry)
+  if (id === OWNER) return '小光'
+  return isGroup(id) ? '一个群' : '有人'
 }
 
 /** Who she knows, in her persona: every model of hers then reads the ids her memories carry as people. */
 export function rosterOf(directory: People): string {
-  const owner = directory.people.find((person) => person.id === OWNER)?.name.trim()
   const lines = [
-    ...directory.people.map((person) => `${person.id}：${person.id === OWNER ? '主人' + (owner ? `（${owner}）` : '') : nameOf(person)}`),
+    ...directory.people.map((person) => `${person.id}：${nameOf(person)}`),
     ...directory.groups.map((group) => `${group.id}：${nameOf(group)}（群）`),
   ]
   return '你认识的人（记忆里用这些编号记是谁说的、在和谁的对话里说的；agent:kin 是你自己）：\n' + lines.join('\n')

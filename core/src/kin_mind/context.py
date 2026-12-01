@@ -96,6 +96,7 @@ COMPRESSION_SYSTEM = """请把给你的记忆资料压缩成紧扣 query 的短�
 最后调用 submit_compression 提交，每条写清覆盖到的 item_ids 和 summary，不能编不存在的编号；item_ids 和 omitted_ids 只能从这批 allowed_item_ids 里挑，正文里提到的来源编号用来帮你理解上下文，不能顶替这批输入编号。
 budget_tokens 控制的是 summary 正文加起来的长度，来源编号、修订号和确认信息由宿主另加，正文别重复抄。
 重点留住人物、时间、否定、条件、完成没完成、分歧和还没确定的地方，别把猜测当成事实，也别把“说过要做”写成已经办完。
+保留说话人原本的口吻、昵称、玩笑和情绪细节，直接说清发生了什么，不用「用户表示」「双方就……达成一致」这类公文总结腔。
 这批的每个编号要么进 entries 的 item_ids，要么进 omitted_ids；预算装不下就放进 omitted_ids 并留出半句不截断的位置。
 发现的 share_coverage、制作者身份和更正身份由宿主保留在 facts 里，summary 忠实对应原文就行，别把分享过的老发现写成新事，联想标清 internal_thought。
 activity_ref 是 dream 的内容只是做过的梦，可以记得梦过什么，但梦里的事没在现实发生过，不算证据，保持 imagined 和 evidence=false。
@@ -958,7 +959,7 @@ class Contexts:
         content = [{**i, "facts": {}} for i in items]
         provider = provider or self._provider()
         provider.background = True
-        result = self.pack(content, "只概括来源正文，当前投递、状态与身份信息由宿主另行添加。每项输入分别生成可复用的精简摘要，不归并不同项；保留时序、条件、否定、结果和已经分享的内容。", 1200, provider=provider, policy=policy)
+        result = self.pack(content, "只概括来源正文，当前投递、状态与身份信息由宿主另行添加。每项输入分别生成可复用的精简摘要，不归并不同项；保留时序、条件、否定、结果、已经分享的内容以及原本的口吻和细节，不用公文总结腔。", 1200, provider=provider, policy=policy)
         if result["state"] == "compressed":
             original = {i["id"]: i for i in items}
             with self.engine.db.connect(write=True) as conn:
