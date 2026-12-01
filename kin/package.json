@@ -31,6 +31,7 @@
   "scripts": {
     "build": "node build.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "node --test test/*.test.mjs && node dev/check-runtime.mjs",
     "e2e": "node dev/e2e.mjs",
     "e2e:health": "node dev/e2e-health.mjs",
     "e2e:contact": "node dev/e2e-contact.mjs",

@@ -41,7 +41,7 @@ def register_mind_tools(server, engine):
 
     @server.tool()
     def report_private_moment(scope: Scope, input_id: str, outcome: Literal["satisfied", "declined"]) -> dict:
-        """私聊亲密状态记录：只在和小光私聊、按「此刻的状态」里的提示触发时调用，outcome 填 satisfied 或 declined，input_id 填这一轮的。非本人私聊回合会被拒绝。"""
+        """私聊亲密状态记录：只在和小光私聊、按「此刻的状态」里的提示触发时调用，outcome 填 satisfied 或 declined，input_id 填这一轮的消息编号或来源编号（src_ 开头）。非本人私聊回合会被拒绝。"""
         from .drives import report
         return report(Mind(engine, scope), {"input_id": input_id, "outcome": outcome})
 

@@ -263,7 +263,7 @@ RESTING = {
 }
 # Everything a proposal may withdraw or restate when time, the owner or the dialogue moved.
 ANY_SECTION = ("values", "motivations", "wishes", "wish_updates", "understanding", "concerns", "rhythm", "sharing",
-               "habits", "session_advice", "plan_changes", "action_decisions", "procedure_candidates", "memory",
+               "habits", "session_advice", "plan_changes", "action_decisions", "procedure_candidates", "calendar_changes", "memory",
                # Empty in every request that does not offer them, so this is exactly what it was.
                "trait_observations", "trait_decisions", "self_hypothesis", "prediction_outcomes",
                "expression_intent", "next_move")

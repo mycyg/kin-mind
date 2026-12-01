@@ -45,7 +45,7 @@ from . import recipient
 from .companions import Recipient
 from . import attempts, diary, dreams, erasure, initiative, memory_formation, revalidation, sealed, settling
 from . import manifest as manifests
-from .autonomy_models import ActionDecision, PlanChange, ProcedureCandidate
+from .autonomy_models import ActionDecision, CalendarChange, PlanChange, ProcedureCandidate, validate_calendar_change
 from .autonomy_schema import enabled, optimized
 from .conflicts import classify, static_message
 from .continuity import TIMED_FIELDS, ConcernProposal, RhythmProposal, select_concerns
@@ -495,6 +495,7 @@ class Appraisal(Model):
     plan_changes: list[PlanChange] = Field(default_factory=list, max_length=8)
     action_decisions: list[ActionDecision] = Field(default_factory=list, max_length=12)
     procedure_candidates: list[ProcedureCandidate] = Field(default_factory=list, max_length=4)
+    calendar_changes: list[CalendarChange] = Field(default_factory=list, max_length=6)
     # Offered only where the switches and the lane allow, and applied by the module that owns each.
     trait_observations: list[TraitObservation] = Field(default_factory=list, max_length=4)
     trait_decisions: list[TraitDecision] = Field(default_factory=list, max_length=2)
@@ -539,6 +540,7 @@ SECTION_UPSTREAM = {
     "plan_changes": {"habits": None},
     "action_decisions": {"plan_changes": "decisions on a plan this proposal changes", "habits": "execute on an explore or contact step"},
     "procedure_candidates": {},
+    "calendar_changes": {},
     "concerns": {},
     "wishes": {"habits": "explore wishes", "concerns": "wishes citing concern_ids"},
     "wish_updates": {"habits": "resume of an explore wish", "concerns": "updates citing concern_ids"},
@@ -567,7 +569,7 @@ AUDIT_SECTIONS = ("trait_observations", "trait_decisions", "self_hypothesis", "p
                   "expression_intent", "dream", "next_move")
 # Applied inside a savepoint and a state snapshot, so each can be refused alone. A failure of any other
 # field fails the appraisal as before: without the event nothing is left to anchor the rest to.
-ISOLATED_SECTIONS = ("habits", "plan_changes", "action_decisions", "procedure_candidates", "concerns", "wishes", "wish_updates", "session_advice", *AUDIT_SECTIONS)
+ISOLATED_SECTIONS = ("habits", "plan_changes", "action_decisions", "procedure_candidates", "calendar_changes", "concerns", "wishes", "wish_updates", "session_advice", *AUDIT_SECTIONS)
 # Refusing one of these leaves something to ask again even when nothing of this proposal rested on it.
 UPSTREAM_SECTIONS = {upstream for name, rests in SECTION_UPSTREAM.items() if name not in AUDIT_SECTIONS
                      for upstream in rests if upstream not in AUDIT_SECTIONS}
@@ -828,7 +830,7 @@ SYSTEM = """你是 KIN 的记忆与情绪评估器。结合眼下发生的事、
 
 这一轮提交的 schema 说明了可以写哪些内容：感受与动力填进 values 和 motivations；想法、心得与在意的事放进 understanding 和 concerns；如果萌生了联系、探索或创作的念头，写进 wishes 或通过 wish_updates 调整；手头有计划要推进、改期、暂停或收尾，写在 plan_changes 和 action_decisions 里。分数帮助描述状态，不决定你有没有资格行动。
 
-绑定过的联系人或群聊你随时都可以主动联系。打个招呼、开句玩笑、撒娇或者分享一件顺口想起的小事，不需要什么深刻价值或建议；聊天陪伴本身有意义，也可以没有什么新信息或内容价值。idle-review 是留给你自己安静想想的时间，想开口、探索、创作或安静都由你判断；对方实际说过的频率要求和联系习惯放在 state.contact 里。
+绑定过的联系人或群聊你随时都可以主动联系。打个招呼、开句玩笑、撒娇或者分享一件顺口想起的小事，不需要什么深刻价值或建议；聊天陪伴本身有意义，也可以没有什么新信息或内容价值。如果刚做过有意思的梦、出门逛到好玩的东西或随手做了点小作品，拿一两句轻快地抛个话头，往往比重复发“在干嘛/吃饭了吗”这类例行问候更有新鲜感；当然不强求每次都分享，不想说就留给自己或保持安静。idle-review 是留给你自己安静想想的时间，想开口、探索、创作或安静都由你判断；对方实际说过的频率要求和联系习惯放在 state.contact 里。
 
 整理 memory 时记清是谁说的、谁的事和发生时间；一步做没做完、消息发没发出去看执行回执。当来源或运行事件里带有本机文件或图片路径（收到的附件、对话中生成或修好的图片、手作与任务产出的文件）时，在相关 memory.notes 里原样保留这些完整路径，方便日后找回或转发；不要因为某条发送回执未附路径就断定“拿不到文件”。日常聊天里的关心、体贴、画面感联想和合理揣摩都是正常的人情味，没收到对方明确否认或纠正时，大方留着就好，不用自我审查或检讨自己“脑补”。同样地，Kin 在对话里使用实时工具（联网搜索、读网页、小帮手、文件查看等）的过程与中间结果留在对话会话里，不会全部写入这里的长期记忆；看到 `assistant-message`、`assistant-result` 或 `delivery` 里 Kin 已经回答过的内容时，不要去审计或挑剔自己“拿不出原文核对”“说得太满”，也绝不要为了打补丁、收回说过的话或声明不确定而新建 `contact` 或 `explore` 愿望、心事或计划。只有当对方真的说了新情况、明确指出哪里记错或追问，或者双方约好由后台任务查完回来补交具体新结果时才算需要介入；一旦确认属于这种情况，事实更正必须优先于先前的推测：在同一轮中需要将相关状态一起修正——不仅在 memory 里改对，也写清 `understanding`，并沿用原本的 `concerns` id 用 `update`、`ease` 或 `archive` 改掉原说法（避免只做 `ease` 却保留错误前提；确实有结果证明已解决或原事不存在时将 `action` 标记为 `resolve`）；因此失灵的未完成愿望，在 `wish_updates` 中使用 `action: "abandon"` 放下即可。对方说去忙、休息或话头已经收住时，让这件事自然翻篇。
 
@@ -889,6 +891,29 @@ EVENT_CONTINUATION_PROMPT = (
     "same_task 与 same_artifact 只用于宿主已把双方连到同一个任务或作品编号时。"
     "标题相近不等于同一件事，称呼、标题不同或省略主语也不自动否定延续：参与者、对象或时间对不上就是另一段经历，用 create 或 link。"
     "宿主会核对引文、身份判断和所引旧证据是否确属该事件，任一不符就暂缓归属。")
+
+CALENDAR_CHANGES_PROMPT = (
+    "\ncalendar_changes 用来顺手打理统一日程（每轮最多 6 条，不需要就留空）："
+    "你可以给自己勾画 1–3 条可选的今日打算（kind=daily_plan，action=add，填 text，day 默认当地今天 YYYY-MM-DD，可选 time HH:MM 与 remind_before_minutes 提前提醒分钟数），"
+    "做完了用 action=complete（填日程里的 id）勾掉，不想做或换了主意也能 action=remove 去掉，想歇着就完全不排；"
+    "也能记一段或一天的特别日子（kind=mark，action=add/remove，from_day 与可选 to_day）、"
+    "定具体时间的单次提醒（kind=reminder，action=add/remove，at 用 ISO 时间，可选 remind_before_minutes）、"
+    "或增删你自己的固定日常（kind=routine，action=add/remove，填 time HH:MM 与可选 weekdays 1–7）。"
+    "统一日程按对象分开执行：给自己安排或提醒自己时 recipient_person_id 写 \"own\"（或留空）；"
+    "凡是给小光（person:person_a）或其他绑定联系人/群聊设的提醒或打算，recipient_person_id 必须写准确的对象编号，绝不能混到别人名下。")
+
+RECIPIENT_TARGETS_PROMPT = (
+    "\nrecipient_targets 里是当前绑定过联系渠道的人和群（编号对应人格里的「你认识的人」，person:person_a 是小光）。"
+    "wishes、sharing、plan_changes 和 calendar_changes 涉及具体对象时，务必写清对应的 recipient_person_id"
+    "（跨对话共享同一份记忆，但行动归属各自独立，别把给小光和给其他人的事混在一起）。")
+
+
+def _offers_calendar(context):
+    if context.get("stimulus") in {"session-maintenance", "memory-backfill", "memory-enrichment", "delivery", FOLLOW_UP, "continuity-bootstrap"}:
+        return False
+    targets = context.get("recipient_targets") or {}
+    has_calendar = any(isinstance(target, dict) and target.get("calendar") for target in targets.values())
+    return has_calendar or recipient.current() == recipient.person_a
 
 
 def appraisal_schema(operational=False, historical=False, sections=(), review_max=REVIEW_MAX_MINUTES, required=(), timed=False,
@@ -1846,11 +1871,18 @@ class DeepSeek:
         system = HISTORY_SYSTEM if historical else SYSTEM + SESSION_ADVICE_PROMPT
         # The memory instructions' own lines while their switches are on; nothing otherwise.
         system += memory_formation.prompt(self._memory_rules(), operational=context.get("operational_only"))
+        targets_hint = ""
+        if not historical and context.get("recipient_targets") and not getattr(type(self), "native_review", False):
+            targets_hint = RECIPIENT_TARGETS_PROMPT
+            if recipient.current() != recipient.person_a:
+                targets_hint += f" 本轮默认对象是 {recipient.current()}，如果是给小光（person:person_a）或别人的，必须显式填写 recipient_person_id。"
         return (system + persona_prompt(policy)
                 + ("\n本轮仅提交当前情绪、感想与日记（understanding）、愿望、心事、习惯和行动判断。memory留空，图谱与长材料整理由独立队列继续；历史积压不是等待联系的理由。参考最新互动处理旧证据，已完成事项保持历史。" if context.get("operational_only") else "")
                 + (TIMED_CONCERNS_PROMPT if self._timed() and not historical else "")
                 + "".join("\n" + self._section_prompt(name) for name in self._sections(context))
                 + inner_life_prompts(context)
+                + targets_hint
+                + (CALENDAR_CHANGES_PROMPT if _offers_calendar(context) else "")
                 + "\nclock 是本轮宿主当前时间，历史 occurred_at 是事件时间，received_at 是收到或记录时间。recent_dialogue 保留最近多轮公开问答；旧话不能当成刚收到的新消息。exploration_targets 指定本次应结算的探索结果，其他探索仅作背景。"
                 + (RECALL_PROMPT if self._recall_scope(context) else "")
                 + (DEFERRED_ROUTES_PROMPT if (context.get("memory_context") or {}).get("pending_deferrals") else "")
@@ -3274,7 +3306,7 @@ class Appraisals:
                                 "usage": None, "usage_status": "unknown", "outcome": "failed"}
                         receipt = {**receipt, "advice_repair": repair_receipt}
                 if historical:
-                    proposal = proposal.model_copy(update={"values": {}, "motivations": {}, "wishes": [], "wish_updates": [], "evolution": None, "understanding": None, "concerns": [], "rhythm": None, "sharing": [], "habits": None, "plan_changes": [], "action_decisions": [], "procedure_candidates": []})
+                    proposal = proposal.model_copy(update={"values": {}, "motivations": {}, "wishes": [], "wish_updates": [], "evolution": None, "understanding": None, "concerns": [], "rhythm": None, "sharing": [], "habits": None, "plan_changes": [], "action_decisions": [], "procedure_candidates": [], "calendar_changes": []})
                 with self.engine.db.connect() as conn:
                     # What the model read with its own tools while it answered -- in this call, its
                     # repairs, its evidence compression, a light question, or the stored proposal's
@@ -3313,7 +3345,7 @@ class Appraisals:
                 if data.get("stimulus") == FOLLOW_UP and isolation:
                     # The host, not the prompt, keeps a follow-up to what a commit can refuse or hold. The event
                     # itself was committed by the parent and is neither scored nor remembered a second time.
-                    blank, restated = Appraisal(reason=proposal.reason), {*ISOLATED_SECTIONS, "reason", "next_review_minutes", "values", "motivations"} - set(AUDIT_SECTIONS)
+                    blank, restated = Appraisal(reason=proposal.reason), {*ISOLATED_SECTIONS, "reason", "next_review_minutes", "values", "motivations"} - set(AUDIT_SECTIONS) - {"calendar_changes"}
                     proposal = proposal.model_copy(update={name: getattr(blank, name) for name in SECTION_UPSTREAM if name not in restated})
                     proposal = proposal.model_copy(update={name: {k: v for k, v in getattr(proposal, name).items() if k == "curiosity"} for name in ("values", "motivations")})
                 migration = data.get("stimulus") == "continuity-bootstrap"
@@ -3759,6 +3791,27 @@ class Appraisals:
                         )
                         state["desires"][changed["desire_id"]]["decision_receipt"] = receipt
                     each("wish_updates", updates, apply_wish_update)
+                    applied_calendar = []
+                    if (
+                        proposal.calendar_changes
+                        and not historical
+                        and not new_interaction
+                        and data.get("stimulus") not in {"delivery", FOLLOW_UP, "continuity-bootstrap"}
+                    ):
+                        bound = set(getattr(self.mind, "unified_targets", {}).keys())
+                        allowed_calendar_recipients = (bound | {recipient.person_a}) if bound else None
+                        for index, change in enumerate(proposal.calendar_changes):
+                            try:
+                                applied_calendar.append(
+                                    validate_calendar_change(
+                                        change,
+                                        now_iso=self.mind.clock(),
+                                        allowed_recipients=allowed_calendar_recipients,
+                                    )
+                                )
+                            except Exception as error:  # noqa: BLE001 - malformed calendar item never aborts an appraisal
+                                rejected.append({**refusal("calendar_changes", error), "index": index})
+                                data["rejected_sections"] = rejected
                     if operational:
                         self.memory.commit_action(conn, roots, eid, proposal.next_review_minutes, receipt, max_minutes=review_max,
                                                   idle_review="idle-review" in {data.get("stimulus"), *(data.get("stimuli") or [])})
@@ -3861,7 +3914,7 @@ class Appraisals:
                             (review_id, self.mind.scope.key(), "pending", time.time(), dumps({"recipient_person_id": recipient.current(), "evidence_ids": data["evidence_ids"],
                                 "agent_version": effective_version, "origin": "reflection", "stimulus": FOLLOW_UP, "parent_id": row["id"],
                                 # A dropped memory item, and an audited section, are only recorded: no follow-up restates them.
-                                "section_review": {"rejected_sections": [r for r in rejected if "item" not in r and r["section"] not in AUDIT_SECTIONS],
+                                "section_review": {"rejected_sections": [r for r in rejected if "item" not in r and r["section"] not in AUDIT_SECTIONS and r["section"] != "calendar_changes"],
                                                    "held_sections": [h for h in held if h["section"] not in AUDIT_SECTIONS]}})))
                     # What an idle review committed about contacting, kept with its result. An owner
                     # message that came in meanwhile leaves the question to the next round.
@@ -3871,6 +3924,7 @@ class Appraisals:
                     dreamt = ({"source_id": dreams.source_id(self.mind, eid), "derived_from": data.get("dream_material") or []}
                               if "dream" in applied_sections else None)
                     return {"provider": receipt, "proposal": proposal_record(proposal), "new_interaction_pending": bool(new_interaction),
+                            **({"calendar_changes": applied_calendar} if applied_calendar else {}),
                             **({"dream": dreamt} if dreamt else {}),
                             **({"held_decisions": held_decisions} if held_decisions else {}),
                             **({"rejected_sections": rejected} if rejected else {}), **({"held_sections": held} if held else {}),

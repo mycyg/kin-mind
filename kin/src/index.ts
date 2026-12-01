@@ -195,7 +195,8 @@ export function apply(ctx: Context, config: Config) {
   const timeline = new Timeline()
   let seen = 0
   const heartbeat = new Heartbeat(mind, () => replying.size > 0, log, config.pace,
-    async () => ctx.get('kinContact')?.reviewTargets() ?? {})
+    async () => ctx.get('kinContact')?.reviewTargets() ?? {},
+    async (eventId, changes) => { await ctx.get('kinCalendar')?.applyChanges(eventId, changes) })
   ctx.effect(() => () => heartbeat.close(), 'kin heartbeat')
 
   // Who she knows goes with her persona, so each of her models -- her replies, her reviews -- reads the ids

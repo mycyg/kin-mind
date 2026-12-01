@@ -1149,13 +1149,15 @@ class AutonomousPlans:
     def settle_linked(self, conn, desire, receipt):
         if not desire.get("plan_id"):
             return
-        plan = self.get(conn, desire["plan_id"])
-        step = next(s for s in plan["steps"] if s["id"] == desire["plan_step_id"])
-        if any(r.get("id") == receipt["id"] for r in step["receipts"]):
-            return
-        step["receipts"].append(receipt)
-        step.update(state="completed" if receipt.get("complete") else "waiting", revision=step["revision"] + 1)
-        step.pop("decision", None)
-        plan.update(revision=plan["revision"] + 1, next_review_at=self.mind.clock())
-        self._finish(plan)
-        self._save(conn, plan, "linked:" + receipt["id"])
+        from .companions import person_a
+        with recipient.target_scope(self.mind, desire.get("recipient_person_id", person_a)):
+            plan = self.get(conn, desire["plan_id"])
+            step = next(s for s in plan["steps"] if s["id"] == desire["plan_step_id"])
+            if any(r.get("id") == receipt["id"] for r in step["receipts"]):
+                return
+            step["receipts"].append(receipt)
+            step.update(state="completed" if receipt.get("complete") else "waiting", revision=step["revision"] + 1)
+            step.pop("decision", None)
+            plan.update(revision=plan["revision"] + 1, next_review_at=self.mind.clock())
+            self._finish(plan)
+            self._save(conn, plan, "linked:" + receipt["id"])

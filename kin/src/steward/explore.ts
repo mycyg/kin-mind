@@ -5,13 +5,27 @@
  * and fetch: Core's executor (core dsh_executor.py) reaches it through the bridge's `/v1/kin/helper`.
  * A stop is Core's own stop file, which the executor reads and answers by ending the helper.
  */
-import { existsSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Host } from '../index.js'
 import type { Helpers } from './helpers.js'
 
 /** One exploration's budget, the old host's (selection included). */
 const BUDGET_SECONDS = 1200
+
+/** Find the unified exploration wake file and any legacy per-recipient wake files in `stateDir`. */
+export function findExplorationWakeFiles(stateDir: string): string[] {
+  if (!existsSync(stateDir)) return []
+  try {
+    return readdirSync(stateDir)
+      .filter((name) => name === 'mind-exploration-request.json'
+        || (name.startsWith('mind-exploration-request-') && name.endsWith('.json')))
+      .sort()
+      .map((name) => join(stateDir, name))
+  } catch {
+    return []
+  }
+}
 
 export interface Outing {
   /** What she is out doing right now. */
@@ -23,8 +37,6 @@ export interface Outing {
 
 export function exploring(host: Host, run: Helpers): Outing {
   const state = join(host.config.dataDir, 'state')
-  // Core's review writes it (host.py, review-due) for her owner's own scope; its stop file is the mind config's.
-  const wake = join(state, 'mind-exploration-request.json')
   const stopFile = join(state, 'exploration-stop.json')
   let current: ReturnType<Outing['current']> = null
   let last: ReturnType<Outing['last']> = null
@@ -35,12 +47,13 @@ export function exploring(host: Host, run: Helpers): Outing {
   }), 'kin helper route')
 
   host.heartbeat.every('exploration', async () => {
-    if (!existsSync(wake)) return
+    const wakes = findExplorationWakeFiles(state)
+    if (!wakes.length) return
     rmSync(stopFile, { force: true })
     const begun = Date.now()
     // Nothing ready to explore after all (a wake can outlive the question it was for): an idle minute.
     const context = await host.mind.run('prepare-exploration')
-    rmSync(wake, { force: true })
+    for (const wake of wakes) rmSync(wake, { force: true })
     if (context.state !== 'ready') return
     current = { title: context.desire?.topic || context.brief, since: new Date().toISOString() }
     host.heartbeat.note('exploration', { state: 'running' })

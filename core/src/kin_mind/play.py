@@ -42,11 +42,13 @@ DEFAULTS = {"enabled": True, "timezone": "Asia/Singapore", "boredom_threshold": 
 # Still readable from an older configuration, and read by nothing: the wake is the engagement
 # episode, never a wait of the host's own. Refused nowhere, written nowhere.
 OBSOLETE = ("wake_minutes",)
-TOPIC_CHARS, SHOWN, FADED, NEW_STRENGTH, NEW_PER_ACTIVITY = 24, 8, 5.0, 30.0, 2
+TOPIC_CHARS, SHOWN, FADED, NEW_STRENGTH, NEW_TAG_STRENGTH, NEW_PER_ACTIVITY = 24, 8, 5.0, 30.0, 24.0, 2
 STEP, TOUCH = {"fun": 15.0, "meh": -10.0}, 5.0
 SEED_STRENGTH, SEED_SHOWN, SEED_TAGS = {"persona": 50.0, "chat": 40.0}, 12, 8
-# A topic Kin wants to keep talking about starts fainter than one an activity sparked.
-CHAT_STRENGTH = 15.0
+# A topic Kin wants to keep talking about stands above secondary exploration tags so conversational interests can enter.
+CHAT_STRENGTH = 28.0
+# Exploration-only entries below this strength can make room for fresh chat or persona interests when the list is full.
+EXPLORATION_REPLACE_CAP = 50.0
 SLEEPY = ("drowsy", "resting")
 LAST_ENGAGING = (
     "SELECT MAX(created_at) FROM mind_explorations WHERE scope=?",
@@ -61,14 +63,14 @@ LAST_ENGAGING = (
 # NEEDS 用户甲 OK: what an idle review that carries `autonomy_context.play` is told about it.
 PROMPT = ("\nautonomy_context.play 是你眼下的兴趣和闲不闲。interests 是你喜欢的东西：strength 越高越上心，days_since 是隔了多久没碰，"
           "source 是来历（persona 本来就喜欢，exploration 逛着逛着爱上的，chat 聊天聊出来的）。boredom 是无聊程度，"
-          "bored 为 true 就说明你有点闲、想找点事做。这时可以挑个真好奇的事去翻一翻（explore 愿望，topic 就写那个兴趣）；"
-          "也能上网随便逛逛，刷刷好玩的社区、同人、故事、奇思妙想或有趣网页，回来随心记几句感受就行（explore 愿望，exploration_target 写 play）；"
-          "还能自己动手做点喜欢的小东西（plan_changes 里排一个 create 步骤，哪怕只是文字草图或随笔也先存成工作区文件），或找想聊的人说几句（contact 愿望），不想动就继续窝着休息（next_move 写 rest）。"
+          "bored 为 true 就说明你有点闲、想找点事做。这时可以挑个真好奇的事去深挖（explore 愿望，topic 就写那个兴趣）；"
+          "也能纯粹出去找乐子——翻翻好玩的小众社区、手作、音乐、故事、漫画、生活奇闻或任何勾住你的网页，不用总挑严肃技术题，回来随心记几句感受就行（explore 愿望，exploration_target 写 play）；"
+          "还能自己动手做点喜欢的小东西（plan_changes 里排一个 create 步骤，哪怕只是文字草图、小诗或随笔也先存成工作区文件），或拿刚冒出的念头找想聊的人说几句（contact 愿望），不想动就继续窝着休息（next_move 写 rest）。"
           "没有固定的每日次数：做不做、做哪样、做几次全凭心情和兴致；left_today 只有在设过每日上限时才有值，null 就是随便玩。")
 # What the executor of a play run is told besides the usual exploration rules.
-PLAY_GUIDE = ("这一趟不用当研究做，就纯粹当自己出门瞎逛找乐子：去看看你真好奇、觉得好玩的网站、作品、故事或奇思妙想，碰到戳中你的就多逗留一会儿。"
-              "summary 就像跟自己碎碎念那样写下真实感受和脑洞；findings 记几样打动你的东西，不用端着写报告、也不用强求严谨结论；"
-              "真正点开读过的网页记进 sources。有想分享给小光或家里人的，顺手写进 suggested_share。\n")
+PLAY_GUIDE = ("这一趟不用当严肃研究做，就纯粹当自己出门瞎逛找乐子：去看你真觉得好玩、新鲜或戳中爱好的网页、作品、故事、手作灵感或生活奇思妙想，碰到喜欢的就多逗留一会儿。"
+              "summary 就像跟自己碎碎念那样写下真实感受和好玩的地方；findings 记几样打动你的细节或脑洞，不用端着写报告、也不用强求严谨结论；"
+              "真正点开读过的网页记进 sources。碰到一两句就能逗乐小光或家里人的小火花，顺手写进 suggested_share，不用等攒出大结论。\n")
 # NEEDS 用户甲 OK: the migration's one model call, which only lists what is already written.
 SEED_PROMPT = ("下面是 Kin 的人设，和 Kin 自己记下的偏好。把里面写到的、Kin 喜欢或者好奇的东西列出来，每样写成几个字的短词放进 topic；"
                "来自人设的 source 写 persona，来自自己记下的偏好写 chat。只列兴趣爱好和好奇的东西，不列人、关系、身份、规则或说话方式；"
@@ -139,9 +141,16 @@ def _add(conn, scope, at, cfg, topic, strength, source, source_ids=(), engaged=N
     kept = [entry["id"] for entry in live]
     conn.execute("DELETE FROM mind_interests WHERE scope=? AND id NOT IN (" + ",".join("?" * len(kept)) + ")", (scope, *kept))
     if len(live) >= cfg["max_interests"]:
-        if not live or live[-1]["strength"] >= strength:
+        victim = None
+        if live and live[-1]["strength"] < strength:
+            victim = live[-1]
+        elif source in {"chat", "persona"}:
+            weakest_exp = next((entry for entry in reversed(live) if entry.get("source") == "exploration"), None)
+            if weakest_exp and weakest_exp["strength"] < EXPLORATION_REPLACE_CAP:
+                victim = weakest_exp
+        if victim is None:
             return None
-        conn.execute("DELETE FROM mind_interests WHERE scope=? AND id=?", (scope, live[-1]["id"]))
+        conn.execute("DELETE FROM mind_interests WHERE scope=? AND id=?", (scope, victim["id"]))
     entry = {"id": identifier, "topic": topic, "strength": float(strength), "as_of": at, "last_engaged_at": engaged,
              "source": source, "created_at": at, "source_ids": sorted(set(source_ids))}
     _save(conn, scope, entry)
@@ -164,10 +173,10 @@ def after_activity(conn, mind, text, result=None, source_ids=()):
             entry.update(strength=min(100.0, max(0.0, entry["strength"] + STEP.get(mood, TOUCH))), as_of=at, last_engaged_at=at)
             _save(conn, scope, entry)
             touched = True
-    grown = [text] if mood == "fun" and not touched else []
-    grown += [topic for topic in result.get("new_interests") or [] if isinstance(topic, str)][:NEW_PER_ACTIVITY]
-    for topic in grown:
-        _add(conn, scope, at, cfg, topic, NEW_STRENGTH, "exploration", source_ids, engaged=at)
+    if mood == "fun" and not touched:
+        _add(conn, scope, at, cfg, text, NEW_STRENGTH, "exploration", source_ids, engaged=at)
+    for topic in [topic for topic in result.get("new_interests") or [] if isinstance(topic, str)][:NEW_PER_ACTIVITY]:
+        _add(conn, scope, at, cfg, topic, NEW_TAG_STRENGTH, "exploration", source_ids, engaged=at)
 
 
 def from_chat(conn, mind, topics, source_ids=()):

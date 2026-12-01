@@ -32,8 +32,8 @@ CHAT_TOOLS = (
     # Keeping memory right: marking what to keep, what not to bring up again, a memory set right where it is
     # kept (`correct_memory`, which her page's 记错了 uses too), and the graph's own merges and splits.
     "mark_memorable", "set_memory_quiet", "correct_memory", "revise_graph",
-    # Her inner world: notes to herself, dreams, diary and sealed letters.
-    "read_private_notes", "read_dreams", "read_diary", "read_letters",
+    # Her inner world: notes to herself, dreams, diary, sealed letters, and owner-private intimacy reports.
+    "read_private_notes", "read_dreams", "read_diary", "read_letters", "report_private_moment",
 )
 
 

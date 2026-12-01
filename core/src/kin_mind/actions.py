@@ -334,6 +334,7 @@ class ActionEvents:
     def exploration_candidate(self):
         from datetime import timedelta
 
+        from .companions import person_a
         from .habits import ConversationHabits
         from .state import timestamp
         preferences = ConversationHabits(self.mind).read()["preferences"]
@@ -350,24 +351,38 @@ class ActionEvents:
         if (view.get("action_policy") or {}).get("needs_review"):
             return {"state": "waiting", "reason": "action-policy-needs-review"}
         from .autonomy_schema import enabled
+        current_person = recipient.current()
         with self.mind.engine.db.connect() as conn:
             semantic = enabled(conn, self.mind.scope.key())
-        with self.mind.engine.db.connect() as conn:
             if self.mind._action_review_pending(conn):
                 return {"state": "waiting", "reason": "action-appraisal-pending"}
+            extra_recipients = sorted({
+                d.get("recipient_person_id", person_a)
+                for d in self.mind._load(conn)["desires"].values()
+                if d.get("kind") == "explore" and d.get("status") == "wanted"
+            } - {current_person})
+        desires = list(view["desires"])
+        for person in extra_recipients:
+            with recipient.target_scope(self.mind, person):
+                desires.extend(self.mind.read()["desires"])
         choices = [
             d
-            for d in view["desires"]
+            for d in desires
             if d["kind"] == "explore"
             and d["status"] == "wanted"
             and not d["expired"]
             and not d["needs_review"]
             and not d.get("concern_needs_review")
         ]
+        from .plans import AutonomousPlans
+        plans = AutonomousPlans(self.mind)
         with self.mind.engine.db.connect() as conn:
-            choices = [d for d in choices if not self.mind._action_review_pending(conn, d)]
-            from .plans import AutonomousPlans
-            choices = [d for d in choices if AutonomousPlans(self.mind).linked_ready(conn, d)]
+            ready_choices = []
+            for d in choices:
+                with recipient.target_scope(self.mind, d.get("recipient_person_id", person_a)):
+                    if not self.mind._action_review_pending(conn, d) and plans.linked_ready(conn, d):
+                        ready_choices.append(d)
+            choices = ready_choices
         if view.get("action_policy"):
             with self.mind.engine.db.connect() as conn:
                 choices = [
@@ -381,7 +396,11 @@ class ActionEvents:
         # is not zero, so only an explicit count that has run out holds her back.
         from .play import play_left
         with self.mind.engine.db.connect() as conn:
-            owners = {d["id"] for d in choices if AutonomousPlans(self.mind).owner_linked(conn, d)}
+            owners = set()
+            for d in choices:
+                with recipient.target_scope(self.mind, d.get("recipient_person_id", person_a)):
+                    if plans.owner_linked(conn, d):
+                        owners.add(d["id"])
         left = play_left(self.mind)
         limited = left is not None and left <= 0 and any(d["id"] not in owners for d in choices)
         if limited:
@@ -395,7 +414,15 @@ class ActionEvents:
             if pausing:
                 return {"state": "waiting", "reason": "exploration-retry-pending", "next_at": min(pausing, key=timestamp)}
             return {"state": "waiting", "reason": "daily-limit-reached" if limited else "no-exploration-intent"}
-        desire = min(choices, key=lambda d: (-d["strength"], d["created_at"], d["id"]))
+        desire = min(
+            choices,
+            key=lambda d: (
+                0 if current_person == person_a or d.get("recipient_person_id", person_a) == current_person else 1,
+                -d["strength"],
+                d["created_at"],
+                d["id"],
+            ),
+        )
         return {
             "state": "ready",
             "desire": desire,

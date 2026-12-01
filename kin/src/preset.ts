@@ -440,7 +440,7 @@ export function apply(ctx: Context) {
   // Her calendar, the same gathering her page shows the owner (calendar.ts).
   ctx.tools.register(defineTool({
     name: 'kin_calendar',
-    description: '翻翻你的日程，和对方在你页面的日历上看到的是同一份：这几天里定了时间的事（提醒、你给自己定的打算、晚点要回的话、信拆开的日子、计划的步骤）、记着的一段日子和纪念日、'
+    description: '翻翻你的日程，和对方在你页面的日历上看到的是同一份：这几天里定了时间的事（提醒、今日打算、你给自己定的打算、晚点要回的话、信拆开的日子、计划的步骤）、记着的一段日子和纪念日、'
       + '已经做过的（日记、梦、出门、帮手做完的活、你主动发出的话），和还没做的（计划、帮手手头的活、心愿、约好的事）。'
       + '对方问起安排、哪天做过什么、还有什么没做时用。',
     parameters: {

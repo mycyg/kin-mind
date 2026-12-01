@@ -766,7 +766,7 @@ def _dispatch(config, action, request):
         """The minute's review: queue what is due, run one appraisal when `run` is given, then
         settle the wishes it decided. No extra model call is used for the clock."""
         from . import recipient
-        unified = config.get("companion", {}).get("shared_session") is True
+        unified = config.get("companion", {}).get("shared_session") is True or config.get("exploration_backend") == "dsh"
         secondary = unified and recipient.current() != recipient.person_a
         if not secondary:actions.crossings()
         from .plans import AutonomousPlans
@@ -807,10 +807,7 @@ def _dispatch(config, action, request):
         from .exploration_decision_archive import auto as archive_decisions
         archive_decisions(mind)
         if cadence.status()["state"] == "ready":
-            from .recipient import current as current_recipient
-            person = current_recipient()
-            filename = "mind-exploration-request.json" if person == "person:person_a" else "mind-exploration-request-" + person.replace(":", "-") + ".json"
-            wake = Path(config["exploration_stop_file"]).parent / filename
+            wake = Path(config["exploration_stop_file"]).parent / "mind-exploration-request.json"
             if not wake.exists():
                 # `mind-exploration-request.tmp` was one name two reviews shared, and
                 # the host reads this file the moment it appears: a second review
@@ -848,10 +845,13 @@ def _dispatch(config, action, request):
         provider.native_attempt = ("daily:" + mind.clock()[:10], config["agent_version"])
         return DailyReview(mind).run(provider, config["agent_version"])
     if action == "prepare-exploration":
-        view = mind.read()
         reservation = cadence.reserve(config["agent_version"])
         if reservation["state"] != "ready":
             return reservation
+        from . import recipient
+        from .companions import person_a
+        with recipient.target_scope(mind, reservation["desire"].get("recipient_person_id", person_a)):
+            view = mind.read()
         return {**reservation, "desires": view["desires"],
                 "recent_results": [x["result"] for x in explorer.recent(6) if x.get("result")],
                 "autonomy": view.get("autonomy", {})}

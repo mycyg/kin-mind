@@ -26,7 +26,7 @@ DEFAULTS = {"enabled": False, "timezone": "Asia/Singapore",
             "boredom_initial": 20.0, "boredom_per_hour": 5.0, "boredom_high_energy_factor": 1.5,
             "boredom_threshold": 60.0,
             # What one logical activity eases; a reply answers someone, a contact only reaches out.
-            "boredom_relief": {"reply": 8.0, "contact": 4.0, "explore": 35.0, "work": 25.0, "play": 35.0}}
+            "boredom_relief": {"reply": 2.5, "contact": 1.0, "explore": 35.0, "work": 25.0, "play": 35.0}}
 # Local hours in which an awake Kin's intimacy rises faster (22:00 -> 03:00).
 NIGHT = (22, 3)
 
@@ -221,25 +221,26 @@ def report(mind, request):
             or not isinstance(request["input_id"], str) or not request["input_id"].strip()):
         raise ValueError("A report needs input_id and outcome satisfied or declined")
     if not owner_private():
-        raise PermissionError("Only available in 用户甲's private conversation")
+        raise PermissionError("Only available in 小光's private conversation")
     from .companion_view import ACTIVE_VIEW
     from .habits import ConversationHabits
     ConversationHabits(mind)  # the received-input table
     conversation = ACTIVE_VIEW.get().conversation
     scope = mind.scope.key()
     with mind.engine.db.connect(write=True) as conn:
-        row = conn.execute("SELECT s.data FROM mind_reply_inputs r JOIN sources s ON s.id=r.source_id WHERE r.scope=? AND r.id=? AND s.deleted=0",
-                           (scope, request["input_id"])).fetchone()
-        meta = json.loads(row[0]).get("metadata", {}) if row else None
+        row = conn.execute("SELECT r.id, s.data FROM mind_reply_inputs r JOIN sources s ON s.id=r.source_id WHERE r.scope=? AND (r.id=? OR r.source_id=?) AND s.deleted=0",
+                           (scope, request["input_id"], request["input_id"])).fetchone()
+        meta = json.loads(row[1]).get("metadata", {}) if row else None
         if (meta is None or (meta.get("speaker_person_id") or OWNER) != OWNER or (meta.get("recipient_person_id") or OWNER) != OWNER
                 or meta.get("conversation_key", conversation) != conversation):
-            raise PermissionError("The input is not 用户甲's own private message in this conversation")
+            raise PermissionError("The input is not 小光's own private message in this conversation")
+        canonical_input_id = row[0]
         revision, data = _load(conn, scope)
         if not data or not data["config"]["enabled"]:
             return {"state": "disabled"}
         at = _at(data, mind.clock())
         if conn.execute("INSERT OR IGNORE INTO mind_drive_events VALUES(?,?,?,?,?)",
-                        (scope, "report:" + request["input_id"] + ":" + request["outcome"], "intimacy-" + request["outcome"], at, "{}")).rowcount:
+                        (scope, "report:" + canonical_input_id + ":" + request["outcome"], "intimacy-" + request["outcome"], at, "{}")).rowcount:
             _settle(conn, scope, data, at)
             if request["outcome"] == "satisfied":
                 data["intimacy"].update(value=min(data["intimacy"]["value"], data["config"]["intimacy_after_release"]), released_at=at, declined_at=None)

@@ -5,7 +5,6 @@
  * was said there. A send of unknown outcome or a message under way is finished by its delivery, never
  * drafted again. Technical failures in a row hold new drafts, up to two hours apart.
  */
-import { agenda, timeOf } from '../calendar.js'
 import type { Answer } from '../heartbeat.js'
 import type { Host } from '../index.js'
 import type { Deliveries, Delivery } from './deliveries.js'
@@ -76,14 +75,12 @@ export class Reaching {
     }))
     // Companion agenda expansion uses Core's one-shot host entry, not its resident action set.
     const targets = await this.host.mind.run<Record<string, Record<string, unknown>>>('companion-targets', { routes })
-    // What her calendar holds for the next two days goes with the owner's entry (Core shows her every key of a
-    // target but its route): a review she is having anyway can think ahead of a day. It wakes nothing by itself.
+    // What her calendar holds (daily plans, reminders, marks, routines, and the next two days with IDs & recipients)
+    // goes with the owner's entry: a review she is having anyway can read and update it cleanly.
     const now = new Date()
-    const coming = targets[OWNER] && (await this.host.ctx.get('kinCalendar')?.items(now, new Date(now.getTime() + 2 * 86_400_000), true)
-      .catch((error: Error) => (this.host.log('contact: her calendar was not read for her review: ' + error.message), undefined)))
-      // A whole day (a stretch of days under way, today's anniversary) counts while it lasts.
-      ?.filter((item) => item.at && !item.done && item.kind !== 'review' && (item.at.length === 10 || timeOf(item) >= now.getTime()))
-    if (coming?.length) targets[OWNER]!.calendar = '接下来两天你日程上的事（到点各有各的安排，这里只是让你想事情时心里有数）：\n' + agenda(coming)
+    const calendar = targets[OWNER] && (await this.host.ctx.get('kinCalendar')?.reviewContext(now)
+      .catch((error: Error) => (this.host.log('contact: her calendar was not read for her review: ' + error.message), '')))
+    if (calendar) targets[OWNER]!.calendar = calendar
     // Who asked her to leave them be for a while, and until when.
     for (const [id, target] of Object.entries(targets)) {
       const known = [...people, ...groups].find((item) => item.id === id)
@@ -247,6 +244,12 @@ export class Reaching {
       const due = await this.host.mind.call('review-due', scope)
       if (due.action !== true) continue
       const answer = await this.host.mind.run<Answer>('review', { ...scope, unified_targets: await this.reviewTargets() })
+      const changes = answer.state === 'complete' ? answer.result?.calendar_changes : undefined
+      if (Array.isArray(changes) && changes.length) {
+        const eventId = answer.result?.event_id ?? answer.id ?? `review:${person.id}:${new Date().toISOString()}`
+        await this.host.ctx.get('kinCalendar')?.applyChanges(eventId, changes)
+          .catch((error: Error) => this.host.log(`contact: others review calendar_changes: ${error.message}`))
+      }
       this.status['review:' + person.id] = { ...answer, at: new Date().toISOString() }
       return answer
     }

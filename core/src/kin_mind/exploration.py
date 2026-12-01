@@ -273,14 +273,17 @@ class Explorations:
                 if not desire or desire["status"] != "in_progress":
                     return True
                 if desire.get("plan_id"):
+                    from . import recipient
+                    from .companions import person_a
                     from .plans import AutonomousPlans
-                    try:
-                        plan = AutonomousPlans(self.mind).get(conn, desire["plan_id"])
-                    except Missing:
-                        return True
-                    step = next((s for s in plan["steps"] if s["id"] == desire.get("plan_step_id")), None)
-                    if plan["status"] != "active" or not step or (step.get("decision") or {}).get("id") != desire.get("plan_decision_id"):
-                        return True
+                    with recipient.target_scope(self.mind, desire.get("recipient_person_id", person_a)):
+                        try:
+                            plan = AutonomousPlans(self.mind).get(conn, desire["plan_id"])
+                        except Missing:
+                            return True
+                        step = next((s for s in plan["steps"] if s["id"] == desire.get("plan_step_id")), None)
+                        if plan["status"] != "active" or not step or (step.get("decision") or {}).get("id") != desire.get("plan_decision_id"):
+                            return True
             from .habits import ConversationHabits
             return bool(ConversationHabits(self.mind).read()["preferences"].get("exploration_paused"))
 
@@ -317,6 +320,9 @@ class Explorations:
         if canceled():
             return {"state": "waiting", "reason": "owner-task"}
         desire = candidate["desire"]
+        from . import recipient
+        from .companions import person_a
+        desire_person = desire.get("recipient_person_id", person_a)
         target = desire.get("exploration_target", "knowledge")
         if target == "computer":
             # A DSH helper has no computer reader (dsh_executor.exploration_capabilities).
@@ -353,7 +359,8 @@ class Explorations:
                 raise Conflict("Exploration plan changed before claim")
             if conn.execute("SELECT 1 FROM mind_explorations WHERE scope=? AND state='running'", (self.mind.scope.key(),)).fetchone():
                 raise Conflict("Exploration worker already active")
-            result = self.mind._apply_desire(conn, current, request, event_id)
+            with recipient.target_scope(self.mind, desire_person):
+                result = self.mind._apply_desire(conn, current, request, event_id)
             data["desire_revision"] = result["desire_revision"]
             conn.execute("INSERT INTO mind_explorations VALUES(?,?,?,?,?)", (eid, self.mind.scope.key(), "running", at, dumps(data)))
             return result
@@ -518,16 +525,17 @@ class Explorations:
                 update = DesireChange(command_id=eid+":settled", agent_version=agent_version,
                     expected_revision=current["revision"], evidence_ids=[source["id"], *data["evidence_ids"]],
                     action=action, desire_id=desire["id"], reason=reason)
-                self.mind._apply_desire(conn, current, update, event_id)
-                if retry:
-                    current["desires"][desire["id"]]["exploration_retry"] = {k: v for k, v in retry.items() if k != "not_before" or action == "resume"}
-                from .plans import AutonomousPlans
-                # A finished run is not yet a finished step: with questions still open the step waits,
-                # and the next review, which reads them, is where Kin decides whether to go on (K2-10).
-                open_questions = list((data.get("result") or {}).get("open_questions") or [])[:8]
-                AutonomousPlans(self.mind).settle_linked(conn, active, {"id": eid, "kind": "exploration-result",
-                    "complete": action == "complete" and not open_questions, "source_id": source["id"], "state": state,
-                    **({"open_questions": open_questions} if open_questions else {})})
+                with recipient.target_scope(self.mind, desire_person):
+                    self.mind._apply_desire(conn, current, update, event_id)
+                    if retry:
+                        current["desires"][desire["id"]]["exploration_retry"] = {k: v for k, v in retry.items() if k != "not_before" or action == "resume"}
+                    from .plans import AutonomousPlans
+                    # A finished run is not yet a finished step: with questions still open the step waits,
+                    # and the next review, which reads them, is where Kin decides whether to go on (K2-10).
+                    open_questions = list((data.get("result") or {}).get("open_questions") or [])[:8]
+                    AutonomousPlans(self.mind).settle_linked(conn, active, {"id": eid, "kind": "exploration-result",
+                        "complete": action == "complete" and not open_questions, "source_id": source["id"], "state": state,
+                        **({"open_questions": open_questions} if open_questions else {})})
                 current["revision"] += 1
                 current["updated_at"] = self.mind.clock()
                 self.mind._save(conn, current)

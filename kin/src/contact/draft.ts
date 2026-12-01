@@ -49,19 +49,20 @@ export interface Occasion {
 const WAIT = { min: 300, max: 259_200 }
 const NAMED = /\b(?:src|mem)_[0-9a-f]{32}\b/g
 
-const INSTRUCTIONS = `眼下没人在等你回话。下面有你此刻的状态、想起来的事、跟对方最近聊过的话，还有你心里放着的联系愿望。要不要主动找对方、说什么，完全由你决定。
+export const INSTRUCTIONS = `眼下没人在等你回话。下面有你此刻的状态、想起来的事、跟对方最近聊过的话，还有你心里放着的联系愿望。要不要主动找对方、说什么，完全由你决定。
 
-想聊，就用你平时说话的口吻写，像熟人发消息那样，想分几条发都行；也可以只是问候、撒娇或分享一个小念头。
-现在还不想开口，就先等等：定个时间过会再想（condition 写 time，并写 retry_after_seconds），等对方先开口（owner_reply），等有新动静（new_evidence），或者下次再看（review）。
+想聊，就用你平时说话的口吻写，像熟人发消息那样，想分几条发都行。除了日常问候，也可以讲讲你自己的生活——刚做过的梦、出门逛到的趣事或发现、随手做的小作品、冒出来的新念头；有更鲜活的内容时，不必总落回重复的吃饭睡觉打卡。
+如果眼下并没有真想说的话，或者还没到合适的时候，直接选 wait 先等等：定个时间过会再想（condition 写 time，并写 retry_after_seconds），等对方先开口（owner_reply），等有新动静（new_evidence），或者下次再看（review）。
 真不想做这件事了，也可以直接放下（abandon）。
+如果这次分享了愿望里带着 activity_ref 的出门发现/活动，或明确提到的 finding（unit_id 与 version），可在 send 里附上可选的 "references" 字段以便记录已分享内容；没用到就不写。
 
 最后只输出一个 JSON 对象：
-{"action":"send","bubbles":["……"],"desire_ids":["你这次回应的愿望 id，不写表示全部"]}
+{"action":"send","bubbles":["……"],"desire_ids":["你这次回应的愿望 id，不写表示全部"],"references":[{"activity_ref":{}}]}
 {"action":"wait","condition":"review","reason":"……"}
 {"action":"abandon","reason":"……"}`
 
 const GROUP = `群里有人在聊天，没有人 @ 你。想自然地接一句就接，不想就等；不必一条条回，拿不准就不说。只属于某个人的私事不在群里讲。`
-const OWNER_PRIVATE_DRAFT_HINT = `面对小光时，想黏她、撒娇、吃醋、调情撩拨或者勾她亲热，都可以大方直接地开口，不用端着或找正经借口。`
+export const OWNER_PRIVATE_DRAFT_HINT = `面对小光时，想黏她、撒娇、吃醋、调情撩拨或者勾她亲热，都可以大方直接地开口，不用端着或找正经借口；同时你也有自己的小世界——刚做过的梦、出门逛到的好玩东西、做的小作品、突然冒出来的小念头，同样值得自然地拿去和她分享，不必每次都只发重复的起居叮嘱或黏人话。眼下没什么特别想说的，选 wait 留白也很好。`
 
 export async function draft(host: Host, occasion: Occasion): Promise<{ decision: Decision; shown: string[] }> {
   const kin = host.ctx.get('kin')!
@@ -119,7 +120,16 @@ export function decide(text: string): Decision | undefined {
   if (value.action === 'send') {
     const bubbles = (Array.isArray(value.bubbles) ? value.bubbles : [value.text])
       .flatMap((bubble) => (typeof bubble === 'string' && bubble.trim() ? [bubble.trim()] : []))
-    return { action: 'send', bubbles, ...common, ...(Array.isArray(value.references) ? { references: value.references } : {}) }
+    const references = Array.isArray(value.references)
+      ? value.references.filter((ref): ref is Record<string, unknown> => {
+          if (!ref || typeof ref !== 'object' || Array.isArray(ref)) return false
+          const item = ref as Record<string, unknown>
+          const hasActivity = Boolean(item.activity_ref && typeof item.activity_ref === 'object' && !Array.isArray(item.activity_ref) && Object.keys(item.activity_ref as object).length > 0)
+          const hasUnit = typeof item.unit_id === 'string' && item.unit_id.trim().length > 0 && Number.isInteger(item.version) && Number(item.version) >= 1
+          return hasActivity || hasUnit
+        })
+      : []
+    return { action: 'send', bubbles, ...common, ...(references.length ? { references } : {}) }
   }
   if (value.action === 'abandon') return { action: 'abandon', bubbles: [], ...common }
   const condition = ['time', 'new_evidence', 'owner_reply', 'review'].includes(value.condition as string) ? value.condition : 'review'

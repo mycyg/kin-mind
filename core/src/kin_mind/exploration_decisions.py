@@ -24,7 +24,9 @@ class SharingDecision(Model):
     recipient_person_id: Recipient | None = None
     exploration_id: str | None = Field(default=None, min_length=1, max_length=100, description="已存在的探索 ID，与 activity_ref 至少提供一项。")
     activity_ref: dict | None = Field(default=None, description="已存在活动的原始引用；与 exploration_id 同时提供时须指向同一活动。")
-    decision: Literal["share", "defer", "keep", "private", "abandon"]
+    decision: Literal["share", "defer", "keep", "private", "abandon"] = Field(
+        description="分享决定：想聊给对方听就选 share（轻快的一两句好玩火花、有趣发现或小作品也值得分享，不必等严谨大结论）；不急就 defer，留给自己用 keep/private，放下用 abandon。"
+    )
     reason: str = ""
     reconsider_when: str | None = None
 

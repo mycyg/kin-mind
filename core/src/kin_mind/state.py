@@ -649,7 +649,8 @@ class Mind(Continuity):
                 state["updated_at"] = self.clock()
                 state["agent_version"] = payload["agent_version"]
                 self._save(conn, state)
-                self._history(conn, event_id, state, kind, payload)
+                history_payload = {**payload, "calendar_changes": result["calendar_changes"]} if result.get("calendar_changes") else payload
+                self._history(conn, event_id, state, kind, history_payload)
                 receipt = dict(event_id=event_id, revision=state["revision"], **result)
                 # The stored receipt keeps what was committed, words included: it names what the
                 # event rests on, so a delete of that finds it and takes it (CR5-MM-01).

@@ -165,6 +165,32 @@ body[data-ds-dark-theme] .kin-cal-band[data-by="kin"] { --kin-cal-a: rgb(195 180
   line-height: 22px; text-align: left; overflow-wrap: anywhere;
 }
 .kin-cal-what[data-done]:not(.kin-cal-slip) .kin-cal-title { color: var(--kin-ink-2); }
+.kin-cal-what[data-checked] .kin-cal-text { text-decoration: line-through; text-decoration-color: color-mix(in srgb, var(--kin-ink-2) 60%, transparent); }
+.kin-cal-check {
+  width: 17px; height: 17px; padding: 0; margin-right: 6px; vertical-align: -3px; border-radius: 6px; cursor: pointer;
+  display: inline-grid; place-items: center; color: #fff;
+  border: 1.5px solid color-mix(in srgb, var(--kin-lilac) 72%, var(--kin-ink-3));
+  background: var(--kin-fill-2); transition: background .2s, border-color .2s, transform .35s var(--kin-spring);
+}
+.kin-cal-check:hover { border-color: var(--kin-rose); background: var(--kin-fill-3); }
+.kin-cal-check:active { transform: scale(.88); }
+.kin-cal-check[data-checked] {
+  border-color: transparent;
+  background: linear-gradient(135deg, color-mix(in srgb, var(--kin-lilac) 78%, var(--kin-rose)), var(--kin-rose));
+  box-shadow: 0 3px 8px -4px rgb(195 140 220 / .8);
+}
+.kin-cal-check:disabled { opacity: .6; cursor: default; }
+.kin-cal-meta { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-top: 2px; }
+.kin-cal-pill, .kin-cal-who {
+  display: inline-flex; align-items: center; padding: 1px 8px; border-radius: 999px; font-size: 11px; line-height: 1.55;
+}
+.kin-cal-pill {
+  background: rgb(226 119 159 / .14); color: color-mix(in srgb, var(--kin-rose) 62%, var(--kin-ink));
+}
+.kin-cal-who {
+  background: var(--kin-fill-2); color: var(--kin-ink-2); box-shadow: inset 0 0 0 1px var(--kin-hairline);
+}
+.kin-cal-who[data-self] { opacity: .82; }
 .kin-cal-where { max-width: 100%; font-size: 12px; color: var(--kin-ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 /* A door: the line leads to its place in her little world. */
 .kin-cal-door {
@@ -191,6 +217,7 @@ body[data-ds-dark-theme] .kin-cal-band[data-by="kin"] { --kin-cal-a: rgb(195 180
 /* The newer kinds' tags in their families' colours; an anniversary's a little festive. */
 .kin-cal-what[data-kind="period"] .kin-tag { background: rgb(246 195 164 / .32); color: color-mix(in srgb, var(--kin-peach) 42%, var(--kin-ink)); }
 .kin-cal-what[data-kind="routine"] .kin-tag { background: rgb(195 180 241 / .28); color: color-mix(in srgb, var(--kin-lilac) 42%, var(--kin-ink)); }
+.kin-cal-what[data-kind="daily"] .kin-tag { background: rgb(195 180 241 / .32); color: color-mix(in srgb, var(--kin-lilac) 36%, var(--kin-ink)); }
 .kin-cal-what[data-kind="anniversary"] .kin-tag {
   background: linear-gradient(100deg, rgb(231 180 156 / .36), rgb(242 167 195 / .3));
   box-shadow: inset 0 0 0 1px rgb(231 180 156 / .4); color: color-mix(in srgb, var(--kin-rosegold) 40%, var(--kin-ink));
@@ -213,11 +240,23 @@ body[data-ds-dark-theme] .kin-cal-band[data-by="kin"] { --kin-cal-a: rgb(195 180
 .kin-cal-leave .kin-inline-form { margin-top: 10px; }
 .kin-cal-remind { flex-wrap: wrap; }
 .kin-cal-remind .kin-cal-time { flex: none; width: 9.6em; }
+.kin-cal-remind .kin-cal-select {
+  flex: none; max-width: 10em; padding: 6px 10px; border-radius: 12px; border: 1px solid var(--kin-hairline);
+  background: var(--kin-fill-2); color: var(--kin-ink); font: inherit; font-size: 12.5px; cursor: pointer;
+}
+.kin-cal-lead {
+  flex: none; display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--kin-ink-2);
+  padding: 0 8px; border-radius: 12px; background: var(--kin-fill); border: 1px solid var(--kin-hairline);
+}
+.kin-cal-lead input {
+  width: 3.4em; min-width: 0 !important; padding: 5px 2px; border: 0; background: none; color: var(--kin-ink);
+  font: inherit; text-align: center; box-shadow: none;
+}
 .kin-cal-remind input:not(.kin-cal-time, .kin-cal-date) { min-width: 9em; }
 .kin-cal-range { flex: none; display: inline-flex; align-items: center; gap: 6px; }
 .kin-cal-range > i { width: 10px; height: 1.5px; border-radius: 1px; background: var(--kin-ink-3); }
 .kin-cal-range .kin-cal-date { flex: none; width: 10.2em; }
-body[data-ds-dark-theme] .kin-cal-time, body[data-ds-dark-theme] .kin-cal-date { color-scheme: dark; }
+body[data-ds-dark-theme] .kin-cal-time, body[data-ds-dark-theme] .kin-cal-date, body[data-ds-dark-theme] .kin-cal-select { color-scheme: dark; }
 
 /* 还没做的: what is still open, under the month. */
 .kin-cal-open li { display: flex; align-items: flex-start; gap: 10px; }

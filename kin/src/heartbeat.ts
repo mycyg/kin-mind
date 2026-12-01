@@ -13,6 +13,7 @@
  * - Frozen by the owner (her health controls), no lane starts a round and the memory worker rests;
  *   rounds already going finish. Thawed, the next minute starts at once.
  */
+import type { CalendarChange } from './calendar.js'
 import type { Mind } from './mind.js'
 
 const MINUTE = 60_000
@@ -39,12 +40,17 @@ export interface Beat {
 
 /** What a round reports, for her page. */
 export interface Answer {
+  id?: string
   state?: string
   reason?: string
   /** Why an appraisal is still waiting, or what failed it. */
   waiting_reason?: string
   error?: string
-  result?: { already_integrated?: boolean }
+  result?: {
+    already_integrated?: boolean
+    event_id?: string
+    calendar_changes?: CalendarChange[]
+  }
 }
 
 interface Due {
@@ -80,6 +86,8 @@ export class Heartbeat {
     private readonly pace: number,
     /** Bound destinations and shared-memory agendas for the main review only. */
     private readonly reviewTargets: () => Promise<Record<string, unknown>> = async () => ({}),
+    /** Apply structured `calendar_changes` returned by Core's background review idempotently. */
+    private readonly onCalendarChanges?: (eventId: string, changes: CalendarChange[]) => Promise<void>,
   ) {}
 
   /**
@@ -202,6 +210,12 @@ export class Heartbeat {
         const answer = await this.mind.run<Answer>('review', { unified_targets: await this.reviewTargets() })
         this.note('review', answer)
         if (answer.state !== 'complete') break
+        const changes = answer.result?.calendar_changes
+        if (Array.isArray(changes) && changes.length && this.onCalendarChanges) {
+          const eventId = answer.result?.event_id ?? answer.id ?? `review:${new Date().toISOString()}`
+          await this.onCalendarChanges(eventId, changes)
+            .catch((error: Error) => this.log(`heartbeat calendar_changes: ${error.message}`))
+        }
         if (!answer.result?.already_integrated) {
           integrated = true
           this.dailyDue = true
