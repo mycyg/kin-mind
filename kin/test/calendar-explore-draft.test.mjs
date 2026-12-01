@@ -20,6 +20,7 @@ let proactiveMod
 let renderMod
 let replyOutputMod
 let stickersMod
+let talkPresetMod
 
 before(async () => {
   await build({
@@ -35,6 +36,7 @@ before(async () => {
       join(kinRoot, 'src/render.ts'),
       join(kinRoot, 'src/reply-output.ts'),
       join(kinRoot, 'src/channels/stickers.ts'),
+      join(kinRoot, 'src/talk/preset.ts'),
     ],
     outdir: outDir,
     format: 'esm',
@@ -53,6 +55,7 @@ before(async () => {
   renderMod = await import(pathToFileURL(join(outDir, 'render.js')).href)
   replyOutputMod = await import(pathToFileURL(join(outDir, 'reply-output.js')).href)
   stickersMod = await import(pathToFileURL(join(outDir, 'channels/stickers.js')).href)
+  talkPresetMod = await import(pathToFileURL(join(outDir, 'talk/preset.js')).href)
 })
 
 after(() => {
@@ -836,6 +839,71 @@ describe('natural naming, self-traits bullets, optional private_note, and Chines
       '在办的事、文件与技术细节',
       '还没聊完或待办的',
     ])
+  })
+
+  it('renderContext excludes just-received sources, keeps multi-person speaker attribution, and omits repetitive boilerplate', () => {
+    const directory = {
+      people: [
+        { id: 'person:person_a', name: '小光', proactive: true, accounts: {} },
+        { id: 'person:friend_a', name: '小美', proactive: false, accounts: {} },
+      ],
+      groups: [],
+    }
+    const rendered = renderMod.renderContext({
+      rendered_text: [
+        JSON.stringify({
+          id: 'mem_just',
+          text: '刚发来的这条话',
+          facts: { sources: [{ source_id: 'src_current', source_at: '2026-12-01T05:58:00Z', speaker_person_id: 'person:person_a', recipient_person_id: 'person:person_a' }] },
+        }),
+        JSON.stringify({
+          id: 'mem_owner',
+          text: '上次约好吃火锅',
+          facts: { sources: [{ source_id: 'src_old_1', source_at: '2026-11-28T10:00:00Z', speaker_person_id: 'person:person_a', recipient_person_id: 'person:person_a' }] },
+        }),
+        JSON.stringify({
+          id: 'mem_friend',
+          text: '小美说过下周出差',
+          facts: { sources: [{ source_id: 'src_old_2', source_at: '2026-11-29T10:00:00Z', speaker_person_id: 'person:friend_a', recipient_person_id: 'person:friend_a' }] },
+        }),
+      ].join('\n'),
+      omitted_ids: ['mem_extra_1', 'mem_extra_2'],
+    }, {}, (id) => (id === renderMod.KIN ? '你' : peopleMod.callOf(directory, id)), { excludeSources: new Set(['src_current']) })
+
+    assert.doesNotMatch(rendered.text, /刚发来的这条话/)
+    assert.doesNotMatch(rendered.text, /自己心里有数就好/)
+    assert.match(rendered.text, /小光私下跟你说：上次约好吃火锅/)
+    assert.match(rendered.text, /小美私下跟你说：小美说过下周出差/)
+    assert.match(rendered.text, /（还有 2 条相关记忆未展开，需要细节可用 kin_recall）/)
+  })
+
+  it('prepareCoreToolSchema & fillCurrentSource auto-fill omitted source IDs while preserving explicit IDs', () => {
+    const schema = talkPresetMod.prepareCoreToolSchema('report_private_moment', {
+      type: 'object',
+      properties: { input_id: { type: 'string' }, outcome: { type: 'string' } },
+      required: ['input_id', 'outcome'],
+    })
+    assert.deepEqual(schema.required, ['outcome'])
+    assert.deepEqual(
+      talkPresetMod.fillCurrentSource('report_private_moment', { outcome: 'satisfied' }, 'src_turn_1'),
+      { outcome: 'satisfied', input_id: 'src_turn_1' },
+    )
+    assert.deepEqual(
+      talkPresetMod.fillCurrentSource('correct_memory', { memory_id: 'mem_1', correction: '周四' }, 'src_turn_1'),
+      { memory_id: 'mem_1', correction: '周四', evidence_id: 'src_turn_1' },
+    )
+    assert.deepEqual(
+      talkPresetMod.fillCurrentSource('manage_desire', { request: { action: 'create', topic: '猫' } }, 'src_turn_1'),
+      { request: { action: 'create', topic: '猫', evidence_ids: ['src_turn_1'] } },
+    )
+    assert.deepEqual(
+      talkPresetMod.fillCurrentSource('correct_memory', { memory_id: 'mem_1', correction: '周四', evidence_id: 'src_explicit' }, 'src_turn_1'),
+      { memory_id: 'mem_1', correction: '周四', evidence_id: 'src_explicit' },
+    )
+    assert.doesNotMatch(
+      draftMod.dialogueLine({ role: 'assistant', text: '晚上见', occurred_at: '2026-12-01T05:00:00Z', kind: 'delivery', state: 'accepted', source_id: 'src_1' }, '小光'),
+      /平台已接收/,
+    )
   })
 })
 

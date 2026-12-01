@@ -19,6 +19,63 @@ export const inject = ['kin', 'kinTalk', 'tools']
 /** Each of her tools answers her in a few words. */
 const text = { schema: { type: 'string' } as const, render: (_args: unknown, value: string) => [{ type: 'text' as const, text: value }] }
 
+const TOP_SOURCE_FIELD: Record<string, { field: string; array?: true }> = {
+  report_private_moment: { field: 'input_id' },
+  correct_memory: { field: 'evidence_id' },
+  mark_memorable: { field: 'evidence_ids', array: true },
+}
+const REQUEST_EVIDENCE_TOOLS = new Set([
+  'manage_autonomous_plan', 'manage_desire', 'manage_concern', 'update_conversation_habits', 'set_memory_quiet',
+])
+const PLACEHOLDER_SOURCE = /^(?:current|this|now|本轮|当前|当前消息)$/i
+
+function stripRequired(node: Record<string, unknown>, field: string) {
+  if (Array.isArray(node.required)) node.required = node.required.filter((item) => item !== field)
+}
+
+/** Allow omitting current-turn source IDs in DSH chat tool schemas so the host fills them automatically. */
+export function prepareCoreToolSchema(toolName: string, inputSchema: Record<string, unknown>): Record<string, unknown> {
+  const top = TOP_SOURCE_FIELD[toolName]
+  const nested = REQUEST_EVIDENCE_TOOLS.has(toolName)
+  if (!top && !nested) return inputSchema
+  const copy = structuredClone(inputSchema)
+  if (top) stripRequired(copy, top.field)
+  if (nested) {
+    const req = (copy.properties as Record<string, unknown> | undefined)?.request
+    if (req && typeof req === 'object') stripRequired(req as Record<string, unknown>, 'evidence_ids')
+    const defs = copy.$defs
+    if (defs && typeof defs === 'object') {
+      for (const def of Object.values(defs as Record<string, unknown>)) {
+        if (def && typeof def === 'object') stripRequired(def as Record<string, unknown>, 'evidence_ids')
+      }
+    }
+  }
+  return copy
+}
+
+const isMissingSource = (value: unknown) => typeof value !== 'string' || !value.trim() || PLACEHOLDER_SOURCE.test(value.trim())
+
+/** Fill omitted/blank current-turn source IDs before validation so chat turns need not print raw `src_...` hashes. */
+export function fillCurrentSource(toolName: string, args: unknown, currentSource?: string): unknown {
+  if (!currentSource || !args || typeof args !== 'object' || Array.isArray(args)) return args
+  const record = args as Record<string, unknown>
+  const top = TOP_SOURCE_FIELD[toolName]
+  if (top) {
+    if (top.array) {
+      const existing = Array.isArray(record[top.field]) ? (record[top.field] as unknown[]).filter((v) => !isMissingSource(v)) : []
+      if (!existing.length) return { ...record, [top.field]: [currentSource] }
+    } else if (isMissingSource(record[top.field])) {
+      return { ...record, [top.field]: currentSource }
+    }
+  }
+  if (REQUEST_EVIDENCE_TOOLS.has(toolName) && record.request && typeof record.request === 'object' && !Array.isArray(record.request)) {
+    const req = record.request as Record<string, unknown>
+    const existing = Array.isArray(req.evidence_ids) ? req.evidence_ids.filter((v) => !isMissingSource(v)) : []
+    if (!existing.length) return { ...record, request: { ...req, evidence_ids: [currentSource] } }
+  }
+  return args
+}
+
 export async function apply(ctx: Context) {
   const { kin, kinTalk } = ctx
   const warn = (what: string) => (error: Error) => ctx.logger('kin').warn('%s: %s', what, error.message)
@@ -30,8 +87,9 @@ export async function apply(ctx: Context) {
 
   // Core's own tools, as Core declares them, through DSH's MCP tool bridge; her resident mind runs each call.
   for (const tool of await kinTalk.tools) {
-    ctx.tools.register(checkedTool(createMcpToolDefinition(ctx, {
-      name: tool.name, rawName: tool.name, description: tool.description, inputSchema: tool.inputSchema,
+    const inputSchema = prepareCoreToolSchema(tool.name, tool.inputSchema)
+    const validated = checkedTool(createMcpToolDefinition(ctx, {
+      name: tool.name, rawName: tool.name, description: tool.description, inputSchema,
       // Core answers as an MCP server does: the result as text, or what was wrong with the call. Its times come
       // with their local stamps, as her recall shows them.
       call: async (args, execution) => {
@@ -39,7 +97,15 @@ export async function apply(ctx: Context) {
         for (const block of answer.content ?? []) if (block.type === 'text') block.text = localTimes(block.text)
         return answer
       },
-    })))
+    }))
+    ctx.tools.register({
+      ...validated,
+      execute: (args, execution) => {
+        const session = execution.agent?.session.id ?? ''
+        const fallback = kin.lastSources.get(session) ?? kin.replyTargets.get(session)?.inputId
+        return validated.execute(fillCurrentSource(tool.name, args, fallback), execution)
+      },
+    })
   }
 
   // Messages she chose to answer together with whatever is said next, with why, by conversation: this preset

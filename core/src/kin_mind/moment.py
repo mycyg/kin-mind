@@ -11,11 +11,11 @@ from .drives import OWNER, owner_private, view as drives_view
 from .rhythm import stamp
 
 # Model-facing (NEEDS 用户甲 OK).
-HEADER = "此刻的状态（供你感受参考，不是台词，怎么说话由你自己决定）："
+HEADER = "此刻的状态："
 ENERGY = {
     "low": "精力很低（{value}/100），又困又累。可以只回很短的话，或懒懒地应一句「好困」「好累」；也可以先不回："
            "用 choose_reply 选 defer，这条会记成休息时没回，缓过来后再接。紧急、和安全有关或明确交代的事照常认真回，由你判断。",
-    "normal": "精力 {value}/100，正常。",
+    "normal": "精力 {value}/100。",
     "high": "精力充沛（{value}/100）：更主动、更活泼，可以多接梗、多分享，想联系谁或想去探索就提出来。",
 }
 RESTED = "休息时没回的消息：{ids}。现在缓过来了，挑还需要接的回一下；已经聊过去的就放下。"
@@ -117,7 +117,7 @@ def current(mind, view, *, record=True):
             lines.append(COOLING)
         elif intimacy["high"] and energy.get("tier") != "low":
             lines.append(INVITE)
-        lines.append(REPORT.format(hours=round(intimacy["cooldown_hours"])))
+            lines.append(REPORT.format(hours=round(intimacy["cooldown_hours"])))
     style = view.get("interaction_style") if private and active else None
     if isinstance(style, dict) and style.get("expression") and energy.get("tier") != "low":
         lines.append("亲昵互动：" + style["expression"] + (" " + style["context"] if style.get("context") else ""))

@@ -88,9 +88,22 @@ function itemsOf(answer: Answer): ContextItem[] {
   return items
 }
 
+function itemSources(item: ContextItem): string[] {
+  return [...new Set([
+    ...(item.source_ids ?? []),
+    ...[item.facts, ...(item.evidence ?? [])].flatMap((facts) => (facts?.sources ?? []).flatMap((source) => source.source_id ?? [])),
+  ].filter(Boolean))]
+}
+
 /** What KIN remembers about a query, as the page lists it: the words, when, who said them, and whether it was a dream or her own thought. */
-export function memoriesOf(answer: Answer, name: Names): Memory[] {
-  return itemsOf(answer).filter((item) => !STANDING.has(item.id ?? '')).flatMap((item) => {
+export function memoriesOf(answer: Answer, name: Names, excludeSources?: ReadonlySet<string>): Memory[] {
+  return itemsOf(answer).filter((item) => {
+    if (STANDING.has(item.id ?? '')) return false
+    if (!excludeSources?.size) return true
+    if (item.id && excludeSources.has(item.id)) return false
+    const sources = itemSources(item)
+    return !(sources.length && sources.every((id) => excludeSources.has(id)))
+  }).flatMap((item) => {
     const facts = item.facts ?? item.evidence?.[0]
     const speakers = [...new Set((facts?.sources ?? []).flatMap((source) => source.speaker_person_id ?? []))]
     // A message from someone else is kept with their name in front ("小美：…"); who said it says that already.
@@ -212,7 +225,7 @@ function wordsOf(item: ContextItem): string {
 }
 
 /** What a memory is when it is not something that happened or was said, as she is told it. */
-const KNOWING: Record<string, string> = { imagined: '（梦里的，不是真发生过的事）', internal_thought: '（你自己心里想的）' }
+const KNOWING: Record<string, string> = { imagined: '（做过的梦）', internal_thought: '（自己当时的想法）' }
 
 /**
  * The block KIN reads before replying. `feeling` is her standing state, her mood first and then what else
@@ -224,7 +237,7 @@ const KNOWING: Record<string, string> = { imagined: '（梦里的，不是真发
  * `rests`: the memories and sources the block's words rest on, for taking it down when one of them is deleted.
  */
 export function renderContext(answer: Answer, dimensions: Record<string, Dimension>, name: Names,
-  { now = Date.now(), shown, shownStanding, ids }: { now?: number; shown?: string; shownStanding?: string; ids?: boolean } = {}) {
+  { now = Date.now(), shown, shownStanding, ids, excludeSources }: { now?: number; shown?: string; shownStanding?: string; ids?: boolean; excludeSources?: ReadonlySet<string> } = {}) {
   const items = itemsOf(answer)
   const affect = items.find((item) => item.id === 'affect')
   const mood = affect?.text ? JSON.parse(affect.text) as Affect : undefined
@@ -238,7 +251,7 @@ export function renderContext(answer: Answer, dimensions: Record<string, Dimensi
         ...(moodLine && moodLine !== shown ? [moodLine] : []),
         ...(standingText && standingText !== shownStanding ? [standingText] : []),
       ]
-  const memories = memoriesOf(answer, name)
+  const memories = memoriesOf(answer, name, excludeSources)
   if (memories.length) {
     sections.push('想起来的事：\n' + memories.map((memory) => {
       const from = [when(memory.at, now), memory.who].filter(Boolean).join('，')
@@ -246,9 +259,9 @@ export function renderContext(answer: Answer, dimensions: Record<string, Dimensi
     }).join('\n'))
   }
   if (answer.omitted_ids?.length) {
-    sections.push(`（相关的${sections.length ? '还' : ''}有 ${answer.omitted_ids.length} 条没读到，${sections.length ? '这里不是全部' : '这次一条也没放进来'}；需要时用 kin_recall 说得更具体些再找。）`)
+    sections.push(`（${sections.length ? '还有' : '有'} ${answer.omitted_ids.length} 条相关记忆未展开，需要细节可用 kin_recall）`)
   }
-  const text = sections.length ? '（下面这些是你眼下的状态和想起来的事，自己心里有数就好，不必照着念出来。）\n' + sections.join('\n') : ''
+  const text = sections.join('\n')
   const rests = [...new Set(items.filter((item) => item.id !== 'affect').flatMap((item) => [
     item.id ?? '', ...(item.source_ids ?? []), ...(item.record_ids ?? []),
     ...[item.facts, ...(item.evidence ?? [])].flatMap((facts) => (facts?.sources ?? []).flatMap((source) => source.source_id ?? [])),

@@ -52,6 +52,8 @@ const laneOf = (model: string): Lane => (model === 'task' ? 'task' : 'chat')
 
 export class KinModel extends LlmAdapter {
   readonly replyTargets = new Map<string, ReplyTarget>()
+  /** Most recently heard Core source_id per session, for automatic tool-argument fallback without printing raw hashes into chat context. */
+  readonly lastSources = new Map<string, string>()
   readonly last: Partial<Record<Lane, LastCall>> = {}
   private readonly light = new Map<string, Promise<string | undefined>>()
   /** Routes that failed lately: why, and until when they wait behind the others. */

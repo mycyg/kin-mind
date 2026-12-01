@@ -36,9 +36,9 @@ export function apply(ctx: Context) {
 
   ctx.tools.register(defineTool({
     name: 'kin_quiet',
-    description: '这段对话里的人让你这一阵先别找他（「三点前别找我」「我去开会，一小时后再说」「今晚别吵我」），就用它记下来：'
-      + '到那时为止你不主动找他，替别人转告给他的话也等到那之后；他来找你，你照常回。他说可以了、不用等了，minutes 填 0。'
-      + '只记对方自己的意思，别替他决定。',
+    description: '这段对话里的人让你这一阵先别打扰（「三点前别找我」「我去开会，一小时后再说」「今晚别吵我」），就用它记下来：'
+      + '到那时为止你不主动找对方，替别人转告给对方的话也等到那之后；对方来找你，你照常回。对方说可以了、不用等了，minutes 填 0。'
+      + '只记对方自己的意思，别替对方决定。',
     parameters: {
       until: { type: 'string', description: '到什么时候：钟点「15:00」（已经过了就算明天），或带日期的「2026-01-02 09:00」' },
       minutes: { type: 'integer', description: '或者从现在起多少分钟；0 是取消' },

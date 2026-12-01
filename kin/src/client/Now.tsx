@@ -88,7 +88,7 @@ export function Now({ home, error, go, talk }: { home: Home | undefined; error?:
           <p>{thought.reason}</p>
           <footer>
             <span>{thought.at ? `${ago(thought.at)}静下来想过` : ''}</span>
-            {home.nextReview ? <span>她说 {soon(home.nextReview)}再想</span> : null}
+            {home.nextReview ? <span>{soon(home.nextReview) === '马上' ? '待会儿再想想' : `她说 ${soon(home.nextReview)}再想`}</span> : null}
             {talk ? (
               <button type="button" className="kin-say-btn" onClick={() => talk(`看到你刚想到的事：「${thought.reason}」，想和你聊聊这个`)}>
                 <Bubble size={13} /> 和她说说

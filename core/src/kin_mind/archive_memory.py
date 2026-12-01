@@ -387,7 +387,7 @@ def _write(mind, row, text, receipt, kind):
             namespace=NAMESPACE, key=source_key(row["kind"], row["item_id"], row["item_revision"]), scope=mind.scope,
             occurred_at=row["occurred_at"] or mind.clock(), authority="model", kind="episode",
             title=f"Kin 的旧{kind.label}回忆" + (f"：{topic[:60]}" if topic else ""),
-            text=f"Kin 自己的回忆（归档的旧{kind.label}，不是主人的原话或已确认事实）：\n{text}",
+            text=f"Kin 自己的回忆（归档的旧{kind.label}，不是对方的原话或已确认事实）：\n{text}",
             metadata={"role": "assistant", "basis": "internal_thought", "internal": True, "host_event": "archive-memory",
                       "archive_kind": row["kind"], "item_id": row["item_id"], "item_revision": row["item_revision"],
                       "refs": data.get("refs") or [], "outcome": summary.get("outcome"), "read_with": READ_TOOL,

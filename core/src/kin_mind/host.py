@@ -169,7 +169,7 @@ def _dispatch(config, action, request):
         # Core's own tools in KIN's DSH conversations (chat_tools): their schemas, or one call.
         from . import chat_tools
         if action == "chat-tools":
-            return {"tools": chat_tools.tools(engine)}
+            return {"tools": chat_tools.tools(engine, scope=config.get("scope"))}
         return chat_tools.call(engine, config["scope"], request["name"], request.get("arguments"))
     if action in {"energy-configure", "energy-activity"}:
         from .energy import configure, activity

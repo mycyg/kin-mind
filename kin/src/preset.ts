@@ -56,7 +56,8 @@ export const inject = ['kin', 'agents', 'systemPrompt', 'tools']
 
 /** How she keeps someone company while she works: a word first, and what is said meanwhile reaches her mid-turn. */
 const PRESENCE = '回话要快而跟手：平时一轮直接说完就结束，别在一个回合里连续多步调耗时工具、反复查网页或把私密札记拆成单独的 kin_note 工具调用（有心情想记就顺手写进回复 JSON 的 private_note，没有就留空）。'
-  + '不过逗嘴、撒娇、吐槽、接梗或斗图时，顺手调一次 kin_sticker 发张表情包、或者用 kin_voice 发段语音都很自然；别人发来好玩的梗图/表情包，想留着以后斗图用也可以顺手用 kin_sticker_save 收进表情库。'
+  + '对话里附带的「此刻的状态」「想起来的事」和「刚才心里记的」私密札记，都是给你自己心里有数的参考，自然接着聊就好、不必照着念出，也别把自己的私密心情当成对方说过的话或确定事实；想翻更早的旧事或别处对话里的文件，再用 kin_recall 或 kin_conversations。'
+  + '逗嘴、撒娇、吐槽、接梗或斗图时，顺手调一次 kin_sticker 发张表情包、或者用 kin_voice 发段语音都很自然；别人发来好玩的梗图/表情包，想留着以后斗图用也可以顺手用 kin_sticker_save 收进表情库。'
   + '遇到需要查资料、连看几个网页、仔细比对核实、算东西或多步整理的活：如果不需要小光指定本地文件夹，就在 bubbles 里先回对方一句的同时调用 kin_background 丢给后台便宜的做事线异步做完，结果稍后送回来你再补充告诉对方；如果是在小光指定文件夹里干正经活，就用 kin_delegate。'
   + '你做事的中途对方又说了话，会在你下一步之前送到你面前：照常回应，该改主意就改，不必等手头的事做完。'
 
@@ -199,9 +200,15 @@ export function apply(ctx: Context) {
     let standingText: string | undefined
     let elsewhere: DialogueTurn[] = []
     const seenElsewhere = shownElsewhere.get(session)
+    const excludeSources = [...new Set([
+      ...decision.messages.flatMap((message) => (message.source.kind === 'kin-channel' && message.source.source ? [message.source.source] : [])),
+      ...(step > 1 && kin.lastSources.get(session) ? [kin.lastSources.get(session)!] : []),
+    ])]
+    const excludeSet = excludeSources.length ? new Set(excludeSources) : undefined
     const [noteContext, recalled] = await Promise.all([
       noteRead(),
       kin.mind.call('memory-context', { query, purpose: 'chat', mode: 'light', budget: 1800, session, ...scope,
+        ...(excludeSources.length ? { exclude_source_ids: excludeSources } : {}),
         ...(channel !== 'own' && said ? { recent_dialogue: 'other-conversations' } : {}) })
         .then(async (answer) => {
           elsewhere = (answer.recent_dialogue ?? []).slice(-8).filter((t: DialogueTurn) => !seenElsewhere?.has(t.source_id))
@@ -214,6 +221,7 @@ export function apply(ctx: Context) {
           const rendered = renderContext(answer, kin.dimensions(), kin.nameOf, {
             shown: feelings.get(session),
             shownStanding: standings.get(session) ?? '',
+            ...(excludeSet ? { excludeSources: excludeSet } : {}),
           })
           feeling = rendered.moodLine
           standingText = rendered.standingText
@@ -228,6 +236,7 @@ export function apply(ctx: Context) {
     // What was just said joins her memory now: after her recall, so it is not recalled back to her, and
     // before she answers, so what she does with it this turn (a plan made of it, a reply held back) can name it.
     const source = await hear(session, decision.messages).catch((error) => (warn('not recorded yet')(error), ''))
+    if (source) kin.lastSources.set(session, source)
     if (said) kin.timeline.mark(session, 'recalled')
     const needHere = step === 1 && !shownHere.has(session)
     // Her own conversation (her outings, her making, the routines she set herself) reaches no one.
@@ -245,11 +254,10 @@ export function apply(ctx: Context) {
     const days = step === 1 && ctx.get('kinCalendar')?.current()
     // They asked her to leave them be for a while: she may be here on a reminder, and they may be the one to take it back.
     const wait = step === 1 && channel !== 'own' && ctx.get('kinContact')?.askedToWait(scope.recipient_person_id)
-    const asked = wait && `（对方说过先别找他，到 ${wait} 为止。）`
+    const asked = wait && `（对方说过先别打扰，到 ${wait} 为止。）`
     const continuity = elsewhere.length ? '和这个人在其他对话里最近的记录（按原时间）：\n'
-      + elsewhere.map(turn => dialogueLine({ ...turn, text: turn.text.slice(0, 500) }, kin.nameOf(scope.recipient_person_id))).join('\n')
-      + '\n接着办之前的事时，kin_conversations 可查原对话和文件路径。' : ''
-    const text = [here, days, away, asked, recalled, continuity, work, source && `这条消息的来源编号：${source}`].filter(Boolean).join('\n')
+      + elsewhere.map(turn => dialogueLine({ ...turn, text: turn.text.slice(0, 500) }, kin.nameOf(scope.recipient_person_id))).join('\n') : ''
+    const text = [here, days, away, asked, recalled, continuity, work].filter(Boolean).join('\n')
     if (!text) return { ...decision, messages: withNotes(decision.messages) }
     const block = createUserMessage({
       content: [{ type: 'text', text }],

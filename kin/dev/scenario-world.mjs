@@ -15,7 +15,7 @@ const APPRAISAL = {
   wishes: [{ kind: 'contact', topic: '想找对方说说话', content: '想问问对方今天过得怎么样', strength: 80, ttl_hours: 24, completion: '对方回了我' }],
 }
 /** Her recall block and the source line the host adds after the words of a turn. */
-const CONTEXT = /^(（以下是你此刻的内在状态|这条消息的来源编号)/
+const CONTEXT = /^(（|此刻的状态|想起来的事|你眼中的自己|平时和|刚才心里记的|这条消息的来源编号)/
 
 class World extends Scripted {
   /** What her reviews and her drafts were given, for the harness. */

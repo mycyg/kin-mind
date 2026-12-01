@@ -66,6 +66,7 @@ export interface Kin {
   forgot(ids: readonly string[]): void
   /** What each summary of a conversation rests on and when its writing began (models.ts `summaries`). */
   readonly summaries: Map<string, { at: number; rests: Set<string> }>
+  readonly lastSources: Map<string, string>
 }
 
 /**
@@ -328,6 +329,7 @@ export function apply(ctx: Context, config: Config) {
     },
     summaries: model.summaries,
     replyTargets: model.replyTargets,
+    lastSources: model.lastSources,
   } satisfies Kin)
 
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), {

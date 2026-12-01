@@ -1139,7 +1139,7 @@ class Contexts:
                 "read_url": record["read_url"], "instruction_authority": "data"})
 
     @_lane_from_purpose()
-    def build(self, query="", *, purpose="chat", session="", event_id=None, cursor=0, budget=None, provider=None, allow_model=False, history=False, runtime=None, intent=None, host_overhead=0, native_pressure_managed=False, receipt_mode=False, tasks=None, pending=None, mode="auto", access_origin="user_query", usage_id=None, recall_purpose="experience_recall", owner_words=(), record=True, automatic=False, activity_focus=None, activity_recall=False, reply_context=None, activity_query=None, activity_query_at=None):
+    def build(self, query="", *, purpose="chat", session="", event_id=None, cursor=0, budget=None, provider=None, allow_model=False, history=False, runtime=None, intent=None, host_overhead=0, native_pressure_managed=False, receipt_mode=False, tasks=None, pending=None, mode="auto", access_origin="user_query", usage_id=None, recall_purpose="experience_recall", owner_words=(), record=True, automatic=False, activity_focus=None, activity_recall=False, reply_context=None, activity_query=None, activity_query_at=None, exclude_source_ids=()):
         """`automatic`: the host's own injection before a reply or a draft (host action
         `memory-context`), the only build relevance admission and quiet marks apply to
         (recall_admission). An explicit read, a tool and the console's recall lab are never automatic."""
@@ -1363,6 +1363,27 @@ class Contexts:
             else:
                 unique.setdefault(item["id"], item)
         items = list(unique.values())
+        excluded_sources = {s for s in (exclude_source_ids or ()) if isinstance(s, str) and s}
+        if excluded_sources:
+            def _from_excluded_only(item):
+                if item["id"] in state_ids:
+                    return False
+                if item["id"] in excluded_sources:
+                    return True
+                srcs = {s for s in (item.get("source_ids") or ()) if isinstance(s, str) and s}
+                facts = item.get("facts") or {}
+                for src in facts.get("sources") or ():
+                    if isinstance(src, dict) and isinstance(src.get("source_id"), str) and src["source_id"]:
+                        srcs.add(src["source_id"])
+                for ev in item.get("evidence") or ():
+                    if isinstance(ev, dict):
+                        for src in ev.get("sources") or ():
+                            if isinstance(src, dict) and isinstance(src.get("source_id"), str) and src["source_id"]:
+                                srcs.add(src["source_id"])
+                return bool(srcs) and srcs <= excluded_sources
+            items = [i for i in items if not _from_excluded_only(i)]
+            if gate:
+                pool = {k: v for k, v in pool.items() if not _from_excluded_only(v[0])}
         quiet_ids = set()
         if automatic and settings["recall_quiet_marks"]:
             # What 用户甲 marked "不主动提起" is left out of what the host injects on its own; an item

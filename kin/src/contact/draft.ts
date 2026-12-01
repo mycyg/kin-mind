@@ -19,8 +19,7 @@ export interface DialogueTurn {
 export function dialogueLine(turn: DialogueTurn, who: string) {
   const place = PLATFORMS[turn.channel ?? ''] ?? (turn.channel === 'app' ? '桌面' : '')
   const speaker = turn.role === 'user' ? who : turn.origin === 'contact' ? '你主动联系对方' : '你'
-  const receipt = turn.kind === 'delivery' && turn.state === 'accepted' ? '（平台已接收）' : ''
-  return `${stamp(turn.occurred_at)} ${place} ${speaker}${receipt}：${turn.text}`
+  return `${stamp(turn.occurred_at)} ${place} ${speaker}：${turn.text}`
 }
 
 export interface Decision {
@@ -81,7 +80,13 @@ export async function draft(host: Host, occasion: Occasion): Promise<{ decision:
     host.ctx.get('kinCalendar')?.current() ?? '',
     renderContext(memory, kin.dimensions(), kin.nameOf).text,
     recent.length ? '你们最近的对话：\n' + recent.join('\n') : '',
-    occasion.wishes.length ? '此刻已经准备好的联系愿望（由你挑）：' + JSON.stringify(occasion.wishes) : '',
+    occasion.wishes.length ? '此刻准备好的联系念头（由你挑）：' + JSON.stringify(occasion.wishes.map((wish) => ({
+      id: wish.id,
+      ...(wish.topic ? { topic: wish.topic } : {}),
+      ...(wish.content ? { content: wish.content } : {}),
+      ...(wish.recipient_person_id ? { recipient_person_id: wish.recipient_person_id } : {}),
+      ...(wish.activity_ref ? { activity_ref: wish.activity_ref } : {}),
+    }))) : '',
     occasion.unknown?.length ? '结果还没确认的消息（可能已经送到，会按原来的编号核对，不要换个说法再发一遍）：' + JSON.stringify(occasion.unknown) : '',
     occasion.group?.length ? '群里的新消息：\n' + occasion.group.join('\n') : '',
   ].filter(Boolean).join('\n\n')

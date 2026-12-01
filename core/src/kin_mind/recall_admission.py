@@ -81,9 +81,9 @@ ADMISSION_MORE_NOTE = "这轮没按相关性挑旧记忆，所以没自动带进
 # Model-facing: the main session's tool for a quiet mark (kin_mind.mcp). The host offers
 # it only once `set_memory_quiet` is in its chat-permissions.json.
 QUIET_TOOL_DESCRIPTION = (
-    "小光明确说过某件旧事以后别主动提起时用它记一下，或者按他的话撤回。需要 command_id、item_id（记忆或图谱节点编号）、"
-    "quiet（true 为以后不主动提，false 为撤回）、evidence_ids（他说这句话的消息编号）和 reason。"
-    "标上后自动带出的背景里不再放这一条，不过他自己问起或者你去查时还是能看。"
+    "对方明确说过某件旧事以后别主动提起时用它记一下，或者按对方的话撤回。需要 command_id、item_id（记忆或图谱节点编号）、"
+    "quiet（true 为以后不主动提，false 为撤回）、evidence_ids（说这句话的消息编号，可省略自动补本轮）和 reason。"
+    "标上后自动带出的背景里不再放这一条，不过对方自己问起或者你去查时还是能看。"
 )
 
 SCHEMA = """

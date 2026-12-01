@@ -54,11 +54,30 @@ def _unscoped(schema):
     return schema
 
 
-def tools(engine):
+BEHAVIOR_CHAIN_TOOLS = frozenset({
+    "read_self_knowledge", "record_self_claim", "predict_self_behavior", "assess_self_prediction",
+})
+
+
+def _behavior_chain_disabled(engine, scope) -> bool:
+    if scope is None or not hasattr(getattr(engine, "db", None), "connect"):
+        return False
+    try:
+        from eventmem.core.models import Scope
+        key = Scope.model_validate(scope).key()
+        with engine.db.connect() as conn:
+            row = conn.execute("SELECT data FROM mind_memory_config WHERE scope=?", (key,)).fetchone()
+        return bool(row and json.loads(row[0]).get("behavior_chain") is False)
+    except Exception:  # noqa: BLE001 - fall back to full tool list when config table is absent
+        return False
+
+
+def tools(engine, scope=None):
     """The chat tools as MCP declares them: name, description and input schema, in fixed canonical order for prompt-cache stability."""
     by_name = {tool.name: tool for tool in _server(engine)._tool_manager.list_tools()}
+    hidden = BEHAVIOR_CHAIN_TOOLS if _behavior_chain_disabled(engine, scope) else frozenset()
     return [{"name": name, "description": by_name[name].description, "inputSchema": _unscoped(by_name[name].parameters)}
-            for name in CHAT_TOOLS if name in by_name]
+            for name in CHAT_TOOLS if name in by_name and name not in hidden]
 
 
 def call(engine, scope, name, arguments):

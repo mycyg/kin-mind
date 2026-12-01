@@ -11,7 +11,7 @@ from .state import AffectiveEvent, DesireChange, Mind
 def register_mind_tools(server, engine):
     @server.tool()
     def read_autonomous_plans(scope: Scope, identifier: str | None = None, status: str | None = None, cursor: int = 0, limit: int = 24, history: bool = False) -> dict:
-        """读取持久目标、时间安排、依赖、决定修订及实际执行、平台接收和主人回应的回执。时间使用 Asia/Singapore。计划和愿望不等于主人的承诺；到期事项先由主会话按当前情况复核，读取本身不授予执行权限。"""
+        """查看手头的长期打算、时间安排、进展及实际执行与回复回执（时间按 Asia/Singapore）。这是自己的打算清单，不算对方的承诺，到期事项按当时情况再决定。"""
         from .plans import AutonomousPlans
         return AutonomousPlans(Mind(engine, scope)).read(identifier, status=status, cursor=cursor, limit=limit, history=history)
 
@@ -23,7 +23,7 @@ def register_mind_tools(server, engine):
 
     @server.tool()
     def read_procedure_memory(scope: Scope, query: str = "", identifier: str | None = None, limit: int = 12, environment: dict | None = None) -> dict:
-        """读取方法候选、适用条件、环境版本、失败反例和验证状态，由当前模型判断是否适用。可执行方法须为 active、依赖仍有效，并有两个独立宿主回放结果；历史记录与候选不授予操作权限。"""
+        """查看之前做多步实事攒下的操作方法、适用条件和反例，自己判断这次合不合适用；只有状态为 active 且验证通过的方法可直接沿用。"""
         from .procedures import Procedures
         return Procedures(Mind(engine, scope)).read(query, identifier, limit=limit, environment=environment)
 
@@ -35,13 +35,13 @@ def register_mind_tools(server, engine):
 
     @server.tool()
     def choose_reply(scope: Scope, request: dict) -> dict:
-        """为当前真实 input_id 选择 reply、silent、defer（稍后接回）或 merged，附简短决定缘由；merged 需要 merged_into。defer 可带 retry_after_seconds，默认1800秒，宿主保存为可恢复的联系愿望，到期结合后续对话再判断。主人允许闲聊自主安静时可以不回复；精力很低时也可以 defer，记为休息时没回，缓过来后再接。每条新输入分别判断。本工具只记录选择，不发送正文，也不把安静记成投递失败。"""
+        """为当前输入选择 reply、silent、defer（稍后接回）或 merged，附简短缘由；merged 需填 merged_into，defer 可带 retry_after_seconds（默认 1800 秒）。对方允许闲聊自主决定时可以不回，精力很低时也可以 defer，缓过来后再接。这里只记录选择，不发正文。"""
         from .habits import ConversationHabits
         return ConversationHabits(Mind(engine, scope)).choose_reply(request)
 
     @server.tool()
     def report_private_moment(scope: Scope, input_id: str, outcome: Literal["satisfied", "declined"]) -> dict:
-        """私聊亲密状态记录：只在和小光私聊、按「此刻的状态」里的提示触发时调用，outcome 填 satisfied 或 declined，input_id 填这一轮的消息编号或来源编号（src_ 开头）。非本人私聊回合会被拒绝。"""
+        """记录和小光私聊里的亲密互动结果：outcome 填 satisfied 或 declined，input_id 可省略（由宿主自动补本轮消息）。仅在小光私聊回合有效。"""
         from .drives import report
         return report(Mind(engine, scope), {"input_id": input_id, "outcome": outcome})
 
@@ -74,7 +74,7 @@ def register_mind_tools(server, engine):
 
     @server.tool()
     def read_share_history(scope: Scope, query: str = "", identifier: str | None = None, cursor: int = 0, budget: int = 2000) -> dict:
-        """读取实际分享内容、话题进展和平台回执，避免把旧发现说成新的。接收回执不等于手机已读；摘要保留来源，需要细节时沿 cursor 或未覆盖编号继续读取。"""
+        """翻翻之前分享过的内容、话题进展和发送状态，免得把讲过的旧事当新的说；想看细节可按 cursor 或未展开编号继续读。"""
         from .context import Contexts
         return Contexts(Mind(engine, scope)).read_history("share", query=query, identifier=identifier, cursor=cursor, budget=budget)
 
@@ -86,7 +86,7 @@ def register_mind_tools(server, engine):
 
     @server.tool()
     def read_continuity_context(scope: Scope, query: str, cursor: int = 0, budget: int = 2000, history: bool = False, mode: str = "auto", access_origin: str = "user_query", usage_id: str | None = None, activity_focus: dict | str | list[dict | str] | None = None) -> dict:
-        """在当前回合主动回忆相关旧事、约定、作品和分享。mode 使用 auto（默认）、light（本地）或 deep（混合召回及按需排序）。后台自主读取使用 access_origin=maintenance，重试复用 usage_id。沿摘要来源读原文再确认不确定的事实；按问题逐步深入，不一次搬入完整记忆库。budget 可按需要扩大，来源压缩和分页协助控制当前窗口；看到索引不等于读过原文。"""
+        """主动回想相关的旧事、约定、作品和分享（mode 可选 auto、light 或 deep）。拿不准的细节再沿来源去读原文，不用一次全搬进来。"""
         from .context import Contexts
         return Contexts(Mind(engine, scope)).build(query=query, purpose="read", cursor=cursor, budget=budget, history=history, allow_model=True, mode=mode, access_origin=access_origin, usage_id=usage_id, activity_focus=activity_focus, activity_recall=True)
 
@@ -101,7 +101,7 @@ def register_mind_tools(server, engine):
 
     @server.tool()
     def correct_memory(scope: Scope, memory_id: str, correction: str, evidence_id: str) -> dict:
-        """记错了就用它改：主人或对方说你记错了，或你自己发现记错了（谁说的、谁的事、什么时候、什么事）。memory_id 是回想里那条记忆的编号（mem_ 或 graph_ 开头）；correction 写对的说法，写清是谁、哪天；evidence_id 是让你知道记错了的那条消息的来源编号。改过的记忆以后回想时会带着这句更正，之后的整理也会照它改。"""
+        """记错了就用它改：对方说你记错了，或你自己发现记错了（谁说的、谁的事、什么时候、什么事）。memory_id 填回想里那条记忆的编号（mem_ 或 graph_ 开头）；correction 写对的说法，写清是谁、哪天；evidence_id 可省略（默认用当前这轮消息）。改过的记忆以后回想时会带着这句更正。"""
         from .corrections import correct
         return correct(Mind(engine, scope), memory_id, correction, evidence_id)
 
@@ -158,7 +158,7 @@ def register_mind_tools(server, engine):
 
     @server.tool()
     def read_trait_ledger(scope: Scope, identifier: str | None = None, limit: int = 12, history: bool = False) -> dict:
-        """读取相处中逐渐形成的性格倾向、候选或已建立状态，以及按证据类别、独立经历和日期统计的支持与反例。撤回项保留来源。计数帮助判断，不自动判定性格；读取不构成成长新证据，变化来自评估或主人更正。"""
+        """看看相处中慢慢长出来的性格和偏好，以及对应的经历记录和撤回项。"""
         from .traits import Traits
         return Traits(Mind(engine, scope)).read(identifier, limit=limit, history=history)
 
@@ -181,5 +181,5 @@ def register_mind_tools(server, engine):
 
     @server.tool()
     def manage_desire(scope: Scope, request: DesireChange) -> dict:
-        """创建或修改有来源的联系、探索、创作愿望，填写 strength、expiry 和具体完成条件。主人交办的工作保留任务身份，不随情绪取消；完成依据实际结果。工具不发送消息，宿主按当前决定、授权、免打扰、联系偏好及回执执行。只有明确启用的旧兼容模式使用分数阈值。"""
+        """创建或调整联系、探索、创作的心愿，写清 topic、content、strength、expiry 和完成条件。明确答应下来的正事按实际结果结清，不随情绪取消。工具只保存心愿，不直接发消息。"""
         return Mind(engine, scope).manage_desire(request)

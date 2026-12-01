@@ -31,12 +31,11 @@ class Chat extends LlmAdapter {
     const result = last?.role === 'tool' ? textOf(last) : null
     this.requests.push({ purpose: options.purpose, tools: (options.tools ?? []).map((tool) => tool.name), system: messages[0]?.role === 'system' ? textOf(messages[0]) : '',
       said, notes, answered, result })
-    // A wish: her state first (its revision and version), then the wish; Core says what a call lacks.
-    const turnSource = [...messages].reverse().map((m) => m.source?.kind === 'kin-context' && /src_[0-9a-f]{32}/.exec(textOf(m))?.[0]).find(Boolean)
+    // A wish: her state first (its revision and version), then the wish; host fills current-turn evidence_ids automatically.
     const wish = (expires) => call('manage_desire', { request: {
       command_id: 'e2e-wish-cat', agent_version: /"agent_version":\s*"([^"]+)"/.exec(this.state)?.[1], expected_revision: Number(/"revision":\s*(\d+)/.exec(this.state)?.[1]),
       action: 'create', kind: 'explore', topic: '养猫', content: '想弄明白养一只小猫要准备什么', strength: 60,
-      completion: '知道养猫要准备什么', evidence_ids: [turnSource], reason: '对方想养猫', ...(expires ? { expires_at: expires } : {}),
+      completion: '知道养猫要准备什么', reason: '对方想养猫', ...(expires ? { expires_at: expires } : {}),
     } })
     if (answered === 'read_affective_state') {
       this.state = result
@@ -48,12 +47,11 @@ class Chat extends LlmAdapter {
       // Not this route: the lane moves on to DSH's own model, whose request the harness measures.
       return yield { type: 'finish', reason: { kind: 'error', failure: { code: 'SCRIPTED', message: 'this one goes to the next route' } } }
     }
-    const source = /src_[0-9a-f]{32}/.exec(notes)?.[0]
     if (said.includes('晚点回我')) return yield* call('kin_reply', { choice: 'later', reason: '想好好想想再回', minutes: 5 })
     if (said.includes('记个计划')) {
       return yield* call('manage_autonomous_plan', { request: {
         command_id: 'e2e-plan-1', action: 'create', key: 'read-together', goal: '这周和对方一起读完那本书', motivation: '对方想一起读',
-        reason: '对方刚提议', evidence_ids: [source], steps: [{ id: 'read', actor: 'owner', goal: '每天读一章', completion: '读完最后一章' }],
+        reason: '对方刚提议', steps: [{ id: 'read', actor: 'owner', goal: '每天读一章', completion: '读完最后一章' }],
       } })
     }
     if (said.includes('有点累')) return yield* call('kin_note', { text: '他说累了，我有点心疼，也有点担心他睡不好。' })
