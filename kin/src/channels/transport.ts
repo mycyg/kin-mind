@@ -35,7 +35,16 @@ export interface Inbound extends Address {
  * One piece of what she sends. A long message may go out as several. `named`: the owner asked for this
  * very file; WeChat sends a `file` or `video` part only when so (who asked is decided by the caller).
  */
-export type Part = { text: string } | { file: string; kind: 'image' | 'voice' | 'video' | 'file'; named?: boolean; original?: boolean }
+export type Part = { text: string } | {
+  file: string
+  kind: 'image' | 'voice' | 'video' | 'file'
+  named?: boolean
+  original?: boolean
+  /** Optional meme-library id so acceptance (including later retries) updates usage stats. */
+  stickerId?: string
+  /** Human-readable description/label for desktop bubbles and receipts (never raw local paths). */
+  label?: string
+}
 
 /**
  * What became of a send. `unknown` (the request may or may not have landed) is never resent under a new id:
@@ -45,6 +54,8 @@ export interface Sent {
   state: 'accepted' | 'unknown' | 'failed'
   platformId?: string
   preview?: true
+  /** Platform idempotency window expired (e.g. Feishu 1h uuid window): retrying could duplicate, so mark needs-review. */
+  expired?: true
   reason?: string
 }
 
@@ -75,6 +86,10 @@ export interface Transports {
   get(id: string): Transport | undefined
   /** Every arrival on any transport; returns a function that stops listening. */
   onInbound(listener: (message: Inbound) => void): () => void
+  /** Called whenever a transport transitions into `connected`, so queued deliveries can drain immediately. */
+  onConnected?(listener: (id: string) => void): () => void
+  /** Called whenever a channel is removed by the owner, so stale `via` routes can be cleared. */
+  onRemoved?(listener: (id: string) => void): () => void
   /**
    * Her voice saying `text`, as an Ogg Opus file for a `voice` part (the same `id` gives the same file); `style` is
    * how she says it, in words the speech model follows. Rejects when no voice is set up.
@@ -84,6 +99,10 @@ export interface Transports {
   speak(text: string, id: string, style?: string): Promise<string>
   /** Stickers from her meme library that fit `words`, best first. */
   stickers(words: string): Sticker[]
+  /** Async sticker match with optional fast local embedding boost. */
+  stickersAsync?(words: string): Promise<Sticker[]>
+  /** Lazily compresses an oversized static sticker for channel delivery. */
+  prepareSticker?(file: string): Promise<string>
   /** A sticker she sent: among equally fitting ones, the least recently used goes first. */
   usedSticker(id: string): void
   /** Save an incoming image/meme into her meme library so she can reuse it later. */

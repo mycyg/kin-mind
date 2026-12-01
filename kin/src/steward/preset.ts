@@ -23,17 +23,19 @@ const GUIDE = '在前台优先一轮直接接住话：不要自己在前台连�
   + '问起手头的活用 kin_work；要补一句、或让停了的接着做，用 kin_work_tell；要叫停用 kin_work_stop；'
   + '帮手停下来等小光批准时，小光在这段对话里亲口说了让不让，就用 kin_work_answer 替她答复。'
 
-function spokeOnlyAsyncHandoff(agent: Agent): boolean {
+/** Only conclude early when the assistant spoke AND issued a single async handoff with no sibling tool failures. */
+export function spokeOnlyAsyncHandoff(agent: Agent): boolean {
   const session = agent.session
   for (let seq = Number(session.seq) - 1; seq >= 0; seq--) {
     const event = session.eventAt(SessionSeq(seq))
     if (!event) continue
     if (event.type === 'step/start') break
+    if (event.type === 'tool/result' && event.data.message.isError) return false
     if (event.type !== 'assistant/message') continue
     const blocks = event.data.message.content
     const hasText = blocks.some((block) => block.type === 'text' && block.text.trim().length > 0)
     const calls = blocks.filter((block) => block.type === 'tool-call')
-    return hasText && calls.length > 0 && calls.every((call) => call.name === 'kin_background' || call.name === 'kin_delegate')
+    return hasText && calls.length === 1 && (calls[0].name === 'kin_background' || calls[0].name === 'kin_delegate')
   }
   return false
 }

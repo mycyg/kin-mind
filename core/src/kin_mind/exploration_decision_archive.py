@@ -166,28 +166,51 @@ def revision_of(state, identifier):
 
 # --- what holds a decision -----------------------------------------------------------------------
 
+def _decision_parts(identifier, decision=None):
+    """Parse a decision dict key (`explore_<id>` or `explore_<id>@<person>`) into `(base_id, person)`."""
+    from .companions import person_a
+    if isinstance(decision, dict):
+        base = decision.get("exploration_id")
+        person = decision.get("recipient_person_id")
+        if base and person:
+            return base, person
+    if "@" in identifier:
+        base, person = identifier.rsplit("@", 1)
+        return base, person
+    return identifier, (decision.get("recipient_person_id") if isinstance(decision, dict) else None) or person_a
+
+
 def holds(conn, mind, state, at, *, days=DAYS, keep=KEEP):
-    """Every reason each decision in the document has for staying, by exploration id. A decision
+    """Every reason each decision in the document has for staying, by decision key. A decision
     with no reasons may move. Read once per run: a handful of queries, whatever the count."""
+    from .companions import person_a
     from .desire_archive import archived as archived_wish
     from .desire_archive import intent as archived_intent
+    from .exploration_decisions import decision_key
 
     scope = mind.scope.key()
     decisions = state.get("exploration_decisions") or {}
     # Compared as moments rather than as text: the stamps are written at several precisions.
     floor = timestamp(at) - timedelta(days=max(0, days))
-    ordered = [entry["exploration_id"] for entry in newest(state) if entry.get("recipient_person_id", "person:person_a") == "person:person_a"]
-    window = set(ordered[:VIEW])
-    dated = [i for i in ordered if decisions[i].get("updated_at")]
-    recent = set([i for i in dated if timestamp(decisions[i]["updated_at"]) > floor][:max(0, keep)])
+    ordered_items = sorted(decisions.items(), key=lambda item: item[1].get("updated_at") or "", reverse=True)
+    window = {identifier for identifier, _ in ordered_items[:VIEW]}
+    by_person = {}
+    for identifier, decision in ordered_items:
+        _, person = _decision_parts(identifier, decision)
+        if decision.get("updated_at"):
+            by_person.setdefault(person, []).append(identifier)
+    recent = set()
+    for keys in by_person.values():
+        recent.update([i for i in keys if timestamp(decisions[i]["updated_at"]) > floor][:max(0, keep)])
     unfinished, intents = {}, set()
     for desire in (state.get("desires") or {}).values():
         linked = desire.get("exploration_id")
         if not linked:
             continue
-        intents.add((linked, desire.get("sharing_revision")))
+        key = decision_key(linked, desire.get("recipient_person_id", person_a))
+        intents.add((key, desire.get("sharing_revision")))
         if desire.get("status") in LIVE_WISH:
-            unfinished.setdefault(linked, set()).add(desire["status"])
+            unfinished.setdefault(key, set()).add(desire["status"])
     contacted = set()
     if _table(conn, "mind_contacts"):
         for (data,) in conn.execute("SELECT data FROM mind_contacts WHERE scope=? AND state IN ("
@@ -196,13 +219,14 @@ def holds(conn, mind, state, at, *, days=DAYS, keep=KEEP):
             for identifier in attempt.get("desire_ids") or [attempt.get("desire_id")]:
                 desire = (state.get("desires") or {}).get(identifier) or archived_wish(conn, scope, identifier)
                 if desire and desire.get("exploration_id"):
-                    contacted.add(desire["exploration_id"])
+                    contacted.add(decision_key(desire["exploration_id"], desire.get("recipient_person_id", person_a)))
     running = set()
     if _table(conn, "mind_explorations"):
         running = {row[0] for row in conn.execute(
             "SELECT id FROM mind_explorations WHERE scope=? AND state=?", (scope, RUNNING))}
     reasons = {}
     for identifier, decision in decisions.items():
+        base_id, person = _decision_parts(identifier, decision)
         found = set()
         if identifier in window:
             found.add(WINDOW)
@@ -216,11 +240,11 @@ def holds(conn, mind, state, at, *, days=DAYS, keep=KEEP):
             if decision.get("decision") == "defer" and "waiting" in statuses:
                 found.add(RECONSIDER_OPEN)
         if (decision.get("decision") == "share" and (identifier, decision.get("revision")) not in intents
-                and not archived_intent(conn, scope, identifier, decision.get("revision"))):
+                and not archived_intent(conn, scope, base_id, decision.get("revision"), recipient_person_id=person)):
             found.add(SHARE_OPEN)
         if identifier in contacted:
             found.add(CONTACT_OPEN)
-        if identifier in running:
+        if base_id in running:
             found.add(EXPLORING)
         reasons[identifier] = found
     return reasons
@@ -240,9 +264,13 @@ def survey(conn, mind, state, at, *, days=DAYS, keep=KEEP):
 def _item(conn, mind, state, decision):
     """One archived decision as a memory item: what was decided and why, what the exploration was
     and how it ended, and the ids a reader follows to the full records. No evidence metadata."""
+    from .companions import person_a
     from .desire_archive import archived as archived_wish
+    from .exploration_decisions import decision_key
 
     scope, identifier = mind.scope.key(), decision["exploration_id"]
+    person = decision.get("recipient_person_id", person_a)
+    key = decision_key(identifier, person)
     run = conn.execute("SELECT state,data FROM mind_explorations WHERE scope=? AND id=?",
                        (scope, identifier)).fetchone() if _table(conn, "mind_explorations") else None
     data = json.loads(run[1]) if run else {}
@@ -263,11 +291,14 @@ def _item(conn, mind, state, decision):
                                                  *((wish or {}).get("evidence") or [])]
                     if isinstance(ref, dict) and isinstance(ref.get("record_id"), str)]
     dependencies.extend(root_id(sid) for sid in refs[1:] if isinstance(sid, str) and sid.startswith("src_"))
+    summary_input = {"decision": decision.get("decision"), "reason": decision.get("reason"),
+                     "reconsider_when": decision.get("reconsider_when"),
+                     "decided_at": decision.get("updated_at"), "exploration": exploration}
+    if person != person_a:
+        summary_input["recipient_person_id"] = person
     return {
-        "id": identifier, "revision": decision.get("revision"),
-        "summary_input": {"decision": decision.get("decision"), "reason": decision.get("reason"),
-                          "reconsider_when": decision.get("reconsider_when"),
-                          "decided_at": decision.get("updated_at"), "exploration": exploration},
+        "id": key, "revision": decision.get("revision"),
+        "summary_input": summary_input,
         "evidence_ids": list(dict.fromkeys(dependencies)),
         "occurred_at": decision.get("updated_at"),
         "refs": list(dict.fromkeys(i for i in refs if isinstance(i, str) and i)),

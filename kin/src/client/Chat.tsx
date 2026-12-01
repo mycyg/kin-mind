@@ -13,9 +13,9 @@ import type { FileAttachmentRef, ImageAttachmentLimits, ImageAttachmentRef, Imag
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { answerText } from '../model-output.js'
 import { useApi, type ElsewhereTurn } from './api.js'
-import { ArrowDown, ChevronDown, Close, Headphones, Heart, Helper, Pause, Play, Stop } from './icons.js'
+import { ArrowDown, Check, ChevronDown, Close, Copy, Headphones, Heart, Helper, Pause, Play, Stop } from './icons.js'
 import { Orb } from './Orb.js'
-import { RichText } from './RichText.js'
+import { copyText, RichText } from './RichText.js'
 import { clock, day } from './time.js'
 
 declare module '@deepseek-ai/dsh-api-session-controller/client' {
@@ -152,6 +152,7 @@ export function createChat(ctx: Context) {
     const [dropping, setDropping] = useState(false)
     const [viewing, setViewing] = useState<Viewing>()
     const [atBottom, setAtBottom] = useState(true)
+    const [unreadCount, setUnreadCount] = useState(0)
     const [expandedActs, setExpandedActs] = useState<Record<string, boolean>>({})
     const [elsewhereOpen, setElsewhereOpen] = useState(false)
     // The microphone shows only where her host can write out what is said (channels/index.ts).
@@ -162,19 +163,52 @@ export function createChat(ctx: Context) {
     const waiting = drafts.some((draft) => draft.kind === 'file' && !draft.staged)
     // Read without `inject`, so the chat still opens where the service is not mounted: pictures only then.
     const upload: FileUpload | undefined = ctx.get('fileUpload')
-    // Previews of the pictures picked here; one that was sent keeps showing through its preview until the chat leaves the screen.
+    // Previews of the pictures picked here; cleaned up after settling, on session switch, or on unmount.
     const previews = useRef(new Set<string>())
-    useEffect(() => () => previews.current.forEach((url) => URL.revokeObjectURL(url)), [])
+    const revokeTimers = useRef(new Set<number>())
+    const draftsRef = useRef<Draft[]>([])
+    draftsRef.current = drafts
+    const sessionIdRef = useRef(sessionId)
+    sessionIdRef.current = sessionId
+    const mountedRef = useRef(true)
+    useEffect(() => {
+      mountedRef.current = true
+      return () => {
+        mountedRef.current = false
+        draftsRef.current.forEach((d) => { if (d.kind === 'file') d.stop.abort() })
+        revokeTimers.current.forEach((id) => window.clearTimeout(id))
+        revokeTimers.current.clear()
+        previews.current.forEach((url) => URL.revokeObjectURL(url))
+        previews.current.clear()
+      }
+    }, [])
+    useEffect(() => {
+      return () => {
+        draftsRef.current.forEach((d) => { if (d.kind === 'file') d.stop.abort() })
+        revokeTimers.current.forEach((id) => window.clearTimeout(id))
+        revokeTimers.current.clear()
+        previews.current.forEach((url) => URL.revokeObjectURL(url))
+        previews.current.clear()
+        setDrafts([])
+        setUnreadCount(0)
+      }
+    }, [sessionId])
 
     const list = useRef<HTMLDivElement>(null)
     const pinned = useRef(true)
-    const older = useRef<number | null>(null)
+    const scrollingToBottom = useRef(false)
+    const olderAnchor = useRef<{ distFromBottom: number; firstKey?: string; loading: boolean } | null>(null)
     useLayoutEffect(() => {
       const element = list.current
       if (!element) return
-      if (older.current !== null) {
-        element.scrollTop = element.scrollHeight - older.current
-        older.current = null
+      if (olderAnchor.current) {
+        const { distFromBottom, firstKey, loading } = olderAnchor.current
+        if (items[0]?.key !== firstKey) {
+          element.scrollTop = element.scrollHeight - distFromBottom
+          olderAnchor.current = null
+        } else if (!loading) {
+          olderAnchor.current = null
+        }
       } else if (pinned.current) {
         element.scrollTop = element.scrollHeight
       }
@@ -182,13 +216,20 @@ export function createChat(ctx: Context) {
 
     const loadOlder = () => {
       if (!list.current || !binding) return
-      older.current = list.current.scrollHeight - list.current.scrollTop
-      void binding.session.loadOlder()
+      olderAnchor.current = {
+        distFromBottom: list.current.scrollHeight - list.current.scrollTop,
+        firstKey: items[0]?.key,
+        loading: true,
+      }
+      void binding.session.loadOlder().finally(() => {
+        if (olderAnchor.current) olderAnchor.current.loading = false
+      })
     }
 
     /** What was picked, pasted or dropped, readied for the next message: pictures within what her session admits, other files staged on the host. */
     const attach = async (files: File[]) => {
       if (!binding || !files.length) return
+      const activeSession = sessionIdRef.current
       setNotice(undefined)
       const limits = binding.session.projections.faceOf('imageLimits').getSnapshot() as ImageAttachmentLimits | undefined
       const pictures = [...drafts.flatMap((draft) => (draft.kind === 'image' ? [draft.file] : [])), ...files.filter((file) => IMAGE_TYPES.includes(file.type))]
@@ -203,18 +244,22 @@ export function createChat(ctx: Context) {
           const probe = new Image()
           probe.src = url
           if (await probe.decode().then(() => true, () => false)) {
+            if (!mountedRef.current || sessionIdRef.current !== activeSession) {
+              URL.revokeObjectURL(url)
+              return
+            }
             previews.current.add(url)
             const draft: Draft = { kind: 'image', id: ++drafted, file, url, width: probe.naturalWidth, height: probe.naturalHeight }
             setDrafts((now) => [...now, draft])
           } else {
             URL.revokeObjectURL(url)
-            setNotice(`「${file.name}」打不开，换一张试试`)
+            if (mountedRef.current && sessionIdRef.current === activeSession) setNotice(`「${file.name}」打不开，换一张试试`)
           }
         } else if (upload) {
           const draft: Extract<Draft, { kind: 'file' }> = { kind: 'file', id: ++drafted, file, stop: new AbortController() }
           setDrafts((now) => [...now, draft])
           void upload.upload(binding.sessionId, file, file.name || undefined, draft.stop.signal).catch(() => undefined).then((result) => {
-            if (draft.stop.signal.aborted) return
+            if (!mountedRef.current || draft.stop.signal.aborted || sessionIdRef.current !== activeSession) return
             if (result?.ok) return setDrafts((now) => now.map((it) => (it.id === draft.id ? { ...draft, staged: result.value } : it)))
             setDrafts((now) => now.filter((it) => it.id !== draft.id))
             setNotice(`「${file.name}」没传上去，再试一次吧`)
@@ -236,7 +281,10 @@ export function createChat(ctx: Context) {
     const send = (text: string, refused?: () => void): boolean => {
       if (!binding || waiting || !(text.trim() || drafts.length)) return false
       pinned.current = true
+      setAtBottom(true)
+      setUnreadCount(0)
       const going = drafts
+      const goingImageUrls = going.flatMap((d) => (d.kind === 'image' ? [d.url] : []))
       setDrafts([])
       setNotice(undefined)
       // While she is busy, what is said reaches her at her next step instead of waiting for the whole turn.
@@ -256,8 +304,16 @@ export function createChat(ctx: Context) {
           : { type: 'file', value: draft.staged!.file }),
         // Turned down (her model cannot take pictures, say) or dropped before she read it: back into the box, not lost.
         onRetire: (end) => {
-          if (end.reason !== 'failed') return
-          restore()
+          if (end.reason === 'failed') { restore(); return }
+          if (goingImageUrls.length) {
+            const id = window.setTimeout(() => {
+              revokeTimers.current.delete(id)
+              for (const url of goingImageUrls) {
+                if (previews.current.delete(url)) URL.revokeObjectURL(url)
+              }
+            }, 1500)
+            revokeTimers.current.add(id)
+          }
         },
       })
       void (async () => {
@@ -280,7 +336,7 @@ export function createChat(ctx: Context) {
     const ready = binding && session?.openState === 'open'
     const refusal = session?.promptError?.error
 
-    // Unfocused desktop notification when a new non-streaming message from KIN arrives.
+    // Unfocused desktop notification and scrolled-up unread count when a new committed message from KIN arrives.
     const seenKinRef = useRef<string | null>(null)
     const readySessionRef = useRef<string | undefined>(undefined)
     useEffect(() => { readySessionRef.current = undefined; seenKinRef.current = null }, [sessionId])
@@ -297,7 +353,10 @@ export function createChat(ctx: Context) {
       }
       if (!latestCommittedKin || latestCommittedKin.key === seenKinRef.current) return
       seenKinRef.current = latestCommittedKin.key
-      if ((document.hidden || !document.hasFocus()) && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+      if (!pinned.current) setUnreadCount((n) => n + 1)
+      let muted = false
+      try { muted = typeof localStorage !== 'undefined' && localStorage.getItem('kin:desktop-notify-muted') === '1' } catch { /* ignore */ }
+      if (!muted && (document.hidden || !document.hasFocus()) && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
         const note = new Notification('KIN', { body: latestCommittedKin.text.slice(0, 140), tag: 'kin-chat' })
         note.onclick = () => { window.focus(); note.close() }
       }
@@ -324,7 +383,8 @@ export function createChat(ctx: Context) {
             ) : <span />}
             {hearing ? (
               <VoiceCompanion ready={Boolean(ready)} running={running} latestKinKey={latestKinKey} latestKinText={latestKinText}
-                onSend={(text) => send(text)} onSpeakingChange={onSpeakingChange} onNotice={setNotice} />
+                lastAgentError={session?.lastAgentError}
+                onSend={(text, refused) => send(text, refused)} onSpeakingChange={onSpeakingChange} onNotice={setNotice} />
             ) : null}
           </div>
         ) : null}
@@ -340,84 +400,105 @@ export function createChat(ctx: Context) {
             ))}
           </div>
         ) : null}
-        <div className="kin-chat-list" ref={list}
-          onScroll={(event) => {
-            const element = event.currentTarget
-            const dist = element.scrollHeight - element.scrollTop - element.clientHeight
-            pinned.current = dist < 80
-            setAtBottom(dist < 120)
-          }}>
-          {events?.hasMore ? (
-            <button type="button" className="kin-older" onClick={loadOlder} disabled={session?.loadingOlder}>
-              {session?.loadingOlder ? '在翻以前的聊天…' : '看看更早的聊天'}
-            </button>
-          ) : null}
-          {ready && items.length === 0 ? <Hello warmth={warmth} onPick={send} /> : null}
-          {!ready ? (session?.openState === 'error'
-            ? <div className="kin-chat-wait">聊天记录没打开，稍后再试试</div>
-            : (
-              <div className="kin-chat-skeletons" aria-label="正在打开和她的聊天">
-                <span className="kin-skel-bubble" data-from="kin" style={{ width: '58%' }} />
-                <span className="kin-skel-bubble" data-from="me" style={{ width: '42%' }} />
-                <span className="kin-skel-bubble" data-from="kin" style={{ width: '68%' }} />
-                <span className="kin-skel-bubble" data-from="me" style={{ width: '36%' }} />
-              </div>
-            )) : null}
-          {rows.map((row) => {
-            if (row.kind === 'day') return <div key={row.key} className="kin-day"><span>{row.label}</span></div>
-            if (row.kind === 'act') {
-              return <div key={row.key} className="kin-act"><Helper size={14} /><span>{row.text}</span></div>
-            }
-            if (row.kind === 'act-group') {
-              const open = Boolean(expandedActs[row.key])
-              const latest = row.acts.at(-1)!
+        <div className="kin-chat-body">
+          <div className="kin-chat-list" ref={list}
+            onWheel={() => { scrollingToBottom.current = false }}
+            onTouchStart={() => { scrollingToBottom.current = false }}
+            onScroll={(event) => {
+              const element = event.currentTarget
+              const dist = element.scrollHeight - element.scrollTop - element.clientHeight
+              if (scrollingToBottom.current) {
+                if (dist < 40) {
+                  scrollingToBottom.current = false
+                  pinned.current = true
+                  setAtBottom(true)
+                  setUnreadCount(0)
+                }
+                return
+              }
+              const nearBottom = dist < 80
+              pinned.current = nearBottom
+              setAtBottom(dist < 120)
+              if (nearBottom) setUnreadCount(0)
+            }}>
+            {events?.hasMore ? (
+              <button type="button" className="kin-older" onClick={loadOlder} disabled={session?.loadingOlder}>
+                {session?.loadingOlder ? '在翻以前的聊天…' : '看看更早的聊天'}
+              </button>
+            ) : null}
+            {ready && items.length === 0 ? <Hello warmth={warmth} onPick={send} /> : null}
+            {!ready ? (session?.openState === 'error'
+              ? <div className="kin-chat-wait">聊天记录没打开，稍后再试试</div>
+              : (
+                <div className="kin-chat-skeletons" aria-label="正在打开和她的聊天">
+                  <span className="kin-skel-bubble" data-from="kin" style={{ width: '58%' }} />
+                  <span className="kin-skel-bubble" data-from="me" style={{ width: '42%' }} />
+                  <span className="kin-skel-bubble" data-from="kin" style={{ width: '68%' }} />
+                  <span className="kin-skel-bubble" data-from="me" style={{ width: '36%' }} />
+                </div>
+              )) : null}
+            {rows.map((row) => {
+              if (row.kind === 'day') return <div key={row.key} className="kin-day"><span>{row.label}</span></div>
+              if (row.kind === 'act') {
+                return <div key={row.key} className="kin-act"><Helper size={14} /><span>{row.text}</span></div>
+              }
+              if (row.kind === 'act-group') {
+                const open = Boolean(expandedActs[row.key])
+                const latest = row.acts.at(-1)!
+                return (
+                  <div key={row.key} className="kin-act-group">
+                    <button type="button" className="kin-act-toggle" aria-expanded={open}
+                      onClick={() => setExpandedActs((now) => ({ ...now, [row.key]: !now[row.key] }))}>
+                      <Helper size={14} />
+                      <span>做了 {row.acts.length} 件事 · {latest.text}</span>
+                      <ChevronDown size={12} className={open ? 'kin-rot' : undefined} />
+                    </button>
+                    {open ? (
+                      <div className="kin-act-sublist">
+                        {row.acts.map((act) => <div key={act.key} className="kin-act"><span>{act.text}</span></div>)}
+                      </div>
+                    ) : null}
+                  </div>
+                )
+              }
+              const attached = row.kind === 'me' && row.pictures.length + row.files.length > 0
+              const canCopy = Boolean(row.text.trim()) && !(row.kind === 'kin' && row.live)
               return (
-                <div key={row.key} className="kin-act-group">
-                  <button type="button" className="kin-act-toggle" aria-expanded={open}
-                    onClick={() => setExpandedActs((now) => ({ ...now, [row.key]: !now[row.key] }))}>
-                    <Helper size={14} />
-                    <span>做了 {row.acts.length} 件事 · {latest.text}</span>
-                    <ChevronDown size={12} className={open ? 'kin-rot' : undefined} />
-                  </button>
-                  {open ? (
-                    <div className="kin-act-sublist">
-                      {row.acts.map((act) => <div key={act.key} className="kin-act"><span>{act.text}</span></div>)}
-                    </div>
-                  ) : null}
+                <div key={row.key} className="kin-msg" data-from={row.kind} data-first={row.first ? '' : undefined}
+                  data-pending={row.kind === 'me' && row.pending ? '' : undefined}>
+                  {row.kind === 'kin' ? (row.first ? <Orb size={28} warmth={warmth} /> : <span className="kin-msg-gap" />) : null}
+                  <div className="kin-bubble" title={clock(row.at)} data-attached={attached ? '' : undefined}>
+                    {row.kind === 'me' && row.via ? <span className="kin-via">{row.via}</span> : null}
+                    {row.kind === 'me' && attached ? <Attached pictures={row.pictures} files={row.files} text={row.text} session={binding?.session} onView={setViewing} />
+                      : row.kind === 'kin' && row.media ? <Media {...row.media} words={row.text} onView={setViewing} /> : <RichText text={row.text} />}
+                  </div>
+                  <span className="kin-msg-meta">
+                    {canCopy ? <CopyMsgBtn text={row.text} /> : null}
+                    <time className="kin-msg-time">{clock(row.at)}</time>
+                  </span>
                 </div>
               )
-            }
-            const attached = row.kind === 'me' && row.pictures.length + row.files.length > 0
-            return (
-              <div key={row.key} className="kin-msg" data-from={row.kind} data-first={row.first ? '' : undefined}
-                data-pending={row.kind === 'me' && row.pending ? '' : undefined}>
-                {row.kind === 'kin' ? (row.first ? <Orb size={28} warmth={warmth} /> : <span className="kin-msg-gap" />) : null}
-                <div className="kin-bubble" title={clock(row.at)} data-attached={attached ? '' : undefined}>
-                  {row.kind === 'me' && row.via ? <span className="kin-via">{row.via}</span> : null}
-                  {row.kind === 'me' && attached ? <Attached pictures={row.pictures} files={row.files} text={row.text} session={binding?.session} onView={setViewing} />
-                    : row.kind === 'kin' && row.media ? <Media {...row.media} words={row.text} /> : <RichText text={row.text} />}
-                </div>
-                <time className="kin-msg-time">{clock(row.at)}</time>
+            })}
+            {typing ? (
+              <div className="kin-msg" data-from="kin" data-first="">
+                <Orb size={28} warmth={warmth} />
+                <div className="kin-bubble kin-typing" aria-label="KIN 正在想"><i /><i /><i /></div>
               </div>
-            )
-          })}
-          {typing ? (
-            <div className="kin-msg" data-from="kin" data-first="">
-              <Orb size={28} warmth={warmth} />
-              <div className="kin-bubble kin-typing" aria-label="KIN 正在想"><i /><i /><i /></div>
-            </div>
+            ) : null}
+            {!running && session?.lastAgentError ? <div className="kin-chat-error">她刚才没能说出来：{session.lastAgentError}</div> : null}
+          </div>
+          {!atBottom && items.length > 0 ? (
+            <button type="button" className="kin-to-bottom kin-glass" onClick={() => {
+              pinned.current = true
+              scrollingToBottom.current = true
+              setAtBottom(true)
+              setUnreadCount(0)
+              list.current?.scrollTo({ top: list.current.scrollHeight, behavior: 'smooth' })
+            }}>
+              <ArrowDown size={14} /> {unreadCount > 0 ? `${unreadCount} 条新消息` : '回到底部'}
+            </button>
           ) : null}
-          {!running && session?.lastAgentError ? <div className="kin-chat-error">她刚才没能说出来：{session.lastAgentError}</div> : null}
         </div>
-        {!atBottom && items.length > 0 ? (
-          <button type="button" className="kin-to-bottom kin-glass" onClick={() => {
-            pinned.current = true
-            setAtBottom(true)
-            list.current?.scrollTo({ top: list.current.scrollHeight, behavior: 'smooth' })
-          }}>
-            <ArrowDown size={14} /> 回到底部
-          </button>
-        ) : null}
         <Composer running={running} drafts={drafts} waiting={waiting} picturesOnly={!upload} hearing={hearing} seed={seed}
           onAttach={attach} onDiscard={discard} onSend={send} onStop={() => void binding?.session.cancel()} onNotice={setNotice}
           error={notice ?? (refusal ? `没发出去：${REFUSED[refusal.details?.reason ?? ''] ?? refusal.message}` : undefined)} />
@@ -450,6 +531,25 @@ function Hello({ warmth, onPick }: { warmth: number; onPick: (text: string) => v
   )
 }
 
+function CopyMsgBtn({ text }: { text: string }) {
+  const [copied, setCopied] = useState(false)
+  const timer = useRef<number>()
+  useEffect(() => () => { if (timer.current !== undefined) window.clearTimeout(timer.current) }, [])
+  return (
+    <button type="button" className="kin-msg-copy" aria-label={copied ? '已复制消息' : '复制消息'} title={copied ? '已复制' : '复制'}
+      onClick={() => {
+        void copyText(text).then((ok) => {
+          if (!ok) return
+          setCopied(true)
+          if (timer.current !== undefined) window.clearTimeout(timer.current)
+          timer.current = window.setTimeout(() => { timer.current = undefined; setCopied(false) }, 1600)
+        })
+      }}>
+      {copied ? <Check size={12} /> : <Copy size={12} />}
+    </button>
+  )
+}
+
 function Composer({ running, drafts, waiting, picturesOnly, hearing, seed, onAttach, onDiscard, onSend, onStop, onNotice, error }: {
   running: boolean; drafts: Draft[]; waiting: boolean; picturesOnly: boolean; hearing: boolean; seed?: Seed
   onAttach: (files: File[]) => void; onDiscard: (draft: Draft) => void
@@ -458,6 +558,13 @@ function Composer({ running, drafts, waiting, picturesOnly, hearing, seed, onAtt
   const [text, setText] = useState('')
   const box = useRef<HTMLTextAreaElement>(null)
   const picker = useRef<HTMLInputElement>(null)
+  // Auto-grow fallback where CSS `field-sizing: content` is unsupported (Safari/Firefox).
+  useLayoutEffect(() => {
+    const el = box.current
+    if (!el || (typeof CSS !== 'undefined' && CSS.supports?.('field-sizing', 'content'))) return
+    el.style.height = 'auto'
+    el.style.height = Math.min(160, el.scrollHeight) + 'px'
+  }, [text])
   // Words put in from elsewhere go onto the box at once too, so the caret has its place before React renders them.
   const place = (next: string, caret: number) => {
     setText(next)
@@ -532,10 +639,11 @@ function Composer({ running, drafts, waiting, picturesOnly, hearing, seed, onAtt
  * The microphone: press to speak, press again and her host writes out what was said into the box; never sent by
  * itself. A recording stops by itself at LONGEST. Whatever the browser records goes as it is; the host reads it.
  */
-function Mic({ onHeard, onNotice }: { onHeard: (words: string) => void; onNotice: (notice?: string) => void }) {
+export function Mic({ onHeard, onNotice }: { onHeard: (words: string) => void; onNotice: (notice?: string) => void }) {
   const [phase, setPhase] = useState<'asking' | 'recording' | 'hearing'>()
   const [seconds, setSeconds] = useState(0)
   const recorder = useRef<MediaRecorder>()
+  const abortRef = useRef<AbortController>()
   const stop = () => { if (recorder.current?.state === 'recording') recorder.current.stop() }
   // While it records, the seconds go by, up to the longest.
   useEffect(() => {
@@ -555,52 +663,76 @@ function Mic({ onHeard, onNotice }: { onHeard: (words: string) => void; onNotice
     gone.current = false
     return () => {
       gone.current = true
+      abortRef.current?.abort()
+      abortRef.current = undefined
       if (!recorder.current) return
+      recorder.current.ondataavailable = null
       recorder.current.onstop = null
+      try { if (recorder.current.state !== 'inactive') recorder.current.stop() } catch { /* ignore */ }
       recorder.current.stream.getTracks().forEach((track) => track.stop())
+      recorder.current = undefined
     }
   }, [])
 
   const start = async () => {
+    if (phase) return
     onNotice(undefined)
     setPhase('asking')
     let stream: MediaStream
     try {
+      if (!navigator.mediaDevices?.getUserMedia) throw new Error('no-media-devices')
       stream = await navigator.mediaDevices.getUserMedia({ audio: true })
     } catch (error) {
       // No mediaDevices at all (a page not on this machine or https) lands here too.
+      if (gone.current) return
       const name = (error as Error).name
       setPhase(undefined)
       return onNotice(name === 'NotAllowedError' ? '麦克风没被允许：在系统设置或浏览器里允许后再试试'
         : name === 'NotFoundError' ? '没找到麦克风' : '这里现在用不了麦克风')
     }
     if (gone.current) return stream.getTracks().forEach((track) => track.stop())
-    const take = new MediaRecorder(stream)
-    const chunks: Blob[] = []
-    take.ondataavailable = (event) => chunks.push(event.data)
-    take.onstop = () => {
+    try {
+      const take = new MediaRecorder(stream)
+      const chunks: Blob[] = []
+      take.ondataavailable = (event) => { if (event.data.size) chunks.push(event.data) }
+      take.onstop = () => {
+        stream.getTracks().forEach((track) => track.stop())
+        if (recorder.current === take) recorder.current = undefined
+        if (gone.current) return
+        void hear(new Blob(chunks, { type: take.mimeType }))
+      }
+      take.start()
+      recorder.current = take
+      setPhase('recording')
+    } catch {
       stream.getTracks().forEach((track) => track.stop())
-      recorder.current = undefined
-      void hear(new Blob(chunks, { type: take.mimeType }))
+      if (!gone.current) {
+        setPhase(undefined)
+        onNotice('启动录音失败，请重试')
+      }
     }
-    take.start()
-    recorder.current = take
-    setPhase('recording')
   }
 
   const hear = async (audio: Blob) => {
+    if (gone.current) return
     setPhase('hearing')
+    abortRef.current?.abort()
+    const controller = new AbortController()
+    abortRef.current = controller
     try {
       if (!audio.size) throw new Error('没录到声音')
-      const response = await fetch('api/kin/hear', { method: 'POST', body: audio })
+      const response = await fetch('api/kin/hear', { method: 'POST', body: audio, signal: controller.signal })
       const answer: { text?: string; error?: string } = await response.json().catch(() => ({}))
+      if (gone.current || controller.signal.aborted) return
       if (!response.ok) throw new Error(answer.error ?? `${response.status} ${response.statusText}`)
       if (answer.text?.trim()) onHeard(answer.text.trim())
       else onNotice('没听清说了什么，再说一次吧')
     } catch (error) {
+      if (gone.current || controller.signal.aborted) return
       onNotice('没听写出来：' + (error as Error).message)
     } finally {
-      setPhase(undefined)
+      if (abortRef.current === controller) abortRef.current = undefined
+      if (!gone.current) setPhase(undefined)
     }
   }
 
@@ -616,22 +748,27 @@ function Mic({ onHeard, onNotice }: { onHeard: (words: string) => void; onNotice
 }
 
 /** A bubble's picture, large over the chat on a veil of glass. Esc or a click puts it back, and focus returns where it was. */
-function Viewer({ src, alt, onClose }: Viewing & { onClose: () => void }) {
+export function Viewer({ src, alt, onClose }: Viewing & { onClose: () => void }) {
   const close = useRef<HTMLButtonElement>(null)
   useEffect(() => {
     const before = document.activeElement as HTMLElement | null
-    close.current!.focus()
+    close.current?.focus()
     return () => before?.focus()
   }, [])
   return (
-    <div className="kin-viewer" role="dialog" aria-label={alt} onClick={onClose}
+    <div className="kin-viewer" role="dialog" aria-modal="true" aria-label={alt} onClick={onClose}
       onKeyDown={(event) => {
+        if (event.key === 'Tab') {
+          event.preventDefault()
+          close.current?.focus()
+          return
+        }
         if (event.key !== 'Escape') return
         event.stopPropagation()
         onClose()
       }}>
-      <img src={src} alt={alt} />
-      <button type="button" ref={close} className="kin-viewer-close" aria-label="收起图片"><Close size={14} /></button>
+      <img src={src} alt={alt} onClick={(e) => e.stopPropagation()} />
+      <button type="button" ref={close} className="kin-viewer-close" aria-label="收起图片" onClick={(e) => { e.stopPropagation(); onClose() }}><Close size={14} /></button>
     </div>
   )
 }
@@ -661,7 +798,8 @@ function Picture({ url, stored, width, height, alone, session, onView }: Shot & 
   // undefined while its bytes are on their way, null when they could not be read.
   const [src, setSrc] = useState<string | null | undefined>(url)
   useEffect(() => {
-    if (url || !stored || !session) return
+    if (url) { setSrc(url); return }
+    if (!stored || !session) return
     let made: string | undefined
     let here = true
     void session.readAttachment(stored).then((result) => {
@@ -669,12 +807,12 @@ function Picture({ url, stored, width, height, alone, session, onView }: Shot & 
       if (!result.ok) return setSrc(null)
       made = URL.createObjectURL(new Blob([result.value.data as Uint8Array<ArrayBuffer>], { type: stored.mediaType }))
       setSrc(made)
-    })
+    }).catch(() => { if (here) setSrc(null) })
     return () => {
       here = false
       if (made) URL.revokeObjectURL(made)
     }
-  }, [])
+  }, [url, stored, session])
   // A lone picture keeps its shape, with its room held before the bytes arrive; several sit as even tiles.
   const room = alone && width && height
     ? { width: Math.round(width * Math.min(1, 260 / width, 300 / height)), aspectRatio: `${width} / ${height}` }
@@ -794,44 +932,107 @@ function assemble(entries: readonly SessionEventLikeEntry[], pending: readonly P
 }
 
 /** A sticker or voice message of hers in this chat, from her media route; a voice message keeps its words under the clip. */
-function Media({ kind, file, words }: { kind: 'image' | 'voice'; file: string; words: string }) {
+function Media({ kind, file, words, onView }: { kind: 'image' | 'voice'; file: string; words: string; onView?: (picture: Viewing) => void }) {
   const src = 'api/kin/media?file=' + encodeURIComponent(file)
-  if (kind === 'image') return <img className="kin-sticker" src={src} alt={words} />
+  if (kind === 'image') return <Sticker src={src} alt={words} onView={onView} />
   return <VoiceBubble src={src} words={words} />
+}
+
+function Sticker({ src, alt, onView }: { src: string; alt: string; onView?: (picture: Viewing) => void }) {
+  const [broken, setBroken] = useState(false)
+  useEffect(() => setBroken(false), [src])
+  if (broken) return <span className="kin-sticker-fallback">{alt || '表情加载失败'}</span>
+  const img = <img className="kin-sticker" src={src} alt={alt} onError={() => setBroken(true)} />
+  if (!onView) return img
+  return (
+    <button type="button" className="kin-picture-open" onClick={() => onView({ src, alt: alt || '表情' })} aria-label={`看大图：${alt || '表情'}`}>
+      {img}
+    </button>
+  )
 }
 
 const WAVE_BARS = [42, 68, 52, 85, 96, 64, 48, 76, 92, 58, 44, 72, 88, 60, 50, 82, 66, 40]
 const formatSec = (s: number) => (!Number.isFinite(s) || s <= 0 ? '0:00' : `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`)
+// Only one voice message plays at a time across the chat list.
+let activeVoiceAudio: HTMLAudioElement | null = null
 
-function VoiceBubble({ src, words }: { src: string; words: string }) {
+export function VoiceBubble({ src, words }: { src: string; words: string }) {
   const audioRef = useRef<HTMLAudioElement>(null)
   const [playing, setPlaying] = useState(false)
   const [duration, setDuration] = useState(0)
   const [current, setCurrent] = useState(0)
+  const syncDuration = (d: number) => setDuration(Number.isFinite(d) && d > 0 ? d : 0)
+  useEffect(() => () => {
+    const el = audioRef.current
+    if (el && activeVoiceAudio === el) {
+      el.pause()
+      activeVoiceAudio = null
+    }
+  }, [])
   const toggle = () => {
     const el = audioRef.current
     if (!el) return
-    if (el.paused) void el.play().catch(() => setPlaying(false))
-    else el.pause()
+    if (el.paused) {
+      if (activeVoiceAudio && activeVoiceAudio !== el) activeVoiceAudio.pause()
+      activeVoiceAudio = el
+      void el.play().catch(() => {
+        if (activeVoiceAudio === el) activeVoiceAudio = null
+        setPlaying(false)
+      })
+    } else {
+      el.pause()
+    }
   }
-  const ratio = duration > 0 ? Math.min(1, current / duration) : 0
+  const hasDuration = Number.isFinite(duration) && duration > 0
+  const ratio = hasDuration ? Math.min(1, Math.max(0, current / duration)) : 0
+  const seekTo = (nextTime: number) => {
+    const el = audioRef.current
+    if (!el || !hasDuration) return
+    const clamped = Math.max(0, Math.min(duration, nextTime))
+    if (Number.isFinite(clamped)) {
+      el.currentTime = clamped
+      setCurrent(clamped)
+    }
+  }
   return (
     <div className="kin-voice-msg">
       <div className="kin-voice-pill">
         <audio ref={audioRef} preload="metadata" src={src}
-          onLoadedMetadata={(e) => setDuration(e.currentTarget.duration)}
+          onLoadedMetadata={(e) => syncDuration(e.currentTarget.duration)}
+          onDurationChange={(e) => syncDuration(e.currentTarget.duration)}
           onTimeUpdate={(e) => setCurrent(e.currentTarget.currentTime)}
-          onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)}
-          onEnded={() => { setPlaying(false); setCurrent(0) }} />
+          onPlay={(e) => {
+            if (activeVoiceAudio && activeVoiceAudio !== e.currentTarget) activeVoiceAudio.pause()
+            activeVoiceAudio = e.currentTarget
+            setPlaying(true)
+          }}
+          onPause={(e) => {
+            if (activeVoiceAudio === e.currentTarget) activeVoiceAudio = null
+            setPlaying(false)
+          }}
+          onEnded={(e) => {
+            if (activeVoiceAudio === e.currentTarget) activeVoiceAudio = null
+            setPlaying(false)
+            setCurrent(0)
+          }} />
         <button type="button" className="kin-voice-play" onClick={toggle} aria-label={playing ? '暂停语音' : '播放语音'}>
           {playing ? <Pause size={12} /> : <Play size={12} />}
         </button>
-        <div className="kin-voice-bars" onClick={(e) => {
-          const el = audioRef.current
-          if (!el || !duration) return
-          const rect = e.currentTarget.getBoundingClientRect()
-          el.currentTime = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)) * duration
-        }}>
+        <div className="kin-voice-bars" role="slider" tabIndex={0} aria-label="语音进度"
+          aria-valuemin={0} aria-valuemax={hasDuration ? Math.round(duration) : 0} aria-valuenow={Math.round(current)}
+          onClick={(e) => {
+            if (!hasDuration) return
+            const rect = e.currentTarget.getBoundingClientRect()
+            if (rect.width <= 0) return
+            seekTo(Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)) * duration)
+          }}
+          onKeyDown={(e) => {
+            if (!hasDuration) return
+            if (e.key === 'ArrowRight') { e.preventDefault(); seekTo(current + 5) }
+            else if (e.key === 'ArrowLeft') { e.preventDefault(); seekTo(current - 5) }
+            else if (e.key === 'Home') { e.preventDefault(); seekTo(0) }
+            else if (e.key === 'End') { e.preventDefault(); seekTo(duration) }
+          }}>
           {WAVE_BARS.map((h, i) => (
             <i key={i} className="kin-voice-bar" style={{ height: `${h}%` }} data-played={i / WAVE_BARS.length <= ratio ? '' : undefined} />
           ))}
@@ -843,105 +1044,206 @@ function VoiceBubble({ src, words }: { src: string; words: string }) {
   )
 }
 
-type CallPhase = 'off' | 'listening' | 'transcribing' | 'thinking' | 'speaking'
+type CallPhase = 'off' | 'starting' | 'listening' | 'transcribing' | 'thinking' | 'speaking'
 const CALL_LABELS: Record<CallPhase, string> = {
   off: '语音陪伴',
+  starting: '正在开麦…（点此取消）',
   listening: '在听你说话…（点此结束）',
   transcribing: '正在听清…（点此结束）',
   thinking: 'KIN 在想…（点此结束）',
   speaking: 'KIN 在说话…（点此结束）',
 }
+const THINKING_SETTLE_MS = 1200
+const THINKING_START_TIMEOUT_MS = 8000
+const SPEAK_COOLDOWN_MS = 350
 
-function VoiceCompanion({ ready, running, latestKinKey, latestKinText, onSend, onSpeakingChange, onNotice }: {
-  ready: boolean; running: boolean; latestKinKey?: string; latestKinText?: string
-  onSend: (text: string) => boolean; onSpeakingChange?: (speaking: boolean) => void; onNotice: (msg?: string) => void
+export function VoiceCompanion({ ready, running, latestKinKey, latestKinText, lastAgentError, onSend, onSpeakingChange, onNotice }: {
+  ready: boolean; running: boolean; latestKinKey?: string; latestKinText?: string; lastAgentError?: string | null
+  onSend: (text: string, refused?: () => void) => boolean; onSpeakingChange?: (speaking: boolean) => void; onNotice: (msg?: string) => void
 }) {
   const [phase, setPhase] = useState<CallPhase>('off')
+  const [callError, setCallError] = useState<string>()
   const phaseRef = useRef<CallPhase>('off')
-  const setCallPhase = (next: CallPhase) => { phaseRef.current = next; setPhase(next) }
+  const unmountedRef = useRef(false)
+  const startingRef = useRef(false)
+  const sessionTokenRef = useRef(0)
+  const setCallPhase = useCallback((next: CallPhase) => {
+    phaseRef.current = next
+    if (!unmountedRef.current) setPhase(next)
+  }, [])
   const sendRef = useRef(onSend)
   sendRef.current = onSend
   const latestKeyRef = useRef(latestKinKey)
   latestKeyRef.current = latestKinKey
+  const runningRef = useRef(running)
+  runningRef.current = running
+  const lastAgentErrorRef = useRef(lastAgentError)
+  lastAgentErrorRef.current = lastAgentError
   const speakRef = useRef(onSpeakingChange)
   speakRef.current = onSpeakingChange
+  const noticeRef = useRef(onNotice)
+  noticeRef.current = onNotice
 
   const streamRef = useRef<MediaStream>()
   const audioCtxRef = useRef<AudioContext>()
   const timerRef = useRef<number>()
+  const thinkingTimerRef = useRef<number>()
   const recRef = useRef<MediaRecorder>()
+  const abortRef = useRef<AbortController>()
   const playerRef = useRef<HTMLAudioElement>()
   const playUrlRef = useRef<string>()
   const pendingSinceRef = useRef<string>()
+  const thinkingSawRunningRef = useRef(false)
+  const thinkingErrorBeforeRef = useRef<string | null | undefined>(undefined)
+  const cooldownUntilRef = useRef(0)
+
+  const clearThinkingTimer = useCallback(() => {
+    if (thinkingTimerRef.current !== undefined) {
+      window.clearTimeout(thinkingTimerRef.current)
+      thinkingTimerRef.current = undefined
+    }
+  }, [])
+
+  const cleanupPlayer = useCallback(() => {
+    const audio = playerRef.current
+    if (audio) {
+      audio.onended = null
+      audio.onerror = null
+      audio.pause()
+      audio.src = ''
+      playerRef.current = undefined
+    }
+    if (playUrlRef.current) {
+      URL.revokeObjectURL(playUrlRef.current)
+      playUrlRef.current = undefined
+    }
+  }, [])
 
   const stopAll = useCallback(() => {
+    sessionTokenRef.current += 1
+    startingRef.current = false
     setCallPhase('off')
-    if (timerRef.current) { window.clearInterval(timerRef.current); timerRef.current = undefined }
+    if (!unmountedRef.current) setCallError(undefined)
+    clearThinkingTimer()
+    if (timerRef.current !== undefined) { window.clearInterval(timerRef.current); timerRef.current = undefined }
+    if (abortRef.current) { abortRef.current.abort(); abortRef.current = undefined }
     if (recRef.current) {
+      recRef.current.ondataavailable = null
       recRef.current.onstop = null
-      if (recRef.current.state === 'recording') recRef.current.stop()
+      try { if (recRef.current.state !== 'inactive') recRef.current.stop() } catch { /* ignore already-stopped */ }
       recRef.current = undefined
     }
     streamRef.current?.getTracks().forEach((t) => t.stop())
     streamRef.current = undefined
     void audioCtxRef.current?.close().catch(() => {})
     audioCtxRef.current = undefined
-    playerRef.current?.pause()
-    playerRef.current = undefined
-    if (playUrlRef.current) { URL.revokeObjectURL(playUrlRef.current); playUrlRef.current = undefined }
+    cleanupPlayer()
+    pendingSinceRef.current = undefined
+    thinkingSawRunningRef.current = false
+    thinkingErrorBeforeRef.current = undefined
+    cooldownUntilRef.current = 0
     speakRef.current?.(false)
-  }, [])
+  }, [clearThinkingTimer, cleanupPlayer, setCallPhase])
 
-  useEffect(() => () => stopAll(), [stopAll])
+  useEffect(() => {
+    unmountedRef.current = false
+    return () => {
+      unmountedRef.current = true
+      stopAll()
+    }
+  }, [stopAll])
 
   const startAll = async () => {
-    if (!ready) return onNotice('聊天还没准备好，稍等一下再开启语音陪伴')
-    onNotice(undefined)
+    if (startingRef.current || phaseRef.current !== 'off') return
+    if (!ready) return noticeRef.current('聊天还没准备好，稍等一下再开启语音陪伴')
+    startingRef.current = true
+    const token = ++sessionTokenRef.current
+    noticeRef.current(undefined)
+    setCallError(undefined)
+    setCallPhase('starting')
     let stream: MediaStream
     try {
+      if (!navigator.mediaDevices?.getUserMedia) throw new Error('no-media-devices')
       stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } })
     } catch {
-      return onNotice('打开麦克风失败：请在系统或浏览器里允许麦克风权限')
+      if (sessionTokenRef.current === token) {
+        startingRef.current = false
+        setCallPhase('off')
+        if (!unmountedRef.current) noticeRef.current('打开麦克风失败：请在系统或浏览器里允许麦克风权限')
+      }
+      return
+    }
+    if (unmountedRef.current || sessionTokenRef.current !== token) {
+      stream.getTracks().forEach((t) => t.stop())
+      if (sessionTokenRef.current === token) startingRef.current = false
+      return
+    }
+    let ctxAudio: AudioContext | undefined
+    let analyser: AnalyserNode
+    try {
+      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
+      ctxAudio = new AudioCtx()
+      const source = ctxAudio.createMediaStreamSource(stream)
+      analyser = ctxAudio.createAnalyser()
+      analyser.fftSize = 1024
+      source.connect(analyser)
+    } catch {
+      stream.getTracks().forEach((t) => t.stop())
+      void ctxAudio?.close().catch(() => {})
+      if (sessionTokenRef.current === token) {
+        startingRef.current = false
+        setCallPhase('off')
+        if (!unmountedRef.current) noticeRef.current('初始化麦克风音频失败，请重试')
+      }
+      return
     }
     streamRef.current = stream
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
-    const ctxAudio = new AudioCtx()
     audioCtxRef.current = ctxAudio
-    const source = ctxAudio.createMediaStreamSource(stream)
-    const analyser = ctxAudio.createAnalyser()
-    analyser.fftSize = 1024
-    source.connect(analyser)
+    startingRef.current = false
     const buf = new Uint8Array(analyser.fftSize)
     setCallPhase('listening')
 
     let lastSpeechAt = 0
     let recordStartedAt = 0
-    let cooldownUntil = 0
 
     const transcribeAndSend = async (audio: Blob) => {
-      const isOff = () => phaseRef.current === 'off'
-      if (isOff()) return
+      const stale = () => unmountedRef.current || sessionTokenRef.current !== token || phaseRef.current === 'off'
+      if (stale()) return
       setCallPhase('transcribing')
+      if (!unmountedRef.current) setCallError(undefined)
+      abortRef.current?.abort()
+      const controller = new AbortController()
+      abortRef.current = controller
       try {
-        const res = await fetch('api/kin/hear', { method: 'POST', body: audio })
+        const res = await fetch('api/kin/hear', { method: 'POST', body: audio, signal: controller.signal })
         const body = await res.json().catch(() => ({})) as { text?: string; error?: string }
-        if (isOff()) return
+        if (stale() || controller.signal.aborted) return
         if (!res.ok) throw new Error(body.error ?? `${res.status}`)
         const spoken = body.text?.trim() ?? ''
         if (!spoken) return setCallPhase('listening')
         pendingSinceRef.current = latestKeyRef.current ?? '__none__'
+        thinkingSawRunningRef.current = runningRef.current
+        thinkingErrorBeforeRef.current = lastAgentErrorRef.current
         setCallPhase('thinking')
-        if (!sendRef.current(spoken)) setCallPhase('listening')
+        const accepted = sendRef.current(spoken, () => {
+          if (stale() || phaseRef.current !== 'thinking') return
+          clearThinkingTimer()
+          setCallPhase('listening')
+        })
+        if (!accepted) setCallPhase('listening')
       } catch (err) {
-        onNotice('语音陪伴没听清：' + (err as Error).message)
-        if (!isOff()) setCallPhase('listening')
+        if (stale() || controller.signal.aborted) return
+        noticeRef.current('语音陪伴没听清：' + (err as Error).message)
+        setCallPhase('listening')
+      } finally {
+        if (abortRef.current === controller) abortRef.current = undefined
       }
     }
 
     timerRef.current = window.setInterval(() => {
-      if (phaseRef.current !== 'listening') return
+      if (sessionTokenRef.current !== token || phaseRef.current !== 'listening') return
       const now = Date.now()
-      if (now < cooldownUntil) return
+      if (now < cooldownUntilRef.current) return
       analyser.getByteTimeDomainData(buf)
       let sum = 0
       for (let i = 0; i < buf.length; i++) {
@@ -952,75 +1254,150 @@ function VoiceCompanion({ ready, running, latestKinKey, latestKinText, onSend, o
       if (rms > 0.028) {
         lastSpeechAt = now
         if (!recRef.current) {
-          const chunks: Blob[] = []
-          const take = new MediaRecorder(stream)
-          recordStartedAt = now
-          take.ondataavailable = (ev) => { if (ev.data.size) chunks.push(ev.data) }
-          take.onstop = () => {
-            recRef.current = undefined
-            if (phaseRef.current === 'off') return
-            const elapsed = Date.now() - recordStartedAt
-            const blob = new Blob(chunks, { type: take.mimeType })
-            if (elapsed < 450 || blob.size < 400) {
-              if (phaseRef.current === 'listening') setCallPhase('listening')
-              return
+          try {
+            const chunks: Blob[] = []
+            const take = new MediaRecorder(stream)
+            recordStartedAt = now
+            take.ondataavailable = (ev) => { if (ev.data.size) chunks.push(ev.data) }
+            take.onstop = () => {
+              if (recRef.current === take) recRef.current = undefined
+              if (unmountedRef.current || sessionTokenRef.current !== token || phaseRef.current === 'off') return
+              const elapsed = Date.now() - recordStartedAt
+              const blob = new Blob(chunks, { type: take.mimeType })
+              if (elapsed < 450 || blob.size < 400) {
+                if (phaseRef.current === 'listening') setCallPhase('listening')
+                return
+              }
+              void transcribeAndSend(blob)
             }
-            void transcribeAndSend(blob)
+            take.start()
+            recRef.current = take
+          } catch {
+            recRef.current = undefined
           }
-          take.start()
-          recRef.current = take
         }
       } else if (recRef.current && (now - lastSpeechAt >= 950 || now - recordStartedAt >= 30_000)) {
-        recRef.current.stop()
+        try { if (recRef.current.state !== 'inactive') recRef.current.stop() } catch { recRef.current = undefined }
       }
-      cooldownUntil = 0
     }, 60)
   }
 
-  // When a new reply finishes while waiting in `'thinking'`, synthesize WAV and speak it back.
+  // While waiting in `'thinking'`, speak when a new reply finishes or recover to `'listening'` on error/silent turn.
   useEffect(() => {
-    if (phase !== 'thinking' || running || !latestKinKey || !latestKinText || latestKinKey === pendingSinceRef.current) return
-    pendingSinceRef.current = latestKinKey
-    setCallPhase('speaking')
-    speakRef.current?.(true)
-    const textToSpeak = latestKinText.trim().slice(0, 1200)
-    void fetch('api/kin/speak', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ text: textToSpeak }),
-    })
-      .then(async (res) => {
-        if (!res.ok) throw new Error(`${res.status}`)
-        return res.blob()
+    if (phase !== 'thinking') {
+      clearThinkingTimer()
+      return
+    }
+    const token = sessionTokenRef.current
+    const hasNewReply = Boolean(!running && latestKinKey && latestKinText?.trim() && latestKinKey !== pendingSinceRef.current)
+    if (hasNewReply) {
+      clearThinkingTimer()
+      pendingSinceRef.current = latestKinKey
+      thinkingSawRunningRef.current = false
+      setCallError(undefined)
+      setCallPhase('speaking')
+      speakRef.current?.(true)
+      const textToSpeak = latestKinText!.trim().slice(0, 1200)
+      abortRef.current?.abort()
+      const controller = new AbortController()
+      abortRef.current = controller
+      void fetch('api/kin/speak', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: textToSpeak }),
+        signal: controller.signal,
       })
-      .then(async (blob) => {
-        if (phaseRef.current !== 'speaking') return
-        if (playUrlRef.current) URL.revokeObjectURL(playUrlRef.current)
-        const url = URL.createObjectURL(blob)
-        playUrlRef.current = url
-        const audio = new Audio(url)
-        playerRef.current = audio
-        const finish = () => {
+        .then(async (res) => {
+          if (!res.ok) {
+            const body = await res.json().catch(() => ({})) as { error?: string }
+            throw new Error(body.error || `${res.status} ${res.statusText}`.trim())
+          }
+          return res.blob()
+        })
+        .then(async (blob) => {
+          if (unmountedRef.current || controller.signal.aborted || sessionTokenRef.current !== token || phaseRef.current !== 'speaking') return
+          cleanupPlayer()
+          const url = URL.createObjectURL(blob)
+          playUrlRef.current = url
+          const audio = new Audio(url)
+          playerRef.current = audio
+          let finished = false
+          const finish = (failed: boolean, msg?: string) => {
+            if (finished) return
+            finished = true
+            if (playerRef.current === audio) cleanupPlayer()
+            else if (playUrlRef.current === url) { URL.revokeObjectURL(url); playUrlRef.current = undefined }
+            if (unmountedRef.current || sessionTokenRef.current !== token) return
+            speakRef.current?.(false)
+            if (failed) setCallError(`语音播报失败：${msg || '音频播放出错'}`)
+            if (phaseRef.current !== 'off') {
+              cooldownUntilRef.current = Date.now() + SPEAK_COOLDOWN_MS
+              setCallPhase('listening')
+            }
+          }
+          audio.onended = () => finish(false)
+          audio.onerror = () => finish(true)
+          await audio.play().catch((err: unknown) => {
+            finish(true, err instanceof Error ? err.message : undefined)
+          })
+        })
+        .catch((err: unknown) => {
+          cleanupPlayer()
+          if (unmountedRef.current || controller.signal.aborted || sessionTokenRef.current !== token) return
           speakRef.current?.(false)
-          if (playUrlRef.current === url) { URL.revokeObjectURL(url); playUrlRef.current = undefined }
-          if (phaseRef.current !== 'off') setTimeout(() => { if (phaseRef.current !== 'off') setCallPhase('listening') }, 250)
+          const msg = err instanceof Error && err.message ? err.message : '语音合成失败'
+          setCallError(`语音播报失败：${msg}`)
+          if (phaseRef.current !== 'off') {
+            cooldownUntilRef.current = Date.now() + SPEAK_COOLDOWN_MS
+            setCallPhase('listening')
+          }
+        })
+        .finally(() => {
+          if (abortRef.current === controller) abortRef.current = undefined
+        })
+      return
+    }
+
+    if (running) {
+      thinkingSawRunningRef.current = true
+      clearThinkingTimer()
+      return
+    }
+
+    if (lastAgentError && lastAgentError !== thinkingErrorBeforeRef.current) {
+      clearThinkingTimer()
+      thinkingSawRunningRef.current = false
+      noticeRef.current(`KIN 刚才没能回复：${lastAgentError}`)
+      setCallPhase('listening')
+      return
+    }
+
+    if (thinkingTimerRef.current === undefined) {
+      const waitMs = thinkingSawRunningRef.current ? THINKING_SETTLE_MS : THINKING_START_TIMEOUT_MS
+      thinkingTimerRef.current = window.setTimeout(() => {
+        thinkingTimerRef.current = undefined
+        if (unmountedRef.current || sessionTokenRef.current !== token || phaseRef.current !== 'thinking' || runningRef.current) return
+        const sawRun = thinkingSawRunningRef.current
+        thinkingSawRunningRef.current = false
+        if (lastAgentErrorRef.current) {
+          noticeRef.current(`KIN 刚才没能回复：${lastAgentErrorRef.current}`)
+        } else if (!sawRun) {
+          noticeRef.current('暂时没收到回复，已继续聆听')
         }
-        audio.onended = finish
-        audio.onerror = finish
-        await audio.play()
-      })
-      .catch(() => {
-        speakRef.current?.(false)
-        if (phaseRef.current !== 'off') setCallPhase('listening')
-      })
-  }, [phase, running, latestKinKey, latestKinText])
+        setCallPhase('listening')
+      }, waitMs)
+    }
+  }, [phase, running, latestKinKey, latestKinText, lastAgentError, clearThinkingTimer, cleanupPlayer, setCallPhase])
 
   return (
-    <button type="button" className="kin-call-btn" data-phase={phase === 'off' ? undefined : phase}
-      onClick={() => { if (phase === 'off') void startAll(); else stopAll() }}>
-      <Headphones size={14} />
-      <span>{CALL_LABELS[phase]}</span>
-    </button>
+    <div className="kin-call">
+      {callError ? <span className="kin-call-error" role="status" title={callError}>{callError}</span> : null}
+      <button type="button" className="kin-call-btn" data-phase={phase === 'off' ? undefined : phase}
+        onClick={() => { if (phase === 'off') void startAll(); else stopAll() }}>
+        <Headphones size={14} />
+        <span>{CALL_LABELS[phase]}</span>
+      </button>
+    </div>
   )
 }
 
@@ -1029,7 +1406,7 @@ function textOf(content: readonly { type: string; text?: string }[]): string {
 }
 
 /** A tool call as one line of what she did. */
-function actOf(name: string, raw: string): string {
+export function actOf(name: string, raw: string): string {
   let args: Record<string, unknown> = {}
   try { args = JSON.parse(raw) } catch { /* a call cut short keeps its name */ }
   const said = (...keys: string[]) => {
@@ -1043,6 +1420,7 @@ function actOf(name: string, raw: string): string {
     case 'send_message': return '给小帮手捎了句话' + said('message', 'text')
     case 'list_agents': return '看了看小帮手们在忙什么'
     case 'kin_delegate': return (args.team ? '交给一队帮手' : '交给帮手') + said('title', 'task')
+    case 'kin_background': return '交给后台去办了' + said('title', 'task', 'goal')
     case 'kin_work': return '看了看手头的活'
     case 'kin_work_tell': return '给帮手捎了句话' + said('message')
     case 'kin_work_stop': return '叫停了一个帮手'
@@ -1052,6 +1430,7 @@ function actOf(name: string, raw: string): string {
     case 'web_fetch': return '翻了翻网页' + said('url')
     case 'kin_recall': return '回想了一下' + said('about')
     case 'kin_calendar': return '翻了翻日程'
+    case 'kin_remind': return '定了个提醒' + said('text', 'title', 'what')
     case 'kin_daily_plan': return args.action === 'add' ? '记了一条今日打算' + said('text') : args.action === 'done' ? '勾选完成了一条今日打算' : args.action === 'undone' ? '改回了一条今日打算' : args.action === 'remove' ? '去掉了一条今日打算' : '看了看今日打算'
     case 'kin_calendar_mark': return args.remove ? '从日程上去掉了一段日子' : args.text ? '在日程上记了一段日子' + said('text') : '看了看日程上记着的日子'
     case 'kin_routine': return args.action === 'add' ? '给自己定了件常做的事' + said('what') : args.action === 'remove' ? '去掉了一件常做的事' : '看了看给自己定的事'
@@ -1069,6 +1448,7 @@ function actOf(name: string, raw: string): string {
     case 'kin_conversations': return args.who ? '看了看和' + args.who + '的对话' : '看了看别处的对话'
     case 'kin_reply': return args.choice === 'later' ? '想晚点再回' : args.choice === 'merge' ? '等你下一句一起回' : '这次先不回'
     case 'kin_note': return '在心里记了一笔'
+    case 'report_private_moment': return '记下了此刻的心动'
     case 'kin_persona': return '更新自己的人设'
     case 'read_autonomous_plans': return '翻了翻自己的计划'
     case 'manage_autonomous_plan': return action() === 'create' ? '定了个计划' : '改了改计划'

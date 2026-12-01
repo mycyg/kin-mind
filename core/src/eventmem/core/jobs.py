@@ -160,6 +160,24 @@ class Worker:
             return None
         now_seconds = time.time()
         paused = sorted(kind for kind, until in self.paused.items() if until > now_seconds)
+        # Cheap read-only pre-check so an idle worker does not acquire BEGIN IMMEDIATE every tick.
+        with self.engine.db.connect() as rconn:
+            has_work = bool(
+                rconn.execute(
+                    "SELECT 1 FROM jobs WHERE (state IN ('pending','retry') AND available<=?) OR (state='running' AND lease_until<?) LIMIT 1",
+                    (now_seconds, now_seconds),
+                ).fetchone()
+            )
+            if not has_work:
+                has_orphan = bool(
+                    rconn.execute(
+                        "SELECT 1 FROM jobs j WHERE j.state='pending' AND EXISTS("
+                        "SELECT 1 FROM job_dependencies d JOIN jobs parent ON parent.id=d.dependency_id "
+                        "WHERE d.job_id=j.id AND parent.state IN ('failed','canceled')) LIMIT 1"
+                    ).fetchone()
+                )
+                if not has_orphan:
+                    return None
         with self.engine.db.connect(write=True) as conn:
             foreground = bool(conn.execute("SELECT 1 FROM mind_foreground_leases WHERE expires_at>? LIMIT 1", (time.time(),)).fetchone())
             expired = conn.execute("SELECT * FROM jobs WHERE state='running' AND lease_until<? AND attempts>=max_attempts",

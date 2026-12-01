@@ -49,12 +49,35 @@ export class Reaching {
     return this.status[OWNER]!
   }
 
-  /** Where she would reach someone: the conversation they last spoke to her in (the desktop chat for the owner otherwise). */
+  /** Where she would reach someone: prefers healthy connected channels, failing over from dead (`login-required`/`failed`/`stopped`) transports. */
   placeOf(id: string): Place | undefined {
+    const transports = this.host.ctx.get('kinTransports')
+    const present = (channel: string) => channel === 'app' || !transports || Boolean(transports.get(channel))
+    const healthy = (channel: string) => {
+      if (channel === 'app' || !transports) return true
+      const transport = transports.get(channel)
+      if (!transport) return false
+      const state = transport.status?.().state
+      return state !== 'login-required' && state !== 'failed' && state !== 'stopped'
+    }
     const key = this.activity(id).via ?? (id === OWNER ? 'app' : undefined)
     const conversation = key ? this.host.conversations()[key] : undefined
     if (key === 'app') return { key, channel: 'app', address: { chat: 'app', kind: 'direct' } }
-    return conversation?.address && { key: key!, channel: conversation.channel, address: conversation.address }
+    if (conversation?.address && healthy(conversation.channel)) {
+      return { key: key!, channel: conversation.channel, address: conversation.address }
+    }
+    for (const [altKey, alt] of Object.entries(this.host.conversations())) {
+      if ((alt.recipient ?? OWNER) !== id || altKey === 'app') continue
+      if (alt.address && healthy(alt.channel)) return { key: altKey, channel: alt.channel, address: alt.address }
+    }
+    if (id === OWNER) return { key: 'app', channel: 'app', address: { chat: 'app', kind: 'direct' } }
+    if (conversation?.address && present(conversation.channel)) {
+      return { key: key!, channel: conversation.channel, address: conversation.address }
+    }
+    for (const [altKey, alt] of Object.entries(this.host.conversations())) {
+      if ((alt.recipient ?? OWNER) !== id || altKey === 'app') continue
+      if (alt.address && present(alt.channel)) return { key: altKey, channel: alt.channel, address: alt.address }
+    }
   }
 
   /** Only known people with a matching, still-bound conversation can receive cross-person wishes. */
@@ -99,6 +122,7 @@ export class Reaching {
   may(delivery: Delivery): boolean {
     const rules = this.rules()
     if (delivery.kind === 'reply' || delivery.kind === 'notice') return true
+    if (delivery.kind === 'relay' && delivery.selfRelay) return true
     if (quiet(rules)) return false
     if (delivery.kind === 'reminder') return true
     if (asked(this.activity(delivery.recipient))) return false
@@ -192,28 +216,51 @@ export class Reaching {
     }
     if (!text) return cancel('draft-failed', { ...read, failure: { category: 'model-output', stage: 'contact-draft-output', code: 'contact-draft-empty-output', retry_condition: 'deepseek-decision' } })
     if (!place || this.held(target)) return cancel('Delivery conditions changed before sending', read)
+    const cancelShare = () => this.host.mind.call('share-cancel', { draft_id: attempt.id })
+      .catch((error: Error) => this.host.log(`contact: share-cancel failed for ${attempt.id}: ${error.message}`))
     // What she shares from what she found out is kept per person, so the same thing is not told twice.
+    let shareReserved = false
     if (decision.references?.length) {
-      await call('sharing-preflight', { draft_id: attempt.id, recipient: target.id, references: decision.references })
+      try {
+        await call('sharing-preflight', { draft_id: attempt.id, recipient: target.id, references: decision.references })
+        shareReserved = true
+      } catch (error) {
+        await cancelShare()
+        throw error
+      }
     }
     // Kept before Core hears of it, so a restart finishes it; the minute that keeps deliveries waits for Core's answer.
     const transports = this.host.ctx.get('kinTransports')
-    const pickedSticker = decision.sticker ? transports?.stickers(decision.sticker)[0] : undefined
+    const pickedSticker = decision.sticker
+      ? ((await transports?.stickersAsync?.(decision.sticker))?.[0] ?? transports?.stickers(decision.sticker)[0])
+      : undefined
+    const stickerFile = pickedSticker
+      ? (place.channel !== 'app' ? (await transports?.prepareSticker?.(pickedSticker.file)) ?? pickedSticker.file : pickedSticker.file)
+      : undefined
     const [delivery, pending] = await this.deliveries.prepare(attempt.id, async () => {
-      const delivery = this.deliveries.open({
-        id: attempt.id, kind: 'contact', key: place.key, recipient: target.id, transport: place.channel,
-        to: place.address, parts: [
-          ...decision.bubbles.map((bubble) => ({ text: bubble })),
-          ...(pickedSticker ? [{ file: pickedSticker.file, kind: 'image' as const }] : []),
-        ],
-      })
-      const pending = await call('settle', { attempt_id: attempt.id, state: 'pending', ...chosen, ...read, text, outbound: { id: attempt.id, text, bubbles: decision.bubbles } })
-      if (pending.state === 'canceled') this.deliveries.mark(delivery.id, { state: 'cancelled', remembered: true, reason: pending.reason })
-      return [delivery, pending] as const
+      let delivery: Delivery | undefined
+      try {
+        delivery = this.deliveries.open({
+          id: attempt.id, kind: 'contact', key: place.key, recipient: target.id, transport: place.channel,
+          to: place.address, parts: [
+            ...decision.bubbles.map((bubble) => ({ text: bubble })),
+            ...(pickedSticker && stickerFile ? [{ file: stickerFile, kind: 'image' as const, stickerId: pickedSticker.id, label: pickedSticker.description }] : []),
+          ],
+        })
+        const pending = await call('settle', { attempt_id: attempt.id, state: 'pending', ...chosen, ...read, text, outbound: { id: attempt.id, text, bubbles: decision.bubbles } })
+        if (pending.state === 'canceled') {
+          this.deliveries.mark(delivery.id, { state: 'cancelled', remembered: true, reason: pending.reason })
+          if (shareReserved) await cancelShare()
+        }
+        return [delivery, pending] as const
+      } catch (error) {
+        if (delivery) this.deliveries.discard(delivery.id)
+        if (shareReserved) await cancelShare()
+        throw error
+      }
     })
     if (pending.state === 'canceled') return { state: 'idle', reason: pending.reason }
-    const sent = await this.conversations.queue(place.key, () => this.deliveries.send(delivery.id, () => this.may(delivery))) as Delivery
-    if (pickedSticker && sent.state === 'accepted') transports?.usedSticker(pickedSticker.id)
+    const sent = await this.conversations.queue(place.key, () => this.deliveries.send(delivery.id, () => this.may(delivery)), { propagate: true })
     return { state: sent.state === 'accepted' ? 'complete' : sent.state, reason: sent.reason }
   }
 
@@ -231,13 +278,29 @@ export class Reaching {
       this.failed(group.id)
       throw error
     })
-    this.conversations.considered(place.key, fresh.map((heard) => heard.id))
+    this.note(group.id, { failures: undefined })
+    // Re-check whether an @-mention already flushed these messages while drafting, or rules changed.
+    const currentBacklog = new Set(this.conversations.backlog(place.key).map((heard) => heard.id))
+    const stillPresent = fresh.filter((heard) => currentBacklog.has(heard.id))
+    this.conversations.considered(place.key, stillPresent.map((heard) => heard.id))
+    if (!stillPresent.length) return { state: 'idle', reason: 'already-handled' }
+    if (this.held(group, true)) return { state: 'waiting', reason: this.held(group, true) }
     if (decision.action !== 'send' || !decision.bubbles.length) return { state: 'idle', reason: 'chose-to-wait' }
+    const transports = this.host.ctx.get('kinTransports')
+    const pickedSticker = decision.sticker
+      ? ((await transports?.stickersAsync?.(decision.sticker))?.[0] ?? transports?.stickers(decision.sticker)[0])
+      : undefined
+    const stickerFile = pickedSticker
+      ? (place.channel !== 'app' ? (await transports?.prepareSticker?.(pickedSticker.file)) ?? pickedSticker.file : pickedSticker.file)
+      : undefined
     const delivery = this.deliveries.open({
-      id: `chime:${place.key}:${fresh.at(-1)!.id}`, kind: 'chime', key: place.key, recipient: group.id,
-      transport: place.channel, to: place.address, parts: decision.bubbles.map((bubble) => ({ text: bubble })),
+      id: `chime:${place.key}:${stillPresent.at(-1)!.id}`, kind: 'chime', key: place.key, recipient: group.id,
+      transport: place.channel, to: place.address, parts: [
+        ...decision.bubbles.map((bubble) => ({ text: bubble })),
+        ...(pickedSticker && stickerFile ? [{ file: stickerFile, kind: 'image' as const, stickerId: pickedSticker.id, label: pickedSticker.description }] : []),
+      ],
     })
-    const sent = await this.conversations.queue(place.key, () => this.deliveries.send(delivery.id, () => this.may(delivery))) as Delivery
+    const sent = await this.conversations.queue(place.key, () => this.deliveries.send(delivery.id, () => this.may(delivery)), { propagate: true })
     return { state: sent.state === 'accepted' ? 'complete' : sent.state }
   }
 

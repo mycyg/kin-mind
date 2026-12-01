@@ -133,6 +133,8 @@ def wire_request(profile, body):
             if kind == 'text':
                 if assistant is not None:
                     assistant['content'] = (assistant['content'] or '') + block['text']
+                elif messages and messages[-1].get('role') == message['role'] and isinstance(messages[-1].get('content'), str):
+                    messages[-1]['content'] += '\n' + block['text']
                 else:
                     messages.append({'role': message['role'], 'content': block['text']})
             elif kind == 'image':

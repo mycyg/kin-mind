@@ -306,3 +306,12 @@ body[data-ds-dark-theme] .kin-cal-time, body[data-ds-dark-theme] .kin-cal-date, 
   .kin-cal-head > .kin-numeral { font-size: 42px; }
   .kin-cal-head h3 { font-size: 22px; }
 }
+
+/* Routines & inline edit */
+.kin-routine-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.kin-routine-row[data-paused] .kin-routine-main { opacity: .62; }
+.kin-routine-main { flex: 1; min-width: 0; }
+.kin-routine-title { margin: 0 0 2px; display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 13.5px; }
+.kin-routine-acts { display: inline-flex; align-items: center; gap: 8px; flex: none; }
+.kin-cal-edit-form { width: 100%; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--kin-hairline); display: flex; flex-direction: column; gap: 8px; }
+.kin-cal-edit-btn { margin-inline: 4px; font-size: 11.5px; }

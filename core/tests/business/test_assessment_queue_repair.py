@@ -107,7 +107,14 @@ def ds_provider(mind, asked, monkeypatch):
     def respond(request):
         body = json.loads(request.content)
         tool = body["tools"][0]["name"]
-        payload = json.loads(body["messages"][0]["content"])
+        content = body["messages"][0]["content"]
+        if isinstance(content, list):
+            payload = {}
+            for block in content:
+                if block.get("type") == "text":
+                    payload.update(json.loads(block["text"]))
+        else:
+            payload = json.loads(content)
         asked.append({"tool": tool, "max_tokens": body.get("max_tokens"), "budget_tokens": payload.get("budget_tokens")})
         if tool == "submit_compression":
             answer = {"entries": [{"item_ids": payload["allowed_item_ids"], "summary": "她说周末想去海边拍照。"}], "omitted_ids": []}

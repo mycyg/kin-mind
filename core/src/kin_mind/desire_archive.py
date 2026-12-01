@@ -177,7 +177,15 @@ def let_go(conn, scope, identifier):
     return bool(row) and row[0] not in TERMINAL
 
 
-def intent(conn, scope, exploration_id, sharing_revision, *, exclude=None):
+def status_of(conn, scope, identifier):
+    """Return the archived status of `identifier`, or None if not in `mind_desire_archive`."""
+    if not identifier or not installed(conn):
+        return None
+    row = conn.execute("SELECT status FROM mind_desire_archive WHERE scope=? AND id=?", (scope, identifier)).fetchone()
+    return row[0] if row else None
+
+
+def intent(conn, scope, exploration_id, sharing_revision, *, exclude=None, recipient_person_id=None):
     """Whether a finished archived wish already carries the contact intent for this sharing decision.
 
     A sharing decision may have one contact intent, and the live check reads every wish whatever its
@@ -186,12 +194,15 @@ def intent(conn, scope, exploration_id, sharing_revision, *, exclude=None):
     block: the decision may be raised again."""
     if not exploration_id or sharing_revision is None or not installed(conn):
         return False
-    row = conn.execute(
-        "SELECT id FROM mind_desire_archive WHERE scope=? AND exploration_id=? AND sharing_revision=?"
-        " AND status IN ('completed','abandoned')"
-        + (" AND id<>?" if exclude else "") + " LIMIT 1",
-        (scope, exploration_id, sharing_revision) + ((exclude,) if exclude else ()),
-    ).fetchone()
+    where = "scope=? AND exploration_id=? AND sharing_revision=? AND status IN ('completed','abandoned')"
+    args = [scope, exploration_id, sharing_revision]
+    if recipient_person_id is not None:
+        where += " AND COALESCE(json_extract(data,'$.recipient_person_id'),'person:person_a')=?"
+        args.append(recipient_person_id)
+    if exclude:
+        where += " AND id<>?"
+        args.append(exclude)
+    row = conn.execute(f"SELECT id FROM mind_desire_archive WHERE {where} LIMIT 1", args).fetchone()
     return bool(row)
 
 

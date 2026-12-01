@@ -3,18 +3,21 @@
  * envelope for letters, a framed diary, her wishes, where she wandered, her memories, the week on her
  * calendar). A tile opens into its place; the title glides along, and a round glass button brings you back.
  */
-import { useState, type CSSProperties, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import {
-  activeWish, api, useApi, useDiary,
-  type CreationArtifact, type CreationItem, type Diary, type DiaryEntry, type Dreams, type Explore, type Home, type Letters, type Memory, type Wish,
+  activeWish, api, invalidateApi, useApi, useDiary,
+  type CreationArtifact, type CreationItem, type Diary, type DiaryEntry, type Dreams, type Explore, type ExploreControls, type Home, type Letters, type Memory, type MemoryTopic, type WindowNotes, type Wish, type WorldSummary,
 } from './api.js'
 import { CalendarView, dayKey, useWeek } from './Calendar.js'
 import { Back, Bubble, Craft, Mail, Moon, Search, Sparkle } from './icons.js'
+import { MemesView } from './Memes.js'
+import { RichText } from './RichText.js'
 import { Outing } from './steward/Outing.js'
+import { StaleBanner } from './StaleBanner.js'
 import { stamp } from '../render.js'
 import { ago, calendarDay, clock, day, isoDay, night } from './time.js'
 
-export type Place = 'dreams' | 'letters' | 'diary' | 'wishes' | 'wander' | 'memories' | 'calendar'
+export type Place = 'dreams' | 'letters' | 'diary' | 'wishes' | 'wander' | 'memories' | 'calendar' | 'window-notes' | 'memes'
 
 const PLACES: Record<Place, { title: string; sub: string }> = {
   calendar: { title: 'Calendar', sub: '等在前面的，还没做的，和过去的日子留下的' },
@@ -23,7 +26,9 @@ const PLACES: Record<Place, { title: string; sub: string }> = {
   diary: { title: 'Diary', sub: '她写下的这些天' },
   wishes: { title: 'Wishes', sub: '她想做的事，和在做的计划' },
   wander: { title: 'Wander', sub: '她想弄明白的，和出门找到的' },
-  memories: { title: 'Memories', sub: '问问她记不记得' },
+  memories: { title: 'Memories', sub: '问问她记不记得，也可以帮她整理记忆' },
+  'window-notes': { title: 'Moments', sub: '这一段的我们，聊完留下的片段小记' },
+  memes: { title: 'Stickers', sub: '她的表情包，收藏、搜索和整理' },
 }
 
 export const CONCERN_KINDS: Record<string, string> = { care: '牵挂', anticipation: '期待', curiosity: '好奇', distress: '难受', shared_plan: '约好的' }
@@ -60,6 +65,8 @@ export function World({ home, place, go, openSettings, talk }: {
       {place === 'wander' ? <Wander talk={talk} /> : null}
       {place === 'memories' ? <Recall /> : null}
       {place === 'calendar' ? <CalendarView go={go} day={day} talk={talk} /> : null}
+      {place === 'window-notes' ? <WindowNotesView openSettings={openSettings} /> : null}
+      {place === 'memes' ? <MemesView /> : null}
     </div>
   )
 }
@@ -70,19 +77,30 @@ const named = (place: Place) => ({ viewTransitionName: 'kin-' + place }) as CSSP
 const isFresh = (iso?: string | null) => Boolean(iso && Date.now() - Date.parse(iso) < 86_400_000)
 
 function Collection({ home, open }: { home: Home | undefined; open: (place: Place) => void }) {
-  const dreams = useApi<Dreams>('api/kin/dreams', 30_000)
-  const letters = useApi<Letters>('api/kin/letters', 30_000)
-  const diary = useApi<Diary>('api/kin/diary', 30_000)
-  const explore = useApi<Explore>('api/kin/explore', 30_000)
-  const creations = useApi<{ creations: CreationItem[] }>('api/kin/creations', 60_000)
-  const wishes = home?.state.desires.filter(activeWish) ?? []
-  const sealed = letters.data?.items.filter((item) => item.state === 'sealed').length ?? 0
-  const dream = dreams.data?.dreams[0]
-  const pages = diary.data?.total ?? diary.data?.entries.length ?? 0
-  const wandered = explore.data?.explorations[0]
+  // Single summary poll replaces 5-6 full-payload polls; gracefully falls back to diary route if summary is absent.
+  const summary = useApi<WorldSummary>('api/kin/world/summary', 30_000)
+  const hasSummaryDiary = Boolean(summary.data && 'diary' in summary.data)
+  const fallbackDiary = useApi<Diary>(!hasSummaryDiary && (summary.error || summary.data !== undefined) ? 'api/kin/diary' : undefined, 30_000)
   const week = useWeek()
-  const crafted = creations.data?.creations ?? []
-  const letterFresh = Boolean(letters.data?.items.some((item) => item.state === 'opened' && isFresh(item.opened_at)))
+  const wishes = home?.state.desires.filter(activeWish) ?? []
+
+  const sum = summary.data
+  const diaryCount = hasSummaryDiary ? (sum?.diary?.count ?? 0) : (fallbackDiary.data?.total ?? fallbackDiary.data?.entries.length ?? 0)
+  const diaryNote = hasSummaryDiary
+    ? (diaryCount ? `${diaryCount} 页` : '还没写')
+    : !fallbackDiary.data
+      ? (fallbackDiary.error ? '日记暂时没读出来，点开重试' : '正在翻日记…')
+      : diaryCount ? `${diaryCount} 页` : '还没写'
+  const diaryFresh = hasSummaryDiary ? isFresh(sum?.diary?.latest) : isFresh(fallbackDiary.data?.entries[0]?.at)
+
+  const dreamCount = sum?.dreams?.count ?? 0
+  const letterReady = sum?.letters?.ready ?? 0
+  const letterPending = sum?.letters?.pending ?? 0
+  const creationsCount = sum?.creations?.count ?? 0
+  const wanderCount = sum?.wander?.count ?? 0
+  const notesCount = sum?.windowNotes?.count ?? 0
+  const notesEnabled = sum?.windowNotes?.enabled
+  const memesCount = sum?.memes?.count ?? 0
 
   const tile = (place: Place, note: ReactNode, art?: ReactNode, fresh?: boolean) => (
     <button type="button" className="kin-tile" data-tile={place} onClick={() => open(place)} aria-label={PLACES[place].sub}>
@@ -101,14 +119,18 @@ function Collection({ home, open }: { home: Home | undefined; open: (place: Plac
       </header>
       <div className="kin-bento">
         {tile('dreams',
-          dream ? `${night(dream.at)}：${clip(dream.text, 34)}` : dreams.data?.generation_enabled === false ? '她还不会做梦' : '还没有梦',
-          <><i className="kin-art-moon" /><i className="kin-art-stars" /></>, isFresh(dream?.at))}
-        {tile('letters', sealed ? `${sealed} 封还封着` : '写一封以后才能拆的信', <><i className="kin-art-flap" /><i className="kin-art-seal" /></>, letterFresh)}
-        {tile('diary', diary.error ? '日记暂时没读出来，点开重试' : !diary.data ? '正在翻日记…' : pages ? `${pages} 页` : '还没写', <i className="kin-art-frame" />, isFresh(diary.data?.entries[0]?.at))}
-        {tile('wishes', crafted.length ? `心愿 · ${crafted.length} 件手作` : '心愿', <strong className="kin-numeral kin-tile-count">{wishes.length}</strong>, isFresh(crafted[0]?.finished_at))}
-        {tile('wander', wandered ? clip(wandered.title ?? wandered.text ?? '', 30) : '还没出门探索过', <i className="kin-art-horizon" />, isFresh(wandered?.at))}
+          dreamCount ? `${dreamCount} 个梦` : '还没有梦',
+          <><i className="kin-art-moon" /><i className="kin-art-stars" /></>, isFresh(sum?.dreams?.latest))}
+        {tile('letters',
+          letterReady ? `${letterReady} 封可以拆了` : letterPending ? `${letterPending} 封还封着` : '写一封以后才能拆的信',
+          <><i className="kin-art-flap" /><i className="kin-art-seal" /></>, letterReady > 0)}
+        {tile('diary', diaryNote, <i className="kin-art-frame" />, diaryFresh)}
+        {tile('wishes', creationsCount ? `心愿 · ${creationsCount} 件手作` : '心愿', <strong className="kin-numeral kin-tile-count">{wishes.length}</strong>, Boolean(sum?.creations?.fresh))}
+        {tile('wander', wanderCount ? `出门探索过 ${wanderCount} 次` : '还没出门探索过', <i className="kin-art-horizon" />, isFresh(sum?.wander?.latest))}
         {tile('memories', '她记得你们聊过的事', <Constellation />)}
         {tile('calendar', week.note, week.art)}
+        {tile('window-notes', notesEnabled === false ? '在设置里开启' : notesCount ? `${notesCount} 段小记` : '这一段的我们')}
+        {tile('memes', memesCount ? `${memesCount} 张表情` : '收集和整理表情包')}
       </div>
     </div>
   )
@@ -141,7 +163,7 @@ export function Wishes({ wishes, talk }: { wishes: Wish[]; talk?: (text: string)
       {wishes.map((wish) => (
         <li key={wish.id} className="kin-list-item">
           <span className="kin-list-body">
-            {wish.kind ? <span className="kin-tag">{WISH_KINDS[wish.kind]}</span> : null}
+            {wish.kind && WISH_KINDS[wish.kind] ? <span className="kin-tag">{WISH_KINDS[wish.kind]}</span> : null}
             {wish.content ?? wish.topic}
             <span className="kin-dim"> · {WISH_STATES[wish.status] ?? wish.status}</span>
           </span>
@@ -158,7 +180,7 @@ export function Wishes({ wishes, talk }: { wishes: Wish[]; talk?: (text: string)
 
 function WishesView({ home, toDay, talk }: { home: Home | undefined; toDay: (at: string) => void; talk?: (text: string) => void }) {
   const wishes = home?.state.desires.filter(activeWish) ?? []
-  const plans = home?.plans.filter((plan) => plan.status === 'active') ?? []
+  const plans = home?.plans.filter((plan) => !['done', 'completed', 'abandoned', 'cancelled'].includes(plan.status)) ?? []
   return (
     <>
       <Outing kind="creation" />
@@ -204,28 +226,35 @@ function Creations({ talk }: { talk?: (text: string) => void }) {
   const { data, error, reload } = useApi<{ creations: CreationItem[] }>('api/kin/creations', 60_000)
   const [preview, setPreview] = useState<{ itemId: string; artifact: CreationArtifact }>()
   const [texts, setTexts] = useState<Record<string, { text?: string; error?: string; loading?: boolean }>>({})
+  const [rawMd, setRawMd] = useState<Record<string, boolean>>({})
 
-  if (error) return <Failed error={error} retry={reload} />
-  if (!data || !data.creations.length) return null
+  if (!data) return error ? <Failed error={error} retry={() => void reload()} /> : null
+  if (!data.creations.length) return error ? <Failed error={error} retry={() => void reload()} /> : null
+
+  const loadText = (path: string) => {
+    setTexts((now) => ({ ...now, [path]: { loading: true } }))
+    void fetch('api/kin/creations/file?path=' + encodeURIComponent(path))
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`${res.status}`)
+        return res.text()
+      })
+      .then((text) => setTexts((now) => ({ ...now, [path]: { text } })))
+      .catch(() => setTexts((now) => ({ ...now, [path]: { error: '没能打开这件文件' } })))
+  }
 
   const openArtifact = (itemId: string, artifact: CreationArtifact) => {
     if (preview?.itemId === itemId && preview.artifact.path === artifact.path) return setPreview(undefined)
     setPreview({ itemId, artifact })
-    if (artifactKind(artifact.name) === 'text' && !texts[artifact.path]) {
-      setTexts((now) => ({ ...now, [artifact.path]: { loading: true } }))
-      void fetch('api/kin/creations/file?path=' + encodeURIComponent(artifact.path))
-        .then(async (res) => {
-          if (!res.ok) throw new Error(`${res.status}`)
-          return res.text()
-        })
-        .then((text) => setTexts((now) => ({ ...now, [artifact.path]: { text } })))
-        .catch(() => setTexts((now) => ({ ...now, [artifact.path]: { error: '没能打开这件文件' } })))
+    const entry = texts[artifact.path]
+    if (artifactKind(artifact.name) === 'text' && entry?.text === undefined && !entry?.loading) {
+      loadText(artifact.path)
     }
   }
 
   return (
     <section className="kin-card">
       <h3 className="kin-card-title"><Craft size={15} /> 她的手作匣</h3>
+      {error ? <StaleBanner error={error} retry={reload} label="手作暂时没刷新出来" /> : null}
       <div className="kin-creations">
         {data.creations.map((item) => (
           <article key={item.id} className="kin-creation">
@@ -254,11 +283,26 @@ function Creations({ talk }: { talk?: (text: string) => void }) {
               if (kind === 'frame') return <div className="kin-creation-preview"><iframe className="kin-creation-frame" sandbox="allow-scripts" src={src} title={art.name} /></div>
               if (kind === 'text') {
                 const entry = texts[art.path]
+                const isMd = art.name.toLowerCase().endsWith('.md')
+                const showRaw = Boolean(rawMd[art.path])
                 return (
                   <div className="kin-paper kin-creation-preview">
                     {entry?.loading ? <span className="kin-dim">正在翻开…</span>
-                      : entry?.error ? <span className="kin-error">{entry.error}</span>
-                      : <pre className="kin-creation-text">{entry?.text ?? ''}</pre>}
+                      : entry?.error ? (
+                        <span className="kin-error">
+                          {entry.error}{' '}
+                          <button type="button" className="kin-link" onClick={() => loadText(art.path)}>重试</button>
+                        </span>
+                      ) : isMd ? (
+                        <>
+                          <div className="kin-creation-md-bar">
+                            <button type="button" className="kin-link" onClick={() => setRawMd((now) => ({ ...now, [art.path]: !now[art.path] }))}>
+                              {showRaw ? '查看排版' : '查看源码'}
+                            </button>
+                          </div>
+                          {showRaw ? <pre className="kin-creation-text">{entry?.text ?? ''}</pre> : <RichText text={entry?.text ?? ''} />}
+                        </>
+                      ) : <pre className="kin-creation-text">{entry?.text ?? ''}</pre>}
                   </div>
                 )
               }
@@ -280,16 +324,25 @@ function Creations({ talk }: { talk?: (text: string) => void }) {
 
 function Wander({ talk }: { talk?: (text: string) => void }) {
   const { data, error, reload } = useApi<Explore>('api/kin/explore', 30_000)
-  if (error) return <Failed error={error} retry={reload} />
-  if (!data) return <Quiet>正在翻她的探索笔记…</Quiet>
+  if (!data) return error ? <Failed error={error} retry={() => void reload()} /> : <Quiet>正在翻她的探索笔记…</Quiet>
   const curious = data.wishes.filter(activeWish)
   const findings = data.findings.filter((item) => item.result?.summary)
+  const controlsCard = data.controls ? <ExploreControlsCard controls={data.controls} onSaved={reload} /> : null
   if (!curious.length && !data.explorations.length && !findings.length) {
-    return <><Outing kind="exploration" /><Quiet>她还没出门探索过。有想弄明白的事时，她会自己去查，回来讲给你听。</Quiet></>
+    return (
+      <>
+        {error ? <StaleBanner error={error} retry={reload} label="探索笔记暂时没刷新出来" /> : null}
+        <Outing kind="exploration" />
+        {controlsCard}
+        <Quiet>她还没出门探索过。有想弄明白的事时，她会自己去查，回来讲给你听。</Quiet>
+      </>
+    )
   }
   return (
     <>
+      {error ? <StaleBanner error={error} retry={reload} label="探索笔记暂时没刷新出来" /> : null}
       <Outing kind="exploration" />
+      {controlsCard}
       {curious.length ? <section className="kin-card"><h3 className="kin-card-title">想弄明白的</h3><Wishes wishes={curious} talk={talk} /></section> : null}
       {data.explorations.length ? (
         <section className="kin-card">
@@ -321,15 +374,15 @@ function Wander({ talk }: { talk?: (text: string) => void }) {
 }
 
 function DiaryView({ openSettings }: { openSettings: () => void }) {
-  const { data, error, loading, reload, more } = useDiary()
-  if (!data) return error ? <Failed error={error} retry={reload} /> : <Quiet>正在翻她的日记本…</Quiet>
+  const { data, error, loading, reload, more, retry } = useDiary()
+  if (!data) return error ? <Failed error={error} retry={retry} /> : <Quiet>正在翻她的日记本…</Quiet>
   const replying = data.replies === 'enabled'
   return (
     <>
       {data.entries.length ? data.entries.map((entry) => (
         <DiaryPage key={entry.source_id} entry={entry} replying={replying} onReplied={reload} />
       )) : <Quiet>她还没写日记。安静下来的时候，她会写下这一天。</Quiet>}
-      {error ? <Failed error={error} retry={data.cursor != null ? more : reload} /> : null}
+      {error ? <Failed error={error} retry={retry} /> : null}
       {data.cursor != null ? <p className="kin-footnote"><button type="button" className="kin-btn" disabled={loading} onClick={more}>{loading ? '正在翻下一页…' : '看更早的日记'}</button></p> : null}
       {!replying && data.entries.length ? (
         <p className="kin-footnote">想回她的日记？<button type="button" className="kin-link" onClick={openSettings}>在设置里打开「日记可以回复」</button></p>
@@ -375,10 +428,10 @@ function DiaryPage({ entry, replying, onReplied }: { entry: DiaryEntry; replying
 
 function DreamsView({ openSettings }: { openSettings: () => void }) {
   const { data, error, reload } = useApi<Dreams>('api/kin/dreams', 30_000)
-  if (error) return <Failed error={error} retry={reload} />
-  if (!data) return <Quiet>正在想她梦见过什么…</Quiet>
+  if (!data) return error ? <Failed error={error} retry={() => void reload()} /> : <Quiet>正在想她梦见过什么…</Quiet>
   return (
     <>
+      {error ? <StaleBanner error={error} retry={reload} label="梦境暂时没刷新出来" /> : null}
       {data.dreams.map((dream) => (
         <article key={dream.source_id} className="kin-dream">
           <header className="kin-page-head"><Moon size={13} /><span>{night(dream.at)}</span></header>
@@ -401,8 +454,7 @@ function LettersView({ openSettings }: { openSettings: () => void }) {
   const [sealing, setSealing] = useState(false)
   const [bodies, setBodies] = useState<Record<string, { loading?: boolean; text?: string; error?: string }>>({})
   const [openIds, setOpenIds] = useState<Record<string, boolean>>({})
-  if (error) return <Failed error={error} retry={reload} />
-  if (!data) return <Quiet>正在看信箱…</Quiet>
+  if (!data) return error ? <Failed error={error} retry={() => void reload()} /> : <Quiet>正在看信箱…</Quiet>
   const toggleLetter = (id: string) => {
     const next = !openIds[id]
     setOpenIds((now) => ({ ...now, [id]: next }))
@@ -419,12 +471,13 @@ function LettersView({ openSettings }: { openSettings: () => void }) {
     setSealing(true)
     api('api/kin/letters', { text: text.trim(), unlock_at: unlock })
       // Words written while it was on its way stay.
-      .then(() => { setText((now) => (now === text ? '' : now)); setProblem(undefined); void reload() })
-      .catch(() => setProblem('没封上。拆信的日子要在明天到一年之内'))
+      .then(() => { setText((now) => (now === text ? '' : now)); setProblem(undefined); invalidateApi('api/kin/letters'); void reload() })
+      .catch((reason: Error) => setProblem(reason.message || '没封上。拆信的日子要在明天到一年之内'))
       .finally(() => setSealing(false))
   }
   return (
     <>
+      {error ? <StaleBanner error={error} retry={reload} label="信箱暂时没刷新出来" /> : null}
       {data.enabled ? (
         <section className="kin-paper kin-writing">
           <textarea className="kin-letter" value={text} rows={5} placeholder="写给那一天的她…"
@@ -476,25 +529,207 @@ function LettersView({ openSettings }: { openSettings: () => void }) {
   )
 }
 
-/** One memory: what, who said it to whom, when; and the owner's 记错了, which she keeps with it from then on. */
+const FREQUENCIES: { id: string; label: string }[] = [
+  { id: 'emotion-driven', label: '随心情' },
+  { id: 'low', label: '偶尔出门' },
+  { id: 'normal', label: '随兴致走走' },
+  { id: 'high', label: '多出去逛逛' },
+]
+
+function ExploreControlsCard({ controls, onSaved }: { controls: ExploreControls; onSaved: () => void }) {
+  const [paused, setPaused] = useState(controls.paused)
+  const [directions, setDirections] = useState(controls.directions)
+  const [frequency, setFrequency] = useState(controls.frequency)
+  const [minInterval, setMinInterval] = useState(controls.minIntervalMinutes)
+  const [newDir, setNewDir] = useState('')
+  const [saving, setSaving] = useState(false)
+  const [problem, setProblem] = useState<string>()
+
+  useEffect(() => {
+    setPaused(controls.paused)
+    setDirections(controls.directions)
+    setFrequency(controls.frequency)
+    setMinInterval(controls.minIntervalMinutes)
+  }, [controls])
+
+  const patch = (body: Partial<Pick<ExploreControls, 'paused' | 'directions' | 'frequency' | 'minIntervalMinutes'>>) => {
+    setSaving(true)
+    setProblem(undefined)
+    void api('api/kin/explore/controls', body)
+      .then(() => { invalidateApi('api/kin/explore'); onSaved() })
+      .catch((reason: Error) => {
+        setPaused(controls.paused)
+        setDirections(controls.directions)
+        setFrequency(controls.frequency)
+        setMinInterval(controls.minIntervalMinutes)
+        setProblem(reason.message)
+      })
+      .finally(() => setSaving(false))
+  }
+
+  const addDirection = () => {
+    const trimmed = newDir.trim()
+    if (!trimmed || directions.includes(trimmed)) { setNewDir(''); return }
+    const next = [...directions, trimmed]
+    setDirections(next)
+    setNewDir('')
+    patch({ directions: next })
+  }
+
+  const removeDirection = (tag: string) => {
+    const next = directions.filter((d) => d !== tag)
+    setDirections(next)
+    patch({ directions: next })
+  }
+
+  return (
+    <section className="kin-card kin-explore-controls">
+      <div className="kin-card-bar">
+        <h3 className="kin-card-title">好奇心与出门节奏</h3>
+        <button type="button" role="switch" aria-checked={!paused} aria-label="允许自主出门探索" className="kin-switch" disabled={saving}
+          onClick={() => { const next = !paused; setPaused(next); patch({ paused: next }) }} />
+      </div>
+      <p className="kin-hint">{paused ? '已先暂停自主出门；想让她再出去逛逛时打开开关就行。' : '闲下来或对某件事好奇时，她会自己挑时机出门看看。'}</p>
+      {controls.interests.length ? (
+        <div className="kin-explore-interests" aria-label="最近感兴趣的方向">
+          <span className="kin-dim">最近在意：</span>
+          {controls.interests.slice(0, 10).map((it) => (
+            <span key={`${it.kind}:${it.tag}`} className="kin-tag" title={`${it.kind} · ${Math.round(it.strength * 100)}%`}>{it.tag}</span>
+          ))}
+        </div>
+      ) : null}
+      <div className="kin-switch-row">
+        <div><p>出门频率</p><span className="kin-dim">控制两次探索的节奏与最短间隔</span></div>
+        <span className="kin-hours">
+          <select className="kin-effort" value={frequency} aria-label="探索频率" disabled={saving}
+            onChange={(e) => { setFrequency(e.target.value); patch({ frequency: e.target.value }) }}>
+            {FREQUENCIES.map((f) => <option key={f.id} value={f.id}>{f.label}</option>)}
+            {!FREQUENCIES.some((f) => f.id === frequency) ? <option value={frequency}>{frequency}</option> : null}
+          </select>
+          <select className="kin-effort" value={minInterval} aria-label="最短间隔" disabled={saving}
+            onChange={(e) => { const v = Number(e.target.value); setMinInterval(v); patch({ minIntervalMinutes: v }) }}>
+            {[30, 60, 120, 240, 480, 720].map((m) => <option key={m} value={m}>{m < 60 ? `${m} 分钟` : `${m / 60} 小时`}</option>)}
+            {![30, 60, 120, 240, 480, 720].includes(minInterval) ? <option value={minInterval}>{minInterval} 分钟</option> : null}
+          </select>
+        </span>
+      </div>
+      <div className="kin-explore-dirs">
+        <span className="kin-dim">给她的探索方向：</span>
+        <div className="kin-meme-tags">
+          {directions.map((tag) => (
+            <span key={tag} className="kin-chip kin-dir-chip">
+              {tag}
+              <button type="button" className="kin-dir-del" aria-label={`移除方向「${tag}」`} disabled={saving} onClick={() => removeDirection(tag)}>×</button>
+            </span>
+          ))}
+        </div>
+        <div className="kin-inline-form">
+          <input value={newDir} placeholder="加一个想让她多看看的方向…" aria-label="新增探索方向"
+            onChange={(e) => setNewDir(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) addDirection() }} />
+          <button type="button" className="kin-btn" disabled={saving || !newDir.trim()} onClick={addDirection}>加上</button>
+        </div>
+      </div>
+      {problem ? <p className="kin-error">{problem}</p> : null}
+    </section>
+  )
+}
+
+function WindowNotesView({ openSettings }: { openSettings: () => void }) {
+  const { data, error, reload } = useApi<WindowNotes>('api/kin/window-notes', 60_000)
+  if (!data) return error ? <Failed error={error} retry={() => void reload()} /> : <Quiet>正在翻这一段的记录…</Quiet>
+  return (
+    <>
+      {error ? <StaleBanner error={error} retry={reload} label="小记暂时没刷新出来" /> : null}
+      {!data.enabled ? (
+        <Quiet>「这一段的我们」还没打开。<button type="button" className="kin-link" onClick={openSettings}>在设置里打开「这一段的我们」</button></Quiet>
+      ) : data.notes.length ? (
+        data.notes.map((note) => (
+          <article key={note.id} className="kin-paper">
+            <header className="kin-page-head">
+              <span>{day(note.created_at)} {clock(note.created_at)}</span>
+              {note.exchanges ? <span className="kin-tag">{note.exchanges} 轮对话</span> : null}
+            </header>
+            <p className="kin-voice">{note.summary}</p>
+          </article>
+        ))
+      ) : (
+        <Quiet>一段聊天过去后，她会悄悄给这一段写个小记。</Quiet>
+      )}
+    </>
+  )
+}
+
+/** One memory: what, who said it to whom, when; owner can correct, quiet, mark memorable, or permanently erase it. */
 function Remembered({ memory, onCorrected }: { memory: Memory; onCorrected: () => void }) {
   const [text, setText] = useState<string>()
   const [error, setError] = useState<string>()
+  const [statusNote, setStatusNote] = useState<string>()
   const [sending, setSending] = useState(false)
+  const [confirmDelete, setConfirmDelete] = useState(false)
+  const [quiet, setQuiet] = useState(Boolean(memory.quiet))
+  const [memorable, setMemorable] = useState(Boolean(memory.memorable))
+
   const correct = () => {
     if (sending || !text?.trim()) return
     setSending(true)
+    setError(undefined)
     api('api/kin/correct', { id: memory.id, text: text.trim(), memory: memory.text })
       // Words typed while it was on its way keep the form open.
       .then(() => { setText((now) => (now === text ? undefined : now)); setError(undefined); onCorrected() })
       .catch((reason: Error) => setError(reason.message))
       .finally(() => setSending(false))
   }
+
+  const runAction = (action: 'quiet' | 'unquiet' | 'memorable' | 'delete') => {
+    if (sending || !memory.id) return
+    setSending(true)
+    setError(undefined)
+    setStatusNote(undefined)
+    void api('api/kin/memories/action', { action, id: memory.id, ...(memory.kind ? { kind: memory.kind } : {}) })
+      .then(() => {
+        if (action === 'quiet') { setQuiet(true); setStatusNote('已记下不再主动提起') }
+        else if (action === 'unquiet') { setQuiet(false); setStatusNote('已恢复可主动提起') }
+        else if (action === 'memorable') { setMemorable(true); setStatusNote('已记在心上') }
+        else if (action === 'delete') {
+          setConfirmDelete(false)
+          invalidateApi('api/kin/memories/topics')
+          onCorrected()
+        }
+      })
+      .catch((reason: Error) => setError(reason.message))
+      .finally(() => setSending(false))
+  }
+
   return (
     <li className="kin-card">
       <p>{memory.basis && BASIS[memory.basis] ? <span className="kin-tag">{BASIS[memory.basis]}</span> : null}{memory.text}</p>
-      <span className="kin-dim">{[memory.at ? stamp(memory.at) : '', memory.who].filter(Boolean).join(' · ')}</span>
-      {memory.id && text === undefined ? <button type="button" className="kin-link kin-misremembered" onClick={() => setText('')}>记错了</button> : null}
+      <div className="kin-memory-foot">
+        <span className="kin-dim">{[memory.at ? stamp(memory.at) : '', memory.who].filter(Boolean).join(' · ')}</span>
+        {memory.id ? (
+          <span className="kin-memory-acts">
+            {text === undefined ? <button type="button" className="kin-link" disabled={sending} onClick={() => setText('')}>记错了</button> : null}
+            <button type="button" className="kin-link" disabled={sending} onClick={() => runAction(quiet ? 'unquiet' : 'quiet')}>
+              {quiet ? '恢复可提' : '不再主动提'}
+            </button>
+            <button type="button" className="kin-link" disabled={sending || memorable} onClick={() => runAction('memorable')}>
+              {memorable ? '已记在心上' : '记在心上'}
+            </button>
+            <button type="button" className="kin-link kin-channel-danger" disabled={sending} onClick={() => setConfirmDelete((v) => !v)}>
+              彻底删除
+            </button>
+          </span>
+        ) : null}
+      </div>
+      {confirmDelete ? (
+        <div className="kin-memory-confirm" role="alert">
+          <span>彻底删除会同步抹除这条记忆及所有衍生摘要、图谱与向量副本，无法恢复。</span>
+          <span className="kin-memory-acts">
+            <button type="button" className="kin-link kin-channel-danger" disabled={sending} onClick={() => runAction('delete')}>{sending ? '删除中…' : '确认彻底删除'}</button>
+            <button type="button" className="kin-link" disabled={sending} onClick={() => setConfirmDelete(false)}>取消</button>
+          </span>
+        </div>
+      ) : null}
       {text !== undefined ? (
         <div className="kin-inline-form">
           <input autoFocus value={text} placeholder="哪里不对？对的是…" aria-label="更正这条记忆" onChange={(event) => setText(event.target.value)}
@@ -505,6 +740,7 @@ function Remembered({ memory, onCorrected }: { memory: Memory; onCorrected: () =
           <button type="button" className="kin-btn" onClick={correct} disabled={sending}>告诉她</button>
         </div>
       ) : null}
+      {statusNote ? <p className="kin-dim">{statusNote}</p> : null}
       {error ? <p className="kin-error">{error}</p> : null}
     </li>
   )
@@ -515,18 +751,23 @@ function Recall() {
   const [found, setFound] = useState<{ query: string; memories: Memory[] }>()
   const [error, setError] = useState<string>()
   const [busy, setBusy] = useState(false)
+  const topics = useApi<{ topics: MemoryTopic[] }>('api/kin/memories/topics', 60_000).data?.topics ?? []
+  const reqSeq = useRef(0)
   const ask = (value = query) => {
-    if (!value.trim()) return
+    const trimmed = value.trim()
+    if (!trimmed) return
+    const seq = ++reqSeq.current
     setQuery(value)
     setError(undefined)
     setBusy(true)
-    api<{ memories: Memory[] }>('api/kin/recall', { query: value.trim() })
-      .then(({ memories }) => setFound({ query: value.trim(), memories }))
+    void api<{ memories: Memory[] }>('api/kin/recall', { query: trimmed })
+      .then(({ memories }) => { if (seq === reqSeq.current) setFound({ query: trimmed, memories }) })
       .catch((reason: Error) => {
+        if (seq !== reqSeq.current) return
         setError(reason.message || '回忆读不出来')
         setFound(undefined)
       })
-      .finally(() => setBusy(false))
+      .finally(() => { if (seq === reqSeq.current) setBusy(false) })
   }
   return (
     <>
@@ -536,6 +777,16 @@ function Recall() {
           onChange={(event) => setQuery(event.target.value)}
           onKeyDown={(event) => { if (event.key === 'Enter' && !event.nativeEvent.isComposing) ask() }} />
       </div>
+      {topics.length ? (
+        <div className="kin-topic-pills" aria-label="聊过的话题">
+          {topics.slice(0, 14).map((topic) => (
+            <button key={topic.id} type="button" className="kin-chip" data-active={found?.query === topic.title ? '' : undefined}
+              onClick={() => ask(topic.title)}>
+              {topic.title}{topic.count ? ` · ${topic.count}` : ''}
+            </button>
+          ))}
+        </div>
+      ) : null}
       {busy ? <Quiet>她在想…</Quiet> : null}
       {!busy && error ? <Failed error={error} retry={() => ask()} /> : null}
       {!busy && !error && found ? (

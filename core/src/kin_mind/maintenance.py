@@ -1,37 +1,41 @@
-"""Housekeeping for what was derived, never for what was remembered: the metrics ring, and the
-erase's purge of compressed context (`mind_context_cache`) for a scope that opted into it.
+"""Housekeeping for what was derived, never for what was remembered: the metrics ring,
+the erase's purge of compressed context (`mind_context_cache`), and idempotent DB compaction
+(`compact_db`).
 
 Compressed context is the summary a model produced of records that are all still there; drop a
 row and the next reader pays one model call to write it again. `metrics` is telemetry, a ring:
-one shared ring of 20,000 rows, or one per name with `metrics_name_ring` on, so a rare name is not
-pushed out by a noisy one.
+one per name by default (`metrics_name_ring=True`), so a rare name is not pushed out by a noisy one.
 """
 
 from __future__ import annotations
 
-# Off leaves the shared ring exactly as it was.
+import json
+import re
+import sqlite3
+import time
+from datetime import timedelta, timezone
+from pathlib import Path
+
+from eventmem.core.db import digest, dumps, tokenize
+
 RING_FLAG = "metrics_name_ring"
 # What one metric name may keep once the ring is per name. Every name written anywhere
 # in this source is a static string in the code, so the table's bound stays something
 # an operator can work out in advance: the number of names, times this.
 METRIC_RING = 2000
-# The shared ring as the previous release wrote it, kept verbatim and spelled out
-# rather than built, because it is the flag-off path and a difference in it would be
-# a difference in behaviour rather than in style.
 METRIC_RING_LEGACY = 20000
 LEGACY_RING_SQL = "DELETE FROM metrics WHERE id < (SELECT MAX(id)-20000 FROM metrics)"
-# What `Engine.overview` reads: the newest 2,000 rows of the table, whatever their
-# names. A name whose newest row is older than that window is already unreadable,
-# which is how a retained rare name can still be invisible — so the reader moves
-# with the ring, and reads that many of each name it actually asks about.
 STATS_WINDOW = 2000
 STATS_NAMES = ("recall_ms", "model_cost", "model_tokens")
 
-# The one statement here that removes a stored row for good, and the table it names is the derived one.
 DELETE_ERASED_SCOPES = (
     "DELETE FROM mind_context_cache WHERE scope IN"
     " (SELECT scope FROM mind_memory_config WHERE json_extract(data,'$.context_cache_sweep')=1)"
 )
+
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+_TERMINAL_APPRAISAL_STATES = ("complete", "superseded", "failed", "quarantined", "canceled")
+_COMPACT_EVALUATED_IDS_LIMIT = 32
 
 
 def _table(conn, name):
@@ -39,37 +43,29 @@ def _table(conn, name):
 
 
 def purge_context_cache_on_erase(conn):
-    """The whole compressed-context cache of every scope that opted into the sweep.
-
-    Every erase already takes out the cache rows that name what it erased, or a graph item
-    it took words from, whatever this setting says (`kin_mind.erasure`). This is the wider
-    sweep on top, for a scope that asked for it, and only for that scope: an erase is not an
-    age or a cap, and one scope's choice is not performed on another.
-    """
+    """The whole compressed-context cache of every scope that opted into the sweep."""
     if not (_table(conn, "mind_context_cache") and _table(conn, "mind_memory_config")):
         return 0
     return conn.execute(DELETE_ERASED_SCOPES).rowcount
 
 
 def ring_enabled(conn):
-    """The ring belongs to the store and the switch belongs to the operator, who
-    sets it per scope like every other flag. One telemetry table cannot be two
-    things at once, so any scope asking for the per-name ring gets it for the table.
-    """
+    """Per-name metrics ring is enabled by default unless explicitly opted out (`metrics_name_ring=0`)."""
     if not _table(conn, "mind_memory_config"):
+        return True
+    if conn.execute(
+        "SELECT 1 FROM mind_memory_config WHERE json_extract(data,'$." + RING_FLAG + "')=1 LIMIT 1"
+    ).fetchone():
+        return True
+    if conn.execute(
+        "SELECT 1 FROM mind_memory_config WHERE json_extract(data,'$." + RING_FLAG + "')=0 LIMIT 1"
+    ).fetchone():
         return False
-    return bool(conn.execute(
-        "SELECT 1 FROM mind_memory_config WHERE json_extract(data,'$." + RING_FLAG + "')=1 LIMIT 1").fetchone())
+    return True
 
 
 def trim_metrics(conn, name, *, ring=None):
-    """Bound telemetry independently of user memories.
-
-    Off: the shared ring, exactly as it was — the newest 20,000 rows of every name
-    together. On: this name's own newest `ring` rows, which is the same bound
-    applied where it belongs. The subquery walks the `(name,id)` index for one
-    name, so the cost does not grow with how noisy the other names are.
-    """
+    """Bound telemetry independently of user memories."""
     ring = METRIC_RING if ring is None else ring
     if not ring_enabled(conn):
         conn.execute(LEGACY_RING_SQL)
@@ -77,4 +73,390 @@ def trim_metrics(conn, name, *, ring=None):
     conn.execute(
         "DELETE FROM metrics WHERE name=? AND id<=COALESCE("
         "(SELECT id FROM metrics WHERE name=? ORDER BY id DESC LIMIT 1 OFFSET ?),-1)",
-        (name, name, ring))
+        (name, name, ring),
+    )
+
+
+def _db_sizes(path: Path) -> dict:
+    db_bytes = path.stat().st_size if path.exists() else 0
+    wal = Path(str(path) + "-wal")
+    wal_bytes = wal.stat().st_size if wal.exists() else 0
+    return {"db_bytes": db_bytes, "wal_bytes": wal_bytes, "total_bytes": db_bytes + wal_bytes}
+
+
+def _row_counts(conn) -> dict:
+    tables = (
+        "mind_appraisals", "mind_strength_observations", "mind_continuity_manifests",
+        "mind_evidence_ref_originals", "jobs", "commands", "mind_context_deliveries",
+        "mind_context_cache", "mind_semantic_cache", "mind_recall_vectors",
+        "dirty", "revisions", "mind_concern_archive",
+    )
+    out = {}
+    for name in tables:
+        if _table(conn, name):
+            out[name] = conn.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0]
+    return out
+
+
+def _cutoff_iso(mind, days: int) -> tuple[str, float]:
+    from .state import timestamp
+    now_dt = timestamp(mind.clock())
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=timezone.utc)
+    cutoff_dt = now_dt - timedelta(days=max(0, int(days)))
+    return cutoff_dt.isoformat(), cutoff_dt.timestamp()
+
+
+def compact_db(mind, *, vacuum: bool = False, days: int = 7, keep: int = 10, dry_run: bool = False) -> dict:
+    """Safe, idempotent compaction of derived/historical bloat without touching remembered data.
+
+    - Archives resolved/archived concerns out of hot `mind_state` (`mind_concern_archive`)
+    - Slims bulky `runtime`/`evidence` on settled `exploration_decisions`
+    - Slims aged terminal `mind_appraisals` (> `days`: drops `frozen_memory_context` & compacts giant `evaluated_ids`)
+    - Trims bloated `mind_strength_observations.data` JSON dumps to lightweight summaries
+    - Clears retired `mind_continuity_manifests` & completed `mind_evidence_ref_originals`
+    - Prunes aged completed `jobs`, aged `commands`, aged terminal `mind_context_deliveries`,
+      dead `legacy_sha256` cache rows, stuck non-active `dirty` rows, and duplicate rev-1 `revisions`
+    - Rebuilds FTS5 `search` rows whose tokenization changed under fixed `tokenize()`
+    - Optionally runs `VACUUM` + `PRAGMA wal_checkpoint(TRUNCATE)` when `vacuum=True`
+    """
+    from . import concern_archive
+    from .exploration_decisions import slim_settled_decisions
+    from .reinforcement import compact_observation
+
+    engine = mind.engine
+    scope = mind.scope.key()
+    cutoff_iso, cutoff_epoch = _cutoff_iso(mind, days)
+    now_epoch = time.time()
+
+    before_sizes = _db_sizes(engine.db.path)
+    with engine.db.connect() as conn:
+        before_rows = _row_counts(conn)
+
+    steps = {
+        "concerns_archived": 0,
+        "decisions_slimmed": 0,
+        "appraisals_slimmed": 0,
+        "strength_observations_trimmed": 0,
+        "continuity_manifests_cleared": 0,
+        "evidence_ref_originals_cleared": 0,
+        "jobs_pruned": 0,
+        "commands_pruned": 0,
+        "context_deliveries_pruned": 0,
+        "legacy_cache_pruned": 0,
+        "dirty_pruned": 0,
+        "revisions_deduped": 0,
+        "fts_rebuilt": 0,
+    }
+
+    # 1. Archive resolved/archived concerns out of hot `mind_state` (if mind_state is initialized).
+    has_state = False
+    with engine.db.connect() as conn:
+        has_state = _table(conn, "mind_state") and bool(
+            conn.execute("SELECT 1 FROM mind_state WHERE scope=?", (scope,)).fetchone()
+        )
+    if has_state:
+        c_report = concern_archive.archive(mind, apply=not dry_run, days=days, keep=keep)
+        steps["concerns_archived"] = (
+            c_report.get("would_archive_count", 0) if dry_run else c_report.get("moved_count", 0)
+        )
+
+        # 2. Slim bulky runtime/evidence on settled exploration_decisions in mind_state.
+        with engine.db.connect() as conn:
+            preview = mind._load(conn)
+            slim_count = slim_settled_decisions(preview)
+        if slim_count:
+            if dry_run:
+                steps["decisions_slimmed"] = slim_count
+            else:
+                def _slim_decisions(conn, current, event_id):
+                    return {"slimmed": slim_settled_decisions(current)}
+                with engine.db.connect() as conn:
+                    st = mind._load(conn)
+                payload = {
+                    "command_id": "compact-decisions:" + digest([scope, st["revision"], slim_count])[:32],
+                    "agent_version": st["agent_version"],
+                    "expected_revision": st["revision"],
+                }
+                res = mind._mutate(payload, "compact-decisions", _slim_decisions, rebase=lambda c, cur: True)
+                steps["decisions_slimmed"] = res.get("slimmed", 0)
+
+    # 3-9. Table compaction inside one write (or read for dry_run) transaction.
+    with engine.db.connect(write=not dry_run) as conn:
+        # 3. Slim aged terminal mind_appraisals (> days).
+        if _table(conn, "mind_appraisals"):
+            marks = ",".join("?" for _ in _TERMINAL_APPRAISAL_STATES)
+            rows = conn.execute(
+                f"SELECT id, available, data FROM mind_appraisals WHERE state IN ({marks}) AND available<?",
+                (*_TERMINAL_APPRAISAL_STATES, cutoff_epoch),
+            ).fetchall()
+            for row in rows:
+                try:
+                    data = json.loads(row["data"])
+                except ValueError:
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                started = data.get("attempt_started_at")
+                if isinstance(started, str) and started >= cutoff_iso:
+                    continue
+                changed = False
+                if "frozen_memory_context" in data:
+                    data.pop("frozen_memory_context", None)
+                    changed = True
+                eval_ids = data.get("evaluated_ids")
+                if isinstance(eval_ids, list) and len(eval_ids) > _COMPACT_EVALUATED_IDS_LIMIT:
+                    data["evaluated_ids_count"] = len(eval_ids)
+                    data["evaluated_ids"] = []
+                    data["evaluated_ids_compacted"] = True
+                    changed = True
+                if changed:
+                    steps["appraisals_slimmed"] += 1
+                    if not dry_run:
+                        conn.execute("UPDATE mind_appraisals SET data=? WHERE id=?", (dumps(data), row["id"]))
+
+        # 4. Trim bloated mind_strength_observations.data.
+        if _table(conn, "mind_strength_observations"):
+            rows = conn.execute(
+                "SELECT scope, version, day, data FROM mind_strength_observations"
+            ).fetchall()
+            for row in rows:
+                try:
+                    data = json.loads(row["data"])
+                except ValueError:
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                if "strengths" in data or len(row["data"]) > 1024:
+                    slimmed = compact_observation(data)
+                    slimmed.setdefault("day", row["day"])
+                    encoded = dumps(slimmed)
+                    if encoded != row["data"]:
+                        steps["strength_observations_trimmed"] += 1
+                        if not dry_run:
+                            conn.execute(
+                                "UPDATE mind_strength_observations SET data=? WHERE scope=? AND version=? AND day=?",
+                                (encoded, row["scope"], row["version"], row["day"]),
+                            )
+
+        # 5. Clear retired mind_continuity_manifests & completed mind_evidence_ref_originals.
+        if _table(conn, "mind_continuity_manifests"):
+            cnt = conn.execute("SELECT COUNT(*) FROM mind_continuity_manifests").fetchone()[0]
+            steps["continuity_manifests_cleared"] = cnt
+            if not dry_run and cnt:
+                conn.execute("DELETE FROM mind_continuity_manifests")
+
+        if _table(conn, "mind_evidence_ref_originals"):
+            if _table(conn, "mind_evidence_ref_marks"):
+                cnt = conn.execute(
+                    "SELECT COUNT(*) FROM mind_evidence_ref_originals WHERE scope IN "
+                    "(SELECT scope FROM mind_evidence_ref_marks)"
+                ).fetchone()[0]
+                if not dry_run and cnt:
+                    conn.execute(
+                        "DELETE FROM mind_evidence_ref_originals WHERE scope IN "
+                        "(SELECT scope FROM mind_evidence_ref_marks)"
+                    )
+            else:
+                cnt = conn.execute("SELECT COUNT(*) FROM mind_evidence_ref_originals").fetchone()[0]
+                if not dry_run and cnt:
+                    conn.execute("DELETE FROM mind_evidence_ref_originals")
+            steps["evidence_ref_originals_cleared"] = cnt
+
+        # 6. Prune aged completed/canceled jobs (not referenced as dependency of any live job).
+        if _table(conn, "jobs"):
+            job_where = (
+                "state IN ('complete','canceled') AND updated_at<? "
+                "AND NOT EXISTS (SELECT 1 FROM job_dependencies d JOIN jobs child ON child.id=d.job_id "
+                "WHERE d.dependency_id=jobs.id AND child.state NOT IN ('complete','failed','canceled'))"
+            )
+            if dry_run:
+                steps["jobs_pruned"] = conn.execute(
+                    f"SELECT COUNT(*) FROM jobs WHERE {job_where}", (cutoff_iso,)
+                ).fetchone()[0]
+            else:
+                if _table(conn, "job_dependencies"):
+                    conn.execute(
+                        f"DELETE FROM job_dependencies WHERE job_id IN (SELECT id FROM jobs WHERE {job_where}) "
+                        f"OR dependency_id IN (SELECT id FROM jobs WHERE {job_where})",
+                        (cutoff_iso, cutoff_iso),
+                    )
+                if _table(conn, "job_recovery"):
+                    conn.execute(
+                        f"DELETE FROM job_recovery WHERE job_id IN (SELECT id FROM jobs WHERE {job_where})",
+                        (cutoff_iso,),
+                    )
+                steps["jobs_pruned"] = conn.execute(
+                    f"DELETE FROM jobs WHERE {job_where}", (cutoff_iso,)
+                ).rowcount
+
+        # 7. Prune aged completed commands (kept-call receipts & aged settled mind receipts).
+        if _table(conn, "commands"):
+            prune_cmd_ids = []
+            # a) Orphaned or aged terminal kept-call:<job_id>:* entries.
+            for row in conn.execute("SELECT id FROM commands WHERE id LIKE 'kept-call:%'").fetchall():
+                parts = row["id"].split(":", 2)
+                if len(parts) < 2:
+                    continue
+                jid = parts[1]
+                jrow = conn.execute("SELECT state, updated_at FROM jobs WHERE id=?", (jid,)).fetchone()
+                if jrow is None or (jrow["state"] in ("complete", "failed", "canceled") and jrow["updated_at"] < cutoff_iso):
+                    prune_cmd_ids.append(row["id"])
+            # b) Aged mind:* command receipts whose event occurred before cutoff (never open appraisals).
+            open_appraisals = set()
+            if _table(conn, "mind_appraisals"):
+                open_appraisals = {
+                    r[0] for r in conn.execute(
+                        "SELECT id FROM mind_appraisals WHERE state NOT IN ('complete','superseded','failed','quarantined','canceled')"
+                    ).fetchall()
+                }
+            if _table(conn, "mind_events"):
+                for row in conn.execute(
+                    "SELECT c.id FROM commands c JOIN mind_events e ON e.id=json_extract(c.result,'$.event_id') "
+                    "WHERE c.id LIKE 'mind:%' AND e.occurred_at<?",
+                    (cutoff_iso,),
+                ).fetchall():
+                    if not any(row["id"].endswith(":" + oid) for oid in open_appraisals):
+                        prune_cmd_ids.append(row["id"])
+            prune_cmd_ids = list(dict.fromkeys(prune_cmd_ids))
+            steps["commands_pruned"] = len(prune_cmd_ids)
+            if not dry_run and prune_cmd_ids:
+                for start in range(0, len(prune_cmd_ids), 500):
+                    page = prune_cmd_ids[start:start + 500]
+                    marks = ",".join("?" for _ in page)
+                    conn.execute(f"DELETE FROM commands WHERE id IN ({marks})", page)
+
+        # 8. Prune aged terminal mind_context_deliveries.
+        if _table(conn, "mind_context_deliveries"):
+            del_where = "state IN ('accepted','stale','failed','superseded') AND at<?"
+            if dry_run:
+                steps["context_deliveries_pruned"] = conn.execute(
+                    f"SELECT COUNT(*) FROM mind_context_deliveries WHERE {del_where}", (cutoff_iso,)
+                ).fetchone()[0]
+            else:
+                steps["context_deliveries_pruned"] = conn.execute(
+                    f"DELETE FROM mind_context_deliveries WHERE {del_where}", (cutoff_iso,)
+                ).rowcount
+
+        # 9. Prune dead legacy_sha256 cache rows (context cache, semantic cache, recall vectors).
+        legacy_pruned = 0
+        if _table(conn, "mind_context_cache"):
+            dead_ctx = [
+                r["id"] for r in conn.execute("SELECT id FROM mind_context_cache").fetchall()
+                if _HEX64.match(r["id"]) or r["id"].startswith(("legacy:", "legacy_sha256:", "overview:"))
+            ]
+            legacy_pruned += len(dead_ctx)
+            if not dry_run and dead_ctx:
+                for start in range(0, len(dead_ctx), 500):
+                    page = dead_ctx[start:start + 500]
+                    marks = ",".join("?" for _ in page)
+                    conn.execute(f"DELETE FROM mind_context_cache WHERE id IN ({marks})", page)
+        if _table(conn, "mind_semantic_cache"):
+            if dry_run:
+                legacy_pruned += conn.execute(
+                    "SELECT COUNT(*) FROM mind_semantic_cache WHERE expires_at<?", (now_epoch,)
+                ).fetchone()[0]
+            else:
+                legacy_pruned += conn.execute(
+                    "DELETE FROM mind_semantic_cache WHERE expires_at<?", (now_epoch,)
+                ).rowcount
+        if _table(conn, "mind_recall_vectors"):
+            dead_vec = [
+                (r["scope"], r["key"])
+                for r in conn.execute("SELECT scope, key FROM mind_recall_vectors").fetchall()
+                if _HEX64.match(r["key"]) or r["key"].startswith(("legacy:", "legacy_sha256:"))
+            ]
+            legacy_pruned += len(dead_vec)
+            if not dry_run and dead_vec:
+                conn.executemany(
+                    "DELETE FROM mind_recall_vectors WHERE scope=? AND key=?", dead_vec
+                )
+        steps["legacy_cache_pruned"] = legacy_pruned
+
+        # 10. Prune stuck non-active / deleted `dirty` rows.
+        if _table(conn, "dirty") and _table(conn, "records"):
+            dirty_where = (
+                "record_id IN (SELECT d.record_id FROM dirty d LEFT JOIN records r ON r.id=d.record_id "
+                "WHERE r.id IS NULL OR r.status!='active' OR r.deleted!=0)"
+            )
+            if dry_run:
+                steps["dirty_pruned"] = conn.execute(
+                    f"SELECT COUNT(*) FROM dirty WHERE {dirty_where}"
+                ).fetchone()[0]
+            else:
+                steps["dirty_pruned"] = conn.execute(f"DELETE FROM dirty WHERE {dirty_where}").rowcount
+
+        # 11. Deduplicate redundant rev-1 rows in `revisions` for records still at revision 1.
+        if _table(conn, "revisions") and _table(conn, "records"):
+            rev_where = "revision=1 AND record_id IN (SELECT id FROM records WHERE revision=1)"
+            if dry_run:
+                steps["revisions_deduped"] = conn.execute(
+                    f"SELECT COUNT(*) FROM revisions WHERE {rev_where}"
+                ).fetchone()[0]
+            else:
+                steps["revisions_deduped"] = conn.execute(f"DELETE FROM revisions WHERE {rev_where}").rowcount
+
+        # 12. Rebuild FTS5 `search` rows whose tokens changed (e.g. duplicate ASCII words from old tokenize()).
+        if _table(conn, "search") and _table(conn, "records"):
+            existing_tokens = {
+                r["rowid"]: (r["id"], r["tokens"])
+                for r in conn.execute("SELECT rowid, id, tokens FROM search").fetchall()
+            }
+            live_rowids = set()
+            rebuilt = 0
+            for rec in conn.execute("SELECT rowid, id, data FROM records WHERE deleted=0").fetchall():
+                try:
+                    data = json.loads(rec["data"])
+                except ValueError:
+                    continue
+                if not engine._indexable(conn, data):
+                    continue
+                live_rowids.add(rec["rowid"])
+                expected = tokenize(data.get("title", "") + " " + data.get("content", ""))
+                prev = existing_tokens.get(rec["rowid"])
+                if prev != (rec["id"], expected):
+                    rebuilt += 1
+                    if not dry_run:
+                        conn.execute("DELETE FROM search WHERE rowid=?", (rec["rowid"],))
+                        conn.execute(
+                            "INSERT INTO search(rowid,id,tokens) VALUES(?,?,?)",
+                            (rec["rowid"], rec["id"], expected),
+                        )
+            stale_rowids = [rid for rid in existing_tokens if rid not in live_rowids]
+            rebuilt += len(stale_rowids)
+            if not dry_run:
+                for rid in stale_rowids:
+                    conn.execute("DELETE FROM search WHERE rowid=?", (rid,))
+                if rebuilt:
+                    conn.execute("INSERT INTO search(search) VALUES('optimize')")
+            steps["fts_rebuilt"] = rebuilt
+
+    # 13. VACUUM + WAL checkpoint when requested.
+    vacuumed = False
+    if vacuum and not dry_run:
+        close_pool = getattr(engine.db, "close_pooled", None)
+        if callable(close_pool):
+            close_pool()
+        vconn = sqlite3.connect(engine.db.path, timeout=60, isolation_level=None)
+        try:
+            vconn.execute("PRAGMA busy_timeout=60000")
+            vconn.execute("VACUUM")
+            vconn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            vacuumed = True
+        finally:
+            vconn.close()
+
+    after_sizes = _db_sizes(engine.db.path)
+    with engine.db.connect() as conn:
+        after_rows = _row_counts(conn)
+
+    return {
+        "ok": True,
+        "dry_run": bool(dry_run),
+        "vacuum": vacuumed,
+        "cutoff": cutoff_iso,
+        "before": {**before_sizes, "rows": before_rows},
+        "after": {**after_sizes, "rows": after_rows},
+        "saved_bytes": max(0, before_sizes["total_bytes"] - after_sizes["total_bytes"]),
+        "steps": steps,
+    }

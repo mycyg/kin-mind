@@ -345,6 +345,7 @@ def run(mind, provider=None, *, limit=BATCH):
     if ready:
         from . import attempts
         from .appraisal import DeepSeek
+        from .model_lanes import ModelAdmissionWait
         provider = provider or DeepSeek.from_engine(mind.engine, role="memoryMaintenance")
         provider.background = True
         provider.timeout = min(TIMEOUT_SECONDS, getattr(provider, "timeout", TIMEOUT_SECONDS) or TIMEOUT_SECONDS)
@@ -355,6 +356,12 @@ def run(mind, provider=None, *, limit=BATCH):
             try:
                 result, receipt = provider.structured(TOOL, ArchiveMemories, _prompt({row["kind"] for row in ready}), request,
                                                       max_tokens=32768)
+            except ModelAdmissionWait as error:
+                code = _code(error)
+                for row in ready:
+                    outcomes[(row["kind"], row["item_id"], row["item_revision"])] = (
+                        PENDING, {"error": code, "transient_wait": True})
+                result = None
             except Exception as error:  # noqa: BLE001 - a failed batch goes back to the queue with its code
                 code = _code(error)
                 for row in ready:
@@ -425,18 +432,23 @@ def _settle(mind, rows, outcomes, calls, receipt, asked):
             if extra.get("error"):
                 data["error"] = extra["error"]
             next_at = now
+            new_attempts = row["attempts"]
             if state == WITHHELD:
                 # Its words rest on something deleted: they go now, and are never sent anywhere.
                 data["summary_input"] = {}
             elif state == PENDING:
-                if row["attempts"] >= MAX_ATTEMPTS:
+                if extra.get("transient_wait"):
+                    # Transient queue contention never consumes a retry toward MAX_ATTEMPTS.
+                    new_attempts = max(0, row["attempts"] - 1)
+                    next_at = now + BACKOFF_SECONDS
+                elif row["attempts"] >= MAX_ATTEMPTS:
                     state = FAILED
                 else:
                     next_at = now + _backoff(row["attempts"])
             conn.execute(
-                "UPDATE mind_archive_memory SET state=?,next_at=?,source_id=COALESCE(?,source_id),updated_at=?,data=?"
+                "UPDATE mind_archive_memory SET state=?,attempts=?,next_at=?,source_id=COALESCE(?,source_id),updated_at=?,data=?"
                 " WHERE scope=? AND kind=? AND item_id=? AND item_revision=? AND attempts=? AND state='pending'",
-                (state, next_at, extra.get("source_id"), at, dumps(data), scope, *identity, row["attempts"]))
+                (state, new_attempts, next_at, extra.get("source_id"), at, dumps(data), scope, *identity, row["attempts"]))
             counts[state] = counts.get(state, 0) + 1
         conn.execute("INSERT INTO metrics(name,value,created_at,data) VALUES('archive_memory_batch',1,?,?)",
                      (at, dumps({"items": len(rows), "asked": asked, **counts})))

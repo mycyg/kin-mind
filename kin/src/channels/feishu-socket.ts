@@ -63,11 +63,21 @@ const text = new TextDecoder()
 const bytes = (value: string) => new TextEncoder().encode(value)
 export const header = (key: string, value: string): Field => [5, encode([[1, bytes(key)], [2, bytes(value)]])]
 export function headersOf(frame: Field[]) {
-  return Object.fromEntries(frame.filter(([n]) => n === 5).map(([, value]) => {
-    const pair = decode(value as Uint8Array)
-    return [text.decode(pair[0][1] as Uint8Array), text.decode(pair[1][1] as Uint8Array)]
-  })) as Record<string, string>
+  const out: Record<string, string> = {}
+  for (const [n, value] of frame) {
+    if (n !== 5 || !(value instanceof Uint8Array)) continue
+    const pair = decode(value)
+    const keyField = pair.find(([field]) => field === 1)?.[1]
+    const valueField = pair.find(([field]) => field === 2)?.[1]
+    if (!(keyField instanceof Uint8Array)) continue
+    out[text.decode(keyField)] = valueField instanceof Uint8Array ? text.decode(valueField) : ''
+  }
+  return out
 }
+
+const MAX_PART_ENTRIES = 128
+const MAX_PART_SUM = 64
+const PART_TTL_MS = 60_000
 
 export interface Socket {
   close(): void
@@ -92,31 +102,93 @@ export function connect({ domain, appId, appSecret, onEvent, onState }: {
     const service = BigInt(new URL(url).searchParams.get('service_id') ?? 0)
     const ws = (socket = new WebSocket(url))
     ws.binaryType = 'arraybuffer'
-    const parts = new Map<string, Uint8Array[]>()
+    const parts = new Map<string, { chunks: (Uint8Array | undefined)[]; at: number }>()
     let ping: NodeJS.Timeout | undefined
+    let settled = false
+    let lastActivity = Date.now()
+    let missedPings = 0
+    const finish = () => {
+      if (settled) return
+      settled = true
+      clearInterval(ping)
+      parts.clear()
+      done()
+    }
+    const sendFrame = (payload: Uint8Array) => {
+      if (ws.readyState !== WebSocket.OPEN) return false
+      try {
+        ws.send(payload)
+        return true
+      } catch {
+        return false
+      }
+    }
+    const pruneParts = (now: number) => {
+      for (const [id, entry] of parts) {
+        if (now - entry.at > PART_TTL_MS) parts.delete(id)
+      }
+      while (parts.size >= MAX_PART_ENTRIES) {
+        const oldest = parts.keys().next().value
+        if (oldest === undefined) break
+        parts.delete(oldest)
+      }
+    }
     ws.onopen = () => {
+      lastActivity = Date.now()
+      missedPings = 0
       onState('connected')
-      ping = setInterval(() => ws.send(encode([[1, 0n], [2, 0n], [3, service], [4, 0n], header('type', 'ping')])), pingMs)
+      const staleLimitMs = Math.max(pingMs * 2 + 15_000, 30_000)
+      ping = setInterval(() => {
+        if (missedPings >= 2 || Date.now() - lastActivity > staleLimitMs) {
+          try { ws.close() } catch {}
+          finish()
+          return
+        }
+        missedPings++
+        if (!sendFrame(encode([[1, 0n], [2, 0n], [3, service], [4, 0n], header('type', 'ping')]))) {
+          try { ws.close() } catch {}
+          finish()
+        }
+      }, pingMs)
     }
     const receive = async (frame: Field[]) => {
+      lastActivity = Date.now()
+      missedPings = 0
       const headers = headersOf(frame)
-      if (frame.find(([n]) => n === 4)?.[1] !== 1n || headers.type !== 'event') return
+      const method = frame.find(([n]) => n === 4)?.[1]
+      if (method === 0n) return
+      if (method !== 1n || headers.type !== 'event') return
       // A large event comes in `sum` parts under one message id.
       const sum = Number(headers.sum ?? 1)
-      const got = parts.get(headers.message_id) ?? new Array<Uint8Array>(sum)
-      got[Number(headers.seq ?? 0)] = (frame.find(([n]) => n === 8)?.[1] as Uint8Array | undefined) ?? new Uint8Array()
-      if (got.filter(Boolean).length < sum) return void parts.set(headers.message_id, got)
-      parts.delete(headers.message_id)
+      const seq = Number(headers.seq ?? 0)
+      if (!Number.isInteger(sum) || sum < 1 || sum > MAX_PART_SUM || !Number.isInteger(seq) || seq < 0 || seq >= sum) return
+      const payload = (frame.find(([n]) => n === 8)?.[1] as Uint8Array | undefined) ?? new Uint8Array()
+      let assembled: Uint8Array
+      if (sum === 1) {
+        assembled = payload
+      } else {
+        const id = headers.message_id
+        if (!id) return
+        const now = Date.now()
+        pruneParts(now)
+        const entry = parts.get(id) ?? { chunks: new Array<Uint8Array | undefined>(sum), at: now }
+        entry.chunks[seq] = payload
+        entry.at = now
+        if (entry.chunks.filter(Boolean).length < sum) return void parts.set(id, entry)
+        parts.delete(id)
+        assembled = Buffer.concat(entry.chunks as Uint8Array[])
+      }
       const started = Date.now()
-      const code = await onEvent(JSON.parse(text.decode(Buffer.concat(got)))).then(() => 200, () => 500)
-      ws.send(encode([...frame.filter(([n]) => n !== 8), header('biz_rt', String(Date.now() - started)), [8, bytes(JSON.stringify({ code }))]]))
+      const code = await onEvent(JSON.parse(text.decode(assembled))).then(() => 200, () => 500)
+      sendFrame(encode([...frame.filter(([n]) => n !== 8), header('biz_rt', String(Date.now() - started)), [8, bytes(JSON.stringify({ code }))]]))
     }
     // A frame nobody can read is left unanswered: the platform sends that event again.
     ws.onmessage = ({ data }) => void Promise.resolve().then(() => receive(decode(new Uint8Array(data as ArrayBuffer)))).catch(() => {})
-    ws.onclose = () => {
-      clearInterval(ping)
-      done()
+    ws.onerror = () => {
+      try { ws.close() } catch {}
+      finish()
     }
+    ws.onclose = () => finish()
   })
 
   void (async () => {

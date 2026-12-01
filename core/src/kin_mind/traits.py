@@ -148,8 +148,10 @@ def canonical(category):
     return CATEGORY_ALIASES.get((category or "").strip(), (category or "").strip())
 
 
-def local_day(at):
-    return timestamp(at).astimezone(ZoneInfo("Asia/Singapore")).date().isoformat()
+def local_day(at, *, mind=None, conn=None, zone=None):
+    from .dialogue import configured_zoneinfo
+    tz = ZoneInfo(zone) if isinstance(zone, str) else (zone or configured_zoneinfo(mind, conn=conn))
+    return timestamp(at).astimezone(tz).date().isoformat()
 
 
 def support_strength(observations, at):
@@ -914,6 +916,26 @@ class Traits:
                     keep["receipt"] = receipt
                     keep["command_id"] = f"trait-consolidate:{keep['id']}:{keep['revision']}"
                     self._save(conn, keep, keep["command_id"], at)
+                    for ab in absorbs:
+                        obs_rows = conn.execute(
+                            "SELECT seq, episode_key, polarity, data FROM mind_trait_observations WHERE scope=? AND trait_id=?",
+                            (self.scope, ab["id"]),
+                        ).fetchall()
+                        for obs_row in obs_rows:
+                            existing = conn.execute(
+                                "SELECT seq FROM mind_trait_observations WHERE trait_id=? AND episode_key=? AND polarity=?",
+                                (keep["id"], obs_row["episode_key"], obs_row["polarity"]),
+                            ).fetchone()
+                            if existing:
+                                conn.execute("DELETE FROM mind_trait_observations WHERE seq=?", (obs_row["seq"],))
+                            else:
+                                obs_data = json.loads(obs_row["data"])
+                                if obs_data.get("trait_id") == ab["id"]:
+                                    obs_data["trait_id"] = keep["id"]
+                                conn.execute(
+                                    "UPDATE mind_trait_observations SET trait_id=?, data=? WHERE seq=?",
+                                    (keep["id"], dumps(obs_data), obs_row["seq"]),
+                                )
                     self._recount(conn, keep["id"], at)
                     touched.add(keep["id"])
                     merged += 1

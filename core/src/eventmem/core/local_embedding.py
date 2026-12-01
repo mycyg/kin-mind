@@ -190,7 +190,8 @@ def create_app(root, loader=None, rerank_loader=None):
 
     app = FastAPI()
     token(root)
-    guard = threading.Lock()
+    embed_guard = threading.Lock()
+    rerank_guard = threading.Lock()
     state = {"model": None, "reranker": None}
     from .integrity import loaded_revision
 
@@ -233,6 +234,7 @@ def create_app(root, loader=None, rerank_loader=None):
             device=device,
             local_files_only=True,
             tokenizer_kwargs={"padding_side": "left"},
+            model_kwargs={"dtype": torch.float16} if device == "mps" else {},
         )
         model.max_seq_length = 8192
         return model
@@ -305,9 +307,9 @@ def create_app(root, loader=None, rerank_loader=None):
             encoded_texts = [QUERY_INSTRUCTION + text for text in texts]
         else:
             encoded_texts = texts
-        # Only one load/inference touches the model at once; MPS allocation is
-        # bounded. A failure discards the model so the next retry can reload it.
-        with guard:
+        # Serialize embedding model loads/inference independently from the reranker so
+        # embedding and reranking do not block each other behind a single lock.
+        with embed_guard:
             try:
                 if state["model"] is None:
                     state["model"] = (loader or load)()
@@ -319,7 +321,7 @@ def create_app(root, loader=None, rerank_loader=None):
                 )
                 import numpy as np
 
-                vectors = np.asarray(vectors)[:, : request.dimensions]
+                vectors = np.asarray(vectors, dtype=np.float32)[:, : request.dimensions]
                 norms = np.linalg.norm(vectors, axis=1, keepdims=True)
                 if not np.isfinite(vectors).all() or (norms <= 0).any():
                     raise ValueError("Invalid embedding")
@@ -352,7 +354,7 @@ def create_app(root, loader=None, rerank_loader=None):
             or any(not doc.strip() or len(doc) > 16000 for doc in request.documents)
         ):
             raise HTTPException(400, "Expected 1-16 nonempty documents of at most 16000 characters")
-        with guard:
+        with rerank_guard:
             try:
                 if state["reranker"] is None:
                     state["reranker"] = (rerank_loader or load_reranker)()

@@ -15,11 +15,13 @@ from .engine import Engine
 from .persona import approve_canon
 
 # What a store holds outside its database that nothing rebuilds from it: the persona's
-# canonical text, Kin's self-knowledge, the versions of configuration and persona, and the
-# archives history compaction moved old events into. A backup carries them; credentials,
-# locks, caches and vectors (re-embedded after a restore) stay out (E2-09).
+# canonical text, Kin's self-knowledge, and the versions of configuration and persona.
+# History archives (`archive/`) live separately on disk and are excluded from routine backups
+# by default so multi-GB archives are not re-copied on every backup; legacy backups containing
+# `archive/` remain restorable via `RESTORE_FOLDERS`. Credentials, locks, caches and vectors stay out.
 STORE_FILES = ("persona-policy.json", "kin-self-knowledge.json")
-STORE_FOLDERS = ("configuration-versions", "persona-versions", "prompts", "archive")
+STORE_FOLDERS = ("configuration-versions", "persona-versions", "prompts")
+RESTORE_FOLDERS = (*STORE_FOLDERS, "archive")
 CHUNK = 1024 * 1024
 BLOB_KEY = re.compile(r"(?:blob_[0-9a-f]{32}|[0-9a-f]{64})")
 
@@ -34,12 +36,13 @@ def file_digest(path):
     return found.hexdigest()
 
 
-def store_files(root):
+def store_files(root, *, include_archive: bool = False):
     """The STORE_FILES and the files under STORE_FOLDERS that exist, as paths relative to the
     root. Links are never followed or copied."""
     root = Path(root)
+    folders = RESTORE_FOLDERS if include_archive else STORE_FOLDERS
     found = [name for name in STORE_FILES if (root / name).is_file() and not (root / name).is_symlink()]
-    for name in STORE_FOLDERS:
+    for name in folders:
         folder = root / name
         if folder.is_dir() and not folder.is_symlink():
             found += sorted(path.relative_to(root).as_posix() for path in folder.rglob("*")
@@ -50,7 +53,7 @@ def store_files(root):
 def store_file_name(name):
     """Whether a backup entry is one of the store's own files."""
     parts = PurePosixPath(name).parts
-    return (name in STORE_FILES or (len(parts) >= 2 and parts[0] in STORE_FOLDERS)) and not any(
+    return (name in STORE_FILES or (len(parts) >= 2 and parts[0] in RESTORE_FOLDERS)) and not any(
         part in {"", ".", ".."} for part in parts)
 
 
@@ -74,7 +77,7 @@ def _referenced_blobs(conn):
     return blobs
 
 
-def backup(engine, output: Path):
+def backup(engine, output: Path, *, include_archive: bool = False):
     output = output.expanduser().resolve()
     if output.exists():
         raise Conflict("Backup output already exists")
@@ -99,7 +102,7 @@ def backup(engine, output: Path):
             if blob.is_symlink() or not blob.is_file():
                 raise ValueError(f"Missing stored attachment {key}")
             shutil.copyfile(blob, snapshot / "blobs" / key)
-        extras = store_files(engine.db.root)
+        extras = store_files(engine.db.root, include_archive=include_archive)
         for name in extras:
             copy = snapshot / name
             copy.parent.mkdir(parents=True, exist_ok=True)

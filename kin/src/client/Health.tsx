@@ -5,6 +5,7 @@
  */
 import { useState } from 'react'
 import { api, useApi } from './api.js'
+import { StaleBanner } from './StaleBanner.js'
 import { ago, clock, day } from './time.js'
 
 interface Problem { key: string; level: 'error' | 'warn'; title: string; detail?: string; todo?: string; since: string }
@@ -33,13 +34,21 @@ export function Health() {
   const { data, error, reload } = useApi<View>(ROUTE, 30_000)
   const [checking, setChecking] = useState(false)
   const [problem, setProblem] = useState<string>()
-  const ask = (route: string, body: object) => api(route, body).then(reload, (reason: Error) => setProblem(reason.message))
+  const ask = (route: string, body: object) => api(route, body)
+    .then(() => { setProblem(undefined); return reload() }, (reason: Error) => setProblem(reason.message))
   const title = <h3 className="kin-card-title">她的状况</h3>
   if (!data) {
     return (
       <section className="kin-card">
         {title}
-        <p className="kin-quiet">{error ? `读不出来：${error}。她的心智没醒来时就会这样，看 DSH 日志里 kin 的报错` : '正在看…'}</p>
+        <p className="kin-quiet">
+          {error ? (
+            <>
+              {`读不出来：${error}。她的心智没醒来时就会这样，看 DSH 日志里 kin 的报错`}{' '}
+              <button type="button" className="kin-link" onClick={() => void reload()}>重试</button>
+            </>
+          ) : '正在看…'}
+        </p>
       </section>
     )
   }
@@ -53,6 +62,7 @@ export function Health() {
   return (
     <section className="kin-card kin-health" data-level={errors ? 'error' : problems.length ? 'warn' : 'fine'}>
       {title}
+      {error ? <StaleBanner error={error} retry={reload} label="健康状态暂时没刷新出来" /> : null}
       <div className="kin-health-head">
         <i className="kin-health-dot" aria-hidden="true" />
         <div>
@@ -127,12 +137,20 @@ export function Health() {
 }
 
 /** One quiet line under 此刻, only when she is frozen or something is wrong. */
-export function HealthNote() {
+export function HealthNote({ openHealth }: { openHealth?: () => void } = {}) {
   const { data } = useApi<View>(ROUTE, 60_000)
   const errors = data?.problems.filter((p) => p.level === 'error').length ?? 0
   const line = [data?.frozen ? `她的后台从${when(data.frozen.since)} 起冻结着` : '', errors ? `有 ${errors} 件事要看看，在设置里` : '']
     .filter(Boolean).join(' · ')
-  return line ? <><br /><span className="kin-health-note">{line}</span></> : null
+  if (!line) return null
+  return (
+    <>
+      <br />
+      {openHealth
+        ? <button type="button" className="kin-link kin-health-note" onClick={openHealth}>{line}</button>
+        : <span className="kin-health-note">{line}</span>}
+    </>
+  )
 }
 
 /** How her reviews of the last day ended. */

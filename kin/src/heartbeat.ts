@@ -18,6 +18,8 @@ import type { Mind } from './mind.js'
 
 const MINUTE = 60_000
 const ROUNDS = 8
+/** Brief quiet window after a chat turn settles before starting background review, avoiding foreground priority thrashing. */
+const NUDGE_DEBOUNCE_MS = 6_000
 /** A day's review that waits on anything else is asked again after this. */
 const DAILY_RETRY_MS = 15 * MINUTE
 /** Waits of the day's review that only a newly completed appraisal can end. */
@@ -70,11 +72,13 @@ export class Heartbeat {
   private readonly lanes = new Map<Lane, { round: () => Promise<Answer | void>; whileReplying: boolean }>()
   private timer?: NodeJS.Timeout
   private retry?: NodeJS.Timeout
+  private nudgeTimer?: NodeJS.Timeout
   private closed = false
   private paused = false
   private preparationDue = false
   private dailyDue = false
   private dailyRetryAt = 0
+  private dailyWaitingForAppraisal = false
   private startFailures = 0
 
   constructor(
@@ -95,7 +99,9 @@ export class Heartbeat {
    * that fails is tried again, a minute later and then up to ten apart: her minute must not stay stopped for it.
    */
   async start(beforeMinute?: () => Promise<void>) {
-    if (this.closed) return
+    if (this.closed || this.timer) return
+    clearTimeout(this.retry)
+    this.retry = undefined
     try {
       await this.mind.run('recover')
       await this.mind.run('plan-recover', { workers_stopped: true })
@@ -105,9 +111,9 @@ export class Heartbeat {
       if (!this.closed) (this.retry = setTimeout(() => void this.start().catch((again: Error) => this.log(`heartbeat did not start: ${again.message}`)), wait)).unref()
       throw error
     }
-    if (this.closed) return
+    if (this.closed || this.timer) return
     await beforeMinute?.()
-    if (this.closed) return
+    if (this.closed || this.timer) return
     if (!this.paused) this.mind.keepWorker()
     this.timer = setInterval(() => this.minute(), MINUTE * this.pace)
     this.timer.unref()
@@ -118,16 +124,27 @@ export class Heartbeat {
     this.closed = true
     clearInterval(this.timer)
     clearTimeout(this.retry)
+    clearTimeout(this.nudgeTimer)
+    this.nudgeTimer = undefined
   }
 
   get frozen() {
     return this.paused
   }
 
+  /** Whether the minute timer has been armed by `start()`. */
+  get running() {
+    return Boolean(this.timer)
+  }
+
   /** Frozen, nothing of her background life starts (her own lanes and every module's) and the memory worker rests. */
   freeze(on: boolean) {
     if (on === this.paused) return
     this.paused = on
+    if (on) {
+      clearTimeout(this.nudgeTimer)
+      this.nudgeTimer = undefined
+    }
     if (!this.timer) return
     if (on) {
       this.mind.restWorker()
@@ -137,9 +154,37 @@ export class Heartbeat {
     }
   }
 
-  /** Something happened (she was spoken to, she answered): look now rather than at the next minute. */
-  nudge() {
-    if (this.timer) void this.review()
+  /** Ensure the worker and minute beat are active after a thaw once startup finishes. */
+  ensureBeating() {
+    if (this.closed || this.paused) return
+    if (!this.timer) {
+      this.mind.keepWorker()
+      this.timer = setInterval(() => this.minute(), MINUTE * this.pace)
+      this.timer.unref()
+      this.minute()
+      return
+    }
+    if (!this.lastMinute) {
+      this.mind.keepWorker()
+      this.minute()
+    }
+  }
+
+  /** Something happened (she was spoken to, she answered): look again after a short quiet debounce window. */
+  nudge(delayMs = NUDGE_DEBOUNCE_MS) {
+    if (!this.timer || this.closed || this.paused) return
+    clearTimeout(this.nudgeTimer)
+    const wait = Math.max(0, Math.round(delayMs * this.pace))
+    if (wait === 0) {
+      this.nudgeTimer = undefined
+      void this.review()
+      return
+    }
+    this.nudgeTimer = setTimeout(() => {
+      this.nudgeTimer = undefined
+      if (!this.closed && !this.paused && !this.replying()) void this.review()
+    }, wait)
+    this.nudgeTimer.unref()
   }
 
   /**
@@ -204,7 +249,9 @@ export class Heartbeat {
       for (let round = 0; round < ROUNDS && !this.closed && !this.paused && !(round && this.replying()); round++) {
         // The minute's bookkeeping happens in this call; the answer says whether a review is waiting.
         const due = await this.mind.call<Due>('review-due', {})
-        if (due.daily) this.dailyDue = true
+        if (due.daily && !this.dailyWaitingForAppraisal && (!this.dailyRetryAt || Date.now() >= this.dailyRetryAt)) {
+          this.dailyDue = true
+        }
         if (due.action !== true) return this.quiet('review', due)
         this.note('review', { state: 'running' })
         const answer = await this.mind.run<Answer>('review', { unified_targets: await this.reviewTargets() })
@@ -218,6 +265,8 @@ export class Heartbeat {
         }
         if (!answer.result?.already_integrated) {
           integrated = true
+          this.dailyWaitingForAppraisal = false
+          this.dailyRetryAt = 0
           this.dailyDue = true
           this.preparationDue = true
         }
@@ -249,14 +298,14 @@ export class Heartbeat {
 
   /** The day's review: who she is becoming, from what the appraisals found. */
   private daily() {
-    if (!this.dailyDue && this.dailyRetryAt && Date.now() >= this.dailyRetryAt) {
+    if (!this.dailyDue && !this.dailyWaitingForAppraisal && this.dailyRetryAt && Date.now() >= this.dailyRetryAt) {
       this.dailyDue = true
       this.dailyRetryAt = 0
     }
     if (!this.dailyDue) return
     return this.lane('daily', async () => {
       this.dailyDue = false
-      // A round that fails is asked again like one that waits; each known outcome below sets its own time.
+      // A round that fails is asked again after the retry window; each known outcome below sets its own state.
       this.dailyRetryAt = Date.now() + DAILY_RETRY_MS * this.pace
       const due = await this.mind.call<Due>('review-due', { tick: false })
       if (due.daily !== true && (due.state === 'paused' || typeof due.daily === 'boolean')) {
@@ -266,7 +315,17 @@ export class Heartbeat {
       this.note('daily', { state: 'running' })
       const answer = await this.mind.run<Answer>('daily')
       this.note('daily', answer)
-      this.dailyRetryAt = answer.state === 'waiting' && !APPRAISAL_WAITS.has(answer.reason ?? '') ? Date.now() + DAILY_RETRY_MS * this.pace : 0
+      const waitReason = answer.reason ?? answer.waiting_reason ?? ''
+      if (answer.state === 'waiting' && APPRAISAL_WAITS.has(waitReason)) {
+        this.dailyWaitingForAppraisal = true
+        this.dailyRetryAt = 0
+      } else if (answer.state === 'waiting' || answer.state === 'failed') {
+        this.dailyWaitingForAppraisal = false
+        this.dailyRetryAt = Date.now() + DAILY_RETRY_MS * this.pace
+      } else {
+        this.dailyWaitingForAppraisal = false
+        this.dailyRetryAt = 0
+      }
     })
   }
 

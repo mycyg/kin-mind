@@ -37,18 +37,38 @@ export function parseReply(text: string): ReplyEnvelope {
   return invalid('send 须有气泡，silent 须为空数组')
 }
 
+function chunkBytes(chunk: StreamChunk): number {
+  switch (chunk.type) {
+    case 'text-delta':
+    case 'reasoning-delta':
+      return Buffer.byteLength(chunk.text)
+    case 'tool-call-delta':
+      return Buffer.byteLength(chunk.argumentsDelta)
+        + (chunk.name ? Buffer.byteLength(chunk.name) : 0)
+        + (chunk.id ? Buffer.byteLength(chunk.id) : 0)
+    case 'block-end': {
+      const b = chunk.block
+      if (b.type === 'text' || b.type === 'reasoning') return Buffer.byteLength(b.text)
+      if (b.type === 'tool-call') return Buffer.byteLength(b.id) + Buffer.byteLength(b.name) + Buffer.byteLength(b.arguments)
+      return 64
+    }
+    default:
+      return 64
+  }
+}
+
 /** Buffer through the successful terminal event, then save the note before releasing any public text or tool. */
 export async function* replyOutput(source: AsyncIterable<StreamChunk>, options: {
   signal?: AbortSignal
   save(note: string, reply: string): Promise<void>
-  accepted(empty: boolean): void
+  accepted(empty: boolean, hasNote: boolean): void
 }): AsyncIterable<StreamChunk> {
   const assembled = new BlockAssembler()
   let terminal: Extract<StreamChunk, { type: 'finish' }> | undefined
   let bytes = 0
   for await (const chunk of source) {
     if (terminal) return invalid('结束事件之后仍有内容')
-    bytes += Buffer.byteLength(JSON.stringify(chunk))
+    bytes += chunkBytes(chunk)
     if (bytes > 16 * 1024 * 1024) return invalid('响应超过缓冲上限')
     assembled.push(chunk)
     if (chunk.type === 'finish') terminal = chunk
@@ -67,9 +87,15 @@ export async function* replyOutput(source: AsyncIterable<StreamChunk>, options: 
   const raw = blocks.filter(b => b.type === 'text').map(b => b.text).join('')
   const envelope = raw.trim() ? parseReply(raw) : calls.length ? undefined : invalid('缺少回复封套')
   const publicText = envelope?.bubbles.map(b => b.text).join('\n\n') ?? ''
-  if (envelope?.private_note.trim()) {
-    try { await options.save(envelope.private_note, publicText) }
-    catch { throw LlmError.fromFailure({ message: '心情札记未确认保存，本步没有公开输出或执行工具', code: 'REPLY_NOTE_SAVE_FAILED' }) }
+  if (options.signal?.aborted) throw new LlmError('回复已取消，未公开输出', 'ABORTED')
+  const hasNote = Boolean(envelope?.private_note.trim())
+  if (hasNote) {
+    if (options.signal?.aborted) throw new LlmError('回复已取消，未公开输出', 'ABORTED')
+    try { await options.save(envelope!.private_note, publicText) }
+    catch {
+      if (options.signal?.aborted) throw new LlmError('回复已取消，未公开输出', 'ABORTED')
+      throw LlmError.fromFailure({ message: '心情札记未确认保存，本步没有公开输出或执行工具', code: 'REPLY_NOTE_SAVE_FAILED' })
+    }
   }
   if (options.signal?.aborted) throw new LlmError('回复已取消，未公开输出', 'ABORTED')
   const projected: typeof blocks = []
@@ -83,7 +109,7 @@ export async function* replyOutput(source: AsyncIterable<StreamChunk>, options: 
   // Adapter replay is index-aligned. New public text must not reuse a signature of the private JSON.
   const replayState: ReplayEnvelope | undefined = replay?.blocks?.length === blocks.length
     ? { ...replay, blocks: metadata } : undefined
-  options.accepted(!publicText && !calls.length)
+  options.accepted(!publicText && !calls.length, hasNote)
   for (const [index, block] of projected.entries()) {
     yield { type: 'block-start', index, blockType: block.type }
     if (block.type === 'text') yield { type: 'text-delta', index, text: block.text }

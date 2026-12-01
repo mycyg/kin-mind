@@ -8,7 +8,10 @@
  * after the others for a few minutes, so a route that is down does not cost every reply its wait.
  * An empty lane speaks with DSH's default model. Credentials stay in DSH.
  */
-import { CONTEXT_WINDOW, OUTPUT_BUDGET, estimateRequestTokens, requestThreshold } from './model-budget.js'
+import {
+  CONTEXT_WINDOW, FAST_BUDGET_SKIP_RATIO, OUTPUT_BUDGET,
+  estimateRequestTokens, requestThreshold, roughRequestUpperBound,
+} from './model-budget.js'
 import { answerText, modelOutput } from './model-output.js'
 import { replyWithCorrection, type ReplyTarget } from './reply-output.js'
 import type {} from './index.js'
@@ -54,6 +57,8 @@ export class KinModel extends LlmAdapter {
   readonly replyTargets = new Map<string, ReplyTarget>()
   /** Most recently heard Core source_id per session, for automatic tool-argument fallback without printing raw hashes into chat context. */
   readonly lastSources = new Map<string, string>()
+  /** Per-step record of whether a completed chat step actually saved a non-empty private_note (`undefined` on cold/restarted sessions -> fail-closed). */
+  readonly stepNotes = new Map<string, boolean>()
   readonly last: Partial<Record<Lane, LastCall>> = {}
   private readonly light = new Map<string, Promise<string | undefined>>()
   /** Routes that failed lately: why, and until when they wait behind the others. */
@@ -75,6 +80,25 @@ export class KinModel extends LlmAdapter {
     super()
   }
 
+  /** Clear route cooldowns (e.g. after route order or config changes). */
+  clearCooling(lane?: Lane): void {
+    if (!lane) {
+      this.cooling.clear()
+      return
+    }
+    for (const route of this.routes(lane)) this.cooling.delete(route.provider + '/' + route.model)
+  }
+
+  private recordStepNote(stepId: string, hasNote: boolean): void {
+    if (this.stepNotes.has(stepId)) this.stepNotes.delete(stepId)
+    this.stepNotes.set(stepId, hasNote)
+    while (this.stepNotes.size > 512) {
+      const oldest = this.stepNotes.keys().next().value
+      if (oldest === undefined) break
+      this.stepNotes.delete(oldest)
+    }
+  }
+
   /**
    * The effort a route runs at. Chatting needs feeling, not long hidden reasoning, and a model left
    * at its default (DeepSeek's is `high`) reasons at length before every reply; so an unset chat
@@ -84,9 +108,13 @@ export class KinModel extends LlmAdapter {
     if (route.effort || lane === 'task') return Promise.resolve(route.effort)
     const key = route.provider + '/' + route.model
     if (!this.light.has(key)) {
-      this.light.set(key, this.ctx.llm.resolveModelInfo(route.provider, route.model)
+      const pending = this.ctx.llm.resolveModelInfo(route.provider, route.model)
         .then((info) => info.reasoning?.efforts.find((effort) => effort.id === 'low')?.id as string | undefined)
-        .catch(() => undefined))
+        .catch(() => {
+          if (this.light.get(key) === pending) this.light.delete(key)
+          return undefined
+        })
+      this.light.set(key, pending)
     }
     return this.light.get(key)!
   }
@@ -130,37 +158,56 @@ export class KinModel extends LlmAdapter {
     const lane = laneOf(options.model)
     // Older sessions can already contain the relay envelope. Do not feed it back as spoken dialogue.
     const messages = options.messages.map((message) => {
-      // A block of her context that rests on something deleted since: its words are not sent again.
+      // A block of her context that rests on something deleted since: its words (including source.sections) are not sent again.
       if (message.role === 'user' && message.source?.kind === 'kin-context' && message.source.rests?.some((id) => this.erased.has(id))) {
-        return { ...message, content: [{ type: 'text' as const, text: '（这里原来有一段你想起来的事，其中有后来被删掉的内容，已经撤下。）' }] }
+        return { role: 'user' as const, content: [{ type: 'text' as const, text: '（这里原来有一段你想起来的事，其中有后来被删掉的内容，已经撤下。）' }] }
       }
       const summary = message.role === 'user' && message.source?.kind === 'compact-checkpoint' ? this.summaries.get(message.source.compactionId) : undefined
       if (summary && [...summary.rests].some((id) => (this.erased.get(id) ?? 0) >= summary.at)) {
         return { ...message, content: [{ type: 'text' as const, text: '（这里原来是前面对话的摘要，其中有后来被删掉的内容，已经撤下；前面说过的事，需要时用 kin_recall 找。）' }] }
       }
       if (message.role !== 'assistant') return message
-      const content = message.content.map((block) => block.type === 'text' ? { ...block, text: answerText(block.text) } : block)
+      const keepUnclosedThought = lane === 'task'
+      const content = message.content.map((block) => block.type === 'text' ? { ...block, text: answerText(block.text, { keepUnclosedThought }) } : block)
       if (content.every((block, i) => block.type !== 'text' || block.text === (message.content[i] as { text: string }).text)) return message
       return { ...message, content, source: { ...message.source, replayState: undefined } }
     })
     const tokenCache = new Map<string, number>()
+    const fileText = (ref: Parameters<typeof this.ctx.llm.fileRequestText>[0]) => this.ctx.llm.fileRequestText(ref)
+    const routes = this.routes(lane)
+    let cachedRoughUpper: number | undefined
+    const roughUpperFor = (route?: Route): number => {
+      if (route) {
+        return roughRequestUpperBound(
+          { ...options, messages },
+          this.ctx.llm.imageRequestPricing?.(route.provider, route.model),
+          fileText,
+        )
+      }
+      if (cachedRoughUpper !== undefined) return cachedRoughUpper
+      if (!routes.length) return cachedRoughUpper = roughRequestUpperBound({ ...options, messages }, undefined, fileText)
+      return cachedRoughUpper = Math.max(...routes.map((r) => roughUpperFor(r)))
+    }
     // This is after the loop assembled the newest system prompt, tools and incoming messages.
     // A pressure finish here reaches DSH's normal compaction recovery before any route can answer.
+    // Fast-path skip multi-route BPE when a conservative byte-level upper bound is well below 65% of threshold.
     if (options.sessionId && !options.purpose) {
       const info = await this.resolveModel(PROVIDER, lane, options.signal)
       if (info.context) {
         const output = options.maxTokens ?? info.defaultMaxTokens ?? 0
         const threshold = requestThreshold(info.context.contextWindow, output)
-        const estimates = this.routes(lane).map(route => {
-          const request = modelRequest({ ...options, messages, provider: route.provider, model: route.model }, route)
-          return estimateRequestTokens(request, this.ctx.llm.imageRequestPricing(route.provider, route.model),
-            ref => this.ctx.llm.fileRequestText(ref), tokenCache)
-        })
-        const estimate = Math.max(...estimates)
-        if (estimate >= threshold) {
-          yield { type: 'finish', reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED',
-            message: `Request preflight: estimated ${estimate} input tokens reaches ${threshold}; context ${info.context.contextWindow}, output reservation ${output}. Compact before generation.` } } }
-          return
+        if (routes.length && roughUpperFor() >= threshold * FAST_BUDGET_SKIP_RATIO) {
+          const estimates = routes.map(route => {
+            const request = modelRequest({ ...options, messages, provider: route.provider, model: route.model }, route)
+            return estimateRequestTokens(request, this.ctx.llm.imageRequestPricing?.(route.provider, route.model),
+              fileText, tokenCache)
+          })
+          const estimate = Math.max(...estimates)
+          if (estimate >= threshold) {
+            yield { type: 'finish', reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED',
+              message: `Request preflight: estimated ${estimate} input tokens reaches ${threshold}; context ${info.context.contextWindow}, output reservation ${output}. Compact before generation.` } } }
+            return
+          }
         }
       }
     }
@@ -170,30 +217,37 @@ export class KinModel extends LlmAdapter {
     let failure: LlmFailure | undefined
     const key = (route: Route) => route.provider + '/' + route.model
     const cool = (route: Route) => (this.cooling.get(key(route))?.until ?? 0) > Date.now()
-    const routes = this.routes(lane)
     const order = [...routes.filter((route) => !cool(route)), ...routes.filter(cool)]
     for (const [index, route] of order.entries()) {
-      if (options.signal?.aborted) return
+      if (options.signal?.aborted) {
+        yield { type: 'finish', reason: { kind: 'aborted', failure: { code: 'ABORTED', message: '请求已取消' } } }
+        return
+      }
       let estimatedTokens: number | undefined
       const requestEstimate = () => {
         if (estimatedTokens !== undefined) return estimatedTokens
         const request = modelRequest({ ...options, messages, provider: route.provider, model: route.model }, route)
         return estimatedTokens = estimateRequestTokens(request, this.ctx.llm.imageRequestPricing?.(route.provider, route.model),
-          ref => this.ctx.llm.fileRequestText(ref), tokenCache)
+          fileText, tokenCache)
       }
       if (route.toolInputLimit && options.tools?.length) {
-        const estimate = requestEstimate()
-        if (estimate >= Math.max(0, route.toolInputLimit - 8192)) {
-          failure = { code: 'CONTEXT_WINDOW_EXCEEDED', message: `Route tool-input limit: estimated ${estimate} tokens exceeds safe budget ${route.toolInputLimit - 8192} (relay limit ${route.toolInputLimit}).` }
-          failed.push({ route, reason: failure.message })
-          continue
+        const safeBudget = Math.max(0, route.toolInputLimit - 8192)
+        if (roughUpperFor(route) >= safeBudget * FAST_BUDGET_SKIP_RATIO) {
+          const estimate = requestEstimate()
+          if (estimate >= safeBudget) {
+            failure = { code: 'CONTEXT_WINDOW_EXCEEDED', message: `Route tool-input limit: estimated ${estimate} tokens exceeds safe budget ${route.toolInputLimit - 8192} (relay limit ${route.toolInputLimit}).` }
+            failed.push({ route, reason: failure.message })
+            continue
+          }
         }
       }
       const attempt = new AbortController()
       const stop = () => attempt.abort()
       options.signal?.addEventListener('abort', stop, { once: true })
       const normalPatience = lane === 'chat' && index < order.length - 1 ? CHAT_FIRST_CHUNK_MS : FIRST_CHUNK_MS
-      const patience = route.longInputWaitMs && requestEstimate() >= LONG_INPUT_TOKENS
+      const patience = route.longInputWaitMs
+        && roughUpperFor(route) >= LONG_INPUT_TOKENS * FAST_BUDGET_SKIP_RATIO
+        && requestEstimate() >= LONG_INPUT_TOKENS
         ? Math.max(normalPatience, Math.min(300_000, route.longInputWaitMs)) : normalPatience
       let timedOut: 'first' | 'idle' | undefined
       let timer = setTimeout(() => { timedOut = 'first'; stop() }, patience)
@@ -232,12 +286,13 @@ export class KinModel extends LlmAdapter {
           return modelOutput(observe(this.ctx.llm.stream(modelRequest({
             ...options, messages: feedback ? [...messages, { role: 'user', content: [{ type: 'text', text: feedback }] }] : messages, maxTokens, provider: route.provider, model: route.model, signal: attempt.signal,
             reasoningEffort: effort ? ReasoningEffortId(effort) : undefined,
-          }, route))))
+          }, route))), { keepUnclosedThought: lane === 'task' })
         }
         const output = target ? replyWithCorrection(source, {
           rejected: reason => { failed.push({ route, reason: 'INVALID_REPLY_ENVELOPE: ' + reason }) },
-          signal: attempt.signal, accepted: empty => { acceptedEmpty = empty },
+          signal: attempt.signal, accepted: (empty, hasNote) => { acceptedEmpty = empty; this.recordStepNote(target.id, hasNote) },
           save: async (note, reply) => {
+            if (attempt.signal.aborted || options.signal?.aborted) throw LlmError.fromFailure({ message: '回复已取消，未保存札记', code: 'ABORTED' })
             const { channel: _channel, ...scope } = this.ctx.kin.scopeOf(target.sessionId)
             const saved = await this.ctx.kin.mind.call<{ state: string }>('private-note-save', {
               id: target.id, group_id: target.id, ...(target.inputId ? { input_id: target.inputId } : {}),
@@ -251,6 +306,10 @@ export class KinModel extends LlmAdapter {
           if (chunk.type === 'finish') {
             finished = true
             if (answering && (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted')) {
+              if (options.signal?.aborted) {
+                yield chunk
+                return
+              }
               const cause = chunk.reason.failure
               // Keep the original terminal failure; the compaction engine guards agent-level
               // recovery after partial output, including transports whose receipts are still pending.
@@ -278,33 +337,47 @@ export class KinModel extends LlmAdapter {
           }
           yield rememberRoute(chunk, route)
         }
-        if (answering && !finished) throw LlmError.fromFailure({ message: '模型开始回复后连接中断，未收到结束确认', code: 'INCOMPLETE_RESPONSE' })
+        if (answering && !finished) {
+          if (options.signal?.aborted) {
+            yield { type: 'finish', reason: { kind: 'aborted', failure: { code: 'ABORTED', message: '请求已取消' } } }
+            return
+          }
+          throw LlmError.fromFailure({ message: '模型开始回复后连接中断，未收到结束确认', code: 'INCOMPLETE_RESPONSE' })
+        }
         if (!answering && !acceptedEmpty && !failure) failure = { code: 'NO_RESPONSE', message: '模型没有返回内容' }
       } catch (error) {
-        if ((error as { code?: string }).code === 'REPLY_NOTE_SAVE_FAILED') {
+        if (options.signal?.aborted) {
+          failure = { code: 'ABORTED', message: (error as Error).message || '请求已取消' }
+        } else if ((error as { code?: string }).code === 'REPLY_NOTE_SAVE_FAILED') {
           this.last[lane] = { at: new Date().toISOString(), answered: null, failed: [...failed, { route, reason: (error as Error).message }] }
           throw error
-        }
-        if (answering) {
+        } else if (answering) {
           const reason = (error as Error).message
           this.cooling.set(key(route), { until: Date.now() + COOL_MS, reason })
           this.last[lane] = { at: new Date().toISOString(), answered: null, failed: [...failed, { route, reason }] }
           throw error
+        } else {
+          failure = { code: (error as { code?: string }).code ?? 'ROUTE_FAILED', message: (error as Error).message }
         }
-        failure = { code: (error as { code?: string }).code ?? 'ROUTE_FAILED', message: (error as Error).message }
       } finally {
         clearTimeout(timer)
         options.signal?.removeEventListener('abort', stop)
       }
       if (options.signal?.aborted) {
-        if (failure) yield { type: 'finish', reason: { kind: 'aborted', failure } }
+        yield { type: 'finish', reason: { kind: 'aborted', failure: failure ?? { code: 'ABORTED', message: '请求已取消' } } }
         return
       }
       if (!failure) {
         this.cooling.delete(key(route))
-        // A route still waiting its minutes out was not tried this time; her page keeps saying why.
-        const resting = order.slice(index + 1).filter(cool).map((route) => ({ route, reason: this.cooling.get(key(route))!.reason }))
-        this.last[lane] = { at: new Date().toISOString(), answered: route, failed: [...failed, ...resting] }
+        // Only routes configured ahead of the answering route count as earlier routes that failed;
+        // backup routes behind a healthy primary must never trigger false fallback alerts.
+        const configuredIndex = routes.indexOf(route)
+        const restingEarlier = configuredIndex > 0
+          ? routes.slice(0, configuredIndex)
+              .filter((r) => cool(r) && !failed.some((miss) => key(miss.route) === key(r)))
+              .map((r) => ({ route: r, reason: this.cooling.get(key(r))!.reason }))
+          : []
+        this.last[lane] = { at: new Date().toISOString(), answered: route, failed: [...failed, ...restingEarlier] }
         return
       }
       const reason = timedOut === 'first' ? `${patience / 1000} 秒未收到首个 token（含思考）`

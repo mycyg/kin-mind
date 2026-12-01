@@ -61,15 +61,17 @@ RECENT_DREAMS_PROMPT = ("\nrecent_dreams 是你最近做的梦。可以自己留
                         "要是醒来还觉得好玩、奇特或惦记着，随手提个 contact 愿望、带上对应的 activity_ref，拿一两句跟小光聊起这个梦，常常比又发一句例行问候更有意思。")
 
 
-def night_start(at):
+def night_start(at, *, zone=None, conn=None, scope=None):
     """The local noon this night began at, as an aware time."""
-    local = timestamp(at).astimezone(ZoneInfo(ZONE))
+    from .dialogue import configured_zoneinfo
+    tz = ZoneInfo(zone) if isinstance(zone, str) else (zone or configured_zoneinfo(conn=conn, scope=scope))
+    local = timestamp(at).astimezone(tz)
     start = local.replace(hour=NIGHT_TURNS, minute=0, second=0, microsecond=0)
     return start if start <= local else start - timedelta(days=1)
 
 
 def dreamt_tonight(conn, scope, at):
-    since = night_start(at).isoformat()
+    since = night_start(at, conn=conn, scope=scope).isoformat()
     return conn.execute("SELECT 1 FROM sources WHERE namespace=? AND scope=? AND deleted=0 "
                         "AND julianday(occurred_at)>=julianday(?) LIMIT 1", (NAMESPACE, scope, since)).fetchone() is not None
 

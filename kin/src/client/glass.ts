@@ -51,7 +51,7 @@ export function useNarrow(root: RefObject<HTMLElement | null>, limit: number) {
 }
 
 
-/** Leave the sky still while the app is hidden or another window has focus. */
+/** Leave ambient sky drift still when another window has focus; pause everything when the tab is hidden. */
 export function useWindowActive() {
   const active = () => !document.hidden && document.hasFocus()
   const [visible, setVisible] = useState(active)
@@ -68,4 +68,16 @@ export function useWindowActive() {
     }
   }, [])
   return visible
+}
+
+/** True only when the document itself is hidden/minimized (side-by-side unfocused desktop windows remain false). */
+export function useDocumentHidden() {
+  const [hidden, setHidden] = useState(() => document.hidden)
+  useEffect(() => {
+    const update = () => setHidden(document.hidden)
+    document.addEventListener('visibilitychange', update)
+    update()
+    return () => document.removeEventListener('visibilitychange', update)
+  }, [])
+  return hidden
 }

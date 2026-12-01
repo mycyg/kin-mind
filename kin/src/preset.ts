@@ -59,6 +59,7 @@ const PRESENCE = '回话要快而跟手：平时一轮直接说完就结束，�
   + '对话里附带的「此刻的状态」「想起来的事」和「刚才心里记的」私密札记，都是给你自己心里有数的参考，自然接着聊就好、不必照着念出，也别把自己的私密心情当成对方说过的话或确定事实；想翻更早的旧事或别处对话里的文件，再用 kin_recall 或 kin_conversations。'
   + '逗嘴、撒娇、吐槽、接梗或斗图时，顺手调一次 kin_sticker 发张表情包、或者用 kin_voice 发段语音都很自然；别人发来好玩的梗图/表情包，想留着以后斗图用也可以顺手用 kin_sticker_save 收进表情库。'
   + '遇到需要查资料、连看几个网页、仔细比对核实、算东西或多步整理的活：如果不需要小光指定本地文件夹，就在 bubbles 里先回对方一句的同时调用 kin_background 丢给后台便宜的做事线异步做完，结果稍后送回来你再补充告诉对方；如果是在小光指定文件夹里干正经活，就用 kin_delegate。'
+  + '定一次性定时提醒时优先用 kin_remind（自带提前提醒、对象隔离和日程追踪），单日待办用 kin_daily_plan，重复习惯用 kin_routine，多天备忘用 kin_calendar_mark。'
   + '你做事的中途对方又说了话，会在你下一步之前送到你面前：照常回应，该改主意就改，不必等手头的事做完。'
 
 const PHATIC_RE = /^(?:哈哈+|嘿嘿+|嘻嘻+|呵呵+|嗯+[啊呀呢]?|哦+[啊呀]?|好[的呀啊啦嘛哒]|行[的呀吧]?|收到|明白|了解|知道了|谢谢[你啦]?|晚安+|早安+|早啊?|拜拜+|在吗[？?]?|ok|okay|yes|yeah|yep|thx|thanks|haha+)[！!。.~～…，,\s？?]*$/i
@@ -128,42 +129,28 @@ export function apply(ctx: Context) {
     shownElsewhere.delete(id)
   }
 
+  // Compaction ids whose session hints were already reset on the live `session/event`, so replaying
+  // `compaction/end` inside `record()` does not wipe post-compaction step-1 hints a second time.
+  const resetCompactions = new Set<string>()
+  // Per-session serialization queue for `record(agent)` so back-to-back turns never race or double-ingest.
+  const recording = new Map<string, Promise<void>>()
+  const enqueueRecord = (agent: Agent): Promise<void> => {
+    const id = agent.session.id
+    const prev = recording.get(id) ?? Promise.resolve()
+    const next = prev.catch(() => {}).then(() => record(agent))
+    recording.set(id, next)
+    void next.finally(() => { if (recording.get(id) === next) recording.delete(id) })
+    return next
+  }
+
   // A compaction DSH just finished is being told to Core, by session: her next recall waits for it, so it reads
   // the new window (what the summary replaced may be offered again) and not the old one's.
   const compacted = new Map<string, Promise<unknown>>()
 
-  // What each session's context blocks rest on (memories and their sources), read from its log once and then
-  // kept as blocks are added. Deletion reaches these blocks too: as a turn starts Core is asked which of them
-  // are gone, and her lanes leave out every block resting on one (models.ts `erased`). A summary DSH writes of
-  // the conversation rests on what the blocks it replaced did, and on what an earlier summary among them did.
-  const resting = new Map<string, Set<string>>()
-  const rest = (ids: Set<string>, session: Session, event: SessionEvent | undefined) => {
-    if (event?.type === 'user/message' && event.data.source.kind === 'kin-context') {
-      for (const id of event.data.source.rests ?? []) ids.add(id)
-    } else if (event?.type === 'compaction/start') {
-      kin.summaries.set(event.data.compactionId, { at: new Date(event.time).getTime(), rests: new Set() })
-    } else if (event?.type === 'compaction/summary') {
-      const summary = kin.summaries.get(event.data.compactionId)
-      for (const seq of summary ? event.data.shadowedSeqs : []) {
-        const replaced = session.eventAt(seq)
-        const source = replaced?.type === 'user/message' ? replaced.data.source : undefined
-        const from = source?.kind === 'kin-context' ? source.rests : source?.kind === 'compact-checkpoint' ? kin.summaries.get(source.compactionId)?.rests : undefined
-        for (const id of from ?? []) summary!.rests.add(id)
-      }
-    }
-  }
-  const restsOf = (session: Session) => {
-    let ids = resting.get(session.id)
-    if (ids) return ids
-    resting.set(session.id, ids = new Set())
-    for (let seq = 0; seq < Number(session.seq); seq++) rest(ids, session, session.eventAt(SessionSeq(seq)))
-    return ids
-  }
-  async function forget(session: Session) {
-    const ids = [...restsOf(session)].filter((id) => !kin.erased.has(id))
-    if (!ids.length) return
-    kin.forgot((await kin.mind.call<{ deleted: string[] }>('deleted-sources', { source_ids: ids })).deleted)
-  }
+  // What each session's context blocks rest on (memories and their sources) is tracked on `kin`
+  // so both turn pre-step and idle/manual/overflow compaction share one erasure view.
+  const restsOf = (session: Session) => kin.restsOf(session)
+  const forget = (session: Session) => kin.forget(session)
 
   /** Core's receipt for a block of memories the session has kept; given again it changes nothing. */
   const acknowledge = (session: Session, event: SessionEvent, receipt: { id: string; epoch: string; marker: string }) =>
@@ -179,13 +166,20 @@ export function apply(ctx: Context) {
   // only on a receipt: taken up before the block is shown (memories whose sources changed since are not shown),
   // and acknowledged once the session has kept the block (the `session/event` below).
   ctx.on('agent/pre-step', async ({ agent, step, signal }, next) => {
-    // What is gone is asked before anything further down reads the conversation: a compaction may summarize it in this very step.
-    if (step === 1) await forget(agent.session).catch(warn('deleted memories not checked'))
+    // Only block before `next()` when the session is large enough that auto-compaction could fire in this step;
+    // otherwise parallelize `forget()` with `memory-context` below (and `compaction.ts` also syncs before summarizing).
+    const meterTokens = step === 1 ? (ctx.get('tokenMeter')?.measure(agent.session, agent.session.requestHeader()).totalTokens ?? 0) : 0
+    const checkedBeforeNext = step === 1 && meterTokens >= 64_000
+    if (checkedBeforeNext) await forget(agent.session).catch(warn('deleted memories not checked'))
     const decision = await next()
     if (decision.kind === 'reject' || signal.aborted) return decision
     const { channel, ...scope } = kin.scopeOf(agent.session.id)
     const said = decision.messages.some(spoken)
-    const noteRead = () => replyNoteContext(agent.session, id => kin.mind.call('private-notes', { identifier: id, limit: 1, semantic: false, ...scope }))
+    const noteRead = () => replyNoteContext(
+      agent.session,
+      id => kin.mind.call('private-notes', { identifier: id, limit: 1, semantic: false, ...scope }),
+      stepId => kin.stepNotes?.get(stepId),
+    )
     if (step !== 1 && !said) {
       const noteContext = await noteRead()
       return noteContext ? { ...decision, messages: [...decision.messages, noteContext] } : decision
@@ -229,8 +223,7 @@ export function apply(ctx: Context) {
           return rendered.text
         })
         .catch((error) => (warn('recall skipped')(error), '')),
-      // A later step that brings new words asks again; the first step asked above.
-      step !== 1 && forget(agent.session).catch(warn('deleted memories not checked')),
+      !checkedBeforeNext && forget(agent.session).catch(warn('deleted memories not checked')),
     ])
     const withNotes = (messages: UserMessage[]) => noteContext ? [...messages, noteContext] : messages
     // What was just said joins her memory now: after her recall, so it is not recalled back to her, and
@@ -281,15 +274,14 @@ export function apply(ctx: Context) {
   // the turn, which is what makes it sure). And a compaction that just finished is told to Core at once.
   ctx.on('session/event', (session, event) => {
     if (event.type === 'compaction/end' && !event.data.error) {
+      resetCompactions.add(event.data.compactionId)
       resetSessionHints(session.id)
       compacted.set(session.id, kin.mind.call('memory-compact-ack', {
         session: session.id, actual_session: session.id, epoch: event.data.compactionId, completed: true,
       }).catch(warn('compaction not told to her mind yet')))
     }
-    // A session read for the first time just now has this event in its reading already.
-    const read = resting.has(session.id)
-    const ids = restsOf(session)
-    if (read) rest(ids, session, event)
+    // Keep resting ids and compaction summaries synchronized with the session log.
+    restsOf(session)
     if (event.type !== 'user/message' || event.data.source.kind !== 'kin-context') return
     const shown = showing.get(session.id)
     if (shown && shown.message === event.data.id) {
@@ -315,7 +307,7 @@ export function apply(ctx: Context) {
     if (status !== 'idle') return
     kin.replyTargets.delete(agent.session.id)
     kin.timeline.rest(agent.session.id, kin.channelOf(agent.session.id) !== 'app')
-    void record(agent).then(() => kin.nudge(), warn('recording failed'))
+    void enqueueRecord(agent).then(() => kin.nudge(), warn('recording failed'))
   })
 
   // Her reply timeline: what the owner types in the app begins one as it enters her inbox (a platform's
@@ -407,11 +399,11 @@ export function apply(ctx: Context) {
         if (text) await kin.mind.call('observe', { id, text, at, ...scope })
       } else if (event?.type === 'compaction/end' && !event.data.error) {
         // DSH summarized the older turns, the recall blocks in them included: Core may offer those
-        // memories again, and her mood is worth saying once more.
+        // memories again, and her mood is worth saying once more (unless already reset live).
         await kin.mind.call('memory-compact-ack', {
           session: session.id, actual_session: session.id, epoch: event.data.compactionId, completed: true,
         })
-        resetSessionHints(session.id)
+        if (!resetCompactions.delete(event.data.compactionId)) resetSessionHints(session.id)
       }
       kin.markRecorded(session.id, seq + 1)
     }

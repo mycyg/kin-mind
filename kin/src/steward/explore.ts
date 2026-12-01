@@ -13,6 +13,14 @@ import type { Helpers } from './helpers.js'
 /** One exploration's budget, the old host's (selection included). */
 const BUDGET_SECONDS = 1200
 
+/** Remaining exploration budget clamped safely across clock jumps or sleep (0 means budget elapsed). */
+export function computeExploreBudgetSeconds(begunMs: number, nowMs = Date.now()): number {
+  const elapsedSeconds = Math.max(0, (nowMs - begunMs) / 1000)
+  const remaining = Math.floor(BUDGET_SECONDS - elapsedSeconds)
+  if (remaining < 1) return 0
+  return Math.min(BUDGET_SECONDS, remaining)
+}
+
 /** Find the unified exploration wake file and any legacy per-recipient wake files in `stateDir`. */
 export function findExplorationWakeFiles(stateDir: string): string[] {
   if (!existsSync(stateDir)) return []
@@ -58,8 +66,14 @@ export function exploring(host: Host, run: Helpers): Outing {
     current = { title: context.desire?.topic || context.brief, since: new Date().toISOString() }
     host.heartbeat.note('exploration', { state: 'running' })
     try {
+      const budgetSeconds = computeExploreBudgetSeconds(begun)
+      if (budgetSeconds < 1) {
+        host.log('exploration: skipped explore because budget elapsed during preparation')
+        last = { title: current.title, state: 'interrupted', at: new Date().toISOString() }
+        return { state: 'interrupted', reason: 'budget-elapsed' }
+      }
       const result = await host.mind.run('explore', {
-        brief: context.brief, desire_id: context.desire.id, budget_seconds: Math.floor(BUDGET_SECONDS - (Date.now() - begun) / 1000),
+        brief: context.brief, desire_id: context.desire.id, budget_seconds: budgetSeconds,
       })
       last = { title: current.title, state: result.state, at: new Date().toISOString(), summary: result.result?.summary }
       // What she found is hers to think over now.

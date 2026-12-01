@@ -8,16 +8,73 @@ import type { Context } from '@deepseek-ai/cordis'
 import { admitEncodedImages, type ImageMediaType } from '@deepseek-ai/dsh-attachment'
 import {
   BlockAssembler, ToolCallId, createAssistantMessage, createToolResultMessage,
-  type ContentBlock, type GenerateOptions, type RequestMessage, type ToolSchema,
+  type ContentBlock, type GenerateOptions, type ReplayEnvelope, type RequestMessage, type ToolSchema,
 } from '@deepseek-ai/dsh-llm'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { dirname, join } from 'node:path'
 import { LANES, PROVIDER, type Lane } from './models.js'
 
 const MAX_BODY = 32 * 1024 * 1024
+const REPLAY_TOKEN_PREFIX = 'kin_replay:'
+const REPLAY_TTL_MS = 30 * 60_000
+const REPLAY_MAX_ENTRIES = 512
+
+export interface StoredReplay {
+  readonly replayState: ReplayEnvelope
+  readonly source: { readonly provider: string; readonly model: string }
+  readonly blockTypes: readonly ('text' | 'reasoning' | 'tool-call')[]
+  readonly expiresAt: number
+}
+
+/** Bounded TTL store preserving native DSH replay metadata across stateless Anthropic Messages round-trips. */
+export class ReplayCache {
+  private readonly entries = new Map<string, StoredReplay>()
+
+  constructor(
+    private readonly maxEntries = REPLAY_MAX_ENTRIES,
+    private readonly ttlMs = REPLAY_TTL_MS,
+    private readonly now: () => number = () => Date.now(),
+  ) {}
+
+  set(key: string, entry: Omit<StoredReplay, 'expiresAt'>): void {
+    const current = this.now()
+    this.prune(current)
+    this.entries.delete(key)
+    while (this.entries.size >= this.maxEntries) {
+      const oldest = this.entries.keys().next().value
+      if (oldest === undefined) break
+      this.entries.delete(oldest)
+    }
+    this.entries.set(key, { ...entry, expiresAt: current + this.ttlMs })
+  }
+
+  get(key: string): StoredReplay | undefined {
+    const entry = this.entries.get(key)
+    if (!entry) return undefined
+    if (entry.expiresAt <= this.now()) {
+      this.entries.delete(key)
+      return undefined
+    }
+    return entry
+  }
+
+  clear(): void {
+    this.entries.clear()
+  }
+
+  get size(): number {
+    return this.entries.size
+  }
+
+  private prune(nowMs: number): void {
+    for (const [key, entry] of this.entries) {
+      if (entry.expiresAt <= nowMs) this.entries.delete(key)
+    }
+  }
+}
 
 export interface Bridge {
   /** The relay's base URL, once it listens. */
@@ -36,8 +93,9 @@ type BridgeRoute = (body: Record<string, any>, signal: AbortSignal) => Promise<u
 export function startBridge(ctx: Context, log: (message: string) => void): Bridge {
   const key = randomBytes(32).toString('hex')
   const routes = new Map<string, BridgeRoute>()
+  const replayCache = new ReplayCache()
   const server = createServer((request, response) => {
-    answer(ctx, key, routes, request, response).catch((error: Error) => {
+    answer(ctx, key, routes, replayCache, request, response).catch((error: Error) => {
       log('model bridge: ' + error.message)
       if (!response.headersSent) fail(response, 500, 'api_error', 'bridge error')
     })
@@ -52,11 +110,14 @@ export function startBridge(ctx: Context, log: (message: string) => void): Bridg
       routes.set(path, handler)
       return () => routes.delete(path)
     },
-    close: () => void server.close(),
+    close: () => {
+      replayCache.clear()
+      server.close()
+    },
   }
 }
 
-async function answer(ctx: Context, key: string, routes: Map<string, BridgeRoute>, request: IncomingMessage, response: ServerResponse) {
+async function answer(ctx: Context, key: string, routes: Map<string, BridgeRoute>, replayCache: ReplayCache, request: IncomingMessage, response: ServerResponse) {
   const route = routes.get(request.url ?? '')
   if (request.method !== 'POST' || (request.url !== '/v1/messages' && !route)) return fail(response, 404, 'not_found_error', 'not found')
   const given = Buffer.from(String(request.headers['x-api-key'] ?? ''))
@@ -73,7 +134,7 @@ async function answer(ctx: Context, key: string, routes: Map<string, BridgeRoute
 
   let call: Pick<GenerateOptions, 'system' | 'messages' | 'tools' | 'maxTokens'>
   try {
-    call = await translate(ctx, lane, body)
+    call = await translate(ctx, lane, body, replayCache)
   } catch (error) {
     return fail(response, 400, 'invalid_request_error', (error as Error).message)
   }
@@ -82,18 +143,28 @@ async function answer(ctx: Context, key: string, routes: Map<string, BridgeRoute
   response.on('close', () => { if (!response.writableFinished) stop.abort() })
   // The route's own effort setting decides how hard it thinks (models.ts), not Core's request.
   const assembler = new BlockAssembler()
-  for await (const chunk of ctx.llm.stream({ ...call, provider: PROVIDER, model: lane, signal: stop.signal })) assembler.push(chunk)
+  let sawFinish = false
+  for await (const chunk of ctx.llm.stream({ ...call, provider: PROVIDER, model: lane, signal: stop.signal })) {
+    if (chunk.type === 'finish') sawFinish = true
+    assembler.push(chunk)
+  }
+  if (stop.signal.aborted) {
+    if (!response.headersSent && !response.writableEnded) fail(response, 502, 'api_error', 'request aborted')
+    return
+  }
   const finish = assembler.finish
   if (finish.kind === 'error' || finish.kind === 'aborted') return fail(response, 502, 'api_error', finish.failure.message)
+  if (!sawFinish) return fail(response, 502, 'api_error', 'model stream ended without finish confirmation')
   const usage = assembler.usage
   const id = 'msg_' + randomBytes(12).toString('hex')
+  const content = toAnthropicContent(assembler.blocks(), assembler.replayState, lane, replayCache)
   send(response, 200, {
     id,
     type: 'message',
     role: 'assistant',
     // The name Core asked for: what answered is the lane's business (models.ts records it).
     model: lane,
-    content: assembler.blocks().flatMap(toAnthropic),
+    content,
     stop_reason: finish.kind === 'tool-calls' ? 'tool_use' : finish.kind === 'max-tokens' ? 'max_tokens' : 'end_turn',
     usage: usage ? {
       input_tokens: usage.inputTokens,
@@ -112,8 +183,61 @@ async function answer(ctx: Context, key: string, routes: Map<string, BridgeRoute
 
 type Block = Record<string, any>
 
-/** Core's Messages request as DSH sees a one-shot call. Thinking comes back as thinking, so a tool loop replays it. */
-async function translate(ctx: Context, lane: Lane, body: Block) {
+const asObject = (value: unknown): Record<string, unknown> | undefined =>
+  value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value)
+  if (Array.isArray(value)) return '[' + value.map(canonicalJson).join(',') + ']'
+  const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b))
+  return '{' + entries.map(([k, v]) => JSON.stringify(k) + ':' + canonicalJson(v)).join(',') + '}'
+}
+
+function realReasoningSignature(replayBlock: unknown): string | undefined {
+  const obj = asObject(replayBlock)
+  if (!obj) return undefined
+  if (typeof obj.signature === 'string' && obj.signature.length > 0) return obj.signature
+  if (typeof obj.thinkingSignature === 'string' && obj.thinkingSignature.length > 0) return obj.thinkingSignature
+  return undefined
+}
+
+function extractReplaySource(replayState: ReplayEnvelope, lane: Lane): { provider: string; model: string } {
+  const response = asObject(replayState.response)
+  const origin = asObject(response?.kinRoute)
+  if (response?.kind === 'pi-ai' && response.version === 2 && typeof response.provider === 'string' && typeof response.model === 'string') {
+    return { provider: response.provider, model: response.model }
+  }
+  if (response?.kind === 'deepseek-messages' && response.version === 1 && typeof response.model === 'string') {
+    if (origin?.model === response.model && typeof origin.provider === 'string') {
+      return { provider: origin.provider, model: response.model }
+    }
+  }
+  if (typeof origin?.provider === 'string' && typeof origin?.model === 'string') {
+    return { provider: origin.provider, model: origin.model }
+  }
+  return { provider: PROVIDER, model: lane }
+}
+
+function primaryReplayKey(blocks: readonly Block[]): string | undefined {
+  for (const block of blocks) {
+    if (block.type === 'thinking' && typeof block.signature === 'string' && block.signature.startsWith(REPLAY_TOKEN_PREFIX)) {
+      return block.signature
+    }
+  }
+  const toolIds = blocks
+    .filter((b) => b.type === 'tool_use' && typeof b.id === 'string' && b.id.length > 0)
+    .map((b) => `${b.id}:${String(b.name ?? '')}`)
+  const sigs = blocks
+    .filter((b) => b.type === 'thinking' && typeof b.signature === 'string' && b.signature.length > 0)
+    .map((b) => b.signature as string)
+  if (sigs.length || toolIds.length) return `r:${sigs.join('|')}#${toolIds.join(',')}`
+  if (!blocks.length) return undefined
+  const serialized = canonicalJson(blocks)
+  return serialized.length <= 16_384 ? `b:${serialized}` : undefined
+}
+
+/** Core's Messages request as DSH sees a one-shot call. Thinking and replayState come back so multi-turn tool loops stay native. */
+async function translate(ctx: Context, lane: Lane, body: Block, replayCache: ReplayCache) {
   const system = typeof body.system === 'string' ? body.system
     : Array.isArray(body.system) ? body.system.map((block: Block) => block.text ?? '').join('\n') : undefined
   const messages: RequestMessage[] = []
@@ -126,7 +250,17 @@ async function translate(ctx: Context, lane: Lane, body: Block) {
         if (block.type === 'tool_use') return [{ type: 'tool-call', id: ToolCallId(block.id), name: block.name, arguments: JSON.stringify(block.input ?? {}) }]
         return []
       })
-      messages.push(createAssistantMessage({ content, source: { provider: PROVIDER, model: lane } }))
+      const replayKey = primaryReplayKey(blocks)
+      const stored = replayKey ? replayCache.get(replayKey) : undefined
+      const aligned = stored !== undefined
+        && stored.blockTypes.length === content.length
+        && stored.blockTypes.every((type, index) => content[index]?.type === type)
+      messages.push(createAssistantMessage({
+        content,
+        source: aligned
+          ? { provider: stored.source.provider, model: stored.source.model, replayState: stored.replayState }
+          : { provider: PROVIDER, model: lane },
+      }))
       continue
     }
     // A user turn answers the tool calls before it says anything else.
@@ -155,11 +289,52 @@ async function translate(ctx: Context, lane: Lane, body: Block) {
   return { system, messages, tools, maxTokens: typeof body.max_tokens === 'number' ? body.max_tokens : undefined }
 }
 
-function toAnthropic(block: ContentBlock): Block[] {
-  if (block.type === 'text') return block.text ? [{ type: 'text', text: block.text }] : []
-  if (block.type === 'reasoning') return [{ type: 'thinking', thinking: block.text, signature: '' }]
-  if (block.type === 'tool-call') return [{ type: 'tool_use', id: block.id, name: block.name, input: parseArguments(block.arguments) }]
-  return []
+function toAnthropicContent(
+  blocks: readonly ContentBlock[],
+  replay: ReplayEnvelope | undefined,
+  lane: Lane,
+  replayCache: ReplayCache,
+): Block[] {
+  const hasAlignedReplayBlocks = Array.isArray(replay?.blocks) && replay.blocks.length === blocks.length
+  const hasRealSig = hasAlignedReplayBlocks
+    && blocks.some((block, index) => block.type === 'reasoning' && realReasoningSignature(replay!.blocks![index]) !== undefined)
+  let opaqueToken: string | undefined
+  const emitted: Block[] = []
+  const keptReplayBlocks: unknown[] = []
+  const keptTypes: ('text' | 'reasoning' | 'tool-call')[] = []
+  for (let index = 0; index < blocks.length; index++) {
+    const block = blocks[index]
+    if (block.type === 'text') {
+      if (!block.text) continue
+      emitted.push({ type: 'text', text: block.text })
+      keptTypes.push('text')
+      if (hasAlignedReplayBlocks) keptReplayBlocks.push(replay!.blocks![index])
+    } else if (block.type === 'reasoning') {
+      const realSig = hasAlignedReplayBlocks ? realReasoningSignature(replay!.blocks![index]) : undefined
+      const signature = realSig ?? (!hasRealSig && replay ? (opaqueToken ??= REPLAY_TOKEN_PREFIX + randomBytes(16).toString('hex')) : '')
+      emitted.push({ type: 'thinking', thinking: block.text, signature })
+      keptTypes.push('reasoning')
+      if (hasAlignedReplayBlocks) keptReplayBlocks.push(replay!.blocks![index])
+    } else if (block.type === 'tool-call') {
+      emitted.push({ type: 'tool_use', id: block.id, name: block.name, input: parseArguments(block.arguments) })
+      keptTypes.push('tool-call')
+      if (hasAlignedReplayBlocks) keptReplayBlocks.push(replay!.blocks![index])
+    }
+  }
+  if (replay && emitted.length > 0) {
+    const alignedReplay: ReplayEnvelope = hasAlignedReplayBlocks
+      ? { ...replay, blocks: keptReplayBlocks as ReplayEnvelope['blocks'] }
+      : replay
+    const key = primaryReplayKey(emitted)
+    if (key) {
+      replayCache.set(key, {
+        replayState: alignedReplay,
+        source: extractReplaySource(alignedReplay, lane),
+        blockTypes: keptTypes,
+      })
+    }
+  }
+  return emitted
 }
 
 function parseArguments(raw: string): unknown {
@@ -212,7 +387,10 @@ const ROLES = [
 export function writeModelFile(file: string, url: string, key: string) {
   const credentials = join(dirname(file), 'credentials')
   mkdirSync(credentials, { recursive: true, mode: 0o700 })
-  writeFileSync(join(credentials, 'kin-bridge.env'), `RESPONSES_RELAY_API_KEY=${key}\n`, { mode: 0o600 })
+  try { chmodSync(credentials, 0o700) } catch {}
+  const envFile = join(credentials, 'kin-bridge.env')
+  writeFileSync(envFile, `RESPONSES_RELAY_API_KEY=${key}\n`, { mode: 0o600 })
+  try { chmodSync(envFile, 0o600) } catch {}
   writeFileSync(file, JSON.stringify({
     version: 1,
     providers: { kin: { id: 'kin', baseUrl: url, protocol: 'anthropic-messages', credentialFile: 'kin-bridge.env', models: ['task'] } },

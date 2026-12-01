@@ -5,6 +5,11 @@ import type { Route } from './models.js'
 type ObjectValue = Record<string, unknown>
 const object = (value: unknown): ObjectValue | undefined => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as ObjectValue : undefined
 
+const isClaudeModel = (model: string) => /(?:^|\/)claude-/i.test(model)
+const isGeminiModel = (model: string) => /(?:^|\/)gemini-/i.test(model)
+const isDeepSeekRoute = (route: Route) =>
+  /(?:^|\/|-)deepseek/i.test(route.provider) || /(?:^|\/)deepseek/i.test(route.model)
+
 /** Lift null out of nullable unions, retaining every non-null branch and its constraints. */
 function geminiSchema(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(geminiSchema)
@@ -36,7 +41,7 @@ function nativeSource(message: RequestMessage, route: Route): RequestMessage {
     const origin = object(response.kinRoute)
     if (origin?.model === response.model && typeof origin.provider === 'string') provider = origin.provider
     // Older lane responses did not retain the route name. Native replay is safe only on this same-model DeepSeek route.
-    else if (route.model === response.model && route.provider.startsWith('deepseek')) provider = route.provider
+    else if (route.model === response.model && isDeepSeekRoute(route)) provider = route.provider
   }
   return provider ? { ...message, source: { ...message.source, provider, model: response.model } } : message
 }
@@ -90,7 +95,12 @@ function completedForeignTools(messages: RequestMessage[], route: Route): Reques
   const projected: RequestMessage[] = []
   for (let index = 0; index < messages.length; index++) {
     const message = messages[index]
-    if (message.role !== 'assistant' || (message.source?.provider === route.provider && message.source.model === route.model)) {
+    const kinRoute = message.role === 'assistant' ? object(object(object(message.source?.replayState)?.response)?.kinRoute) : undefined
+    const sameRoute = message.role === 'assistant' && (
+      (message.source?.provider === route.provider && message.source.model === route.model)
+      || (kinRoute?.provider === route.provider && kinRoute?.model === route.model)
+    )
+    if (message.role !== 'assistant' || sameRoute) {
       projected.push(message)
       continue
     }
@@ -124,7 +134,7 @@ function completedForeignTools(messages: RequestMessage[], route: Route): Reques
 /** Project only the target provider's known wire differences, including historical tool declaration updates. */
 export function modelRequest(options: GenerateOptions, route: Route): GenerateOptions {
   let messages = options.messages.map((message) => nativeSource(message, route))
-  if (/^claude-/i.test(route.model)) messages = claudeIds(messages.map((message) => {
+  if (isClaudeModel(route.model)) messages = claudeIds(messages.map((message) => {
     if (message.role !== 'assistant') return message
     const response = object(object(message.source?.replayState)?.response)
     // A Claude relay speaks Responses on the wire but cannot consume its own opaque
@@ -135,8 +145,8 @@ export function modelRequest(options: GenerateOptions, route: Route): GenerateOp
     return response?.kind === 'pi-ai' && typeof response.api === 'string' && response.api.endsWith('responses')
       ? { ...message, source: { ...message.source, replayState: undefined } } : message
   }))
-  if (route.provider.startsWith('deepseek') && options.reasoningEffort !== 'off') messages = completedForeignTools(messages, route)
-  if (!/^gemini-/i.test(route.model)) return { ...options, messages }
+  if (isDeepSeekRoute(route) && options.reasoningEffort !== 'off') messages = completedForeignTools(messages, route)
+  if (!isGeminiModel(route.model)) return { ...options, messages }
   const tools = (list: readonly ToolSchema[]) => list.map((tool) => ({ ...tool, parameters: geminiSchema(tool.parameters) as ObjectValue }))
   return {
     ...options, messages,

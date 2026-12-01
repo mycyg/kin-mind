@@ -6,7 +6,7 @@
  */
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -92,16 +92,128 @@ export async function speakDeepSeek(
   }
 }
 
-/** Transcribe audio (path or raw bytes) via DeepSeek ASR (`POST /v1/tools/asr`), converting containers with ffmpeg when needed. */
+/** Properly scans RIFF/WAVE chunks for `fmt ` and verifies 16-bit linear PCM (`AudioFormat === 1`). */
+export function isPcm16Wav(raw: Buffer): boolean {
+  if (raw.length < 12 || raw.subarray(0, 4).toString('latin1') !== 'RIFF' || raw.subarray(8, 12).toString('latin1') !== 'WAVE') return false
+  let offset = 12
+  while (offset + 8 <= raw.length) {
+    const id = raw.subarray(offset, offset + 4).toString('latin1')
+    const size = raw.readUInt32LE(offset + 4)
+    const dataStart = offset + 8
+    if (id === 'fmt ') {
+      if (size < 16 || dataStart + 16 > raw.length) return false
+      return raw.readUInt16LE(dataStart) === 1 && raw.readUInt16LE(dataStart + 14) === 16
+    }
+    const next = dataStart + size + (size & 1)
+    if (next <= offset) break
+    offset = next
+  }
+  return false
+}
+
+/** Detects Tencent SILK v3 audio headers (`#!SILK_V3` or WeChat's `\x02#!SILK_V3`). */
+export function isSilkV3(raw: Buffer | Uint8Array): boolean {
+  if (raw.length < 9) return false
+  const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength)
+  if (buf.subarray(0, 9).toString('latin1') === '#!SILK_V3') return true
+  return buf.length >= 10 && buf[0] === 0x02 && buf.subarray(1, 10).toString('latin1') === '#!SILK_V3'
+}
+
+const SILK_DECODE_PY = `
+import os, sys, wave, pilk
+src, dst = sys.argv[1], sys.argv[2]
+pcm_path = dst + '.pcm'
+rate = 16000
+try:
+    try:
+        pilk.decode(src, pcm_path, rate)
+    except TypeError:
+        rate = 24000
+        pilk.decode(src, pcm_path)
+    with open(pcm_path, 'rb') as f:
+        pcm = f.read()
+    with wave.open(dst, 'wb') as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(pcm)
+finally:
+    if os.path.exists(pcm_path):
+        os.remove(pcm_path)
+`.trim()
+
+/**
+ * Decodes WeChat SILK v3 voice into 16kHz mono PCM16 WAV via Python `pilk` (when available) or `ffmpeg`.
+ * Throws a clear diagnostic error if neither decoder can handle SILK v3.
+ */
+export async function decodeSilkToWav(
+  inFile: string,
+  outWav: string,
+  options: { python?: string; ffmpeg?: string } = {},
+): Promise<void> {
+  const execAsync = promisify(execFile)
+  const python = options.python === undefined ? 'python3' : options.python.trim()
+  let pilkError: string | undefined
+  if (python) {
+    try {
+      await execAsync(python, ['-c', SILK_DECODE_PY, inFile, outWav], { timeout: 60_000 })
+      if (existsSync(outWav) && statSync(outWav).size > 44) return
+    } catch (error) {
+      pilkError = (error as Error).message
+      rmSync(outWav, { force: true })
+    }
+  }
+  const ffmpeg = options.ffmpeg === undefined ? resolveFfmpeg() : options.ffmpeg.trim()
+  if (ffmpeg) {
+    try {
+      await execAsync(ffmpeg, ['-nostdin', '-y', '-loglevel', 'error', '-i', inFile, '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', '-f', 'wav', outWav], {
+        timeout: 60_000,
+      })
+      if (existsSync(outWav) && statSync(outWav).size > 44) return
+    } catch {
+      rmSync(outWav, { force: true })
+    }
+  }
+  rmSync(outWav, { force: true })
+  const hint = pilkError?.includes('No module named') ? '（未安装 Python pilk 模块，可运行 pip install pilk）' : '（需安装 Python pilk 或支持 SILK 的 ffmpeg）'
+  throw new Error(`微信 SILK v3 语音解码失败${hint}`)
+}
+
+/** Transcodes an outbound `.ogg` voice clip to AAC `.m4a` with a friendly `KIN语音-HHMM.m4a` filename for inline WeChat playback. */
+export async function transcodeVoiceToM4a(
+  oggFile: string,
+  ffmpeg?: string,
+  now = new Date(),
+): Promise<{ file: string; filename: string; cleanup: () => void }> {
+  const hhmm = `${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}`
+  const filename = `KIN语音-${hhmm}.m4a`
+  const dir = mkdtempSync(join(tmpdir(), 'kin-m4a-'))
+  const outFile = join(dir, filename)
+  const cleanup = () => rmSync(dir, { recursive: true, force: true })
+  try {
+    const bin = resolveFfmpeg(ffmpeg)
+    await promisify(execFile)(bin, [
+      '-nostdin', '-y', '-loglevel', 'error', '-i', oggFile,
+      '-c:a', 'aac', '-b:a', '64k', '-ar', '44100', '-ac', '1', '-movflags', '+faststart', outFile,
+    ], { timeout: 60_000 })
+    if (!existsSync(outFile) || statSync(outFile).size === 0) throw new Error('m4a 转码结果为空')
+    return { file: outFile, filename, cleanup }
+  } catch (error) {
+    cleanup()
+    throw error
+  }
+}
+
+/** Transcribe audio (path or raw bytes) via DeepSeek ASR (`POST /v1/tools/asr`), decoding SILK v3 or converting containers when needed. */
 export async function hearDeepSeek(
   fileOrBytes: string | Buffer,
-  options: { apiKey: string; ffmpeg?: string; baseUrl?: string; workDir?: string },
+  options: { apiKey: string; ffmpeg?: string; python?: string; baseUrl?: string; workDir?: string },
 ): Promise<string | undefined> {
   const raw = typeof fileOrBytes === 'string' ? readFileSync(fileOrBytes) : fileOrBytes
   if (!raw.length) return undefined
   const head = raw.subarray(0, 4).toString('latin1')
   const isOgg = head === 'OggS'
-  const isPcmWav = head === 'RIFF' && raw.length >= 36 && raw.subarray(8, 12).toString('latin1') === 'WAVE' && raw.readUInt16LE(34) === 16
+  const isPcmWav = isPcm16Wav(raw)
   let uploadBytes = raw
   let filename = isOgg ? 'audio.ogg' : 'audio.wav'
   let mime = isOgg ? 'audio/ogg' : 'audio/wav'
@@ -118,10 +230,14 @@ export async function hearDeepSeek(
       }
       const outWav = `${base}.wav`
       scratch.push(outWav)
-      const ffmpeg = resolveFfmpeg(options.ffmpeg)
-      await promisify(execFile)(ffmpeg, ['-nostdin', '-y', '-loglevel', 'error', '-i', inFile, '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', '-f', 'wav', outWav], {
-        timeout: 60_000,
-      })
+      if (isSilkV3(raw)) {
+        await decodeSilkToWav(inFile, outWav, { python: options.python, ffmpeg: options.ffmpeg })
+      } else {
+        const ffmpeg = resolveFfmpeg(options.ffmpeg)
+        await promisify(execFile)(ffmpeg, ['-nostdin', '-y', '-loglevel', 'error', '-i', inFile, '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', '-f', 'wav', outWav], {
+          timeout: 60_000,
+        })
+      }
       uploadBytes = readFileSync(outWav)
       filename = 'audio.wav'
       mime = 'audio/wav'
@@ -165,14 +281,27 @@ export class Voice {
           const stuck = this.worker
           this.worker = undefined
           this.waiting = undefined
-          stuck?.kill()
+          if (stuck) {
+            try { stuck.kill('SIGTERM') } catch {}
+            setTimeout(() => {
+              if (stuck.exitCode === null && stuck.signalCode === null) {
+                try { stuck.kill('SIGKILL') } catch {}
+              }
+            }, 5_000).unref()
+          }
           reject(new Error('她的声音三分钟没合成出来'))
         }, 180_000)
         this.waiting = (value) => { clearTimeout(timer); resolve(value) }
-        this.start().stdin.write(JSON.stringify({
-          text, style, voice: this.config.voice ?? 'serena', referenceAudio: this.config.referenceAudio,
-          referenceText: this.config.referenceText, generation: {}, file,
-        }) + '\n')
+        try {
+          this.start().stdin.write(JSON.stringify({
+            text, style, voice: this.config.voice ?? 'serena', referenceAudio: this.config.referenceAudio,
+            referenceText: this.config.referenceText, generation: {}, file,
+          }) + '\n')
+        } catch (error) {
+          clearTimeout(timer)
+          this.waiting = undefined
+          reject(error)
+        }
       })
       if (!answer.ok) throw new Error(`她的声音没合成出来（${answer.stage ?? '未知'}）`)
       return file
@@ -183,7 +312,7 @@ export class Voice {
   }
 
   close() {
-    this.worker?.stdin.end()
+    try { this.worker?.stdin.end() } catch {}
   }
 
   private start() {
@@ -205,29 +334,116 @@ export class Voice {
       this.waiting?.({ ok: false, stage: 'worker stopped' })
       this.waiting = undefined
     }
+    worker.stdin.on('error', gone)
     worker.on('exit', gone)
     worker.on('error', gone)
     return (this.worker = worker)
   }
 }
 
-/** Audio older than `days` moves into the owner's Trash, one folder a pass; nothing is deleted. Returns how many files moved. */
-export function sweepVoice(dir: string, { days = KEEP_DAYS, trash = join(homedir(), '.Trash'), now = Date.now() } = {}) {
-  if (!existsSync(dir)) return 0
-  const old = readdirSync(dir).filter((name) => name.endsWith('.ogg') && statSync(join(dir, name)).mtimeMs < now - days * 86_400_000)
-  if (!old.length) return 0
-  const holder = mkdtempSync(join(dir, 'kin-voice-'))
-  for (const name of old) renameSync(join(dir, name), join(holder, name))
-  renameSync(holder, join(trash, basename(holder)))
-  return old.length
+const KEEP_MANIFEST = '.keep.json'
+
+/** Records a voice file shown in Desktop chat so 14-day sweeping never breaks Desktop history playback. */
+export function keepVoiceFile(dir: string, filePath: string) {
+  const name = basename(filePath)
+  if (!name.endsWith('.ogg')) return
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const manifest = join(dir, KEEP_MANIFEST)
+  let kept: string[] = []
+  try {
+    if (existsSync(manifest)) {
+      const parsed = JSON.parse(readFileSync(manifest, 'utf8'))
+      if (Array.isArray(parsed)) kept = parsed.filter((item): item is string => typeof item === 'string')
+    }
+  } catch { /* recreate manifest if corrupt */ }
+  if (kept.includes(name)) return
+  kept.push(name)
+  const tmp = `${manifest}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
+  writeFileSync(tmp, JSON.stringify(kept, null, 2) + '\n', { mode: 0o600 })
+  renameSync(tmp, manifest)
 }
 
-/** How long an Ogg Opus file plays, in ms: the last page's granule position less the header's pre-skip, at 48 kHz. */
+function keptVoiceFiles(dir: string, extra?: ReadonlySet<string>): Set<string> {
+  const kept = new Set<string>(extra)
+  const manifest = join(dir, KEEP_MANIFEST)
+  try {
+    if (existsSync(manifest)) {
+      const parsed = JSON.parse(readFileSync(manifest, 'utf8'))
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) if (typeof item === 'string') kept.add(basename(item))
+      }
+    }
+  } catch { /* ignore unreadable manifest */ }
+  return kept
+}
+
+/** Audio older than `days` moves into the owner's Trash, one folder a pass; Desktop-referenced clips stay. Returns how many files moved. */
+export function sweepVoice(
+  dir: string,
+  { days = KEEP_DAYS, trash = join(homedir(), '.Trash'), now = Date.now(), keep }: { days?: number; trash?: string; now?: number; keep?: ReadonlySet<string> } = {},
+) {
+  if (!existsSync(dir)) return 0
+  const kept = keptVoiceFiles(dir, keep)
+  const old = readdirSync(dir).filter((name) => {
+    if (!name.endsWith('.ogg') || kept.has(name)) return false
+    try {
+      const info = statSync(join(dir, name))
+      return info.isFile() && info.mtimeMs < now - days * 86_400_000
+    } catch { return false }
+  })
+  if (!old.length) return 0
+  const holder = mkdtempSync(join(dir, 'kin-voice-'))
+  const moved: string[] = []
+  try {
+    for (const name of old) {
+      renameSync(join(dir, name), join(holder, name))
+      moved.push(name)
+    }
+    const dest = join(trash, basename(holder))
+    try {
+      renameSync(holder, dest)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EXDEV') throw error
+      mkdirSync(dest, { recursive: true })
+      for (const name of moved) copyFileSync(join(holder, name), join(dest, name))
+      rmSync(holder, { recursive: true, force: true })
+    }
+    return moved.length
+  } catch (error) {
+    // Restore moved files and remove empty holder so no orphan subdirectory remains in `dir`.
+    for (const name of moved) {
+      try { if (existsSync(join(holder, name))) renameSync(join(holder, name), join(dir, name)) } catch {}
+    }
+    try { rmSync(holder, { recursive: true, force: true }) } catch {}
+    throw error
+  }
+}
+
+const UNSET_GRANULE = 0xffffffffffffffffn
+
+/** How long an Ogg Opus file plays, in ms: walks Ogg pages cleanly, ignoring `-1` unset granules, less pre-skip at 48 kHz. */
 export function oggDuration(bytes: Uint8Array) {
   const data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-  const head = data.indexOf('OpusHead')
-  const last = data.lastIndexOf('OggS')
-  if (head < 0 || last < 0 || last + 14 > data.length) return undefined
-  const samples = Number(data.readBigUInt64LE(last + 6)) - data.readUInt16LE(head + 10)
-  return samples > 0 ? Math.round(samples / 48) : undefined
+  let preSkip: number | undefined
+  let lastGranule: bigint | undefined
+  let at = 0
+  while (at + 27 <= data.length) {
+    if (data.subarray(at, at + 4).toString('latin1') !== 'OggS') break
+    const segments = data[at + 26]!
+    const bodyStart = at + 27 + segments
+    if (bodyStart > data.length) break
+    let bodyLen = 0
+    for (let i = 0; i < segments; i++) bodyLen += data[at + 27 + i]!
+    const next = bodyStart + bodyLen
+    if (next > data.length) break
+    if (preSkip === undefined && bodyLen >= 12 && data.subarray(bodyStart, bodyStart + 8).toString('latin1') === 'OpusHead') {
+      preSkip = data.readUInt16LE(bodyStart + 10)
+    }
+    const granule = data.readBigUInt64LE(at + 6)
+    if (granule !== UNSET_GRANULE) lastGranule = granule
+    at = next
+  }
+  if (preSkip === undefined || lastGranule === undefined) return undefined
+  const samples = lastGranule - BigInt(preSkip)
+  return samples > 0n ? Math.round(Number(samples) / 48) : undefined
 }

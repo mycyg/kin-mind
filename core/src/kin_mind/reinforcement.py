@@ -64,12 +64,33 @@ def strengths(conn, scope, identifiers, at):
     return result
 
 
+def compact_observation(data):
+    """Keep only lightweight summary/day fields in `mind_strength_observations.data`."""
+    if not isinstance(data, dict):
+        return {}
+    out = {}
+    strengths_map = data.get("strengths")
+    if isinstance(strengths_map, dict):
+        out["observed_count"] = len(strengths_map)
+        out["nonzero_count"] = sum(
+            1 for v in strengths_map.values()
+            if isinstance(v, dict) and ((v.get("uses") or 0) > 0 or (v.get("strength") or 0) > 0)
+        )
+    for key in ("observed_count", "nonzero_count", "ranking_active", "day", "version"):
+        if key in data and key not in out:
+            out[key] = data[key]
+    return out
+
+
 def observe(conn, scope, at, data):
     cfg = settings(conn, scope)
     if not cfg.get("usage_reinforcement"):
         return
-    day = timestamp(at).astimezone(ZoneInfo("Asia/Singapore")).date().isoformat()
-    conn.execute("INSERT OR IGNORE INTO mind_strength_observations VALUES(?,?,?,?,?)", (scope, VERSION, day, at, dumps(data)))
+    from .dialogue import configured_zoneinfo
+    day = timestamp(at).astimezone(configured_zoneinfo()).date().isoformat()
+    summary = compact_observation(data)
+    summary.setdefault("day", day)
+    conn.execute("INSERT OR IGNORE INTO mind_strength_observations VALUES(?,?,?,?,?)", (scope, VERSION, day, at, dumps(summary)))
 
 
 def validate_enable(conn, scope, config, at):

@@ -195,24 +195,62 @@ def _dispatch(config, action, request):
         if action == "plan-deferral":
             # The router's deferral pass (WS3) hands over a task Kin chose to do later (N10).
             return plans.defer_owner_task(request)
+        def _plan_run_scope():
+            from contextlib import nullcontext
+            from . import recipient
+            from .companions import person_a
+            if ACTIVE_VIEW.get() is not None:
+                return nullcontext(), request
+            explicit = request.get("recipient_person_id")
+            if explicit:
+                cleaned = {k: v for k, v in request.items() if k != "recipient_person_id"}
+                return recipient.target_scope(mind, explicit), cleaned
+            run_id = request.get("run_id")
+            if run_id:
+                with mind.engine.db.connect() as conn:
+                    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='mind_plan_runs'").fetchone():
+                        row = conn.execute("SELECT json_extract(data,'$.recipient_person_id') FROM mind_plan_runs WHERE scope=? AND id=?",
+                                           (mind.scope.key(), run_id)).fetchone()
+                        if row and row[0]:
+                            return recipient.target_scope(mind, row[0]), request
+            return nullcontext(), request
+
         if action == "plan-started":
-            return plans.started(**request)
+            scope_ctx, req = _plan_run_scope()
+            with scope_ctx:
+                return plans.started(**req)
         if action == "plan-renew":
-            return plans.renew(**request)
+            scope_ctx, req = _plan_run_scope()
+            with scope_ctx:
+                return plans.renew(**req)
         if action == "plan-recover":
-            return plans.recover(**request)
+            from . import recipient
+            explicit = request.get("recipient_person_id")
+            cleaned = {k: v for k, v in request.items() if k != "recipient_person_id"}
+            if ACTIVE_VIEW.get() is None and explicit in (None, "all", "any"):
+                return plans.recover(**cleaned, all_recipients=True)
+            if explicit and ACTIVE_VIEW.get() is None:
+                with recipient.target_scope(mind, explicit):
+                    return plans.recover(**cleaned)
+            return plans.recover(**cleaned)
         if action == "plan-interrupt":
             # The host's static reason for stopping goes into the plan's receipt, so Kin sees why
             # a step stopped instead of one generic phrase (K2-02). Never free text.
-            reason = request.get("reason")
+            scope_ctx, req = _plan_run_scope()
+            reason = req.get("reason")
             if not isinstance(reason, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,79}", reason):
                 reason = "executor-stopped-before-settlement"
-            return plans.settle(request["run_id"], request["owner"], request["fence"], state="interrupted",
-                result={"checkpoint_retained": True, "reason": reason})
+            with scope_ctx:
+                return plans.settle(req["run_id"], req["owner"], req["fence"], state="interrupted",
+                    result={"checkpoint_retained": True, "reason": reason})
         if action == "plan-result":
             from .creation import accept_result
-            return accept_result(mind, config, request, provider=review_provider() if config.get("companion", {}).get("shared_session") else None)
+            scope_ctx, req = _plan_run_scope()
+            with scope_ctx:
+                return accept_result(mind, config, req, provider=review_provider() if config.get("companion", {}).get("shared_session") else None)
         if action == "plan-claim":
+            from . import recipient
+            from .companions import person_a
             from .decision_context import execution_brief
             from .erasure import tombstone_mark
             with mind.engine.db.connect() as conn:
@@ -221,12 +259,14 @@ def _dispatch(config, action, request):
                 mark = tombstone_mark(conn)
             result = plans.claim(**request)
             if result["state"] == "claimed":
+                plan_person = result["run"].get("recipient_person_id") or result["plan"].get("recipient_person_id") or person_a
                 shown = []
-                result["brief"] = execution_brief(mind, question=result["step"]["goal"],
-                    evidence_ids=[r["record_id"] for r in result["run"]["decision"]["evidence"]],
-                    plan=result["plan"], step=result["step"], shown=shown, since=mark)
-                # What the brief showed is what the run's result is checked against when stored (CR5-MM-02).
-                plans.note_shown(result["run"]["id"], shown, mark)
+                with recipient.target_scope(mind, plan_person):
+                    result["brief"] = execution_brief(mind, question=result["step"]["goal"],
+                        evidence_ids=[r["record_id"] for r in result["run"]["decision"]["evidence"]],
+                        plan=result["plan"], step=result["step"], shown=shown, since=mark)
+                    # What the brief showed is what the run's result is checked against when stored (CR5-MM-02).
+                    plans.note_shown(result["run"]["id"], shown, mark)
             return result
         if action == "procedure-memory":
             return Procedures(mind).read(**request)
@@ -483,6 +523,147 @@ def _dispatch(config, action, request):
         from .desire_archive import archive
         return archive(mind, apply=bool(request.get("apply")), days=request.get("days"),
                        keep=request.get("keep"), limit=request.get("limit"))
+    if action == "concern-archive":
+        from .concern_archive import archive
+        return archive(mind, apply=bool(request.get("apply")), days=request.get("days"),
+                       keep=request.get("keep"), limit=request.get("limit"))
+    if action == "compact-db":
+        from .maintenance import compact_db
+        return compact_db(
+            mind,
+            vacuum=bool(request.get("vacuum")),
+            days=int(request.get("days", 7)),
+            keep=int(request.get("keep", 10)),
+            dry_run=bool(request.get("dry_run")),
+        )
+    if action == "window-notes-list":
+        from .window_notes import list_notes
+        return list_notes(mind, limit=request.get("limit", 30))
+    if action == "explore-controls":
+        from . import play
+        mode = str(request.get("action") or "read").strip().lower()
+        if mode not in {"read", "update"}:
+            raise ValueError("explore-controls action must be 'read' or 'update'")
+        if mode == "update":
+            preferences = {}
+            notes = []
+            if "paused" in request and request["paused"] is not None:
+                if type(request["paused"]) is not bool:
+                    raise ValueError("paused must be a boolean")
+                preferences["exploration_paused"] = request["paused"]
+                notes.append("这阵子先暂停出门探索" if request["paused"] else "可以恢复出门探索")
+            if "directions" in request and request["directions"] is not None:
+                dirs = request["directions"]
+                if not isinstance(dirs, list) or len(dirs) > 12 or any(not isinstance(d, str) or len(d) > 400 for d in dirs):
+                    raise ValueError("directions must be a list of at most 12 short strings")
+                cleaned = list(dict.fromkeys(d.strip() for d in dirs if d.strip()))
+                preferences["exploration_directions"] = cleaned
+                notes.append(f"探索方向：{'、'.join(cleaned)}" if cleaned else "清空自定义探索方向")
+            if "frequency" in request and request["frequency"] is not None:
+                freq = request["frequency"]
+                if not isinstance(freq, str) or not freq.strip() or len(freq) > 1200:
+                    raise ValueError("frequency must be a non-empty string")
+                freq = freq.strip()
+                preferences["exploration_frequency"] = freq
+                notes.append(f"探索节奏：{freq}")
+            min_interval = request.get("minIntervalMinutes")
+            if min_interval is None and "min_interval_minutes" in request:
+                min_interval = request.get("min_interval_minutes")
+            if min_interval is not None:
+                if type(min_interval) is not int or not 0 <= min_interval <= 10080:
+                    raise ValueError("minIntervalMinutes must be an integer between 0 and 10080")
+                preferences["exploration_min_interval_minutes"] = min_interval
+                notes.append(f"两次探索至少间隔 {min_interval} 分钟")
+            if not preferences:
+                raise ValueError("No exploration controls provided to update")
+            cmd_id = request.get("command_id") or ("explore-controls:" + digest([mind.scope.key(), mind.clock(), preferences])[:24])
+            memory.habits.owner_setting({
+                "command_id": cmd_id,
+                "text": "；".join(notes),
+                "preferences": preferences,
+            })
+        prefs = memory.habits.read()["preferences"]
+        with engine.db.connect() as conn:
+            live_interests = play.interests(conn, mind.scope.key(), mind.clock(), play.config(conn))
+        return {
+            "paused": bool(prefs.get("exploration_paused", False)),
+            "directions": list(prefs.get("exploration_directions") or []),
+            "frequency": str(prefs.get("exploration_frequency") or "emotion-driven"),
+            "minIntervalMinutes": int(prefs.get("exploration_min_interval_minutes") or 0),
+            "interests": [
+                {
+                    "tag": entry["topic"],
+                    "kind": str(entry.get("source") or "interest"),
+                    "strength": round(min(1.0, max(0.0, float(entry["strength"]) / 100.0)), 4),
+                }
+                for entry in live_interests
+            ],
+        }
+    if action == "erase-memory":
+        from eventmem.core.db import Missing
+        from eventmem.core.maintenance import erase_set
+        target_id = str(request.get("id") or "").strip()
+        if not target_id:
+            raise ValueError("erase-memory requires a non-empty id")
+        scope_key = mind.scope.key()
+        targets_to_delete = []
+        with engine.db.connect() as conn:
+            if conn.execute("SELECT 1 FROM sources WHERE id=? AND deleted=0", (target_id,)).fetchone():
+                targets_to_delete.append(target_id)
+            elif conn.execute("SELECT 1 FROM records WHERE id=? AND deleted=0", (target_id,)).fetchone():
+                targets_to_delete.append(target_id)
+            elif conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mind_graph_nodes'").fetchone() and (
+                grow := conn.execute("SELECT data FROM mind_graph_nodes WHERE scope=? AND id=?", (scope_key, target_id)).fetchone()
+            ):
+                gdata = json.loads(grow[0])
+                sids = list(dict.fromkeys([
+                    *(s for s in (gdata.get("source_ids") or []) if isinstance(s, str) and s),
+                    *(ref["source_id"] for ref in (gdata.get("evidence") or []) if isinstance(ref, dict) and isinstance(ref.get("source_id"), str)),
+                ]))
+                targets_to_delete.extend(s for s in sids if conn.execute("SELECT 1 FROM sources WHERE id=? AND deleted=0", (s,)).fetchone())
+            elif conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mind_memory_nodes'").fetchone() and (
+                nrow := conn.execute("SELECT data FROM mind_memory_nodes WHERE scope=? AND id=?", (scope_key, target_id)).fetchone()
+            ):
+                ndata = json.loads(nrow[0])
+                sids = [s for s in (ndata.get("source_ids") or []) if isinstance(s, str) and s]
+                rids = [r for r in (ndata.get("record_ids") or []) if isinstance(r, str) and r]
+                targets_to_delete.extend(s for s in sids if conn.execute("SELECT 1 FROM sources WHERE id=? AND deleted=0", (s,)).fetchone())
+                if not targets_to_delete:
+                    targets_to_delete.extend(r for r in rids if conn.execute("SELECT 1 FROM records WHERE id=? AND deleted=0", (r,)).fetchone())
+            elif conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mind_window_notes'").fetchone() and (
+                wrow := conn.execute("SELECT source_id FROM mind_window_notes WHERE scope=? AND id=?", (scope_key, target_id)).fetchone()
+            ):
+                if wrow["source_id"] and conn.execute("SELECT 1 FROM sources WHERE id=? AND deleted=0", (wrow["source_id"],)).fetchone():
+                    targets_to_delete.append(wrow["source_id"])
+            elif conn.execute("SELECT 1 FROM tombstones WHERE key=?", (target_id,)).fetchone():
+                return {"ok": True, "id": target_id, "source_ids": [target_id] if target_id.startswith("src_") else [], "already_deleted": True}
+            else:
+                raise Missing(target_id)
+            if not targets_to_delete:
+                return {"ok": True, "id": target_id, "source_ids": [], "already_deleted": True}
+            all_sources, all_records = set(), set()
+            for item_id in targets_to_delete:
+                recs, srcs = erase_set(conn, item_id)
+                all_records |= {r for r in recs if conn.execute("SELECT 1 FROM records WHERE id=? AND deleted=0", (r,)).fetchone()}
+                all_sources |= {s for s in srcs if conn.execute("SELECT 1 FROM sources WHERE id=? AND deleted=0", (s,)).fetchone()}
+        deleted_total = 0
+        for item_id in targets_to_delete:
+            with engine.db.connect() as conn:
+                still_live = (
+                    conn.execute("SELECT 1 FROM sources WHERE id=? AND deleted=0", (item_id,)).fetchone()
+                    if item_id.startswith("src_")
+                    else conn.execute("SELECT 1 FROM records WHERE id=? AND deleted=0", (item_id,)).fetchone()
+                )
+            if still_live:
+                res = engine.delete(item_id)
+                deleted_total += int(res.get("deleted_count") or 0)
+        return {
+            "ok": True,
+            "id": target_id,
+            "source_ids": sorted(all_sources),
+            "record_ids": sorted(all_records),
+            "deleted_count": deleted_total,
+        }
     if action == "exploration-decision-archive":
         # Operator action, as the wish archive's: it does not write without `--apply`, and the dry
         # run needs no flag.
@@ -660,14 +841,20 @@ def _dispatch(config, action, request):
             from . import recipient
             from .drives import owner_private, view as drives_view
             at = mind.clock()
+            settings = memory.settings()
             with mind.engine.db.connect() as conn:
                 drives = drives_view(conn, mind.scope.key(), at, private=owner_private())
+                table = "mind_action_schedule" if settings.get("operational_lanes") else "mind_semantic_cursor"
                 try:
-                    cursor_row = recipient.cursor(conn, mind.scope.key(), "mind_semantic_cursor")
+                    cursor_row = recipient.cursor(conn, mind.scope.key(), table)
                 except Exception:
                     cursor_row = None
+                if not cursor_row and table != "mind_semantic_cursor":
+                    try:
+                        cursor_row = recipient.cursor(conn, mind.scope.key(), "mind_semantic_cursor")
+                    except Exception:
+                        cursor_row = None
                 next_review = cursor_row["next_review"] if cursor_row else at
-            settings = memory.settings()
             state = dict(mind.read(history=0, query=request.get("query", "")))
             for heavy_key in ("exploration_decisions", "activity_decisions", "trait_ledger", "traits", "open_predictions", "confirmed_checks"):
                 state.pop(heavy_key, None)
@@ -768,7 +955,31 @@ def _dispatch(config, action, request):
         from . import recipient
         unified = config.get("companion", {}).get("shared_session") is True or config.get("exploration_backend") == "dsh"
         secondary = unified and recipient.current() != recipient.person_a
-        if not secondary:actions.crossings()
+        if not secondary:
+            if unified:
+                primary = recipient.current()
+                people = [primary]
+                for person in mind.unified_targets.keys():
+                    if person and person not in people:
+                        people.append(person)
+                with engine.db.connect() as conn:
+                    row = conn.execute("SELECT data FROM mind_state WHERE scope=?", (mind.scope.key(),)).fetchone()
+                    if row:
+                        for desire in (json.loads(row[0]).get("desires") or {}).values():
+                            person = desire.get("recipient_person_id")
+                            if person and person not in people:
+                                people.append(person)
+                    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='mind_plans'").fetchone():
+                        for (person,) in conn.execute("SELECT DISTINCT COALESCE(json_extract(data,'$.recipient_person_id'),'') FROM mind_plans WHERE scope=?", (mind.scope.key(),)).fetchall():
+                            if person and person not in people:
+                                people.append(person)
+                for person in people:
+                    with recipient.target_scope(mind, person):
+                        actions.crossings()
+                        if person != primary:
+                            actions.drain(jobs)
+            else:
+                actions.crossings()
         from .plans import AutonomousPlans
         plans = AutonomousPlans(mind)
         plans.tick(actions)
@@ -801,6 +1012,10 @@ def _dispatch(config, action, request):
             retention = retain(mind)
             if retention["state"] not in {"disabled", "idle"}:
                 result = {**result, "desire_retention": retention}
+            from .concern_archive import retain as retain_concerns
+            concern_retention = retain_concerns(mind)
+            if concern_retention["state"] not in {"disabled", "idle"}:
+                result = {**result, "concern_retention": concern_retention}
         actions.drain(jobs)
         # Settled exploration decisions leave the document once nothing reads them there: only with
         # `exploration_decision_archive` on, and one count query a minute while nothing can move.
@@ -932,12 +1147,15 @@ def _dispatch(config, action, request):
             running = conn.execute("SELECT id,data FROM mind_explorations WHERE scope=? AND state='running'", (mind.scope.key(),)).fetchall()
             current = mind._load(conn)
             interrupted, retained = [], []
+            from .energy import execution as energy_execution, reconcile_executions
             for row in running:
                 data = json.loads(row["data"])
                 if evidence and record_alive(data.get("liveness")):
                     retained.append(row["id"])
                     continue
                 interrupted.append(row["id"])
+                if data.get("execution_started_at") and data.get("energy_activity_id"):
+                    energy_execution(conn, mind, "explore", data["energy_activity_id"], row["id"], "finished")
                 desire = current["desires"].get(data.get("desire_id"))
                 if desire and desire["status"] == "in_progress":
                     desire.update(status="wanted", revision=desire["revision"]+1, updated_at=mind.clock())
@@ -951,6 +1169,7 @@ def _dispatch(config, action, request):
                     "UPDATE mind_explorations SET state='interrupted' WHERE id=? AND scope=? AND state='running'",
                     (identifier, mind.scope.key()),
                 )
+            reconcile_executions(conn, mind)
             attempts = conn.execute(
                 "SELECT id,data FROM mind_contacts WHERE scope=? AND state='drafting'",
                 (mind.scope.key(),),
@@ -972,7 +1191,7 @@ def _dispatch(config, action, request):
             if resumed:
                 current.update(revision=current["revision"]+1, updated_at=mind.clock())
                 mind._save(conn, current)
-                mind._history(conn, "mind_"+digest([mind.scope.key(), "retire-host-waits", resumed])[:32], current,
+                mind._history(conn, "mind_"+digest([mind.scope.key(), "retire-host-waits", current["revision"], resumed])[:32], current,
                               "contact-recovery", {"resumed_wishes": resumed})
         # Every settled run's working directory that still has its words loses them now, the ones
         # just interrupted among them, rather than when the next exploration starts (OPS-03).
@@ -988,7 +1207,7 @@ def _dispatch(config, action, request):
 MIGRATION_ACTION = "migrate-evidence-isolation"
 # The operator actions that run from a terminal with nothing to pipe in, so `--apply` is how they
 # are told to write. Every one of them defaults to a dry run.
-APPLY_ACTIONS = (MIGRATION_ACTION, "desire-archive", "history-compact", "history-restore", "appraisal-triage",
+APPLY_ACTIONS = (MIGRATION_ACTION, "desire-archive", "concern-archive", "history-compact", "history-restore", "appraisal-triage",
                  "exploration-decision-archive", "archive-memory", "archive-memory-backfill", "slim-evidence-refs")
 # The operator actions `--undo` is read for.
 UNDO_ACTIONS = (MIGRATION_ACTION, "slim-evidence-refs")
@@ -1012,7 +1231,8 @@ RESIDENT_ACTIONS = frozenset({
     "persona-save", "work-history", "share-history", "creations", "diary", "diary-reply", "dreams", "explorations", "letters", "letter-read", "seal-letter", "anniversaries", "configure-memory",
     "traits", "trait-revoke",
     # Her chat tools (chat_tools: plans, store reads and writes, no model) and the owner's choices on her page.
-    "chat-tools", "chat-tool", "owner-habit",
+    "chat-tools", "chat-tool", "owner-habit", "compact-db", "concern-archive",
+    "window-notes-list", "explore-controls", "erase-memory",
 })
 
 
@@ -1080,6 +1300,7 @@ def main():
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--undo", action="store_true")
+    parser.add_argument("--vacuum", action="store_true")
     parser.add_argument("--output")
     parser.add_argument("--registry")
     parser.add_argument("action")
@@ -1105,12 +1326,17 @@ def main():
         if args.action == "serve":
             return serve(config)
         # An operator runs these from a terminal, with no request to pipe in.
-        raw = "" if sys.stdin.isatty() else (sys.stdin.readline() if (args.action in {"review", "daily", "companion-host-call"} and config.get("main_session_review") or config.get("companion", {}).get("shared_session")) else sys.stdin.read())
+        raw = "" if sys.stdin.isatty() else (sys.stdin.readline() if (args.action in {"review", "daily", "companion-host-call"} and (config.get("main_session_review") or config.get("companion", {}).get("shared_session"))) else sys.stdin.read())
         request = json.loads(raw) if raw.strip() else {}
         if args.action in APPLY_ACTIONS:
             if args.apply and args.dry_run:
                 raise ValueError("Choose either a dry run or an apply")
             request["apply"] = args.apply
+        if args.action == "compact-db":
+            if args.vacuum:
+                request["vacuum"] = True
+            if args.dry_run:
+                request["dry_run"] = True
         if args.action == MIGRATION_ACTION:
             request.update(undo=args.undo, output=args.output, registry=args.registry)
         elif args.action in UNDO_ACTIONS:

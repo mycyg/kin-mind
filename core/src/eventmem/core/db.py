@@ -27,12 +27,15 @@ CREATE TABLE IF NOT EXISTS sources(
  model TEXT NOT NULL DEFAULT 'not_requested', deleted INTEGER NOT NULL DEFAULT 0,
  UNIQUE(namespace,source_key,version,scope));
 CREATE INDEX IF NOT EXISTS source_scope ON sources(scope, received_at);
+CREATE INDEX IF NOT EXISTS source_blob ON sources(blob);
 CREATE TABLE IF NOT EXISTS records(
  id TEXT PRIMARY KEY, kind TEXT NOT NULL, scope TEXT NOT NULL, status TEXT NOT NULL,
  valid_from TEXT NOT NULL, valid_until TEXT, received_at TEXT NOT NULL, updated_at TEXT NOT NULL,
  revision INTEGER NOT NULL, importance REAL NOT NULL, parent_id TEXT,
  data TEXT NOT NULL, deleted INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS record_scope ON records(scope,deleted,status,kind,updated_at DESC,id);
+CREATE INDEX IF NOT EXISTS record_scope_valid ON records(scope,deleted,status,valid_from);
+CREATE INDEX IF NOT EXISTS record_locator_blob ON records(json_extract(data,'$.locator.blob'));
 CREATE INDEX IF NOT EXISTS record_constraints ON records(scope) WHERE deleted=0 AND status='active' AND json_extract(data,'$.attributes.constraint')=1;
 CREATE INDEX IF NOT EXISTS record_startup ON records(scope,(CASE kind WHEN 'checkpoint' THEN 0 WHEN 'commitment' THEN 1 WHEN 'preference' THEN 2 ELSE 3 END),importance DESC,updated_at DESC) WHERE deleted=0 AND status='active';
 CREATE INDEX IF NOT EXISTS record_parent ON records(parent_id);
@@ -114,10 +117,16 @@ def structure_digest(conn) -> str:
     return digest([list(row) for row in rows])[:16]
 
 
-@lru_cache(maxsize=2048)
-def _tokenize_cached(text: str) -> str:
-    words = re.findall(r"[a-zA-Z0-9_]+", text)
-    code_words = re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])|[0-9]+", " ".join(words))
+def _tokenize_impl(text: str) -> str:
+    raw_words = re.findall(r"[a-zA-Z0-9_]+", text)
+    tokens = []
+    for word in raw_words:
+        lw = word.lower()
+        tokens.append(lw)
+        for part in re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])|[0-9]+", word):
+            lp = part.lower()
+            if lp != lw:
+                tokens.append(lp)
     chinese = re.findall(r"[\u3400-\u9fff]+", text)
     if chinese:
         import jieba
@@ -125,24 +134,19 @@ def _tokenize_cached(text: str) -> str:
         with _jieba_lock:
             jieba.setLogLevel(40)
             for segment in chinese:
-                words.extend(jieba.cut_for_search(segment))
-    return " ".join(w.lower() for w in words + code_words)
+                tokens.extend(w.lower() for w in jieba.cut_for_search(segment))
+    return " ".join(tokens)
+
+
+@lru_cache(maxsize=2048)
+def _tokenize_cached(text: str) -> str:
+    return _tokenize_impl(text)
 
 
 def tokenize(text: str) -> str:
     if len(text) <= 2048:
         return _tokenize_cached(text)
-    words = re.findall(r"[a-zA-Z0-9_]+", text)
-    code_words = re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])|[0-9]+", " ".join(words))
-    chinese = re.findall(r"[\u3400-\u9fff]+", text)
-    if chinese:
-        import jieba
-
-        with _jieba_lock:
-            jieba.setLogLevel(40)
-            for segment in chinese:
-                words.extend(jieba.cut_for_search(segment))
-    return " ".join(w.lower() for w in words + code_words)
+    return _tokenize_impl(text)
 
 
 class Conflict(Exception):
@@ -243,6 +247,53 @@ def tombstoned(conn, *texts):
     return False
 
 
+_pool_local = threading.local()
+_POOL_MAX_PER_THREAD = 8
+
+
+def _thread_pool():
+    pool = getattr(_pool_local, "conns", None)
+    if pool is None:
+        from collections import OrderedDict
+        pool = OrderedDict()
+        _pool_local.conns = pool
+    return pool
+
+
+def _open_connection(path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(path, timeout=30, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    # No table declares a foreign key; references are kept by engine.delete()'s own cascade.
+    conn.execute("PRAGMA busy_timeout=30000")
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    return conn
+
+
+def _file_identity(path: Path):
+    try:
+        st = path.stat()
+        return (st.st_ino, st.st_dev)
+    except OSError:
+        return None
+
+
+def _close_quietly(conn):
+    try:
+        conn.close()
+    except sqlite3.Error:
+        pass
+
+
+def close_path(path: str | Path):
+    """Close any cached thread-local pooled connection for `path`."""
+    key = str(Path(path).expanduser().resolve())
+    pool = _thread_pool()
+    entry = pool.pop(key, None)
+    if entry is not None and not entry["in_use"]:
+        _close_quietly(entry["conn"])
+
+
 class Database:
     def __init__(self, root: str | Path):
         self.root = Path(root).expanduser().resolve()
@@ -261,23 +312,71 @@ class Database:
                     conn.execute("INSERT OR IGNORE INTO meta VALUES(?,?)", (key, value))
         os.chmod(self.path, 0o600)
 
+    def close_pooled(self):
+        """Close any cached thread-local connection for this database path."""
+        pool = _thread_pool()
+        entry = pool.pop(str(self.path), None)
+        if entry is not None and not entry["in_use"]:
+            _close_quietly(entry["conn"])
+
     @contextmanager
     def connect(self, write=False):
-        conn = sqlite3.connect(self.path, timeout=30, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        # No table declares a foreign key; references are kept by engine.delete()'s own cascade.
-        conn.execute("PRAGMA busy_timeout=30000")
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=FULL")
+        key = str(self.path)
+        ident = _file_identity(self.path)
+        pool = _thread_pool()
+        entry = pool.get(key)
+        pooled = False
+        conn = None
+        if entry is not None:
+            if ident is None or entry["ident"] != ident:
+                # File was unlinked or replaced (e.g. restore/temp-DB reuse): evict stale FD.
+                pool.pop(key, None)
+                if not entry["in_use"]:
+                    _close_quietly(entry["conn"])
+                entry = None
+            elif not entry["in_use"]:
+                entry["in_use"] = True
+                pool.move_to_end(key)
+                conn = entry["conn"]
+                pooled = True
+        if conn is None:
+            conn = _open_connection(self.path)
+            if entry is None:
+                ident = _file_identity(self.path)
+                if ident is not None:
+                    while len(pool) >= _POOL_MAX_PER_THREAD:
+                        evict_key = next((k for k, v in pool.items() if not v["in_use"]), None)
+                        if evict_key is None:
+                            break
+                        evicted = pool.pop(evict_key)
+                        _close_quietly(evicted["conn"])
+                    entry = {"ident": ident, "conn": conn, "in_use": True}
+                    pool[key] = entry
+                    pooled = True
+        healthy = True
         try:
             conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             yield conn
-            conn.commit()
-        except BaseException:
-            conn.rollback()
+            if conn.in_transaction:
+                conn.commit()
+        except BaseException as exc:
+            if isinstance(exc, sqlite3.Error):
+                healthy = False
+            if conn.in_transaction:
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    healthy = False
             raise
         finally:
-            conn.close()
+            if pooled:
+                entry["in_use"] = False
+                if not healthy or _file_identity(self.path) != entry["ident"]:
+                    if pool.get(key) is entry:
+                        pool.pop(key, None)
+                    _close_quietly(conn)
+            else:
+                _close_quietly(conn)
 
     def generation(self, conn=None):
         if conn is not None:

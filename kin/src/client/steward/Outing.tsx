@@ -23,6 +23,7 @@ export function Outing({ kind }: { kind: Kind }) {
   const { data, reload } = useApi<Record<Kind, Outing>>('api/kin/outing', 15_000)
   // The outing a stop was asked for, so a later one gets its own button.
   const [asked, setAsked] = useState<string>()
+  const [problem, setProblem] = useState<string>()
   const outing = data?.[kind]
   const words = WORDS[kind]
   if (!outing?.current && !outing?.last) return null
@@ -30,7 +31,10 @@ export function Outing({ kind }: { kind: Kind }) {
     const { since } = outing.current
     const stop = () => {
       setAsked(since)
-      void api('api/kin/outing/stop', { kind }).then(reload).catch(() => setAsked(undefined))
+      setProblem(undefined)
+      void api('api/kin/outing/stop', { kind })
+        .then(() => reload())
+        .catch((reason: Error) => { setAsked(undefined); setProblem(reason.message) })
     }
     return (
       <section className="kin-card kin-outing" data-kind={kind}>
@@ -38,6 +42,7 @@ export function Outing({ kind }: { kind: Kind }) {
         <div className="kin-outing-main">
           <p className="kin-outing-what">{words.out}：{outing.current.title}</p>
           <p className="kin-dim">{ago(outing.current.since)}{words.since}</p>
+          {problem ? <p className="kin-error">{problem}</p> : null}
         </div>
         <button type="button" className="kin-btn" disabled={asked === since} onClick={stop}>{asked === since ? '跟她说了' : words.stop}</button>
       </section>

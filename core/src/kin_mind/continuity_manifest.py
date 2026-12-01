@@ -24,7 +24,7 @@ class ContinuityManifest:
             contexts = Contexts(mind)
         self.ctx, self.mind, self.memory = contexts, mind, contexts.memory
 
-    def select(self, query='', *, tasks=(), pending=(), intent=None, limit=12, policy=None, activity_focus=None, activity_recall=False, activity_items=None, gated=False):
+    def select(self, query='', *, tasks=(), pending=(), intent=None, limit=12, policy=None, activity_focus=None, activity_recall=False, activity_items=None, gated=False, graph_view=None, history_items=None):
         """Bounded candidate expansion, with open matters independent of recency."""
         if policy is None:
             from eventmem.core.read_policy import ReadPolicy
@@ -79,7 +79,7 @@ class ContinuityManifest:
                 except Missing:
                     warnings.append(focus)
             if query:
-                views.append(self.memory.graph.read(query=query, limit=40, hops=2, policy=policy))
+                views.append(graph_view if graph_view is not None else self.memory.graph.read(query=query, limit=40, hops=2, policy=policy))
             for view in views:
                 for node in view['nodes']:
                     if not node['needs_review']:
@@ -101,7 +101,8 @@ class ContinuityManifest:
                 items.append(unit)
         if query:
             for kind, count in (('work', 3), ('share', 5)):
-                for node in self.memory.history(kind, query=query, limit=count)['items']:
+                fetched = history_items[kind] if (history_items is not None and kind in history_items) else self.memory.history(kind, query=query, limit=count)['items']
+                for node in fetched:
                     if not node['needs_review']:
                         items.append({**self.ctx.node_item(node, policy=policy), 'priority': 1 if kind == 'work' else 2})
         # An observed file effect is available even before the journal drains.

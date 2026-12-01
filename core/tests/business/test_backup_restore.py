@@ -42,15 +42,22 @@ def test_a_backup_carries_the_store_files_and_a_restore_embeds_again(tmp_path):
     fill(engine.db.root)
     archive = tmp_path / "first.tar.gz"
     report = backup(engine, archive)
-    assert report["store_files"] == 3
+    assert report["store_files"] == 2
     with tarfile.open(archive) as saved:
         names = set(saved.getnames())
-    assert {"persona-policy.json", "configuration-versions/v1.json",
-            "archive/mind-events-v1-synthetic.sqlite3"} <= names
+    assert {"persona-policy.json", "configuration-versions/v1.json"} <= names
+    assert "archive/mind-events-v1-synthetic.sqlite3" not in names
     assert "local-token" not in names and not any(n.startswith(("vectors", "cache")) for n in names)
-    assert set(STORE_FOLDERS) >= {"archive", "configuration-versions"}
+    assert "archive" not in STORE_FOLDERS and "configuration-versions" in STORE_FOLDERS
 
-    restored = restore(archive, tmp_path / "second", persona_approval=APPROVED)
+    # Opt-in include_archive=True carries archive/ and restore() accepts archives with it.
+    full_archive = tmp_path / "with-archive.tar.gz"
+    full_report = backup(engine, full_archive, include_archive=True)
+    assert full_report["store_files"] == 3
+    with tarfile.open(full_archive) as saved:
+        assert "archive/mind-events-v1-synthetic.sqlite3" in set(saved.getnames())
+
+    restored = restore(full_archive, tmp_path / "second", persona_approval=APPROVED)
     assert restored["embeddings"] == 3
     second = Engine(tmp_path / "second")
     assert (tmp_path / "second" / "persona-policy.json").read_text() == CANON

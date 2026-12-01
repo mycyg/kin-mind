@@ -99,13 +99,14 @@ def _intimacy(data, at):
     return min(100.0, entry["value"] + cfg["intimacy_per_hour"] * hours)
 
 
-def _boredom(data, at):
+def _boredom(data, at, *, energy_tier=None):
     cfg, entry = data["config"], data["boredom"]
     start, end = stamp(data["as_of"]), stamp(at)
     # Asleep or resting, nothing gets boring.
     if not cfg["enabled"] or end <= start or data["mode"] == "resting":
         return entry["value"]
-    factor = cfg["boredom_high_energy_factor"] if data.get("energy_tier") == "high" else 1.0
+    tier = energy_tier if energy_tier is not None else data.get("energy_tier")
+    factor = cfg["boredom_high_energy_factor"] if tier == "high" else 1.0
     return min(100.0, entry["value"] + cfg["boredom_per_hour"] * factor * (end - start).total_seconds() / 3600)
 
 
@@ -116,9 +117,10 @@ def _energy_tier(conn, scope, at):
 
 
 def _settle(conn, scope, data, at):
+    tier = _energy_tier(conn, scope, at)
     data["intimacy"]["value"] = _intimacy(data, at)
-    data["boredom"]["value"] = _boredom(data, at)
-    data.update(as_of=at, energy_tier=_energy_tier(conn, scope, at))
+    data["boredom"]["value"] = _boredom(data, at, energy_tier=tier)
+    data.update(as_of=at, energy_tier=tier)
 
 
 def view(conn, scope, at, *, private=False):
@@ -130,7 +132,8 @@ def view(conn, scope, at, *, private=False):
     if not data:
         return {"enabled": False}
     cfg, at = data["config"], _at(data, at)
-    boredom = round(_boredom(data, at), 2)
+    tier = _energy_tier(conn, scope, at)
+    boredom = round(_boredom(data, at, energy_tier=tier), 2)
     result = {"enabled": cfg["enabled"], "revision": revision, "as_of": at, "mode": data["mode"],
               "boredom": {"value": boredom, "threshold": cfg["boredom_threshold"], "bored": boredom >= cfg["boredom_threshold"],
                           "last_engaging_at": data["boredom"].get("last_engaging_at")}}

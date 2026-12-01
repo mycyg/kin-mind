@@ -388,9 +388,9 @@ def apply_versions(engine, groups):
     changed = 0
     for group in groups:
         with engine.db.connect(write=True) as conn:
-            before = conn.execute("SELECT COUNT(*) FROM revisions").fetchone()[0]
+            before = conn.execute("SELECT COUNT(*) FROM revisions WHERE revision>1").fetchone()[0]
             engine.supersede_source_versions(conn, group["source_ids"][0])
-            changed += conn.execute("SELECT COUNT(*) FROM revisions").fetchone()[0] - before
+            changed += conn.execute("SELECT COUNT(*) FROM revisions WHERE revision>1").fetchone()[0] - before
             engine.db.bump(conn)
     return changed
 

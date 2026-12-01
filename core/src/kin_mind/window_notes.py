@@ -201,13 +201,22 @@ def _erased(conn, data):
     return bool(tombstoned(conn, ids) or ids - held(conn, ids))
 
 
-def _dialogue(mind):
-    """The stretch as the model is shown it -- role, words and time of each turn -- and the turns it
-    rests on. The oldest turns go first when it would not fit."""
+def _dialogue(mind, conversation_id=None):
+    """The stretch as the model is shown it -- role, words, time and speaker/channel attribution of
+    each turn -- and the turns it rests on. Filtered to `conversation_id` when given (falling back
+    only to legacy unkeyed turns when no turns in that conversation carry an id). The oldest turns
+    go first when it would not fit."""
     from .dialogue import recent_dialogue
-    turns = [item for item in recent_dialogue(mind, exchanges=EXCHANGES)
+    items = recent_dialogue(mind, exchanges=EXCHANGES, conversation=conversation_id) if conversation_id else recent_dialogue(mind, exchanges=EXCHANGES)
+    if conversation_id and not items:
+        # Backward compatibility for legacy unkeyed rows only; never pull another conversation's turns.
+        items = recent_dialogue(mind, exchanges=EXCHANGES, conversation="")
+    turns = [item for item in items
              if isinstance(item.get("text"), str) and item["text"].strip() and isinstance(item.get("source_id"), str)]
-    shown = [{"role": item["role"], "text": item["text"], "at": item["occurred_at"]} for item in turns]
+    shown = [{
+        "role": item["role"], "text": item["text"], "at": item["occurred_at"],
+        **{k: item[k] for k in ("speaker_person_id", "recipient_person_id", "channel") if item.get(k)},
+    } for item in turns]
     while shown and tokens(dumps(shown)) > INPUT_TOKENS:
         shown, turns = shown[1:], turns[1:]
     return shown, turns
@@ -246,7 +255,7 @@ def run(mind, provider=None):
     elif gone:
         outcome = (WITHHELD, {"error": "note-erased"})
     else:
-        shown, turns = _dialogue(mind)
+        shown, turns = _dialogue(mind, row.get("conversation_id"))
         row["data"]["evidence"] = [{"source_id": item["source_id"]} for item in turns]
         if not shown:
             outcome = (WITHHELD, {"error": "no-dialogue"})
@@ -254,6 +263,7 @@ def run(mind, provider=None):
             from . import attempts
             from .appraisal import DeepSeek
             from .dialogue import clock_context
+            from .model_lanes import ModelAdmissionWait
             provider = provider or DeepSeek.from_engine(mind.engine, role="memoryMaintenance")
             provider.background = True
             provider.timeout = min(TIMEOUT_SECONDS, getattr(provider, "timeout", TIMEOUT_SECONDS) or TIMEOUT_SECONDS)
@@ -262,6 +272,8 @@ def run(mind, provider=None):
             with attempts.collect(provider) as calls:
                 try:
                     note, receipt = provider.structured(TOOL, WindowNote, WINDOW_NOTE_SYSTEM, request, max_tokens=16384)
+                except ModelAdmissionWait as error:
+                    note, outcome = None, (PENDING, {"error": _code(error), "transient_wait": True})
                 except Exception as error:  # noqa: BLE001 - a failed call goes back to the queue with its code
                     note, outcome = None, (PENDING, {"error": _code(error)})
             if note is not None:
@@ -312,16 +324,21 @@ def _settle(mind, row, outcome, calls, receipt, superseded):
             # Named in the row's data too, so an erase of the note reaches the row (kin_mind.erasure).
             data["source_id"] = extra["source_id"]
         next_at = now
+        new_attempts = row["attempts"]
         if state == WITHHELD:
             data["evidence"] = []
         elif state == PENDING:
-            if row["attempts"] >= MAX_ATTEMPTS:
+            if extra.get("transient_wait"):
+                # Transient queue contention never consumes a retry toward MAX_ATTEMPTS.
+                new_attempts = max(0, row["attempts"] - 1)
+                next_at = now + BACKOFF_SECONDS
+            elif row["attempts"] >= MAX_ATTEMPTS:
                 state = FAILED
             else:
                 next_at = now + _backoff(row["attempts"])
-        conn.execute("UPDATE mind_window_notes SET state=?,next_at=?,source_id=COALESCE(?,source_id),updated_at=?,data=?"
+        conn.execute("UPDATE mind_window_notes SET state=?,attempts=?,next_at=?,source_id=COALESCE(?,source_id),updated_at=?,data=?"
                      " WHERE scope=? AND id=? AND attempts=? AND state='pending'",
-                     (state, next_at, extra.get("source_id"), mind.clock(), dumps(data), scope, row["id"], row["attempts"]))
+                     (state, new_attempts, next_at, extra.get("source_id"), mind.clock(), dumps(data), scope, row["id"], row["attempts"]))
         conn.execute("INSERT INTO metrics(name,value,created_at,data) VALUES('window_note',1,?,?)",
                      (mind.clock(), dumps({"state": state, "superseded": superseded, "model_calls": len(calls),
                                            **({"error": data["error"]} if data.get("error") else {})})))
@@ -370,3 +387,46 @@ def live(conn, sid):
     """Whether the note's own source is still there."""
     row = conn.execute("SELECT deleted FROM sources WHERE id=?", (sid,)).fetchone()
     return bool(row) and not row[0]
+
+
+def list_notes(mind, *, limit: int = 30) -> dict:
+    """List live written window notes ('这一段的我们') for the desktop UI."""
+    from eventmem.core.engine import root_id
+    from .model_view import for_model
+
+    limit = max(1, min(200, int(limit or 30)))
+    scope = mind.scope.key()
+    with mind.engine.db.connect() as conn:
+        enabled = _enabled(conn, scope)
+        if not installed(conn):
+            return {"enabled": enabled, "notes": [], "total": 0}
+        rows = conn.execute(
+            "SELECT id, conversation_id, created_at, source_id, data FROM mind_window_notes "
+            "WHERE scope=? AND state='written' AND source_id IS NOT NULL "
+            "ORDER BY created_at DESC, id DESC",
+            (scope,),
+        ).fetchall()
+        notes = []
+        total = 0
+        for row in rows:
+            try:
+                data = json.loads(row["data"])
+            except ValueError:
+                continue
+            if _erased(conn, data) or not live(conn, row["source_id"]):
+                continue
+            try:
+                record = mind.engine._get(conn, root_id(row["source_id"]))
+            except (Missing, Conflict):
+                continue
+            total += 1
+            if len(notes) < limit:
+                evidence = data.get("evidence") or []
+                notes.append({
+                    "id": row["id"],
+                    "summary": for_model(record["content"]),
+                    "created_at": row["created_at"],
+                    "conversation_id": row["conversation_id"],
+                    "exchanges": len(evidence),
+                })
+        return {"enabled": enabled, "notes": notes, "total": total}

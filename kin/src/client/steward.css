@@ -65,3 +65,15 @@
 .kin-outing-details { margin-top: .5rem; }
 .kin-outing-details summary { cursor: pointer; }
 .kin-outing-details p { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* Inline work approvals, output file chips, and quick tell */
+.kin-work-btns { display: inline-flex; align-items: center; gap: 10px; flex: none; }
+.kin-work-approval {
+  margin-top: 8px; padding: 9px 12px; border-radius: 14px; background: var(--kin-fill-2);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--kin-rose) 38%, var(--kin-hairline));
+}
+.kin-work-approval-q { margin: 0 0 4px; font-size: 13px; line-height: 1.5; }
+.kin-work-approval-acts { display: flex; gap: 8px; margin-top: 8px; }
+.kin-work-files { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.kin-work-file { text-decoration: none; display: inline-flex; align-items: center; }
+.kin-work-tell { margin-top: 8px; }

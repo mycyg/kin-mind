@@ -100,7 +100,15 @@ class ProcedureCandidate(Model):
 
 _DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _TIME_RE = re.compile(r"^\d{2}:\d{2}$")
-_CALENDAR_ZONE = ZoneInfo("Asia/Singapore")
+
+
+def _calendar_zone(zone=None) -> ZoneInfo:
+    if isinstance(zone, ZoneInfo):
+        return zone
+    if isinstance(zone, str) and zone:
+        return ZoneInfo(zone)
+    from .dialogue import configured_zoneinfo
+    return configured_zoneinfo()
 
 
 class CalendarChange(Model):
@@ -180,6 +188,7 @@ def validate_calendar_change(
     *,
     now_iso: str,
     allowed_recipients: set[str] | None = None,
+    timezone: str | ZoneInfo | None = None,
 ) -> dict:
     """Validate and normalize one background calendar change into the host contract."""
     item = change if isinstance(change, CalendarChange) else CalendarChange.model_validate(change)
@@ -194,7 +203,7 @@ def validate_calendar_change(
     if not text:
         raise ValueError("Calendar add requires text")
     if item.kind == "daily_plan":
-        today = datetime.fromisoformat(now_iso.replace("Z", "+00:00")).astimezone(_CALENDAR_ZONE).date().isoformat()
+        today = datetime.fromisoformat(now_iso.replace("Z", "+00:00")).astimezone(_calendar_zone(timezone)).date().isoformat()
         day = _parse_calendar_day(item.day, "day") if item.day and item.day.strip() else today
         clock_time = _parse_calendar_time(item.time) if item.time and item.time.strip() else None
         rbm = item.remind_before_minutes

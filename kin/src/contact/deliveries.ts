@@ -36,6 +36,8 @@ export interface Delivery {
   fromSession?: string
   /** Waits until then: quiet hours. */
   notBefore?: string
+  /** Active owner turn relaying to owner across channels: bypasses quiet-hours deferral. */
+  selfRelay?: true
   /** Retry backoff deadline before the next attempt on transient failures. */
   retryAt?: string
   /** An unknown outcome is asked about again then. */
@@ -65,9 +67,12 @@ const MINUTE = 60_000
 /** A file part in words: what it is. */
 export const PART_WORDS = { image: '图片', voice: '语音', video: '视频', file: '文件' }
 const TRIES = 3
-const RELAY_BACKOFF_MIN = [1, 2, 5, 10, 20]
-const PERMANENT_FAILURE = /ENOENT|no such file|微信上只发|还没在微信上找过|不支持/
+const BACKOFF_MIN = [1, 2, 5, 10, 20]
+const RETRY_BACKOFF_MIN = [1, 2]
+const PERMANENT_FAILURE = /ENOENT|no such file|[微飞][信书]上只发|还没在微信上找过|不支持|超过 50 MB|不能发送/
+const TRANSIENT_FAILURE = /ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|UND_ERR_CONNECT_TIMEOUT|fetch failed|暂停|离线|未连/i
 const KEEP_MS = 7 * 24 * 60 * MINUTE
+const KEEP_REVIEW_MS = 30 * 24 * 60 * MINUTE
 const FILE = 'deliveries.json'
 
 export const partId = (delivery: Delivery, index: number) => `${delivery.id}:${index}`
@@ -101,13 +106,26 @@ export class Deliveries {
   }
 
   /** A delivery under its own id: made once, and the same one when asked again. Its words change only while none has gone out. */
-  open(given: Pick<Delivery, 'id' | 'kind' | 'key' | 'recipient' | 'transport' | 'to' | 'parts'> & Pick<Delivery, 'fromSession' | 'notBefore' | 'written'>): Delivery {
+  open(given: Pick<Delivery, 'id' | 'kind' | 'key' | 'recipient' | 'transport' | 'to' | 'parts'> & Pick<Delivery, 'fromSession' | 'notBefore' | 'written' | 'selfRelay'>): Delivery {
     const known = this.all[given.id]
     if (known && (known.sent.length || known.state !== 'pending')) return known
-    const excerpt = given.parts.map((part) => ('text' in part ? part.text : `[${PART_WORDS[part.kind]}]`)).join(' ').slice(0, 80)
+    const excerpt = given.parts.map((part) => (
+      'text' in part ? part.text
+        : part.stickerId ? `[表情包${part.label ? '：' + part.label : ''}]`
+        : `[${PART_WORDS[part.kind]}]`
+    )).join(' ').slice(0, 80)
     this.all[given.id] = { ...given, sent: [], state: 'pending', at: known?.at ?? new Date().toISOString(), excerpt }
     this.save()
     return this.all[given.id]!
+  }
+
+  /** Rolls back a newly opened delivery that was never settled or sent (e.g. Core settle(pending) failed). */
+  discard(id: string): boolean {
+    const delivery = this.all[id]
+    if (!delivery || delivery.state !== 'pending' || delivery.sent.length > 0) return false
+    delete this.all[id]
+    this.save()
+    return true
   }
 
   /** What must be settled between opening a delivery and sending it, kept from the minute's own sending meanwhile. */
@@ -159,6 +177,96 @@ export class Deliveries {
     return run
   }
 
+  /** Updates or clears `notBefore` on pending quiet-held deliveries whenever the owner changes quiet-hours rules. */
+  reconcileQuietHours(isQuiet: boolean, endsAt?: string): boolean {
+    let changed = false
+    for (const delivery of Object.values(this.all)) {
+      if (delivery.state !== 'pending') continue
+      if (delivery.kind === 'reply' || delivery.kind === 'notice' || delivery.selfRelay) continue
+      if (!isQuiet) {
+        if (delivery.notBefore) {
+          delete delivery.notBefore
+          changed = true
+        }
+      } else if (endsAt && delivery.notBefore && delivery.notBefore !== endsAt) {
+        delivery.notBefore = endsAt
+        changed = true
+      }
+    }
+    if (changed) this.save()
+    return changed
+  }
+
+  /** Clears backoff/quiet holds on a pending or unknown delivery so the owner can retry it immediately. */
+  retryNow(id: string): Delivery | undefined {
+    const delivery = this.all[id]
+    if (!delivery) return undefined
+    if (delivery.state !== 'pending' && delivery.state !== 'unknown') {
+      throw Object.assign(new Error('只能重试待发送或未确认的投递'), { status: 400 })
+    }
+    if (delivery.state === 'pending') {
+      delete delivery.retryAt
+      delete delivery.notBefore
+      delivery.tries = 0
+    } else {
+      delivery.checkAt = new Date().toISOString()
+      delivery.retries = 0
+    }
+    this.save()
+    return delivery
+  }
+
+  /** Cancels a pending or unknown delivery from the owner's page and settles Core state cleanly. */
+  async cancel(id: string, reason = '已被小光手动取消'): Promise<Delivery | undefined> {
+    const delivery = this.all[id]
+    if (!delivery) return undefined
+    if (delivery.state !== 'pending' && delivery.state !== 'unknown') {
+      throw Object.assign(new Error('只能取消待发送或未确认的投递'), { status: 400 })
+    }
+    delivery.withdrawn = true
+    delivery.reason = reason
+    delete delivery.retryAt
+    delete delivery.notBefore
+    if (delivery.state === 'unknown') {
+      delivery.retries = TRIES
+      return this.finish(delivery, 'cancelled')
+    }
+    if (this.busy.has(id) || delivery.sent.length > 0) {
+      this.save()
+      return this.send(id)
+    }
+    return this.finish(delivery, 'cancelled')
+  }
+
+  /** Dismisses a `needs-review` or `cancelled` delivery item from the owner's list. */
+  dismiss(id: string): boolean {
+    const delivery = this.all[id]
+    if (!delivery) return false
+    if (delivery.state !== 'needs-review' && delivery.state !== 'cancelled') {
+      throw Object.assign(new Error('只能忽略需人工核对或已取消的投递'), { status: 400 })
+    }
+    delete this.all[id]
+    this.save()
+    return true
+  }
+
+  /** Clears backoff timers for deliveries waiting on a transport that just reconnected. */
+  clearBackoff(transport: string) {
+    let changed = false
+    const now = new Date().toISOString()
+    for (const delivery of Object.values(this.all)) {
+      if (delivery.transport !== transport) continue
+      if (delivery.state === 'pending' && delivery.retryAt) {
+        delete delivery.retryAt
+        changed = true
+      } else if (delivery.state === 'unknown' && delivery.checkAt && delivery.checkAt > now) {
+        delivery.checkAt = now
+        changed = true
+      }
+    }
+    if (changed) this.save()
+  }
+
   /**
    * What is due: unknown outcomes asked about again, and what waited (quiet hours, a channel that was down, a
    * refusal) tried again. `line` takes each in its conversation's turn, behind what is already waiting to go there.
@@ -167,10 +275,17 @@ export class Deliveries {
     const now = new Date().toISOString()
     for (const delivery of Object.values(this.all)) {
       if (this.preparing.has(delivery.id)) continue
-      if (delivery.state === 'unknown' && delivery.checkAt! <= now) {
-        await line(delivery.key, async () => { if (delivery.state === 'unknown') await this.check(delivery, () => may(delivery)) })
-      } else if (delivery.state === 'pending' && !this.busy.has(delivery.id) && (!delivery.retryAt || delivery.retryAt <= now)) await line(delivery.key, () => this.send(delivery.id, () => may(delivery)))
-      else if (delivery.state !== 'pending' && !delivery.remembered) await this.remember(delivery)
+      try {
+        if (delivery.state === 'unknown' && delivery.checkAt! <= now) {
+          await line(delivery.key, async () => { if (delivery.state === 'unknown') await this.check(delivery, () => may(delivery)) })
+        } else if (delivery.state === 'pending' && !this.busy.has(delivery.id) && (!delivery.retryAt || delivery.retryAt <= now)) {
+          await line(delivery.key, () => this.send(delivery.id, () => may(delivery)))
+        } else if (delivery.state !== 'pending' && !delivery.remembered) {
+          await this.remember(delivery)
+        }
+      } catch (error) {
+        this.host.log(`contact: tick delivery ${delivery.id}: ${(error as Error).message}`)
+      }
     }
   }
 
@@ -185,23 +300,44 @@ export class Deliveries {
     if (delivery.withdrawn) return this.close(delivery)
     if (delivery.notBefore && delivery.notBefore > new Date().toISOString()) return delivery
     const transport = this.transportOf(delivery.transport)
-    // Its channel is not up: nothing went out, and it waits.
+    // Its channel is not up: nothing went out, and it waits without burning retries.
     if (!transport) return delivery
-    for (let index = delivery.sent.length; index < delivery.parts.length; index++) {
+    const status = transport.status?.()
+    if (status && status.state !== 'connected') {
+      if (status.reason && delivery.reason !== status.reason) {
+        delivery.reason = status.reason
+        this.save()
+      }
+      return delivery
+    }
+    const startIndex = delivery.sent.length
+    const naturalPacing = delivery.transport !== 'app' && process.env.KIN_FAST_PACING !== '1' && this.host.ms(1000) >= 1000
+    for (let index = startIndex; index < delivery.parts.length; index++) {
       if (delivery.withdrawn) return this.close(delivery)
       if (!may()) return delivery
+      if (index > startIndex && naturalPacing) {
+        const part = delivery.parts[index]!
+        const delay = 'text' in part
+          ? Math.min(950, Math.max(350, 350 + Math.round(part.text.length * 14)))
+          : 450
+        void transport.typing?.(delivery.to, true).catch(() => {})
+        await new Promise<void>((resolve) => setTimeout(resolve, delay))
+        if (delivery.withdrawn) return this.close(delivery)
+        if (!may()) return delivery
+      }
       const sent: Sent = await transport.send(delivery.to, delivery.parts[index]!, partId(delivery, index))
         .catch((error: Error) => ({ state: 'unknown', reason: error.message }))
       if (sent.state === 'failed') {
         if (delivery.withdrawn) return this.close(delivery)
-        const maxTries = delivery.kind === 'relay' ? RELAY_BACKOFF_MIN.length + 1 : TRIES
-        delivery.tries = sent.reason && PERMANENT_FAILURE.test(sent.reason) ? maxTries : (delivery.tries ?? 0) + 1
+        const isPermanent = Boolean(sent.reason && PERMANENT_FAILURE.test(sent.reason))
+        const isTransient = !isPermanent && Boolean(sent.reason && TRANSIENT_FAILURE.test(sent.reason))
+        const schedule = delivery.kind === 'relay' || isTransient ? BACKOFF_MIN : RETRY_BACKOFF_MIN
+        const maxTries = delivery.kind === 'relay' || isTransient ? BACKOFF_MIN.length + 1 : TRIES
+        delivery.tries = isPermanent ? maxTries : (delivery.tries ?? 0) + 1
         delivery.reason = sent.reason
         if (delivery.tries < maxTries) {
-          if (delivery.kind === 'relay') {
-            const mins = RELAY_BACKOFF_MIN[Math.min(delivery.tries - 1, RELAY_BACKOFF_MIN.length - 1)]!
-            delivery.retryAt = new Date(Date.now() + this.host.ms(mins * MINUTE)).toISOString()
-          }
+          const mins = schedule[Math.min(delivery.tries - 1, schedule.length - 1)]!
+          delivery.retryAt = new Date(Date.now() + this.host.ms(mins * MINUTE)).toISOString()
           return this.save(), delivery
         }
         delete delivery.retryAt
@@ -241,14 +377,28 @@ export class Deliveries {
   private async check(delivery: Delivery, may: () => boolean) {
     const index = delivery.sent.length - 1
     const transport = this.transportOf(delivery.transport)
+    const status = transport?.status?.()
+    const connected = !status || status.state === 'connected'
     let answer: Sent = transport?.check
       ? await transport.check(delivery.to, partId(delivery, index)).catch(() => ({ state: 'unknown' as const }))
       : { state: 'unknown' }
+    if (answer.state === 'unknown' && answer.expired) {
+      if (answer.reason) delivery.reason = answer.reason
+      return void await this.finish(delivery, 'needs-review')
+    }
+    if (answer.state === 'unknown' && !connected) {
+      delivery.checkAt = new Date(Date.now() + this.host.ms(MINUTE)).toISOString()
+      return this.save()
+    }
     if (answer.state === 'unknown' && transport && may() && (delivery.retries ?? 0) < TRIES) {
       delivery.retries = (delivery.retries ?? 0) + 1
       this.save()
       const retried = await transport.send(delivery.to, delivery.parts[index]!, partId(delivery, index), true)
         .catch((error: Error): Sent => ({ state: 'unknown', reason: error.message }))
+      if (retried.state === 'unknown' && retried.expired) {
+        if (retried.reason) delivery.reason = retried.reason
+        return void await this.finish(delivery, 'needs-review')
+      }
       // A refused retry cannot prove the original uncertain attempt never arrived.
       if (retried.state === 'accepted') answer = retried
       else if (retried.reason) delivery.reason = retried.reason
@@ -297,8 +447,10 @@ export class Deliveries {
 
   private save() {
     const old = new Date(Date.now() - KEEP_MS).toISOString()
+    const oldReview = new Date(Date.now() - KEEP_REVIEW_MS).toISOString()
     for (const [id, delivery] of Object.entries(this.all)) {
       if ((delivery.state === 'accepted' || delivery.state === 'cancelled') && delivery.remembered && delivery.at < old) delete this.all[id]
+      else if (delivery.state === 'needs-review' && delivery.at < oldReview) delete this.all[id]
     }
     this.host.save(FILE, this.all)
   }

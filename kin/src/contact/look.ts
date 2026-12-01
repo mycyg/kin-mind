@@ -10,7 +10,7 @@ import type { Conversation, Host } from '../index.js'
 import type { Delivery } from './deliveries.js'
 import { PART_WORDS } from './deliveries.js'
 import { stamp, when } from '../render.js'
-import { attachmentPathsOf, spoken, textOf } from '../turn.js'
+import { attachmentPathsOf, spoken, textOf, typed } from '../turn.js'
 import { PLATFORMS } from './conversations.js'
 import { nameOf, OWNER, type People } from './people.js'
 
@@ -53,20 +53,24 @@ export async function look(
   const others = all.filter((conversation) => conversation.sessionId !== sessionId)
 
   if (!who?.trim()) {
-    const rows = await Promise.all(others.map(async (conversation) => {
+    const settled = await Promise.allSettled(others.map(async (conversation) => {
       const last = lines(host, await sessionOf(host, conversation), conversation, nameIn, 1)[0]
       return `- ${nameIn(conversation.recipient)}（${whereLabel(conversation)}）：${last ? '最近一句在 ' + last.when : '还没说过话'}`
     }))
+    const rows = settled.map((result, idx) => (result.status === 'fulfilled'
+      ? result.value
+      : `- ${nameIn(others[idx]!.recipient)}（${whereLabel(others[idx]!)}）：（对话暂不可读）`))
     return rows.length ? `你的其他对话：\n${rows.join('\n')}\n${KEEP}` : '除了这里，你还没有别的对话。'
   }
 
   const asked = who.trim()
   const maxLines = Math.min(MAX_LINES, Math.max(1, Number.isFinite(limit) ? Math.trunc(limit!) : LINES))
   const terms = queryTerms(query)
-  const found = all.filter((conversation) => nameIn(conversation.recipient) === asked)
+  const found = all.filter((conversation) => (conversation.recipient ?? OWNER) === asked || nameIn(conversation.recipient) === asked)
   if (!found.length) return `没有和「${asked}」的对话。有的是：${[...new Set(others.map((c) => nameIn(c.recipient)))].join('、') || '没有别的'}`
+  const displayName = nameIn(found[0]!.recipient)
   const kin = host.ctx.get('kin')
-  const parts = await Promise.all(found.map(async (conversation) => {
+  const settled = await Promise.allSettled(found.map(async (conversation) => {
     const session = await sessionOf(host, conversation)
     const said = lines(host, session, conversation, nameIn, maxLines, terms).reverse()
     const convKey = kin?.scopeOf(conversation.sessionId).conversation_key
@@ -101,11 +105,14 @@ export async function look(
       attachLines.push(item)
     }
     const heading = terms.length
-      ? `和${asked}（${whereLabel(conversation)}）翻到与「${query!.trim()}」有关的最近的话：`
-      : `和${asked}（${whereLabel(conversation)}）最近的话：`
+      ? `和${displayName}（${whereLabel(conversation)}）翻到与「${query!.trim()}」有关的最近的话：`
+      : `和${displayName}（${whereLabel(conversation)}）最近的话：`
     return `${heading}\n${said.map((line) => `- ${line.when} ${line.text}`).join('\n') || (terms.length ? '（没翻到匹配的话）' : '（还没说过话）')}`
       + (attachLines.length ? '\n经手的附件：\n' + attachLines.join('\n') : '')
   }))
+  const parts = settled.map((result, idx) => (result.status === 'fulfilled'
+    ? result.value
+    : `和${displayName}（${whereLabel(found[idx]!)}）：（对话暂不可读）`))
   return `${parts.join('\n\n')}\n${KEEP}`
 }
 
@@ -126,7 +133,7 @@ function readEventLine(host: Host, session: Session, seq: number, conversation: 
     if (paths.length) return { when: when(event.time), text: '工具返回的本机附件：' + paths.join('、') }
   } else if (event?.type === 'user/message') {
     const { source } = event.data
-    const text = textOf(event.data)
+    const text = source.kind === 'user' ? typed(event.data, host.ctx.get('attachments')) : textOf(event.data)
     // What arrives from anyone but the owner in the owner's own chat already names who said it (conversations.ts).
     if (source.kind === 'kin-said') said = '你：' + source.text
     else if (source.kind === 'user' || (source.kind === 'kin-channel' && conversation.recipient === OWNER)) said = text && `${nameIn(OWNER)}：${text}`
@@ -164,7 +171,7 @@ function cleanCaption(text: string): string {
   return text
     .replace(MEDIA_TAG_RE, '')
     .split('\n')
-    .map((line) => line.replace(/^[^\n：:]{1,24}[：:]\s*/, '').trim())
+    .map((line) => line.replace(/^[^@\s：:/]{1,24}：\s*/, '').trim())
     .filter((line) => line && line !== '（群里之前的话）')
     .join(' ')
     .replace(/\s+/g, ' ')

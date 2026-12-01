@@ -1,67 +1,235 @@
-/** Lightweight, zero-dependency rich text renderer for chat bubbles (paragraphs, emphasis, inline code, fenced blocks, quotes, lists, safe links). */
-import { Fragment, type ReactNode } from 'react'
+/** Lightweight, zero-dependency rich text renderer (paragraphs, headings, emphasis, strikethrough, inline code, fenced blocks with copy, quotes, lists, tables, safe links). */
+import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react'
+import { Check, Copy } from './icons.js'
+
+export async function copyText(text: string): Promise<boolean> {
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch { /* fallback below */ }
+  try {
+    if (typeof document === 'undefined') return false
+    const el = document.createElement('textarea')
+    el.value = text
+    el.setAttribute('readonly', '')
+    el.style.position = 'fixed'
+    el.style.opacity = '0'
+    document.body.appendChild(el)
+    el.select()
+    const ok = document.execCommand('copy')
+    el.remove()
+    return ok
+  } catch {
+    return false
+  }
+}
 
 export function RichText({ text }: { text: string }) {
   const blocks = splitCodeBlocks(text)
   return (
     <div className="kin-rt">
       {blocks.map((block, index) => block.kind === 'code'
-        ? (
-          <pre key={index} className="kin-rt-pre">
-            {block.lang ? <span className="kin-rt-lang">{block.lang}</span> : null}
-            <code>{block.text}</code>
-          </pre>
-        )
+        ? <CodeBlock key={index} lang={block.lang} text={block.text} />
         : <Prose key={index} text={block.text} />)}
     </div>
   )
 }
 
-function splitCodeBlocks(input: string): ({ kind: 'prose'; text: string } | { kind: 'code'; lang?: string; text: string })[] {
-  const out: ({ kind: 'prose'; text: string } | { kind: 'code'; lang?: string; text: string })[] = []
-  const fence = /```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g
-  let cursor = 0
-  for (let match = fence.exec(input); match; match = fence.exec(input)) {
-    if (match.index > cursor) out.push({ kind: 'prose', text: input.slice(cursor, match.index) })
-    out.push({ kind: 'code', lang: match[1] || undefined, text: match[2].replace(/\n$/, '') })
-    cursor = match.index + match[0].length
+function CodeBlock({ lang, text }: { lang?: string; text: string }) {
+  const [copied, setCopied] = useState(false)
+  const timer = useRef<number>()
+  useEffect(() => () => { if (timer.current !== undefined) window.clearTimeout(timer.current) }, [])
+  const onCopy = () => {
+    void copyText(text).then((ok) => {
+      if (!ok) return
+      setCopied(true)
+      if (timer.current !== undefined) window.clearTimeout(timer.current)
+      timer.current = window.setTimeout(() => { timer.current = undefined; setCopied(false) }, 1600)
+    })
   }
-  if (cursor < input.length) out.push({ kind: 'prose', text: input.slice(cursor) })
+  return (
+    <pre className="kin-rt-pre">
+      <div className="kin-rt-pre-head">
+        <span className="kin-rt-lang">{lang ?? ''}</span>
+        <button type="button" className="kin-rt-copy" onClick={onCopy} aria-label={copied ? '已复制代码' : '复制代码'}>
+          {copied ? <><Check size={11} /> 已复制</> : <><Copy size={11} /> 复制</>}
+        </button>
+      </div>
+      <code>{text}</code>
+    </pre>
+  )
+}
+
+type Segment = { kind: 'prose'; text: string } | { kind: 'code'; lang?: string; text: string }
+
+/** Splits normalized markdown into prose and fenced code blocks, supporting `c++`/`c#` tags and unclosed streaming fences. */
+export function splitCodeBlocks(raw: string): Segment[] {
+  const input = raw.replace(/\r\n?/g, '\n')
+  const lines = input.split('\n')
+  const out: Segment[] = []
+  let prose: string[] = []
+  let inCode = false
+  let lang: string | undefined
+  let code: string[] = []
+
+  const flushProse = () => {
+    if (!prose.length) return
+    out.push({ kind: 'prose', text: prose.join('\n') })
+    prose = []
+  }
+
+  for (const line of lines) {
+    if (!inCode) {
+      const open = line.match(/^\s*```([^\n`]*)$/)
+      if (open) {
+        flushProse()
+        inCode = true
+        const tag = open[1]!.trim()
+        lang = tag || undefined
+        code = []
+        continue
+      }
+      prose.push(line)
+    } else if (/^\s*```\s*$/.test(line)) {
+      out.push({ kind: 'code', lang, text: code.join('\n') })
+      inCode = false
+      lang = undefined
+      code = []
+    } else {
+      code.push(line)
+    }
+  }
+  if (inCode) {
+    // Graceful unclosed streaming fence: render as a code block instead of flickering raw backticks.
+    out.push({ kind: 'code', lang, text: code.join('\n') })
+  } else {
+    flushProse()
+  }
   return out
 }
 
+const HEADING_RE = /^(#{1,6})\s+(.+)$/
+const UL_RE = /^\s*[-*•]\s+(.*)$/
+const OL_RE = /^\s*\d+[.)]\s+(.*)$/
+const QUOTE_RE = /^\s*>\s?(.*)$/
+const TABLE_SEP_RE = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/
+
+function parseTableRow(line: string): string[] {
+  let trimmed = line.trim()
+  if (trimmed.startsWith('|')) trimmed = trimmed.slice(1)
+  if (trimmed.endsWith('|')) trimmed = trimmed.slice(0, -1)
+  return trimmed.split('|').map((cell) => cell.trim())
+}
+
+function isTableStart(lines: string[], idx: number): boolean {
+  if (idx + 1 >= lines.length) return false
+  const head = lines[idx]!
+  const sep = lines[idx + 1]!
+  if (!head.includes('|') || !sep.includes('|')) return false
+  return TABLE_SEP_RE.test(sep)
+}
+
 function Prose({ text }: { text: string }) {
-  const chunks = text.split(/\n{2,}/)
-  return (
-    <>
-      {chunks.map((chunk, index) => {
-        const trimmed = chunk.trim()
-        if (!trimmed) return null
-        const lines = trimmed.split('\n')
-        if (lines.every((line) => /^\s*[-*•]\s+/.test(line))) {
-          return (
-            <ul key={index} className="kin-rt-list">
-              {lines.map((line, i) => <li key={i}>{inline(line.replace(/^\s*[-*•]\s+/, ''))}</li>)}
-            </ul>
-          )
-        }
-        if (lines.every((line) => /^\s*\d+[.)]\s+/.test(line))) {
-          return (
-            <ol key={index} className="kin-rt-list kin-rt-ol">
-              {lines.map((line, i) => <li key={i}>{inline(line.replace(/^\s*\d+[.)]\s+/, ''))}</li>)}
-            </ol>
-          )
-        }
-        if (lines.every((line) => /^\s*>\s?/.test(line))) {
-          return <blockquote key={index} className="kin-rt-quote">{inlineLines(lines.map((line) => line.replace(/^\s*>\s?/, '')))}</blockquote>
-        }
-        if (lines.length === 1 && /^#{1,4}\s+/.test(lines[0]!)) {
-          return <p key={index} className="kin-rt-h">{inline(lines[0]!.replace(/^#{1,4}\s+/, ''))}</p>
-        }
-        return <p key={index} className="kin-rt-p">{inlineLines(lines)}</p>
-      })}
-    </>
-  )
+  const lines = text.split('\n')
+  const nodes: ReactNode[] = []
+  let i = 0
+  let key = 0
+
+  while (i < lines.length) {
+    const line = lines[i]!
+    if (!line.trim()) { i++; continue }
+
+    const heading = line.match(HEADING_RE)
+    if (heading) {
+      nodes.push(<p key={key++} className="kin-rt-h" data-level={heading[1]!.length}>{inline(heading[2]!)}</p>)
+      i++
+      continue
+    }
+
+    if (isTableStart(lines, i)) {
+      const headers = parseTableRow(line)
+      i += 2
+      const bodyRows: string[][] = []
+      while (i < lines.length && lines[i]!.trim() && lines[i]!.includes('|') && !HEADING_RE.test(lines[i]!)) {
+        bodyRows.push(parseTableRow(lines[i]!))
+        i++
+      }
+      nodes.push(
+        <div key={key++} className="kin-rt-table-wrap">
+          <table className="kin-rt-table">
+            <thead>
+              <tr>{headers.map((cell, ci) => <th key={ci}>{inline(cell)}</th>)}</tr>
+            </thead>
+            {bodyRows.length ? (
+              <tbody>
+                {bodyRows.map((row, ri) => (
+                  <tr key={ri}>{headers.map((_, ci) => <td key={ci}>{inline(row[ci] ?? '')}</td>)}</tr>
+                ))}
+              </tbody>
+            ) : null}
+          </table>
+        </div>,
+      )
+      continue
+    }
+
+    if (UL_RE.test(line)) {
+      const items: string[] = []
+      while (i < lines.length && UL_RE.test(lines[i]!)) {
+        items.push(lines[i]!.match(UL_RE)![1]!)
+        i++
+      }
+      nodes.push(
+        <ul key={key++} className="kin-rt-list">
+          {items.map((item, idx) => <li key={idx}>{inline(item)}</li>)}
+        </ul>,
+      )
+      continue
+    }
+
+    if (OL_RE.test(line)) {
+      const items: string[] = []
+      while (i < lines.length && OL_RE.test(lines[i]!)) {
+        items.push(lines[i]!.match(OL_RE)![1]!)
+        i++
+      }
+      nodes.push(
+        <ol key={key++} className="kin-rt-list kin-rt-ol">
+          {items.map((item, idx) => <li key={idx}>{inline(item)}</li>)}
+        </ol>,
+      )
+      continue
+    }
+
+    if (QUOTE_RE.test(line)) {
+      const quoted: string[] = []
+      while (i < lines.length && QUOTE_RE.test(lines[i]!)) {
+        quoted.push(lines[i]!.match(QUOTE_RE)![1]!)
+        i++
+      }
+      nodes.push(<blockquote key={key++} className="kin-rt-quote">{inlineLines(quoted)}</blockquote>)
+      continue
+    }
+
+    const para: string[] = []
+    while (
+      i < lines.length
+      && lines[i]!.trim()
+      && !HEADING_RE.test(lines[i]!)
+      && !UL_RE.test(lines[i]!)
+      && !OL_RE.test(lines[i]!)
+      && !QUOTE_RE.test(lines[i]!)
+      && !isTableStart(lines, i)
+    ) {
+      para.push(lines[i]!)
+      i++
+    }
+    nodes.push(<p key={key++} className="kin-rt-p">{inlineLines(para)}</p>)
+  }
+
+  return <>{nodes}</>
 }
 
 function inlineLines(lines: string[]): ReactNode {
@@ -73,34 +241,163 @@ function inlineLines(lines: string[]): ReactNode {
   ))
 }
 
-const TOKEN = /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(\[[^\]\n]+\]\(https?:\/\/[^\s)]+\))|(https?:\/\/[^\s<>"'`）)】」』]+)/g
+const URL_STOP = /[\s<>"'`）】」』]/
+const URL_TRAIL = /[.,;:!?，。；：！？]+$/
 
-function inline(text: string): ReactNode {
-  const nodes: ReactNode[] = []
-  let last = 0
-  let key = 0
-  for (let match = TOKEN.exec(text); match; match = TOKEN.exec(text)) {
-    if (match.index > last) nodes.push(text.slice(last, match.index))
-    const raw = match[0]
-    if (match[1]) {
-      nodes.push(<code key={key++} className="kin-rt-code">{raw.slice(1, -1)}</code>)
-    } else if (match[2]) {
-      nodes.push(<strong key={key++}>{raw.slice(2, -2)}</strong>)
-    } else if (match[3]) {
-      const mid = raw.indexOf('](')
-      const label = raw.slice(1, mid)
-      const href = raw.slice(mid + 2, -1)
-      nodes.push(<a key={key++} className="kin-rt-link" href={href} target="_blank" rel="noopener noreferrer">{label}</a>)
-    } else if (match[4]) {
-      // Trim trailing punctuation commonly attached to bare URLs in Chinese/English prose.
-      const clean = raw.replace(/[.,;:!?，。；：！？]+$/, '')
-      const tail = raw.slice(clean.length)
-      nodes.push(<a key={key++} className="kin-rt-link" href={clean} target="_blank" rel="noopener noreferrer">{clean}</a>)
-      if (tail) nodes.push(tail)
+function scanBareUrl(text: string, start: number): number {
+  let i = start
+  let parens = 0
+  while (i < text.length) {
+    const ch = text[i]!
+    if (URL_STOP.test(ch)) break
+    if (ch === '(') { parens++; i++; continue }
+    if (ch === ')') {
+      if (parens === 0) break
+      parens--
+      i++
+      continue
     }
-    last = match.index + raw.length
+    i++
   }
-  if (last < text.length) nodes.push(text.slice(last))
-  TOKEN.lastIndex = 0
+  return i
+}
+
+function scanMarkdownLink(text: string, start: number): { label: string; href: string; end: number } | null {
+  const closeBracket = text.indexOf(']', start + 1)
+  if (closeBracket <= start + 1) return null
+  if (text[closeBracket + 1] !== '(') return null
+  const hrefStart = closeBracket + 2
+  if (!text.startsWith('http://', hrefStart) && !text.startsWith('https://', hrefStart)) return null
+  let i = hrefStart
+  let parens = 0
+  while (i < text.length) {
+    const ch = text[i]!
+    if (/\s/.test(ch)) return null
+    if (ch === '(') { parens++; i++; continue }
+    if (ch === ')') {
+      if (parens === 0) return { label: text.slice(start + 1, closeBracket), href: text.slice(hrefStart, i), end: i + 1 }
+      parens--
+      i++
+      continue
+    }
+    i++
+  }
+  return null
+}
+
+function findDelimited(text: string, start: number, delim: string): number {
+  const contentStart = start + delim.length
+  if (contentStart >= text.length) return -1
+  let pos = contentStart
+  while (pos < text.length) {
+    let end = text.indexOf(delim, pos)
+    if (end === -1) return -1
+    if (delim === '**') {
+      while (text[end + 2] === '*') end++
+    }
+    if (end > contentStart) return end
+    pos = end + 1
+  }
+  return -1
+}
+
+function inline(text: string, depth = 0): ReactNode {
+  if (depth > 4) return text
+  const nodes: ReactNode[] = []
+  let buf = ''
+  let i = 0
+  let key = 0
+
+  const flush = () => {
+    if (!buf) return
+    nodes.push(buf)
+    buf = ''
+  }
+
+  while (i < text.length) {
+    const ch = text[i]!
+
+    // Inline code: `code`
+    if (ch === '`') {
+      const end = text.indexOf('`', i + 1)
+      if (end > i + 1) {
+        flush()
+        nodes.push(<code key={key++} className="kin-rt-code">{text.slice(i + 1, end)}</code>)
+        i = end + 1
+        continue
+      }
+    }
+
+    // Bold: **text** (supports nested inline formatting)
+    if (ch === '*' && text[i + 1] === '*') {
+      const end = findDelimited(text, i, '**')
+      if (end !== -1) {
+        flush()
+        nodes.push(<strong key={key++}>{inline(text.slice(i + 2, end), depth + 1)}</strong>)
+        i = end + 2
+        continue
+      }
+    }
+
+    // Strikethrough: ~~text~~
+    if (ch === '~' && text[i + 1] === '~') {
+      const end = findDelimited(text, i, '~~')
+      if (end !== -1) {
+        flush()
+        nodes.push(<del key={key++}>{inline(text.slice(i + 2, end), depth + 1)}</del>)
+        i = end + 2
+        continue
+      }
+    }
+
+    // Italic: *text* (non-whitespace edges, not **)
+    if (ch === '*' && text[i + 1] !== '*' && text[i + 1] && !/\s/.test(text[i + 1]!)) {
+      let end = text.indexOf('*', i + 1)
+      while (end !== -1 && (text[end + 1] === '*' || /\s/.test(text[end - 1]!))) {
+        end = text.indexOf('*', end + 1)
+      }
+      if (end > i + 1) {
+        flush()
+        nodes.push(<em key={key++}>{inline(text.slice(i + 1, end), depth + 1)}</em>)
+        i = end + 1
+        continue
+      }
+    }
+
+    // Markdown link: [label](https://...) with balanced parentheses
+    if (ch === '[') {
+      const link = scanMarkdownLink(text, i)
+      if (link) {
+        flush()
+        nodes.push(
+          <a key={key++} className="kin-rt-link" href={link.href} target="_blank" rel="noopener noreferrer">
+            {inline(link.label, depth + 1)}
+          </a>,
+        )
+        i = link.end
+        continue
+      }
+    }
+
+    // Bare HTTP(S) URL with balanced parentheses
+    if (ch === 'h' && (text.startsWith('https://', i) || text.startsWith('http://', i))) {
+      const end = scanBareUrl(text, i)
+      const raw = text.slice(i, end)
+      const clean = raw.replace(URL_TRAIL, '')
+      if (clean.length > 8) {
+        flush()
+        nodes.push(<a key={key++} className="kin-rt-link" href={clean} target="_blank" rel="noopener noreferrer">{clean}</a>)
+        const tail = raw.slice(clean.length)
+        if (tail) nodes.push(tail)
+        i = end
+        continue
+      }
+    }
+
+    buf += ch
+    i++
+  }
+
+  flush()
   return nodes
 }

@@ -41,13 +41,7 @@ def evidence_excerpt(text, query, budget=500):
     return "\n[…]\n".join(part for _, part in sorted(chosen)), True
 
 
-def bounded(call, seconds, *, slots=None):
-    """An absolute caller deadline also bounds cold starts and slow streaming.
-
-    Only optional read/model work runs here. Late results cannot commit a
-    context, graph edit or delivery; the semaphore prevents timeout pileups.
-    """
-    sem = slots or _remote_slots
+def _bounded_with(call, seconds, sem):
     if seconds <= 0 or not sem.acquire(blocking=False):
         raise TimeoutError("recall-provider-capacity")
     from .model_lanes import handoff
@@ -73,6 +67,25 @@ def bounded(call, seconds, *, slots=None):
     if not ok:
         raise value
     return value
+
+
+def bounded(call, seconds, *, slots=None):
+    """An absolute caller deadline also bounds cold starts and slow streaming.
+
+    Only optional read/model work runs here. Late results cannot commit a
+    context, graph edit or delivery; the semaphore prevents timeout pileups.
+    """
+    return _bounded_with(call, seconds, slots or _remote_slots)
+
+
+_default_bounded = bounded
+
+
+def bounded_local(call, seconds):
+    """Run local embedding/rerank on its own semaphore without sharing remote LLM slots."""
+    if bounded is _default_bounded:
+        return _bounded_with(call, seconds, _local_embed_slots)
+    return bounded(call, seconds)
 
 
 class RecallFollowup(Model):
@@ -291,7 +304,7 @@ class AdaptiveRecall:
                 embedding = Providers(self.engine, timeout=remaining)
                 # The executor's thread knows nothing of this caller's lease either.
                 with carried.adopt():
-                    vectors, index = bounded(lambda: embedding.embed([lookup]), remaining, slots=_local_embed_slots)
+                    vectors, index = bounded_local(lambda: embedding.embed([lookup], input_type="query"), remaining)
                 return VectorIndex(self.engine, index).search(vectors[0], scopes=[self.mind.scope.key()], limit=120)
             if continuing:
                 docs, graph, vector_hits = [], {"nodes": [], "edges": []}, []

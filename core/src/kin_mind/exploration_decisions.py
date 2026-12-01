@@ -8,6 +8,8 @@ from . import recipient
 from .companions import Recipient, person_a
 
 def decision_key(activity, person=None):
+    if "@" in activity and person is None:
+        return activity
     person = person or recipient.current()
     return activity if person == person_a else activity + "@" + person
 
@@ -18,6 +20,64 @@ from eventmem.core.models import Model
 # How many decisions the state view shows, newest first. The decision archive keeps these in the
 # document, so the view and the manifest of what an appraisal was shown do not move with it.
 VIEW = 12
+
+# Bulky keys dropped when storing a decision's runtime receipt inside `mind_state`.
+_BULKY_RUNTIME_KEYS = frozenset({
+    "messages", "tools", "raw", "tool_calls", "response", "prompt", "prompts",
+    "input", "output", "text", "body", "context", "frozen_memory_context", "reads",
+})
+_KEPT_RUNTIME_KEYS = frozenset({
+    "provider", "model", "request_id", "usage", "elapsed_ms", "stimulus", "appraisal_id",
+    "role", "route", "mode", "transport", "channel", "at", "version", "finish_reason",
+    "cached_tokens", "input_tokens", "output_tokens", "cost", "reused", "cache_hit",
+})
+
+
+def compact_runtime(receipt):
+    """Strip bulky raw prompt/tool payloads from a decision's runtime receipt while keeping metadata."""
+    if not isinstance(receipt, dict):
+        return receipt
+    out = {}
+    for key, value in receipt.items():
+        if key in _BULKY_RUNTIME_KEYS:
+            continue
+        if key in _KEPT_RUNTIME_KEYS:
+            if key == "usage" and isinstance(value, dict):
+                out[key] = {k: v for k, v in value.items() if isinstance(v, (int, float, str, bool)) or v is None}
+            else:
+                out[key] = value
+        elif isinstance(value, (int, float, bool)) or value is None or (isinstance(value, str) and len(value) <= 256):
+            out[key] = value
+    return out
+
+
+def slim_settled_decisions(state):
+    """Slim bulky `runtime` and metadata-heavy `evidence` payloads on settled exploration_decisions in place."""
+    from .evidence_refs import is_full, trace
+    changed = 0
+    for section in ("exploration_decisions", "activity_decisions"):
+        entries = state.get(section)
+        if not isinstance(entries, dict):
+            continue
+        for entry in entries.values():
+            if not isinstance(entry, dict):
+                continue
+            touched = False
+            runtime = entry.get("runtime")
+            if isinstance(runtime, dict):
+                slim_rt = compact_runtime(runtime)
+                if slim_rt != runtime:
+                    entry["runtime"] = slim_rt
+                    touched = True
+            evidence = entry.get("evidence")
+            if isinstance(evidence, list):
+                new_ev = [trace(ref) if is_full(ref) else ref for ref in evidence]
+                if new_ev != evidence:
+                    entry["evidence"] = new_ev
+                    touched = True
+            if touched:
+                changed += 1
+    return changed
 
 
 class SharingDecision(Model):
@@ -52,18 +112,18 @@ def apply_decisions(mind, conn, state, proposals, event, receipt, stimulus):
         key = decision_key(exploration_id or "dream:" + activity["id"], person)
         if person != person_a:
             from .companions import Companions
-            if not Companions(mind.engine, mind.scope).visible(conn, activity["source_id"], person):
+            if not Companions(mind.engine, mind.scope, init=False).visible(conn, activity["source_id"], person):
                 raise Missing("Activity is not visible to this sharing recipient")
         decisions = state.setdefault("exploration_decisions" if exploration_id else "activity_decisions", {})
         row = conn.execute("SELECT data FROM mind_explorations WHERE id=? AND scope=?",
                            (exploration_id, mind.scope.key())).fetchone() if exploration_id else None
         previous = decisions.get(key)
         moved = False
-        if previous is None and exploration_id and person == person_a:
+        if previous is None and exploration_id:
             # A decision that moved to the archive is still the decision this result has: judged
             # against it exactly as in the document, and brought back only to be written again.
             from .exploration_decision_archive import archived
-            previous = archived(conn, mind.scope.key(), exploration_id)
+            previous = archived(conn, mind.scope.key(), key)
             moved = previous is not None
         # A new appraisal records a present subjective choice. The saved activity
         # relationship supplies its content without judging psychological consistency.
@@ -87,12 +147,12 @@ def apply_decisions(mind, conn, state, proposals, event, receipt, stimulus):
         written_from = sorted({ref[key] for ref in provenance for key in ("source_id", "record_id")})
         if moved:
             from .exploration_decision_archive import revive
-            revive(mind, conn, state, exploration_id)
+            revive(mind, conn, state, key)
         decisions[key] = {
             **proposal.model_dump(), "recipient_person_id": person, "exploration_id": exploration_id, "activity_ref": activity, "source_ids": [activity["source_id"]],
             "revision": (previous or {}).get("revision", 0) + int(not previous or any(previous.get(k) != getattr(proposal, k) for k in ("decision", "reconsider_when"))),
             "updated_at": mind.clock(), "event_id": event.command_id,
-            "agent_version": event.agent_version, "evidence": provenance, "runtime": receipt,
+            "agent_version": event.agent_version, "evidence": provenance, "runtime": compact_runtime(receipt),
         }
         if proposal.decision in {"keep", "private", "abandon", "defer"}:
             for desire in state["desires"].values():
@@ -154,11 +214,12 @@ def require_activity_share(mind, conn, state, activity_ref):
 
 
 def require_share(mind, conn, state, exploration_id):
-    decision = state.get("exploration_decisions", {}).get(decision_key(exploration_id))
-    if decision is None and recipient.current() == person_a:
+    key = decision_key(exploration_id)
+    decision = state.get("exploration_decisions", {}).get(key)
+    if decision is None:
         # One that moved still supplies the activity's current sharing choice.
         from .exploration_decision_archive import archived
-        decision = archived(conn, mind.scope.key(), exploration_id)
+        decision = archived(conn, mind.scope.key(), key)
     if not decision or decision["decision"] != "share" or not _decision_fresh(mind, conn, decision):
         raise Conflict("This result has no current decision to communicate")
     return decision

@@ -557,9 +557,10 @@ class Explorations:
                 ledger.mind, ledger.engine, ledger.scope, ledger.graph = self.mind, self.engine, self.mind.scope, graph
                 data["content_units"] = [{"id": n["id"], "version": n["content_version"]} for n in ledger.exploration(conn, eid, data)]
                 conn.execute("UPDATE mind_explorations SET data=? WHERE id=?", (dumps(data), eid))
-            actions.emit(conn, "exploration-result", eid, {"exploration_id": eid, "state": state,
-                # The action dispatcher adds one internal event source.
-                "evidence_ids": list(dict.fromkeys([source["id"], *observation_ids, *data["evidence_ids"]]))[:49], "agent_version": agent_version})
+            with recipient.target_scope(self.mind, desire_person):
+                actions.emit(conn, "exploration-result", eid, {"exploration_id": eid, "state": state,
+                    # The action dispatcher adds one internal event source.
+                    "evidence_ids": list(dict.fromkeys([source["id"], *observation_ids, *data["evidence_ids"]]))[:49], "agent_version": agent_version})
         try:
             # Settled: the report, the checkpoint and the receipts are in the store, where a delete
             # reaches them. The working directory keeps its files without their words (CL6-MM-07).

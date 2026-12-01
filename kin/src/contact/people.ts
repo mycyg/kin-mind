@@ -78,6 +78,21 @@ export function revise(next: Partial<People>): People {
   const groups: Group[] = (next.groups ?? []).map((group) => ({
     id: idOf('group', group.id), name: String(group.name ?? '').trim(), chats: accounts(group.chats), chime: group.chime === true,
   }))
+  for (const person of people) {
+    if (person.id !== OWNER && !person.name) throw new Error('联系人名字不能为空')
+  }
+  for (const group of groups) {
+    if (!group.name) throw new Error('群名不能为空')
+  }
+  const seenIds = new Set<string>()
+  const seenNames = new Set<string>()
+  for (const entry of [...people, ...groups]) {
+    if (seenIds.has(entry.id)) throw new Error(`重复的联系人编号：${entry.id}`)
+    seenIds.add(entry.id)
+    const label = nameOf(entry)
+    if (seenNames.has(label)) throw new Error(`名字重复了：${label}`)
+    seenNames.add(label)
+  }
   // One platform account is one person, one chat one group: an arrival must never be two of them.
   for (const [what, entries] of [['账号', people.map((p) => p.accounts)], ['群', groups.map((g) => g.chats)]] as const) {
     const seen = new Set<string>()

@@ -6,6 +6,8 @@ history keeps its original times and never becomes another owner input.
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 import json
+import os
+import sqlite3
 
 from eventmem.core.db import Conflict, Missing
 # The envelope openings have one definition, in the read policy. This lane filtered by a copy
@@ -37,29 +39,75 @@ def utc_time(value):
     return stamp.astimezone(timezone.utc).isoformat()
 
 
+def default_timezone() -> str:
+    """Host default timezone: KIN_TIMEZONE env if valid IANA name, else Asia/Singapore."""
+    candidate = os.environ.get("KIN_TIMEZONE")
+    if candidate:
+        try:
+            ZoneInfo(candidate)
+            return candidate
+        except (ValueError, KeyError):
+            pass
+    return TIMEZONE
+
+
+def configured_timezone(mind=None, *, conn=None, scope=None) -> str:
+    """Shared configured-timezone helper (contact.timezone -> KIN_TIMEZONE -> Asia/Singapore)."""
+    zone = None
+    if conn is not None and (scope is not None or mind is not None):
+        scope_key = scope if isinstance(scope, str) else mind.scope.key()
+        try:
+            row = conn.execute(
+                "SELECT json_extract(data,'$.profile.contact.timezone') FROM mind_state WHERE scope=?",
+                (scope_key,),
+            ).fetchone()
+            zone = row[0] if row and isinstance(row[0], str) and row[0] else None
+        except sqlite3.OperationalError:
+            zone = None
+    elif mind is not None:
+        return contact_timezone(mind)
+    if zone:
+        try:
+            ZoneInfo(zone)
+            return zone
+        except (ValueError, KeyError):
+            pass
+    return default_timezone()
+
+
+def configured_zoneinfo(mind=None, *, conn=None, scope=None) -> ZoneInfo:
+    """ZoneInfo for `configured_timezone()`."""
+    return ZoneInfo(configured_timezone(mind, conn=conn, scope=scope))
+
+
 def contact_timezone(mind):
     """The owner's timezone as the contact settings hold it, and the host's default without one:
     the zone the quiet hours and the manifest's day already use (K3-16)."""
-    with mind.engine.db.connect() as conn:
-        row = conn.execute("SELECT json_extract(data,'$.profile.contact.timezone') FROM mind_state WHERE scope=?",
-                           (mind.scope.key(),)).fetchone()
-    zone = row[0] if row and isinstance(row[0], str) and row[0] else TIMEZONE
+    try:
+        with mind.engine.db.connect() as conn:
+            row = conn.execute("SELECT json_extract(data,'$.profile.contact.timezone') FROM mind_state WHERE scope=?",
+                               (mind.scope.key(),)).fetchone()
+    except sqlite3.OperationalError:
+        row = None
+    zone = row[0] if row and isinstance(row[0], str) and row[0] else default_timezone()
     try:
         ZoneInfo(zone)
     except (ValueError, KeyError):
-        return TIMEZONE
+        return default_timezone()
     return zone
 
 
-def clock_context(now, zone=TIMEZONE):
+def clock_context(now, zone=None):
+    zone = zone or default_timezone()
     stamp = datetime.fromisoformat(utc_time(now))
     return {"current_time": stamp.isoformat(), "local_time": stamp.astimezone(ZoneInfo(zone)).isoformat(),
             "timezone": zone, "authority": "host-clock", "historical_times_are_not_now": True,
             "state_inference_guidance": STATE_TIME_GUIDANCE}
 
 
-def historical_time_context(at, zone=TIMEZONE):
+def historical_time_context(at, zone=None):
     """Display an event's local time without relabeling its original timestamp as now."""
+    zone = zone or default_timezone()
     stamp = datetime.fromisoformat(utc_time(at))
     return {"local_time": stamp.astimezone(ZoneInfo(zone)).isoformat(), "timezone": zone,
             "historical": True, "time_basis": "recorded-event"}
@@ -123,7 +171,7 @@ def redundant_public_summaries(events):
     return redundant
 
 
-def dialogue_rows(mind, *, exchanges=RECENT_EXCHANGES, include_historical=True, recipient=None, other_than=None):
+def dialogue_rows(mind, *, exchanges=RECENT_EXCHANGES, include_historical=True, recipient=None, other_than=None, conversation=None):
     """Page shared history past multi-bubble output, counting each speaker/route separately."""
     with mind.engine.db.connect() as conn:
         filters, params = [], [mind.scope.key()]
@@ -133,6 +181,11 @@ def dialogue_rows(mind, *, exchanges=RECENT_EXCHANGES, include_historical=True, 
         if other_than:
             filters.append("json_extract(data,'$.conversation_key')<>?")
             params.append(other_than)
+        if conversation == "":
+            filters.append("json_extract(data,'$.conversation_key') IS NULL AND json_extract(data,'$.conversation_id') IS NULL")
+        elif conversation:
+            filters.append("(json_extract(data,'$.conversation_key')=? OR json_extract(data,'$.conversation_id')=?)")
+            params.extend([conversation, conversation])
         rows = []
         for page in range(16):
             chunk = conn.execute("SELECT seq,data FROM mind_runtime_events WHERE scope=? AND kind IN ('owner-message','assistant-message','delivery') "
@@ -148,8 +201,8 @@ def dialogue_rows(mind, *, exchanges=RECENT_EXCHANGES, include_historical=True, 
         return rows
 
 
-def recent_dialogue(mind, *, exchanges=RECENT_EXCHANGES, recipient=None, other_than=None):
-    rows = dialogue_rows(mind, exchanges=exchanges, recipient=recipient, other_than=other_than)
+def recent_dialogue(mind, *, exchanges=RECENT_EXCHANGES, recipient=None, other_than=None, conversation=None):
+    rows = dialogue_rows(mind, exchanges=exchanges, recipient=recipient, other_than=other_than, conversation=conversation)
     redundant = redundant_public_summaries([json.loads(r['data']) for r in rows])
     with mind.engine.db.connect() as conn:
         prefixes = envelope_prefixes(mind.engine, conn)

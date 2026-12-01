@@ -19,10 +19,13 @@ from .affect_layers import compact
 from .computer import redact
 from .memory import MemoryContinuity
 from .recall_facts import elapsed_hours, source_facts
+from .state import timestamp
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS mind_context_cache(
  id TEXT PRIMARY KEY,scope TEXT NOT NULL,data TEXT NOT NULL,created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS mind_context_cache_lookup
+ ON mind_context_cache(scope,id,created_at DESC);
 CREATE TABLE IF NOT EXISTS mind_context_windows(
  scope TEXT NOT NULL,session TEXT NOT NULL,epoch TEXT NOT NULL,used INTEGER NOT NULL,
  data TEXT NOT NULL,PRIMARY KEY(scope,session));
@@ -908,7 +911,8 @@ class Contexts:
                 # Return current evidence while an older derived view refreshes. A summary written
                 # before the migration finished is not shown even as a stale one.
                 items = [self.record_item(r, policy=policy) for r in list(snapshot["records"].values())[cursor:cursor + 8]]
-                old = {} if policy.strict else current.get("data", {})
+                raw_old = current.get("data", {})
+                old = {} if policy.strict or raw_old.get("dirty_reason") == "erased-evidence" else raw_old
                 if old.get("narrative"):
                     stale_revision = current["revision"]
                     items.append({"id": "stale-digest:" + identifier, "revision": stale_revision,
@@ -1231,6 +1235,7 @@ class Contexts:
             items.append(self.habits_item(habits))
             state_ids.add(HABITS_ITEM)
         recall_started = time.monotonic()
+        prefetched_graph = None
         if adaptive_deep:
             from .adaptive_recall import AdaptiveRecall
             recalled, recall_info = AdaptiveRecall(self).collect(query, mode="deep" if explicit and mode == "auto" else mode, history=history, provider=provider,
@@ -1249,6 +1254,8 @@ class Contexts:
             if admission != "on":
                 graph = self.memory.graph.read(query=query, focus=focus,
                     limit=16 if settings["adaptive_recall"] else 40, hops=1 if settings["adaptive_recall"] else 2, policy=policy)
+                if query and not focus:
+                    prefetched_graph = graph
                 selected_nodes = sorted(graph["nodes"], key=lambda n: n["kind"] != "finding")
                 items.extend(self.graph_item(n, graph["edges"], compact=not explicit, policy=policy) for n in selected_nodes[:8]
                              if not n["needs_review"] and not (settings["adaptive_recall"] and host_envelope(n.get("text", ""))))
@@ -1257,6 +1264,8 @@ class Contexts:
                 # one neighbour of the best of them that has one (recall_admission). In shadow they are
                 # decided on and not injected.
                 direct = self.memory.graph.read(query=query, focus=focus, limit=16, hops=0, policy=policy)
+                if query and not focus and prefetched_graph is None:
+                    prefetched_graph = direct
                 seeds = [n for n in direct["nodes"] if not n["needs_review"]
                          and not (settings["adaptive_recall"] and host_envelope(n.get("text", "")))][:POOL["graph"]]
                 neighbour = self._first_neighbor(seeds, policy, {n["id"] for n in direct["nodes"]})
@@ -1274,8 +1283,11 @@ class Contexts:
         ledger = self._ledger_items(view)
         items.extend(ledger)
         state_ids.update(["affect", *(i["id"] for i in ledger)])
+        history_cache = {}
         for kind, limit in (("work", 3), ("share", 5)):
-            items.extend(recalled_as(self.node_item(n, policy=policy), kind) for n in self.memory.history(kind, query=query, limit=limit)["items"] if not n["needs_review"])
+            history_items = self.memory.history(kind, query=query, limit=limit)["items"]
+            history_cache[kind] = history_items
+            items.extend(recalled_as(self.node_item(n, policy=policy), kind) for n in history_items if not n["needs_review"])
         query_vector, query_index = None, None
         if query and not adaptive_deep:
             recall_started = time.monotonic()
@@ -1317,6 +1329,7 @@ class Contexts:
                 query, tasks=tasks or [], pending=pending or [], intent=intent, policy=policy,
                 activity_focus=activity_focus, activity_recall=activity_recall,
                 activity_items=activities, gated=(admission == "on"),
+                graph_view=prefetched_graph, history_items=history_cache,
             )
             if admission == "on":
                 manifest_direct_ids = {
@@ -1407,7 +1420,7 @@ class Contexts:
             # state items' page; seen ones already went, and nothing took their place.
             order = {item["id"]: n for n, item in enumerate(items)}
             items = [i for i in items if i["id"] not in recall_class]
-        if settings["temperature_shadow"]:
+        if settings["temperature_shadow"] or settings.get("usage_reinforcement"):
             from .adaptive_recall import AdaptiveRecall
             items = AdaptiveRecall(self).temperature_order(items, explicit=explicit or mode == "deep")
         if not explicit:
@@ -1546,8 +1559,11 @@ class Contexts:
                 if event_id:
                     current["receipts"][event_id] = packed
                 self._save_window(conn, session, current)
-            for item in packed["index"]:
-                self.memory.access(session, item["id"], str(item["revision"]), item["depth"])
+                self.memory.access_many(
+                    session,
+                    [(item["id"], str(item["revision"]), item["depth"]) for item in packed["index"]],
+                    conn=conn,
+                )
         return packed
 
     def _receipt_current(self, receipt, policy):

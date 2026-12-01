@@ -67,6 +67,20 @@ def with_dialogue(context, dialogue):
     return {**context, "recent": list(recent.values())}
 
 
+def without_dialogue(context, dialogue):
+    """Strip rows already shown in `recent_dialogue` before sending `session_context` to a model.
+
+    Host validation (`advice_record`, `repair_input`) still uses the merged `with_dialogue()`
+    context so findings may cite any user turn in `recent_dialogue`.
+    """
+    if not isinstance(context, dict) or not dialogue:
+        return context
+    seen = {row.get("id") for row in dialogue if isinstance(row, dict) and row.get("id")}
+    if not seen or not isinstance(context.get("recent"), list):
+        return context
+    return {**context, "recent": [row for row in context["recent"] if not (isinstance(row, dict) and row.get("id") in seen)]}
+
+
 def advice_record(proposal, context, receipt, event_id, request_id=None):
     """Validates before anything is built: a refusal leaves no partial record behind. The
     host's review attempt, when there was one, is named in the record it answers."""

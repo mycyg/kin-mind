@@ -49,9 +49,12 @@ export function asked(activity: Activity | undefined, at = new Date()): Date | u
 /** Count a confirmed contact once, at its original receipt time, even after a restart or a later failure. */
 export function reached(activity: Activity, id: string, at: string): Partial<Activity> | undefined {
   if (activity.reachedDeliveries?.[id]) return
+  const deliveries = Object.entries({ ...activity.reachedDeliveries, [id]: at })
+    .sort(([, a], [, b]) => a.localeCompare(b))
+    .slice(-24)
   return {
     reached: [...(activity.reached ?? []), at].sort().slice(-24),
-    reachedDeliveries: { ...activity.reachedDeliveries, [id]: at },
+    reachedDeliveries: Object.fromEntries(deliveries),
   }
 }
 

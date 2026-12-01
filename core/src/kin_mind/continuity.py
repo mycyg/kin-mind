@@ -527,6 +527,11 @@ class Continuity:
         cid = (("concern_" + digest([self.scope.key(), change.key])[:32])
                if change.action == "create" else change.concern_id)
         current = concerns.get(cid)
+        from_archive = False
+        if not current:
+            from . import concern_archive
+            current = concern_archive.archived(conn, self.scope.key(), cid)
+            from_archive = current is not None
         if change.action != "create" and not current:
             raise Missing("Concern belongs to another scope or is missing")
         subjective = subjective_concern(change, current) and (
@@ -680,6 +685,9 @@ class Continuity:
             config_version=state["continuity"]["version"],
         )
         concerns[cid] = entry
+        if from_archive:
+            from . import concern_archive
+            concern_archive.remove_archived(conn, self.scope.key(), state, cid)
         for ref in new_refs:
             conn.execute(
                 "INSERT INTO mind_concern_evidence VALUES(?,?,?,?,?)",

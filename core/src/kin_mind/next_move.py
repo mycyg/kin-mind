@@ -132,17 +132,20 @@ def _outward(committed):
 
 
 def _steps(conn, scope):
-    """{step id: plan id} for the steps of this scope's active plans that have not ended."""
+    """{(plan_id, step_id): plan_id} for the steps of this scope's active plans that have not ended."""
     found = {}
     try:
-        rows = conn.execute("SELECT data FROM mind_plans WHERE scope=? AND status='active'", (scope,)).fetchall()
+        rows = conn.execute(
+            "SELECT data FROM mind_plans WHERE scope=? AND status='active' ORDER BY updated_at DESC, id",
+            (scope,),
+        ).fetchall()
     except sqlite3.OperationalError:
         return found
     for row in rows:
         plan = json.loads(row[0])
         for step in plan.get("steps", []):
             if step.get("state") not in FINISHED_STEP:
-                found.setdefault(step["id"], plan["id"])
+                found[(plan["id"], step["id"])] = plan["id"]
     return found
 
 
@@ -164,13 +167,39 @@ def _binding(conn, mind, state, value, committed, event_id, at):
         bound["wish"] = {"id": value.wish_ref, "kind": desire.get("kind"), "status": desire["status"],
                          "committed": mine}
     if value.step_ref:
-        decided = next((entry for entry in committed["decisions"] if entry["step_id"] == value.step_ref), None)
+        raw_ref = value.step_ref
+        if "/" in raw_ref:
+            ref_plan, ref_step = raw_ref.split("/", 1)
+        elif raw_ref.startswith("plan_") and ":" in raw_ref:
+            ref_plan, ref_step = raw_ref.split(":", 1)
+        else:
+            ref_plan, ref_step = None, raw_ref
         open_steps = _steps(conn, mind.scope.key())
-        if not decided and value.step_ref not in open_steps:
-            raise Conflict("This move does not match what this appraisal committed",
-                           code="next-move-inconsistent", target=value.step_ref)
-        bound["step"] = {"id": value.step_ref, "plan_id": decided["plan_id"] if decided else open_steps[value.step_ref],
-                         "actor": decided["actor"] if decided else None, "committed": bool(decided)}
+        if ref_plan is not None:
+            decided = next((entry for entry in committed["decisions"]
+                            if entry["plan_id"] == ref_plan and entry["step_id"] == ref_step), None)
+            if not decided and (ref_plan, ref_step) not in open_steps:
+                raise Conflict("This move does not match what this appraisal committed",
+                               code="next-move-inconsistent", target=raw_ref)
+            bound["step"] = {"id": ref_step, "plan_id": ref_plan,
+                             "actor": decided["actor"] if decided else None, "committed": bool(decided)}
+        else:
+            wish_plan = ((state.get("desires") or {}).get(value.wish_ref) or {}).get("plan_id") if value.wish_ref else None
+            decided = (next((entry for entry in committed["decisions"]
+                             if entry["step_id"] == ref_step and (wish_plan is None or entry["plan_id"] == wish_plan)), None)
+                       or next((entry for entry in committed["decisions"] if entry["step_id"] == ref_step), None))
+            if decided:
+                plan_id = decided["plan_id"]
+            elif wish_plan and (wish_plan, ref_step) in open_steps:
+                plan_id = wish_plan
+            else:
+                matches = [pid for pid, sid in open_steps if sid == ref_step]
+                if not matches:
+                    raise Conflict("This move does not match what this appraisal committed",
+                                   code="next-move-inconsistent", target=raw_ref)
+                plan_id = matches[0]
+            bound["step"] = {"id": ref_step, "plan_id": plan_id,
+                             "actor": decided["actor"] if decided else None, "committed": bool(decided)}
     return bound
 
 

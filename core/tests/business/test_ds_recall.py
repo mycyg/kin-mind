@@ -280,7 +280,7 @@ def test_after_three_rounds_the_next_request_offers_the_submission_alone(setup, 
     job = jobs.enqueue([source("walk", "今天路过那家店")], "synthetic-v1")
     assert jobs.run_one(ds.provider)["state"] == "complete"
 
-    assert ds.tools() == [READS] * RECALL_ROUNDS + [SUBMIT]
+    assert ds.tools() == [READS] * (RECALL_ROUNDS + 1)
     last = ds.sent[-1]["messages"]
     assert len(last) == 1 + 2 * RECALL_ROUNDS and [m["role"] for m in last] == ["user"] + ["assistant", "user"] * RECALL_ROUNDS
     assert [block["type"] for block in last[-1]["content"]] == ["tool_result", "text"]
@@ -311,11 +311,12 @@ def test_calls_past_the_limit_of_one_round_are_refused(setup, monkeypatch):
 
 
 @pytest.mark.parametrize("timeout,step,tools,given", [
-    # Rounds begin only within the window: the third request, 200 seconds in, offers the submission alone.
-    (600, 100, [READS, READS, SUBMIT], [420, 320, 400]),
+    # Rounds begin only within the window: once recall tools were offered, the tool list stays
+    # identical on the submission request to preserve prefix KV cache, while RECALL_DONE closes reads.
+    (600, 100, [READS, READS, READS], [420, 320, 400]),
     # A request that offers the reads ends early enough for the one that must submit; the second
     # would have had less than an appraisal call is given, so it is that one.
-    (320, 70, [READS, SUBMIT], [140, 250]),
+    (320, 70, [READS, READS], [140, 250]),
     # Not enough time for a round at all (a long preparation, say): the reads are not offered, and the
     # one request has all the time there is.
     (290, 70, [SUBMIT], [290]),

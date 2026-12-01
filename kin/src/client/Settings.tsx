@@ -1,5 +1,5 @@
 /** KIN's settings, on her own page: who she is, which models she speaks and works with, which inner-life parts are on. */
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { api, invalidateApi, useApi, type Feature, type Route, type Settings as Data, type TraitItem } from './api.js'
 import { Channels } from './Channels.js'
 import { Health } from './Health.js'
@@ -7,11 +7,12 @@ import { Bell, Close, Grip } from './icons.js'
 import { ContactRules, People } from './People.js'
 import { Permission } from './steward/Permission.js'
 import { TalkSettings } from './Talk.js'
+import { StaleBanner } from './StaleBanner.js'
 import { ago } from './time.js'
 
 type Lane = keyof Data['models']['lanes']
 type Catalog = Data['models']['catalog']
-type SettingsTab = 'her' | 'models' | 'connect' | 'health'
+export type SettingsTab = 'her' | 'models' | 'connect' | 'health'
 
 const TABS: { id: SettingsTab; label: string }[] = [
   { id: 'her', label: '她自己' },
@@ -37,10 +38,22 @@ const FEATURES: { key: Feature; title: string; hint: string }[] = [
   { key: 'recall_admission', title: '记忆精准把关', hint: '用本地向量与精排模型筛掉不沾边的旧事，每轮只带最相关的几条' },
 ]
 
-export function Settings() {
+export function Settings({ tabRequest }: { tabRequest?: { tab: SettingsTab; id: number } } = {}) {
   const { data, error, reload } = useApi<Data>('api/kin/settings')
-  const [tab, setTab] = useState<SettingsTab>('her')
+  const [tab, setTab] = useState<SettingsTab>(tabRequest?.tab ?? 'her')
   const [refreshing, setRefreshing] = useState(false)
+  useEffect(() => {
+    if (tabRequest) setTab(tabRequest.tab)
+  }, [tabRequest?.id, tabRequest?.tab])
+  const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({})
+  const onTabKeyDown = (index: number, event: KeyboardEvent) => {
+    const move = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : event.key === 'Home' ? -index : event.key === 'End' ? TABS.length - 1 - index : 0
+    if (!move) return
+    event.preventDefault()
+    const next = TABS[(index + move + TABS.length) % TABS.length]!
+    setTab(next.id)
+    tabRefs.current[next.id]?.focus()
+  }
   const refreshCatalog = () => {
     setRefreshing(true)
     void reload('api/kin/settings?refresh=1').finally(() => setRefreshing(false))
@@ -51,8 +64,18 @@ export function Settings() {
       <span>她是谁、用哪些模型、心里开着什么、认识谁</span>
     </header>
   )
-  if (error) return <div className="kin-scroll kin-settings">{head}<p className="kin-quiet">设置没读出来：{error}</p></div>
   if (!data) {
+    if (error) {
+      return (
+        <div className="kin-scroll kin-settings">
+          {head}
+          <p className="kin-quiet">
+            设置没读出来：{error}{' '}
+            <button type="button" className="kin-link" onClick={() => void reload()}>重试</button>
+          </p>
+        </div>
+      )
+    }
     return (
       <div className="kin-scroll kin-settings kin-skeletons">
         {head}
@@ -71,23 +94,28 @@ export function Settings() {
   return (
     <div className="kin-scroll kin-settings">
       {head}
+      {error ? <StaleBanner error={error} retry={reload} label="设置暂时没刷新出来" /> : null}
       <div className="kin-tabs" role="tablist" aria-label="设置分类">
-        {TABS.map((item) => (
-          <button key={item.id} type="button" role="tab" className="kin-tab" aria-selected={tab === item.id} onClick={() => setTab(item.id)}>
+        {TABS.map((item, index) => (
+          <button key={item.id} ref={(el) => { tabRefs.current[item.id] = el }}
+            id={`kin-settings-tab-${item.id}`} type="button" role="tab" className="kin-tab"
+            aria-selected={tab === item.id} aria-controls={`kin-settings-panel-${item.id}`}
+            tabIndex={tab === item.id ? 0 : -1}
+            onClick={() => setTab(item.id)} onKeyDown={(e) => onTabKeyDown(index, e)}>
             {item.label}
           </button>
         ))}
       </div>
       {tab === 'her' ? (
-        <>
-          <Persona text={data.persona} />
+        <div role="tabpanel" id="kin-settings-panel-her" aria-labelledby="kin-settings-tab-her" className="kin-tabpanel">
+          <Persona text={data.persona} onSaved={() => { invalidateApi('api/kin/settings'); void reload() }} />
           <SelfPortrait />
           <Features features={data.features} onSaved={reload} />
           <TalkSettings />
-        </>
+        </div>
       ) : null}
       {tab === 'models' ? (
-        <>
+        <div role="tabpanel" id="kin-settings-panel-models" aria-labelledby="kin-settings-tab-models" className="kin-tabpanel">
           <section className="kin-card">
             <div className="kin-card-bar">
               <h3 className="kin-card-title">她用的模型</h3>
@@ -106,21 +134,21 @@ export function Settings() {
             ))}
           </section>
           <Permission />
-        </>
+        </div>
       ) : null}
       {tab === 'connect' ? (
-        <>
+        <div role="tabpanel" id="kin-settings-panel-connect" aria-labelledby="kin-settings-tab-connect" className="kin-tabpanel">
           <DesktopNotifyCard />
           <Channels />
           <People />
           <ContactRules />
-        </>
+        </div>
       ) : null}
       {tab === 'health' ? (
-        <>
+        <div role="tabpanel" id="kin-settings-panel-health" aria-labelledby="kin-settings-tab-health" className="kin-tabpanel">
           <Health />
           <p className="kin-footnote">她的心智住在 {data.dataDir}</p>
-        </>
+        </div>
       ) : null}
     </div>
   )
@@ -132,9 +160,16 @@ const TRAIT_CATEGORIES: Record<string, string> = {
   rhythm_preferences: '作息节奏', creative_preferences: '创作偏好', interests: '兴趣', humor: '幽默感', aesthetics: '审美', exploration_preferences: '探索偏好',
 }
 
+export const DESKTOP_NOTIFY_MUTE_KEY = 'kin:desktop-notify-muted'
+export function isDesktopNotifyMuted(): boolean {
+  try { return typeof localStorage !== 'undefined' && localStorage.getItem(DESKTOP_NOTIFY_MUTE_KEY) === '1' } catch { return false }
+}
+
 function SelfPortrait() {
   const { data, error, reload } = useApi<{ traits: TraitItem[] }>('api/kin/traits', 60_000)
   const [busyId, setBusyId] = useState<string>()
+  const [revokingId, setRevokingId] = useState<string>()
+  const [revokeReason, setRevokeReason] = useState('')
   const [consolidating, setConsolidating] = useState(false)
   const [expanded, setExpanded] = useState(false)
   const [status, setStatus] = useState<string>()
@@ -142,11 +177,17 @@ function SelfPortrait() {
   const traits = (data?.traits ?? []).filter((t) => t.status === 'established' || t.status === 'candidate')
   const visible = expanded ? traits : traits.slice(0, 8)
 
-  const revoke = (item: TraitItem) => {
+  const revoke = (item: TraitItem, reason?: string) => {
     setBusyId(item.id)
     setNote(undefined)
-    void api('api/kin/traits/revoke', { id: item.id, revision: item.revision, text: item.text })
-      .then(() => { invalidateApi('api/kin/traits'); void reload() }, (err: Error) => setNote(err.message))
+    const trimmed = reason?.trim()
+    void api('api/kin/traits/revoke', { id: item.id, revision: item.revision, text: item.text, ...(trimmed ? { reason: trimmed } : {}) })
+      .then(() => {
+        setRevokingId(undefined)
+        setRevokeReason('')
+        invalidateApi('api/kin/traits')
+        void reload()
+      }, (err: Error) => setNote(err.message))
       .finally(() => setBusyId(undefined))
   }
 
@@ -178,34 +219,57 @@ function SelfPortrait() {
         </button>
       </div>
       <p className="kin-hint">她平时攒下的自我认识，攒多了会在后台定期自动合并精简；哪条走偏了也可以撤掉。</p>
-      {error ? <p className="kin-error">没读出来：{error}</p>
-        : !data ? <p className="kin-quiet">正在听她介绍自己…</p>
-        : !traits.length ? <p className="kin-quiet">她还在慢慢认识自己</p>
-        : (
-          <>
-            <ul className="kin-list kin-list-scroll" tabIndex={0}>
-              {visible.map((t) => (
-                <li key={t.id} className="kin-trait-row">
-                  <div className="kin-trait-body">
-                    <span className="kin-tag">{TRAIT_CATEGORIES[t.category] ?? t.category}</span>
-                    <span>{t.text}</span>
-                    <span className="kin-dim"> · {t.status === 'established' ? '已成型' : '还在想'}</span>
-                  </div>
-                  <button type="button" className="kin-link kin-trait-revoke" disabled={busyId === t.id} onClick={() => revoke(t)}>
-                    {busyId === t.id ? '撤回中…' : '不是这样'}
+      {!data ? (
+        error ? (
+          <p className="kin-error">
+            没读出来：{error}{' '}
+            <button type="button" className="kin-link" onClick={() => void reload()}>重试</button>
+          </p>
+        ) : <p className="kin-quiet">正在听她介绍自己…</p>
+      ) : (
+        <>
+          {error ? <StaleBanner error={error} retry={reload} label="自我认识暂时没刷新出来" /> : null}
+          {!traits.length ? <p className="kin-quiet">她还在慢慢认识自己</p> : (
+            <>
+              <ul className="kin-list kin-list-scroll" tabIndex={0}>
+                {visible.map((t) => (
+                  <li key={t.id} className="kin-trait-item">
+                    <div className="kin-trait-row">
+                      <div className="kin-trait-body">
+                        <span className="kin-tag">{TRAIT_CATEGORIES[t.category] ?? t.category}</span>
+                        <span>{t.text}</span>
+                        <span className="kin-dim"> · {t.status === 'established' ? '已成型' : '还在想'}</span>
+                      </div>
+                      <button type="button" className="kin-link kin-trait-revoke" disabled={busyId === t.id}
+                        onClick={() => {
+                          if (revokingId === t.id) { setRevokingId(undefined); setRevokeReason('') }
+                          else { setRevokingId(t.id); setRevokeReason('') }
+                        }}>
+                        {busyId === t.id ? '撤回中…' : revokingId === t.id ? '收起' : '不是这样'}
+                      </button>
+                    </div>
+                    {revokingId === t.id ? (
+                      <div className="kin-inline-form">
+                        <input value={revokeReason} placeholder="可选：说说哪里不像现在的她（留空也可直接撤回）" aria-label="撤回原因"
+                          onChange={(e) => setRevokeReason(e.target.value)}
+                          onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) revoke(t, revokeReason); if (e.key === 'Escape') setRevokingId(undefined) }} />
+                        <button type="button" className="kin-btn" data-primary="" disabled={busyId === t.id} onClick={() => revoke(t, revokeReason)}>确认撤回</button>
+                      </div>
+                    ) : null}
+                  </li>
+                ))}
+              </ul>
+              {traits.length > 8 ? (
+                <p className="kin-footnote">
+                  <button type="button" className="kin-link" onClick={() => setExpanded(!expanded)}>
+                    {expanded ? '收起' : `展开全部（${traits.length} 条）`}
                   </button>
-                </li>
-              ))}
-            </ul>
-            {traits.length > 8 ? (
-              <p className="kin-footnote">
-                <button type="button" className="kin-link" onClick={() => setExpanded(!expanded)}>
-                  {expanded ? '收起' : `展开全部（${traits.length} 条）`}
-                </button>
-              </p>
-            ) : null}
-          </>
-        )}
+                </p>
+              ) : null}
+            </>
+          )}
+        </>
+      )}
       {status ? <p className="kin-hint">{status}</p> : null}
       {note ? <p className="kin-error">{note}</p> : null}
     </section>
@@ -215,25 +279,33 @@ function SelfPortrait() {
 function DesktopNotifyCard() {
   const supported = typeof Notification !== 'undefined'
   const [perm, setPerm] = useState<NotificationPermission>(supported ? Notification.permission : 'denied')
+  const [muted, setMuted] = useState<boolean>(isDesktopNotifyMuted)
   const ask = async () => {
     if (!supported) return
     const next = await Notification.requestPermission()
     setPerm(next)
+  }
+  const toggleMute = () => {
+    const next = !muted
+    setMuted(next)
+    try { localStorage.setItem(DESKTOP_NOTIFY_MUTE_KEY, next ? '1' : '0') } catch { /* ignore storage restrictions */ }
   }
   return (
     <section className="kin-card">
       <h3 className="kin-card-title"><Bell size={15} /> 桌面轻通知</h3>
       <div className="kin-switch-row">
         <div>
-          <p>{perm === 'granted' ? '已开启通知' : perm === 'denied' ? '通知已被关闭' : '窗口在后台时提醒你'}</p>
+          <p>{perm === 'granted' ? (muted ? '已暂时静音通知' : '已开启通知') : perm === 'denied' ? '通知已被关闭' : '窗口在后台时提醒你'}</p>
           <span className="kin-dim">
             {!supported ? '当前环境不支持桌面通知'
-              : perm === 'granted' ? '你没看着桌面窗口时，她发来消息会轻轻弹出通知'
+              : perm === 'granted' ? (muted ? '浏览器已授权，但应用内已暂时静音；打开开关即可恢复提醒' : '你没看着桌面窗口时，她发来消息会轻轻弹出通知')
               : perm === 'denied' ? '如需开启，请在浏览器或系统通知设置里允许本页面通知'
               : '只有当你切走窗口、她主动找你或回复完成时才轻声提醒'}
           </span>
         </div>
-        {supported && perm !== 'granted' && perm !== 'denied' ? (
+        {supported && perm === 'granted' ? (
+          <button type="button" role="switch" aria-checked={!muted} aria-label="开启桌面轻通知" className="kin-switch" onClick={toggleMute} />
+        ) : supported && perm !== 'denied' ? (
           <button type="button" className="kin-btn" data-primary="" onClick={() => void ask()}>允许通知</button>
         ) : null}
       </div>
@@ -241,23 +313,36 @@ function DesktopNotifyCard() {
   )
 }
 
-function Persona({ text: loaded }: { text: string }) {
+function Persona({ text: loaded, onSaved }: { text: string; onSaved?: () => void }) {
   // What her host has: the text the page loaded, then whatever was saved here since.
   const [saved, setSaved] = useState(loaded)
   const [text, setText] = useState(loaded)
+  const [saving, setSaving] = useState(false)
   const [state, setState] = useState<'idle' | 'saved' | string>('idle')
   useEffect(() => { setSaved(loaded); setText(loaded) }, [loaded])
-  const save = () => api('api/kin/persona', { text })
-    .then(() => { setSaved(text); setState('saved') })
-    .catch((reason: Error) => setState(reason.message))
+  const save = () => {
+    if (saving || text.trim() === saved.trim()) return
+    setSaving(true)
+    setState('idle')
+    const submitted = text
+    void api('api/kin/persona', { text: submitted })
+      .then(() => { setSaved(submitted); setState('saved'); onSaved?.() })
+      .catch((reason: Error) => setState(reason.message))
+      .finally(() => setSaving(false))
+  }
+  const isError = state !== 'idle' && state !== 'saved'
   return (
     <section className="kin-card">
       <h3 className="kin-card-title">她是谁</h3>
       <textarea className="kin-persona" value={text} rows={10} aria-label="KIN 的人设"
         onChange={(event) => { setText(event.target.value); setState('idle') }} />
       <div className="kin-row-end">
-        <span className="kin-dim">{state === 'saved' ? '记住啦，从她的下一句话开始' : state !== 'idle' ? state : ''}</span>
-        <button type="button" className="kin-btn" data-primary="" onClick={save} disabled={text.trim() === saved.trim()}>保存</button>
+        <span className={isError ? 'kin-error' : 'kin-dim'}>
+          {saving ? '保存中…' : state === 'saved' ? '记住啦，从她的下一句话开始' : state !== 'idle' ? state : ''}
+        </span>
+        <button type="button" className="kin-btn" data-primary="" onClick={save} disabled={saving || text.trim() === saved.trim()}>
+          {saving ? '保存中…' : '保存'}
+        </button>
       </div>
     </section>
   )
@@ -273,6 +358,8 @@ function RouteLane({ lane, title, hint, answered, data, catalog, onSaved }: {
   const [problem, setProblem] = useState<string>()
   const latest = useRef(routes)
   latest.current = routes
+  const committed = useRef(data.routes)
+  committed.current = data.routes
   const from = useRef<number | null>(null)
   const rows = useRef(new Map<string, HTMLLIElement>())
   const before = useRef(new Map<string, DOMRect>())
@@ -292,8 +379,8 @@ function RouteLane({ lane, title, hint, answered, data, catalog, onSaved }: {
   }, [routes])
 
   const save = (next: Route[]) => api('api/kin/models', { lane, routes: next })
-    .then(() => { setProblem(undefined); onSaved() })
-    .catch((reason: Error) => setProblem(reason.message))
+    .then(() => { setProblem(undefined); invalidateApi('api/kin/settings'); onSaved() })
+    .catch((reason: Error) => { setRoutes(committed.current); setProblem(reason.message) })
   const move = (index: number, to: number): Route[] | undefined => {
     if (to < 0 || to >= latest.current.length || index === to) return
     for (const [key, row] of rows.current) before.current.set(key, row.getBoundingClientRect())
@@ -315,6 +402,38 @@ function RouteLane({ lane, title, hint, answered, data, catalog, onSaved }: {
   const failed = (route: Route) => data.last?.failed.find((f) => same(f.route, route))
   // 测一下: a tiny call through exactly this route; what it said stays on the row.
   const [tests, setTests] = useState<Record<string, 'testing' | Probe>>({})
+  const [editingKey, setEditingKey] = useState<string>()
+  const [limitInput, setLimitInput] = useState('')
+  const [waitInput, setWaitInput] = useState('')
+  const openAdvanced = (key: string, route: Route) => {
+    if (editingKey === key) return setEditingKey(undefined)
+    setEditingKey(key)
+    setLimitInput(route.toolInputLimit ? String(route.toolInputLimit) : '')
+    setWaitInput(route.longInputWaitMs ? String(Math.round(route.longInputWaitMs / 1000)) : '')
+    setProblem(undefined)
+  }
+  const saveAdvanced = (index: number) => {
+    const rawLimit = limitInput.trim()
+    const rawWait = waitInput.trim()
+    const toolInputLimit = rawLimit ? Number(rawLimit) : undefined
+    const waitSec = rawWait ? Number(rawWait) : undefined
+    if (toolInputLimit !== undefined && (!Number.isInteger(toolInputLimit) || toolInputLimit <= 0)) {
+      return setProblem('工具输入上限需要填写正整数 token 数')
+    }
+    if (waitSec !== undefined && (!Number.isFinite(waitSec) || waitSec <= 0)) {
+      return setProblem('长输入等待需要填写大于 0 的秒数')
+    }
+    const next = routes.map((r, i) => {
+      if (i !== index) return r
+      const updated: Route = { provider: r.provider, model: r.model, ...(r.effort ? { effort: r.effort } : {}) }
+      if (toolInputLimit !== undefined) updated.toolInputLimit = toolInputLimit
+      if (waitSec !== undefined) updated.longInputWaitMs = Math.round(waitSec * 1000)
+      return updated
+    })
+    setRoutes(next)
+    setEditingKey(undefined)
+    void save(next)
+  }
   const test = (key: string, route: Route) => {
     setTests((all) => ({ ...all, [key]: 'testing' }))
     api<Probe>('api/kin/models/test', route)
@@ -332,6 +451,7 @@ function RouteLane({ lane, title, hint, answered, data, catalog, onSaved }: {
         <ol className="kin-routes">
           {routes.map((route, index) => {
             const key = route.provider + '/' + route.model
+            const testKey = `${key}/${route.effort ?? ''}`
             const miss = failed(route)
             return (
               <li key={key} ref={(row) => { if (row) rows.current.set(key, row); else rows.current.delete(key) }}
@@ -377,11 +497,13 @@ function RouteLane({ lane, title, hint, answered, data, catalog, onSaved }: {
                       setRoutes(next)
                       void save(next)
                     }} />
-                  <button type="button" className="kin-test" draggable={false} disabled={tests[key] === 'testing'}
-                    onMouseDown={(event) => event.stopPropagation()} onClick={() => test(key, route)}>测一下</button>
+                  <button type="button" className="kin-test" draggable={false} disabled={tests[testKey] === 'testing'}
+                    onMouseDown={(event) => event.stopPropagation()} onClick={() => test(testKey, route)}>测一下</button>
+                  <button type="button" className="kin-link" draggable={false} aria-expanded={editingKey === key}
+                    onMouseDown={(event) => event.stopPropagation()} onClick={() => openAdvanced(key, route)}>参数</button>
                 </span>
                 {(() => {
-                  const tried = tests[key]
+                  const tried = tests[testKey]
                   if (tried) {
                     const note = tried === 'testing' ? '正在试…' : tried.ok ? `通了 · ${seconds(tried.ms)}` : `没通：${tried.reason ?? ''}`
                     return <span className="kin-route-note" data-ok={tried !== 'testing' && tried.ok ? '' : undefined}
@@ -395,6 +517,22 @@ function RouteLane({ lane, title, hint, answered, data, catalog, onSaved }: {
                   onClick={() => { const next = routes.filter((_, i) => i !== index); setRoutes(next); void save(next) }}>
                   <Close size={14} />
                 </button>
+                {editingKey === key ? (
+                  <div className="kin-route-adv" onMouseDown={(e) => e.stopPropagation()}>
+                    <label>
+                      <span>工具输入上限 (tokens)</span>
+                      <input type="number" min={1000} step={1000} value={limitInput} placeholder="默认" aria-label="工具输入上限"
+                        onChange={(e) => setLimitInput(e.target.value)} />
+                    </label>
+                    <label>
+                      <span>长输入等待 (秒)</span>
+                      <input type="number" min={1} step={5} value={waitInput} placeholder="默认" aria-label="长输入等待秒数"
+                        onChange={(e) => setWaitInput(e.target.value)} />
+                    </label>
+                    <button type="button" className="kin-btn" data-primary="" onClick={() => saveAdvanced(index)}>应用</button>
+                    <button type="button" className="kin-link" onClick={() => setEditingKey(undefined)}>取消</button>
+                  </div>
+                ) : null}
               </li>
             )
           })}
@@ -413,7 +551,7 @@ function RouteLane({ lane, title, hint, answered, data, catalog, onSaved }: {
             </optgroup>
           ))}
         </select>
-        <button type="button" className="kin-btn" onClick={add}>加上</button>
+        <button type="button" className="kin-btn" disabled={!choice} onClick={add}>加上</button>
       </div>
       {problem ? <p className="kin-error">{problem}</p> : null}
     </div>
@@ -438,11 +576,26 @@ function Effort({ lane, route, catalog, onChange }: {
 
 function Features({ features, onSaved }: { features: Record<Feature, boolean>; onSaved: () => void }) {
   const [state, setState] = useState(features)
+  const [problem, setProblem] = useState<string>()
+  const stateRef = useRef(state)
+  stateRef.current = state
   useEffect(() => setState(features), [features])
   const flip = (key: Feature) => {
-    const value = !state[key]
-    setState({ ...state, [key]: value })
-    api('api/kin/features', { [key]: value }).then(onSaved).catch(() => setState(features))
+    const value = !stateRef.current[key]
+    setState((now) => ({ ...now, [key]: value }))
+    setProblem(undefined)
+    void api('api/kin/features', { [key]: value })
+      .then(() => {
+        invalidateApi('api/kin/settings')
+        invalidateApi('api/kin/dreams')
+        invalidateApi('api/kin/letters')
+        invalidateApi('api/kin/diary')
+        onSaved()
+      })
+      .catch((reason: Error) => {
+        setState((now) => ({ ...now, [key]: !value }))
+        setProblem(reason.message)
+      })
   }
   return (
     <section className="kin-card">
@@ -453,6 +606,7 @@ function Features({ features, onSaved }: { features: Record<Feature, boolean>; o
           <button type="button" role="switch" aria-checked={state[key]} aria-label={title} className="kin-switch" onClick={() => flip(key)} />
         </div>
       ))}
+      {problem ? <p className="kin-error">{problem}</p> : null}
     </section>
   )
 }

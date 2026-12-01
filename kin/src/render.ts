@@ -263,9 +263,10 @@ export function renderContext(answer: Answer, dimensions: Record<string, Dimensi
   }
   const text = sections.join('\n')
   const rests = [...new Set(items.filter((item) => item.id !== 'affect').flatMap((item) => [
-    item.id ?? '', ...(item.source_ids ?? []), ...(item.record_ids ?? []),
+    STANDING.has(item.id ?? '') ? '' : (item.id ?? ''),
+    ...(item.source_ids ?? []), ...(item.record_ids ?? []),
     ...[item.facts, ...(item.evidence ?? [])].flatMap((facts) => (facts?.sources ?? []).flatMap((source) => source.source_id ?? [])),
-  ]).filter(Boolean))]
+  ]).filter((id) => Boolean(id) && !STANDING.has(id)))]
   return { text, feeling, moodLine, standingText, rests }
 }
 

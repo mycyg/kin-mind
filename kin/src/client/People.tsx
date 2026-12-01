@@ -3,9 +3,10 @@
  * their account on each platform, whom she may reach on her own, and which groups she may chime into;
  * someone who wrote to her and is not placed yet can be added from here.
  */
-import { useEffect, useState } from 'react'
-import { api, useApi } from './api.js'
+import { useEffect, useRef, useState } from 'react'
+import { api, invalidateApi, useApi } from './api.js'
 import { Close } from './icons.js'
+import { StaleBanner } from './StaleBanner.js'
 import { ago } from './time.js'
 
 export const OWNER = 'person:person_a'
@@ -25,23 +26,73 @@ export interface Rules {
 
 export function People() {
   const { data, error, reload } = useApi<Directory>('api/kin/people')
-  const [draft, setDraft] = useState<Pick<Directory, 'people' | 'groups'>>()
+  const [draft, setDraft] = useState<Pick<Directory, 'people' | 'groups'> | undefined>(() => (data ? { people: data.people, groups: data.groups } : undefined))
+  const [saving, setSaving] = useState(false)
   const [state, setState] = useState<string>()
-  useEffect(() => { if (data) setDraft({ people: data.people, groups: data.groups }) }, [data])
-  if (error) return <section className="kin-card"><h3 className="kin-card-title">她认识的人</h3><p className="kin-quiet">没读出来：{error}</p></section>
-  if (!data || !draft) return null
+  const synced = useRef(data)
+  useEffect(() => {
+    if (data && data !== synced.current) {
+      synced.current = data
+      setDraft({ people: data.people, groups: data.groups })
+    }
+  }, [data])
+  if (!data || !draft) {
+    return error ? (
+      <section className="kin-card">
+        <h3 className="kin-card-title">她认识的人</h3>
+        <p className="kin-quiet">
+          没读出来：{error}{' '}
+          <button type="button" className="kin-link" onClick={() => void reload()}>重试</button>
+        </p>
+      </section>
+    ) : null
+  }
 
   const platforms = Object.keys(PLATFORMS)
-  const person = (index: number, change: Partial<Person>) => { setState(undefined); setDraft({ ...draft, people: draft.people.map((p, i) => (i === index ? { ...p, ...change } : p)) }) }
-  const group = (index: number, change: Partial<Group>) => { setState(undefined); setDraft({ ...draft, groups: draft.groups.map((g, i) => (i === index ? { ...g, ...change } : g)) }) }
-  const adopt = (stranger: Stranger) => setDraft(stranger.kind === 'group'
-    ? { ...draft, groups: [...draft.groups, { name: '', chime: false, chats: { [stranger.transport]: stranger.chat } }] }
-    : { ...draft, people: [...draft.people, { name: stranger.senderName ?? '', proactive: false, accounts: { [stranger.transport]: stranger.sender } }] })
-  const save = () => api('api/kin/people', draft).then(() => { setState('saved'); reload() }).catch((reason: Error) => setState(reason.message))
+  const person = (index: number, change: Partial<Person>) => {
+    setState(undefined)
+    setDraft((now) => (now ? { ...now, people: now.people.map((p, i) => (i === index ? { ...p, ...change } : p)) } : now))
+  }
+  const group = (index: number, change: Partial<Group>) => {
+    setState(undefined)
+    setDraft((now) => (now ? { ...now, groups: now.groups.map((g, i) => (i === index ? { ...g, ...change } : g)) } : now))
+  }
+  const isAdopted = (stranger: Stranger) => (stranger.kind === 'group'
+    ? draft.groups.some((g) => g.chats[stranger.transport] === stranger.chat)
+    : draft.people.some((p) => p.accounts[stranger.transport] === stranger.sender))
+  const adopt = (stranger: Stranger) => {
+    setState(undefined)
+    setDraft((now) => {
+      if (!now) return now
+      if (stranger.kind === 'group') {
+        if (now.groups.some((g) => g.chats[stranger.transport] === stranger.chat)) return now
+        return { ...now, groups: [...now.groups, { name: '', chime: false, chats: { [stranger.transport]: stranger.chat } }] }
+      }
+      if (now.people.some((p) => p.accounts[stranger.transport] === stranger.sender)) return now
+      return { ...now, people: [...now.people, { name: stranger.senderName ?? '', proactive: false, accounts: { [stranger.transport]: stranger.sender } }] }
+    })
+  }
+  const save = () => {
+    if (saving) return
+    setSaving(true)
+    setState(undefined)
+    void api('api/kin/people', draft)
+      .then(() => {
+        setState('saved')
+        invalidateApi('api/kin/people')
+        invalidateApi('api/kin/contact')
+        invalidateApi('api/kin/calendar')
+        void reload()
+      })
+      .catch((reason: Error) => setState(reason.message))
+      .finally(() => setSaving(false))
+  }
+  const isError = Boolean(state && state !== 'saved')
 
   return (
     <section className="kin-card kin-people">
       <h3 className="kin-card-title">她认识的人</h3>
+      {error ? <StaleBanner error={error} retry={reload} label="联系人暂时没刷新出来" /> : null}
       <p className="kin-hint">填上每个人在各个平台上的账号，她就认得是谁在说话。群里只有 @ 她时她才回话，除非你让她可以插话。微信群暂时认不出 @ 她，只能靠插话。</p>
       <ul className="kin-list">
         {draft.people.map((entry, index) => (
@@ -51,7 +102,7 @@ export function People() {
                 aria-label="名字" onChange={(event) => person(index, { name: event.target.value })} />
               {entry.id === OWNER ? <span className="kin-tag">你</span> : (
                 <button type="button" className="kin-icon-btn" aria-label="不再认识这个人"
-                  onClick={() => setDraft({ ...draft, people: draft.people.filter((_, i) => i !== index) })}><Close size={14} /></button>
+                  onClick={() => setDraft((now) => (now ? { ...now, people: now.people.filter((_, i) => i !== index) } : now))}><Close size={14} /></button>
               )}
             </div>
             <div className="kin-accounts">
@@ -70,7 +121,7 @@ export function People() {
               <input className="kin-field" value={entry.name} placeholder="群名" aria-label="群名" onChange={(event) => group(index, { name: event.target.value })} />
               <span className="kin-tag">群</span>
               <button type="button" className="kin-icon-btn" aria-label="不再认识这个群"
-                onClick={() => setDraft({ ...draft, groups: draft.groups.filter((_, i) => i !== index) })}><Close size={14} /></button>
+                onClick={() => setDraft((now) => (now ? { ...now, groups: now.groups.filter((_, i) => i !== index) } : now))}><Close size={14} /></button>
             </div>
             <div className="kin-accounts">
               {platforms.map((platform) => (
@@ -86,36 +137,61 @@ export function People() {
       {data.strangers.length ? (
         <div className="kin-strangers">
           <p className="kin-hint">有人找过她，她还不认识：</p>
-          {data.strangers.map((stranger) => (
-            <div key={stranger.transport + stranger.chat + stranger.sender} className="kin-stranger">
-              <span>{PLATFORMS[stranger.transport] ?? stranger.transport}{stranger.kind === 'group' ? '群' : ''} · {stranger.senderName ?? stranger.sender}
-                <span className="kin-dim"> {stranger.kind === 'group' ? stranger.chat : stranger.sender} · {ago(stranger.at)}</span></span>
-              <button type="button" className="kin-link" onClick={() => adopt(stranger)}>{stranger.kind === 'group' ? '认识这个群' : '认识这个人'}</button>
-            </div>
-          ))}
+          {data.strangers.map((stranger) => {
+            const adopted = isAdopted(stranger)
+            return (
+              <div key={stranger.transport + stranger.chat + stranger.sender} className="kin-stranger">
+                <span>{PLATFORMS[stranger.transport] ?? stranger.transport}{stranger.kind === 'group' ? '群' : ''} · {stranger.senderName ?? stranger.sender}
+                  <span className="kin-dim"> {stranger.kind === 'group' ? stranger.chat : stranger.sender} · {ago(stranger.at)}</span></span>
+                <button type="button" className="kin-link" disabled={adopted} onClick={() => adopt(stranger)}>
+                  {adopted ? '已加入列表' : stranger.kind === 'group' ? '认识这个群' : '认识这个人'}
+                </button>
+              </div>
+            )
+          })}
         </div>
       ) : null}
       <div className="kin-row-end">
-        <button type="button" className="kin-link" onClick={() => setDraft({ ...draft, people: [...draft.people, { name: '', proactive: false, accounts: {} }] })}>加一个人</button>
-        <button type="button" className="kin-link" onClick={() => setDraft({ ...draft, groups: [...draft.groups, { name: '', chime: false, chats: {} }] })}>加一个群</button>
-        <span className="kin-dim">{state === 'saved' ? '记住啦' : state ?? ''}</span>
-        <button type="button" className="kin-btn" data-primary="" onClick={save}>保存</button>
+        <button type="button" className="kin-link" onClick={() => setDraft((now) => (now ? { ...now, people: [...now.people, { name: '', proactive: false, accounts: {} }] } : now))}>加一个人</button>
+        <button type="button" className="kin-link" onClick={() => setDraft((now) => (now ? { ...now, groups: [...now.groups, { name: '', chime: false, chats: {} }] } : now))}>加一个群</button>
+        <span className={isError ? 'kin-error' : 'kin-dim'}>{saving ? '保存中…' : state === 'saved' ? '记住啦' : state ?? ''}</span>
+        <button type="button" className="kin-btn" data-primary="" disabled={saving} onClick={save}>{saving ? '保存中…' : '保存'}</button>
       </div>
     </section>
   )
 }
 
+const TIME_ZONES = [
+  'Asia/Shanghai', 'Asia/Singapore', 'Asia/Hong_Kong', 'Asia/Taipei', 'Asia/Tokyo',
+  'Europe/London', 'Europe/Berlin', 'America/New_York', 'America/Los_Angeles', 'Australia/Sydney', 'UTC',
+]
+
 /** When she may reach out on her own: the switch, quiet hours, how often, and whether to wait for a reply. */
 export function ContactRules() {
   const { data, reload } = useApi<{ rules: Rules }>('api/kin/contact')
   const [rules, setRules] = useState<Rules>()
+  const [problem, setProblem] = useState<string>()
+  const rulesRef = useRef<Rules>()
+  rulesRef.current = rules
   useEffect(() => { if (data) setRules(data.rules) }, [data])
   if (!rules) return null
   const change = (next: Partial<Rules>) => {
-    setRules({ ...rules, ...next })
-    void api('api/kin/contact', next).then(reload, reload)
+    const prev = rulesRef.current
+    if (!prev) return
+    const revert: Partial<Rules> = {}
+    for (const k of Object.keys(next) as (keyof Rules)[]) (revert as Record<string, unknown>)[k] = prev[k]
+    setRules((now) => (now ? { ...now, ...next } : now))
+    setProblem(undefined)
+    void api('api/kin/contact', next)
+      .then(() => { invalidateApi('api/kin/contact'); void reload() })
+      .catch((reason: Error) => {
+        setRules((now) => (now ? { ...now, ...revert } : now))
+        setProblem(reason.message)
+      })
   }
   const hours = Array.from({ length: 24 }, (_, hour) => hour)
+  const localZone = (() => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone } catch { return '' } })()
+  const zones = [...new Set([rules.timeZone, localZone, ...TIME_ZONES].filter(Boolean))]
   return (
     <section className="kin-card">
       <h3 className="kin-card-title">主动联系</h3>
@@ -133,6 +209,12 @@ export function ContactRules() {
         </span>
       </div>
       <div className="kin-switch-row">
+        <div><p>所在时区</p><span className="kin-dim">安静时段和每日上限都按这个时区计算</span></div>
+        <select className="kin-effort" value={rules.timeZone} aria-label="主动联系时区" onChange={(event) => change({ timeZone: event.target.value })}>
+          {zones.map((tz) => <option key={tz} value={tz}>{tz}</option>)}
+        </select>
+      </div>
+      <div className="kin-switch-row">
         <div><p>每个人一天最多</p><span className="kin-dim">两次之间至少隔多久</span></div>
         <span className="kin-hours">
           <select className="kin-effort" value={rules.maxPerDay} aria-label="一天最多几次" onChange={(event) => change({ maxPerDay: Number(event.target.value) })}>
@@ -144,6 +226,7 @@ export function ContactRules() {
         </span>
       </div>
       <Toggle label="等回了再找" hint="上一条没回之前，她不再主动找同一个人" checked={rules.waitForReply} onChange={(waitForReply) => change({ waitForReply })} />
+      {problem ? <p className="kin-error">{problem}</p> : null}
     </section>
   )
 }

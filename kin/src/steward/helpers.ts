@@ -5,7 +5,7 @@
  * result comes back to the caller here, never as a notice into a conversation.
  */
 import type {} from '@deepseek-ai/dsh-subagent'
-import type { SessionId } from '@deepseek-ai/dsh-session'
+import type { Session, SessionId } from '@deepseek-ai/dsh-session'
 import type { ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
 import type { Host } from '../index.js'
 import { PROVIDER } from '../models.js'
@@ -52,19 +52,37 @@ export type Helpers = (task: HelperTask) => Promise<HelperRun>
 export function helpers(host: Host, permit: Permit): Helpers {
   const { ctx } = host
   const reads = new Map<string, Read[]>()
+  const activeHelpers = new Set<string>()
   let own: string | undefined
 
-  // What her helpers fetch, for an exploration's source ledger (core dsh_executor.py).
+  /** Resolve a helper session or any descendant subagent session back to the top-level helper under `own`. */
+  const helperRootOf = (session: Session | undefined): string | undefined => {
+    if (!session || !own) return undefined
+    let cur: string | undefined = session.id
+    const seen = new Set<string>()
+    while (cur && !seen.has(cur)) {
+      seen.add(cur)
+      if (activeHelpers.has(cur)) return cur
+      const parentId: string | undefined = cur === session.id
+        ? session.header.parentSession
+        : ctx.get('agents')?.get(cur as SessionId)?.session.header.parentSession
+      if (parentId === own) return cur
+      cur = parentId
+    }
+    return undefined
+  }
+
+  // What her helpers (including descendant subagents) fetch, for an exploration's source ledger (core dsh_executor.py).
   ctx.on('tools/result', (exec, result) => {
-    const session = exec.agent?.session
-    if (exec.name !== 'web_fetch' || !own || session?.header.parentSession !== own) return
+    const helperId = helperRootOf(exec.agent?.session)
+    if (exec.name !== 'web_fetch' || !helperId) return
     const value = result.isError ? undefined : result.value as { url?: string; statusCode?: number; truncated?: boolean }
-    const list = reads.get(session.id) ?? []
+    const list = reads.get(helperId) ?? []
     list.push({
       call: exec.callId, url: String((exec.arguments as { url?: unknown }).url ?? ''), final_url: value?.url,
       status: value?.statusCode, text: textOf(result.content), truncated: value?.truncated, at: new Date().toISOString(),
     })
-    reads.set(session.id, list)
+    reads.set(helperId, list)
   })
 
   return async ({ label, prompt, cwd, timeoutMs, signal, outputSchema, onStarted }) => {
@@ -82,6 +100,7 @@ export function helpers(host: Host, permit: Permit): Helpers {
       agentOptions: { provider: PROVIDER, model: 'task' }, ...(outputSchema ? { outputSchema } : {}),
     })
     const session = activation.childId as string
+    activeHelpers.add(session)
     onStarted?.(session)
     let late = false
     const stop = () => void activation.dispose().catch(() => {})
@@ -98,6 +117,7 @@ export function helpers(host: Host, permit: Permit): Helpers {
     } finally {
       clearTimeout(timer)
       signal.removeEventListener('abort', stop)
+      activeHelpers.delete(session)
       reads.delete(session)
     }
   }

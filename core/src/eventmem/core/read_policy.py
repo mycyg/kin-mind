@@ -690,7 +690,7 @@ class ReadPolicy:
         """Label one outgoing copy of a source. `text` is its root record's content when the
         caller has it: an envelope shows in the text, not in the namespace or the metadata."""
         found = self.source_class(source["id"], source.get("namespace"), source.get("metadata"), source.get("authority"))
-        if self.enabled and found is PLAIN and text and host_envelope(text):
+        if self.enabled and found is PLAIN and text and self.envelope(text):
             found = Found("host_envelope", None, RULE_ENVELOPE)
         if found.kind != "experience":
             source.update(evidence_class=found.kind, basis=found.kind)

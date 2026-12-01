@@ -55,7 +55,7 @@ class Chat extends LlmAdapter {
       return yield* words(['正在聊的事与气氛', '人际、称呼、梗与情绪脉络', '重要事实、约定与更正', '在办的事、文件与技术细节', '还没聊完或待办的'].map(name => `## ${name}\n- Synthetic retained context.`).join('\n\n'))
     }
     if (options.model === 'scripted') return yield* appraisal(options)
-    const texts = (options.messages ?? []).filter(m => m.source?.kind !== 'kin-context' || !m.source?.noteIds).map((m) => ({ role: m.role, text: (m.content ?? []).map((b) => b.text ?? '').join('') }))
+    const texts = (options.messages ?? []).filter(m => m.source?.kind !== 'kin-context' || !m.source?.noteIds).map((m) => ({ role: m.role, source: m.source, text: (m.content ?? []).map((b) => b.text ?? '').join('') }))
     if (options.system?.includes('最后只输出一个 JSON 对象')) {
       const user = texts.at(-1).text
       this.drafts.push({ system: options.system, user })

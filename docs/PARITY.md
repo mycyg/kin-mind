@@ -1,7 +1,7 @@
 # 功能对照：旧 KIN → KIN on DSH
 
 > 规则：**只增不减**。旧系统在生产里做过的每一件事，新插件都要接上，或者换成 DSH 原生能力。
-> 依据：旧生产路径是 `legacy/host/service.mjs` + `core/adapters/*.mjs` + `legacy/feishu` + `legacy/wechat-acp`（经 ACP 驱动 DSH）。`core/adapters` 已在 Core 瘦身时删掉（说话人与收件人那几件暂留待核对），旧代码看 git 历史。
+> 依据：旧生产路径曾为 `legacy/host/service.mjs` + `core/adapters/*.mjs` + `legacy/feishu` + `legacy/wechat-acp`（经 ACP 驱动 DSH）。`core/adapters` 与 `legacy/` 目录均已退役，旧代码看 git 历史。
 > `legacy/dsh/src` 那 1.4 万行从没进过生产路径，列在最后，不搬。
 > 状态：✅ 已接上 · 🟡 接了一部分 · ⬜ 待接 · 🔁 换成 DSH 原生 · ✖ 不搬。阶段见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 > 离线验证：每块由哪套 e2e 证明、最近一次结果、离线验证不了的，见 [VERIFICATION.md](VERIFICATION.md)。
@@ -60,7 +60,7 @@
 | 结果未知的核对（5 分钟起，翻倍到 6 小时） | state.py:2234 | ✅ 按那一段自己的 id 问平台；送到了就接着发剩下的，平台说没到才用同一个 id 再发 | M6 |
 | 延后回复（choose_reply：回 / 不回 / 合并 / 晚点） | mobile-routing.mjs:280; habits.py | ✅ 她自己选（`kin_reply`）：不回、晚点、等下一句一起回，这一轮就不出声；选择记在 Core，要主人在设置里放手（累的时候可以晚点）。晚点的到点回到原来的对话里接着回，Core 的接回愿望随之了结 | M5 |
 | 家庭群要不要插话（每分钟） | companion-contact.mjs | ✅ 开了插话的群：每分钟把没回过的新话交给她起草，她决定说或不说 | M6 |
-| 提醒、问候、转达（eventmem 调度 + 签名回调） | scheduler.py; task-delivery.mjs | 🔁 提醒用预设里 DSH 的 schedule：到点进那个会话，她的回话照常发出（守安静时段）；转达是 `kin_tell` 工具；问候就是她的主动联系，不再有固定问候语 | M6 |
+| 提醒、问候、转达（eventmem 调度 + 签名回调） | scheduler.py; task-delivery.mjs | ✅ 一次性提醒用 `kin_remind`（底层接 DSH schedule，带提前提醒、按对象安全路由与冻结/解冻同步，也可用 `kin_daily_plan` / `kin_routine` / `kin_calendar_mark`）；转达是 `kin_tell`（主人当前会话自发跨端转达可跳过安静时段，好友转告仍守安静时段）；问候就是她的主动联系，不再有固定问候语 | M6 |
 | 把主动发出去的话告诉聊天会话 | outward-effects.mjs | ✅ 送到后作为她的话（`kin-said`）记进那个会话；桌面会话就是这样收到她主动发的消息 | M6 |
 | 桌面任务交换 | task-exchange-host.mjs | 🔁 DSH 会话本身就在桌面 | — |
 | “为什么没联系”：状态与原因可见；48h 没新愿望 / 72h 没探索 / 72h 没联系告警 | mind-host.mjs:773; health.mjs:167 | ✅ 此刻页“主动联系”：每个人这一分钟为什么没找、上次什么时候找的、最近发了什么；三条告警 | M6 |
@@ -76,7 +76,7 @@
 | 微信收发（长轮询、扫码登录、正在输入） | wechat-acp/src/weixin | ✅ 设置页里扫码登录（二维码画在页面上），长轮询收，正在输入；登录存在她的数据目录（只有主人能读）；`kin/src/channels/wechat.ts` | M6 |
 | 微信媒体（语音转写、图片、视频、文件） | wechat-acp adapter/inbound.ts | ✅ 收：图片、语音（带微信的转写）、视频、文件解密后存盘；发：图片照发，语音和文件按文件发（和以前一样） | M6 |
 | 微信发文件（只发主人点名的文件） | explicit-wechat.mjs | ✅ 通道这头不发没标 `named` 的文件、视频；她发的话里只有主人在那段对话里点名要的那个文件才标 `named` | M6 |
-| 20 秒内的连发算一条 | owner-input-batch.mjs | ✅ 每条都等 20 秒安静；群里 @ 她的马上走；落盘，重启后接着送 | M6 |
+| 3 秒内的连发算一条 | owner-input-batch.mjs | ✅ 每条都等 3 秒安静；群里 @ 她的马上走；落盘，重启后接着送 | M6 |
 | 字面停止（停止任务 / 取消当前任务 / /停） | mind-host.mjs:875 | ✅ 渠道里发这三句，丢掉还没送进去的话，停下她在那个会话里正做的事；页面有“停一下” | M6 |
 | 谁在说话（飞书 app + open id → 人；群里 @ 才回） | companion-routing.mjs | ✅ 平台账号 → 人；不认识的人不进会话，页面上可以一键认下 | M6 |
 | 群聊：普通群话只观察 | duo-host.mjs:58 | ✅ 记进她的记忆，不起回合；下次有人 @ 她时连同前面的话一起给她 | M6 |
@@ -114,7 +114,7 @@
 | 联系偏好（等回复） | contact_preferences.py | ✅ 设置页“等回了再找”；同时写进 Core 读的 `proactive-policy.json`，她评估时知道 | M6 |
 | 人设 | prompt_store.py | ✅ 页面里改，下一句话生效；她自己通过 `kin_persona` 保存后直接生效，聊天与后台使用同一份，旧版本留存 | M5 |
 | 精力、私人笔记 | energy.py; private_notes.py | ✅ 精力默认关，设置里“会累”打开；她每回一句记一笔（消耗和恢复 Core 算，也算进无聊感）。私人笔记 `kin_note` 记，回想时一起想起，评估也读 | M5 |
-| 日历 / 待办视图 | HANDOFF“尚未完成” | ✖ 旧系统也没做 | — |
+| 日历 / 待办视图 | HANDOFF“尚未完成” | ✅ 已新增日历页与日程工具：`kin_daily_plan`（今日打算）、`kin_remind`（一次性提醒）、`kin_routine`（例行）、`kin_calendar_mark`（多天备忘）及页面例行管理与原位编辑 | — |
 | 健康与运维（/busy、/freeze、/thaw…） | health.mjs; mobile-routing.mjs | 🔁 设置页“她的状况”：冻结 / 解冻她的后台（心跳全停，主动联系随之停，记忆工作者歇着；重启后还冻着；聊天照常）、此刻在忙什么（原 /busy）、手动自检。发布用的排空不搬：插件重载归 DSH | M7 |
 | 每日检查（launchd，每天两次） | daily-check.mjs | ✅ 插件定时器，6:40、18:40，错过的开着后补：完整自检，加磁盘、数据目录、过去一天的评估；页面留最近 14 次。升级、备份随 launchd 不搬；连续没通过只写在页面和日志 | M7 |
 | 旧状态文件迁移（出件箱、联系状态、收件人、联系策略…） | migrate-kin-home.mjs | 🟡 `kin/scripts/migrate.mjs --from <旧 KIN> --to <数据目录>`：默认只预演（搬什么到哪、什么不搬为什么、页面上要重做什么），`--apply` 才写；旧目录只读，要替换的先挪进 `before-migrate-<时间>/`，重跑不重复写。心智库整份复制并带上旧的作用域；人设、她认识的人、联系规矩、声音、表情库照搬；Core 里还挂着的主动消息按原编号记进 `deliveries.json`（没发的取消、心愿还在；开始发的待确认、不再发）；微信登录、飞书密钥、模型线在页面上重做。写好了，没在任何数据上跑过，真实数据由主人来跑 | M7 |

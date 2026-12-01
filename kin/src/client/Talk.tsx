@@ -1,8 +1,8 @@
 /**
  * Her own ways (talk/ on the host): whether answering, and when, is hers to decide; whether she tires.
  */
-import { useEffect, useState } from 'react'
-import { api, useApi } from './api.js'
+import { useEffect, useRef, useState } from 'react'
+import { api, invalidateApi, useApi } from './api.js'
 
 interface Talk {
   /** Replies she is holding to give later. */
@@ -23,12 +23,20 @@ export function TalkSettings() {
 
 function OwnWays({ data, onSaved }: { data: Talk; onSaved: () => void }) {
   const [state, setState] = useState({ reply: data.replyChoice === 'autonomous', energy: data.energy.enabled })
+  const [problem, setProblem] = useState<string>()
+  const stateRef = useRef(state)
+  stateRef.current = state
   useEffect(() => setState({ reply: data.replyChoice === 'autonomous', energy: data.energy.enabled }), [data])
   const flip = (key: 'reply' | 'energy') => {
-    const value = !state[key]
-    setState({ ...state, [key]: value })
-    api('api/kin/talk/choices', key === 'reply' ? { replyChoice: value ? 'autonomous' : 'always' } : { energy: value })
-      .then(onSaved, () => setState(state))
+    const value = !stateRef.current[key]
+    setState((now) => ({ ...now, [key]: value }))
+    setProblem(undefined)
+    void api('api/kin/talk/choices', key === 'reply' ? { replyChoice: value ? 'autonomous' : 'always' } : { energy: value })
+      .then(() => { invalidateApi('api/kin/talk'); onSaved() })
+      .catch((reason: Error) => {
+        setState((now) => ({ ...now, [key]: !value }))
+        setProblem(reason.message)
+      })
   }
   const energy = data.energy.enabled && typeof data.energy.value === 'number' ? data.energy.value : undefined
   return (
@@ -52,6 +60,7 @@ function OwnWays({ data, onSaved }: { data: Talk; onSaved: () => void }) {
         </div>
         <button type="button" role="switch" aria-checked={state.energy} aria-label="会累" className="kin-switch" onClick={() => flip('energy')} />
       </div>
+      {problem ? <p className="kin-error">{problem}</p> : null}
     </section>
   )
 }

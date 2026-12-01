@@ -4,8 +4,10 @@
 .kin-channel + .kin-channel { padding-top: 14px; border-top: 1px solid var(--kin-hairline); }
 .kin-channel-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
 .kin-channel-remove { margin-left: auto; }
+.kin-channel-confirm { margin-left: auto; display: inline-flex; align-items: center; gap: 10px; }
+.kin-channel-danger { color: var(--kin-danger); }
 .kin-channel-reason { margin: 8px 0 0; font-size: 12.5px; line-height: 1.6; color: var(--kin-ink-2); }
-.kin-channel-reason[data-state="failed"] { color: #d4567e; }
+.kin-channel-reason[data-state="failed"] { color: var(--kin-danger); }
 .kin-channel-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 14px; margin-top: 12px; }
 
 .kin-pill {
@@ -16,8 +18,8 @@
 .kin-pill[data-state="connected"]::before { background: #7cc6a2; box-shadow: 0 0 6px rgb(124 198 162 / .8); }
 .kin-pill[data-state="connecting"]::before { background: var(--kin-lilac); animation: kin-channel-blink 1.4s ease-in-out infinite; }
 .kin-pill[data-state="login-required"]::before { background: var(--kin-peach); box-shadow: 0 0 6px rgb(246 195 164 / .9); }
-.kin-pill[data-state="failed"] { color: #d4567e; }
-.kin-pill[data-state="failed"]::before { background: #d4567e; }
+.kin-pill[data-state="failed"] { color: var(--kin-danger); }
+.kin-pill[data-state="failed"]::before { background: var(--kin-danger); }
 @keyframes kin-channel-blink { 50% { opacity: .35; } }
 
 .kin-channel-form .kin-inline-form { margin-top: 8px; }

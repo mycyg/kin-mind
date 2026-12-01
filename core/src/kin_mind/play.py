@@ -7,15 +7,15 @@ own word on how it went (an exploration result's `enjoyment`); its `new_interest
 never past `max_interests`. Topics Kin wants to keep talking about may touch one or add a faint one
 from chat (`from_chat`). An interest keeps the sources it grew from, so an erase takes its words.
 
-Boredom (the drives module's, or estimated from the hours since anything engaging happened), energy
-and the rhythm phase decide only when Kin is given an idle review to think about what to do
-(`wake`): the usual idle review, woken early. There Kin is shown the interests and boredom
-(`context`) and chooses among the wishes Kin could always make -- explore, play (an exploration with
-`exploration_target: play`, smaller and lighter), create, contact -- or rest. Nothing here starts
-or sends anything. No pacing of its own is imposed: an engagement episode -- the stretch since
-anything engaging last happened -- wakes one review, and a new episode may wake one earlier. An
-operator may still set an explicit daily limit (`left`), with `None` meaning none; the user's own work
-never counts against it.
+Boredom (the drives module's, or estimated from the hours since anything engaging happened)
+decides only when Kin is given an idle review to think about what to do (`wake`): the usual
+idle review, woken early. Energy and the rhythm phase are passed as context, not host gates.
+There Kin is shown the interests and boredom (`context`) and chooses among the wishes Kin could
+always make -- explore, play (an exploration with `exploration_target: play`, smaller and
+lighter), create, contact -- or rest. Nothing here starts or sends anything. No pacing of its
+own is imposed: an engagement episode -- the stretch since anything engaging last happened --
+wakes one review, and a new episode may wake one earlier. An operator may still set an explicit
+daily limit (`left`), with `None` meaning none; the user's own work never counts against it.
 """
 import json
 import math
@@ -34,14 +34,14 @@ SCHEMA = "CREATE TABLE IF NOT EXISTS mind_interests(scope TEXT NOT NULL,id TEXT 
 # Operator-tunable through `play-configure`, kept in the engine's settings under this key.
 SETTINGS = "kin_play"
 # The optional limits default to None: unlimited. Only an explicit operator value bounds a day.
-DEFAULTS = {"enabled": True, "timezone": "Asia/Singapore", "boredom_threshold": 60, "energy_floor": 40,
+DEFAULTS = {"enabled": True, "timezone": "Asia/Singapore", "boredom_threshold": 60,
             "explore_per_day": None, "create_per_day": None, "play_budget_seconds": None,
             "half_life_days": 14, "max_interests": 20,
             # Only without the drives module: boredom from the hours since anything engaging.
             "boredom_initial": 20, "boredom_per_hour": 5}
 # Still readable from an older configuration, and read by nothing: the wake is the engagement
-# episode, never a wait of the host's own. Refused nowhere, written nowhere.
-OBSOLETE = ("wake_minutes",)
+# episode, never a wait or energy gate of the host's own. Refused nowhere, written nowhere.
+OBSOLETE = ("wake_minutes", "energy_floor")
 TOPIC_CHARS, SHOWN, FADED, NEW_STRENGTH, NEW_TAG_STRENGTH, NEW_PER_ACTIVITY = 24, 8, 5.0, 30.0, 24.0, 2
 STEP, TOUCH = {"fun": 15.0, "meh": -10.0}, 5.0
 SEED_STRENGTH, SEED_SHOWN, SEED_TAGS = {"persona": 50.0, "chat": 40.0}, 12, 8
@@ -306,6 +306,33 @@ def wake(mind, actions, memory):
         return actions.emit(conn, "idle-review", ["boredom", marker], data)
 
 
+def recent_target_balance(conn, scope, *, limit: int = 8) -> dict:
+    """Gentle tendency signal summarizing recent exploration targets (`knowledge` vs `play`).
+
+    Pure tendency, never a hard quota or script: surfaces when recent explorations have been
+    overwhelmingly `knowledge` with little or no `play` so `play` interests are not starved.
+    """
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='mind_explorations'").fetchone():
+        return {"recent_count": 0, "play_count": 0, "knowledge_count": 0, "play_underrepresented": False}
+    rows = conn.execute(
+        "SELECT COALESCE(json_extract(data,'$.exploration_target'),'knowledge') "
+        "FROM mind_explorations WHERE scope=? AND state IN ('completed','running') "
+        "AND json_extract(data,'$.origin') IS NOT 'owner' "
+        "ORDER BY created_at DESC LIMIT ?",
+        (scope, max(1, int(limit))),
+    ).fetchall()
+    targets = [r[0] or "knowledge" for r in rows]
+    play_count = sum(1 for t in targets if t == "play")
+    knowledge_count = sum(1 for t in targets if t != "play")
+    underrep = len(targets) >= 4 and knowledge_count >= 4 and play_count * 4 < knowledge_count
+    return {
+        "recent_count": len(targets),
+        "play_count": play_count,
+        "knowledge_count": knowledge_count,
+        "play_underrepresented": underrep,
+    }
+
+
 def context(mind):
     """What an idle review is shown: boredom, the live interests and what is left today. None while off."""
     at, scope = mind.clock(), mind.scope.key()
@@ -317,8 +344,11 @@ def context(mind):
         shown = [{"topic": e["topic"], "strength": round(e["strength"]), "source": e["source"],
                   "days_since": round(_days(e["last_engaged_at"], at), 1) if e.get("last_engaged_at") else None}
                  for e in interests(conn, scope, at, cfg)[:SHOWN]]
+        balance = recent_target_balance(conn, scope)
     return {"boredom": round(now["boredom"]), "bored": now["boredom"] >= cfg["boredom_threshold"],
-            "interests": shown, "left_today": now["left"], "energy": now["energy"], "awake": now["awake"]}
+            "interests": shown, "left_today": now["left"], "energy": now["energy"], "awake": now["awake"],
+            **({"recent_mix": {"knowledge": balance["knowledge_count"], "play": balance["play_count"], "play_lean": True}}
+               if balance["play_underrepresented"] else {})}
 
 
 def budget(mind, seconds):

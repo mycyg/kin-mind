@@ -71,7 +71,7 @@ def rested_due(conn, mind, energy, rhythm, person, *, mark):
     """Inputs put off while too tired, offered back once: after recovering, or after waking."""
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='mind_reply_choices'").fetchone():
         return []
-    rows = conn.execute("SELECT c.input_id,c.data,s.data FROM mind_reply_choices c JOIN sources s ON s.id=json_extract(c.data,'$.source_id') "
+    rows = conn.execute("SELECT c.input_id,c.data,s.data FROM mind_reply_choices c JOIN sources s ON s.id=json_extract(c.data,'$.source_id') AND s.deleted=0 "
                         "WHERE c.scope=? AND json_extract(c.data,'$.resting')=1 AND json_extract(c.data,'$.reminded_at') IS NULL ORDER BY c.input_id",
                         (mind.scope.key(),)).fetchall()
     woke = (rhythm or {}).get("phase") in {"awake", "roused"} and (rhythm or {}).get("observed_at")

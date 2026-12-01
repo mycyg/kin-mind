@@ -36,6 +36,7 @@ export const ChevronDown = (p: P) => <Icon {...p}><path d="M6.5 9.5L12 15l5.5-5.
 export const ArrowDown = (p: P) => <Icon {...p}><path d="M12 5.5v13M6.5 13.5L12 19l5.5-5.5" /></Icon>
 export const Bell = (p: P) => <Icon {...p}><path d="M6.5 15.5V11a5.5 5.5 0 0 1 11 0v4.5l1.5 2H5l1.5-2zM10 19.5a2 2 0 0 0 4 0" /></Icon>
 export const Craft = (p: P) => <Icon {...p}><path d="M12 3.5l2.2 5 5.3.6-4 3.6 1.1 5.3-4.6-2.8-4.6 2.8 1.1-5.3-4-3.6 5.3-.6z" /></Icon>
+export const Copy = (p: P) => <Icon {...p}><rect x="9" y="9" width="11" height="11" rx="2.2" /><path d="M6 15H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v1" /></Icon>
 export const Grip = (p: P) => (
   <Icon {...p} filled>
     {[8, 12, 16].flatMap((y) => [9, 15].map((x) => <circle key={`${x}-${y}`} cx={x} cy={y} r="1.3" />))}

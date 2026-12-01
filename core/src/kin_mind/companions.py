@@ -46,8 +46,10 @@ CREATE TABLE IF NOT EXISTS mind_companion_changes(
 '''
 
 class Companions:
-    def __init__(self, engine, scope: Scope):
+    def __init__(self, engine, scope: Scope, *, init=True):
         self.engine, self.scope = engine, scope
+        if not init:
+            return
         with engine.db.connect() as conn:
             conn.executescript(SCHEMA)
 

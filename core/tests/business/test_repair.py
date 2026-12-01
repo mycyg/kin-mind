@@ -179,6 +179,8 @@ SQLITE_OWN = ("memory.sqlite3-wal", "memory.sqlite3-shm")
 
 
 def as_before_this_release(root):
+    from eventmem.core.db import close_path
+    close_path(root / "memory.sqlite3")
     conn = sqlite3.connect(root / "memory.sqlite3", isolation_level=None)
     for name in ADDED_INDEXES:
         conn.execute(f"DROP INDEX IF EXISTS {name}")
@@ -270,6 +272,8 @@ def side_files(root):
 
 def leave(path):
     """The last connection to leave a store in WAL mode, as a writer can: it takes the side files away."""
+    from eventmem.core.db import close_path
+    close_path(path)
     conn = sqlite3.connect(path)
     conn.execute("SELECT 1 FROM meta").fetchall()
     conn.close()

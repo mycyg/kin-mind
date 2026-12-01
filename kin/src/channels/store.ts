@@ -1,7 +1,7 @@
 /** What both transports share: a small state file, received media on disk, send receipts and how to read a send's answer. */
 import { execFile } from 'node:child_process'
-import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { createHash, randomBytes } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { promisify } from 'node:util'
 import type { Sent } from './transport.js'
@@ -46,6 +46,11 @@ export class Store<T extends State> {
     renameSync(this.file + '.tmp', this.file)
   }
 
+  /** Read-only check for whether a platform message id was already taken in (does not mutate `seen`). */
+  seen(id: string) {
+    return Boolean(this.value.seen[id])
+  }
+
   /** True the first time a platform message id is seen. */
   fresh(id: string) {
     if (this.value.seen[id]) return false
@@ -81,6 +86,45 @@ export function imageType(bytes: Uint8Array): string | undefined {
   if (head.toString('latin1', 0, 4) === 'RIFF' && head.toString('latin1', 8, 12) === 'WEBP') return 'webp'
 }
 
+const HEIC_BRANDS = new Set(['heic', 'heix', 'hevc', 'hevx', 'mif1', 'msf1', 'heif'])
+
+/** Detects HEIC/HEIF photos by extension or ISO BMFF `ftyp` header. */
+export function isHeic(file: string, header?: Uint8Array): boolean {
+  if (/\.hei[cf]$/i.test(file)) return true
+  if (!header || header.length < 12) return false
+  const buf = Buffer.from(header.subarray(0, 12))
+  return buf.toString('latin1', 4, 8) === 'ftyp' && HEIC_BRANDS.has(buf.toString('latin1', 8, 12).toLowerCase())
+}
+
+/** Converts a `.heic`/`.heif` image to a cached `.jpg` inside `outDir` via `sips` (macOS) or `ffmpeg`, returning undefined on failure. */
+export async function convertHeicToJpg(file: string, outDir: string, ffmpeg?: string): Promise<string | undefined> {
+  try {
+    const info = statSync(file)
+    if (!info.isFile() || info.size === 0 || info.size > 60 * 1024 * 1024) return undefined
+    mkdirSync(outDir, { recursive: true, mode: 0o700 })
+    const out = join(outDir, `heic-${hash(`${file}:${info.size}:${Math.trunc(info.mtimeMs)}`).slice(0, 20)}.jpg`)
+    if (existsSync(out) && statSync(out).size > 0) return out
+    const tmp = `${out}.${process.pid}.${randomBytes(4).toString('hex')}.tmp.jpg`
+    const execAsync = promisify(execFile)
+    try {
+      if (process.platform === 'darwin' && existsSync('/usr/bin/sips')) {
+        await execAsync('/usr/bin/sips', ['-s', 'format', 'jpeg', '-s', 'formatOptions', '88', file, '--out', tmp], { timeout: 60_000 })
+      } else if (ffmpeg) {
+        await execAsync(ffmpeg, ['-nostdin', '-y', '-loglevel', 'error', '-i', file, '-frames:v', '1', '-q:v', '3', tmp], { timeout: 60_000 })
+      } else {
+        return undefined
+      }
+      if (existsSync(tmp) && statSync(tmp).size > 0) {
+        renameSync(tmp, out)
+        return out
+      }
+    } finally {
+      rmSync(tmp, { force: true })
+    }
+  } catch { /* fall back to original file */ }
+  return undefined
+}
+
 /**
  * A JPEG preview for an image a model cannot take as it is (only PNG, JPEG and WebP up to 5 MB go as they are),
  * made by macOS's own `sips` as the old listener did. No preview is not an error: the image still has its path.
@@ -110,7 +154,7 @@ export async function call(url: string, init: RequestInit, timeoutMs: number): P
 }
 
 /** Errors that prove the request never reached the platform. */
-const UNSENT = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT'])
+const UNSENT = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'UND_ERR_CONNECT_TIMEOUT'])
 
 /**
  * What one answer to a message request proves (legacy core/adapters/channel-contract.mjs): a refusal is a

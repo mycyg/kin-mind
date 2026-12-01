@@ -56,6 +56,44 @@ const REPLY_CHOICE: Record<string, string> = {
   always: '我在你的设置页里说：我发的消息，你都回我吧。',
 }
 
+const TOOLS_RETRY_BACKOFF_MS = 5_000
+
+/** Cache only successful non-empty tool lists; transient failures retry after a short backoff. */
+export function createToolsLoader(
+  fetchTools: () => Promise<CoreTool[]>,
+  log: (message: string) => void,
+  retryBackoffMs = TOOLS_RETRY_BACKOFF_MS,
+  now: () => number = () => Date.now(),
+): () => Promise<CoreTool[]> {
+  let cached: CoreTool[] | undefined
+  let inflight: Promise<CoreTool[]> | undefined
+  let retryAfter = 0
+  return () => {
+    if (cached) return Promise.resolve(cached)
+    if (inflight) return inflight
+    if (retryAfter && now() < retryAfter) return Promise.resolve([])
+    inflight = fetchTools().then(
+      (tools) => {
+        inflight = undefined
+        if (Array.isArray(tools) && tools.length > 0) {
+          cached = tools
+          retryAfter = 0
+          return cached
+        }
+        retryAfter = retryBackoffMs > 0 ? now() + retryBackoffMs : 0
+        return []
+      },
+      (error: Error) => {
+        inflight = undefined
+        retryAfter = retryBackoffMs > 0 ? now() + retryBackoffMs : 0
+        log('her chat tools are not offered: ' + error.message)
+        return []
+      },
+    )
+    return inflight
+  }
+}
+
 export function talk(host: Host) {
   const { ctx, mind } = host
   const held = host.load<Held[]>('replies.json', [])
@@ -67,11 +105,15 @@ export function talk(host: Host) {
     return resolved.agent
   }
 
+  const loadTools = createToolsLoader(
+    () => mind.call<{ tools?: CoreTool[] }>('chat-tools').then((answer) => answer.tools ?? []),
+    (message) => host.log(message),
+  )
+
   ctx.provide('kinTalk', {
-    tools: mind.call<{ tools: CoreTool[] }>('chat-tools').then((answer) => answer.tools, (error: Error) => {
-      host.log('her chat tools are not offered: ' + error.message)
-      return []
-    }),
+    get tools() {
+      return loadTools()
+    },
     hold(reply) {
       held.push(reply)
       host.save('replies.json', held)
@@ -88,32 +130,43 @@ export function talk(host: Host) {
     // At the dev pace (index.ts `pace`) the wait Core set passes faster too.
     const due = held.filter((reply) => Date.parse(reply.at) + host.ms(Date.parse(reply.due) - Date.parse(reply.at)) <= Date.now())
     if (!due.length) return
-    const { state } = await mind.call('read')
+    let settled = 0
+    let lastError: string | undefined
     for (const reply of due) {
-      const wish = (state.desires as { id: string; status: string }[]).find((desire) => desire.id === reply.desireId)
-      if (wish && ['wanted', 'waiting'].includes(wish.status)) {
-        const agent = await agentOf(reply.sessionId)
-        if (!reply.handed) {
-          const text = `（${stamp(reply.at)}，你想晚点再回这条：「${reply.text}」——当时想的是：${reply.reason}。`
-            + '现在可以接着回了；已经不必回的话，用 kin_reply 选不回。）'
-          agent.followup(createUserMessage({
-            content: [{ type: 'text', text }], source: { kind: 'kin-context', form: 'snapshot', sections: [{ name: 'kin-context', text }] },
-          }))
-          reply.handed = true
-          host.save('replies.json', held)
+      try {
+        // Re-read projected state per item so settling item N does not cause a revision conflict on item N+1.
+        const { state } = await mind.call('read', { projection: 'page' })
+        const wish = (state.desires as { id: string; status: string }[]).find((desire) => desire.id === reply.desireId)
+        if (wish && ['wanted', 'waiting'].includes(wish.status)) {
+          const agent = await agentOf(reply.sessionId)
+          if (!reply.handed) {
+            const text = `（${stamp(reply.at)}，你想晚点再回这条：「${reply.text}」——当时想的是：${reply.reason}。`
+              + '现在可以接着回了；已经不必回的话，用 kin_reply 选不回。）'
+            agent.followup(createUserMessage({
+              content: [{ type: 'text', text }], source: { kind: 'kin-context', form: 'snapshot', sections: [{ name: 'kin-context', text }] },
+            }))
+            reply.handed = true
+            host.save('replies.json', held)
+          }
+          // Kept by its session before the wish is settled: a failure here is tried again without handing it twice.
+          await ctx.get('sessions')?.flush(agent.session)
+          const done = await mind.call('chat-tool', { name: 'manage_desire', arguments: { request: {
+            command_id: 'reply-later:' + reply.inputId, agent_version: state.agent_version, expected_revision: state.revision,
+            action: 'complete', desire_id: reply.desireId, evidence_ids: [reply.sourceId], reason: '回到原来的对话里接着回',
+          } } })
+          if (done.isError) throw new Error(done.content[0].text)
         }
-        // Kept by its session before the wish is settled: a failure here is tried again without handing it twice.
-        await ctx.get('sessions')?.flush(agent.session)
-        const done = await mind.call('chat-tool', { name: 'manage_desire', arguments: { request: {
-          command_id: 'reply-later:' + reply.inputId, agent_version: state.agent_version, expected_revision: state.revision,
-          action: 'complete', desire_id: reply.desireId, evidence_ids: [reply.sourceId], reason: '回到原来的对话里接着回',
-        } } })
-        if (done.isError) throw new Error(done.content[0].text)
+        const idx = held.indexOf(reply)
+        if (idx >= 0) held.splice(idx, 1)
+        host.save('replies.json', held)
+        settled++
+      } catch (error) {
+        lastError = (error as Error).message
+        host.log(`talk: held reply ${reply.inputId} not settled yet: ${lastError}`)
       }
-      held.splice(held.indexOf(reply), 1)
-      host.save('replies.json', held)
     }
-    return { state: 'complete', reason: `接回了 ${due.length} 条` }
+    if (settled) return { state: 'complete', reason: `接回了 ${settled} 条` }
+    if (lastError) return { state: 'failed', reason: lastError }
   })
 
   // Her page: what waits on the owner, and the owner's say over how she answers and whether she tires.

@@ -1,6 +1,6 @@
-// Build both halves of dsh-kin into lib/.
+// Build both halves of dsh-kin into a staging dir and swap atomically into lib/.
 import { build } from 'esbuild'
-import { rmSync } from 'node:fs'
+import { existsSync, mkdirSync, renameSync, rmSync } from 'node:fs'
 
 // Modules the DSH page shares with every client plugin (its seed module table).
 const SHARED = [
@@ -9,36 +9,54 @@ const SHARED = [
   '@deepseek-ai/dsh-client-ui-primitives', '@deepseek-ai/dsh-client-ui-dockkit',
 ]
 
-rmSync('lib', { recursive: true, force: true })
+const tag = `${process.pid}-${Date.now()}`
+const stage = `.lib-stage-${tag}`
+const backup = `.lib-old-${tag}`
+mkdirSync(stage, { recursive: true })
 
-// Host half: ESM for Node. Packages stay external so DSH resolves its own copies (peers).
-await build({
-  entryPoints: ['src/index.ts', 'src/preset.ts', 'src/compaction.ts'],
-  outdir: 'lib',
-  bundle: true,
-  splitting: true,
-  format: 'esm',
-  platform: 'node',
-  target: 'node24',
-  packages: 'external',
-  sourcemap: true,
-  logLevel: 'warning',
-})
+try {
+  // Host half: ESM for Node. Packages stay external so DSH resolves its own copies (peers).
+  await build({
+    entryPoints: ['src/index.ts', 'src/preset.ts', 'src/compaction.ts'],
+    outdir: stage,
+    bundle: true,
+    splitting: true,
+    format: 'esm',
+    platform: 'node',
+    target: 'node24',
+    packages: 'external',
+    sourcemap: true,
+    logLevel: 'warning',
+  })
 
-// Browser half: DSH's lazy-CJS factory; shared modules come from the page's module loader.
-await build({
-  entryPoints: ['src/client/index.tsx'],
-  outfile: 'lib/client.js',
-  bundle: true,
-  format: 'cjs',
-  platform: 'browser',
-  target: 'es2022',
-  jsx: 'automatic',
-  external: SHARED,
-  loader: { '.css': 'text' },
-  banner: { js: 'window.__ModuleLoader__.load({id:"dsh-kin",factory:(require)=>{var module={exports:{}},exports=module.exports;' },
-  footer: { js: 'return module.exports}});' },
-  logLevel: 'warning',
-})
+  // Browser half: DSH's lazy-CJS factory; shared modules come from the page's module loader.
+  await build({
+    entryPoints: ['src/client/index.tsx'],
+    outfile: `${stage}/client.js`,
+    bundle: true,
+    format: 'cjs',
+    platform: 'browser',
+    target: 'es2022',
+    jsx: 'automatic',
+    external: SHARED,
+    loader: { '.css': 'text' },
+    banner: { js: 'window.__ModuleLoader__.load({id:"dsh-kin",factory:(require)=>{var module={exports:{}},exports=module.exports;' },
+    footer: { js: 'return module.exports}});' },
+    logLevel: 'warning',
+  })
+
+  const hadLib = existsSync('lib')
+  if (hadLib) renameSync('lib', backup)
+  try {
+    renameSync(stage, 'lib')
+  } catch (swapError) {
+    if (hadLib && existsSync(backup) && !existsSync('lib')) renameSync(backup, 'lib')
+    throw swapError
+  }
+  if (existsSync(backup)) rmSync(backup, { recursive: true, force: true })
+} catch (error) {
+  rmSync(stage, { recursive: true, force: true })
+  throw error
+}
 
 console.log('dsh-kin built → lib/')

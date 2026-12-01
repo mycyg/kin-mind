@@ -10,16 +10,26 @@ import { Contact } from './Contact.js'
 import { HealthNote } from './Health.js'
 import { Bubble, ChevronDown, Waves } from './icons.js'
 import { ago, soon } from './time.js'
+import { StaleBanner } from './StaleBanner.js'
 import { CONCERN_KINDS, Wishes, type Place } from './World.js'
 import { Work } from './steward/Work.js'
 
-export function Now({ home, error, go, talk }: { home: Home | undefined; error?: string; go: (place: Place) => void; talk?: (text: string) => void }) {
+export function Now({ home, error, retry, go, talk, openHealth }: {
+  home: Home | undefined; error?: string; retry?: () => unknown; go: (place: Place) => void; talk?: (text: string) => void; openHealth?: () => void
+}) {
   const [all, setAll] = useState(false)
   const [showEasing, setShowEasing] = useState(false)
-  if (error) {
-    return <div className="kin-scroll"><p className="kin-quiet kin-center">{`她的心智还没醒来：${error}`}</p></div>
-  }
   if (!home) {
+    if (error) {
+      return (
+        <div className="kin-scroll">
+          <p className="kin-quiet kin-center">
+            {`她的心智还没醒来：${error}`}
+            {retry ? <> <button type="button" className="kin-link" onClick={() => void retry()}>重试</button></> : null}
+          </p>
+        </div>
+      )
+    }
     return (
       <div className="kin-scroll kin-skeletons" aria-label="正在看她此刻的样子">
         <div className="kin-hero kin-skeleton-hero">
@@ -57,10 +67,16 @@ export function Now({ home, error, go, talk }: { home: Home | undefined; error?:
   const easingTotal = easingConcerns.length + easingOmitted
   const wishes = state.desires.filter(activeWish)
   const decisions = Object.values(liveness.contact_funnel?.idle_decisions_24h ?? {}).reduce((sum, n) => sum + n, 0)
-  const statusLine = [`此刻${feeling}${undertone && undertone !== feeling ? `，心底${undertone}` : ''}`, rhythm].filter(Boolean).join(' · ')
+  const driveNote = home.drives?.enabled
+    ? home.drives.mode === 'resting' ? '在歇息充电'
+      : home.drives.boredom?.bored ? '有点闲下来了，想找点事玩'
+      : ''
+    : ''
+  const statusLine = [`此刻${feeling}${undertone && undertone !== feeling ? `，心底${undertone}` : ''}`, rhythm, driveNote].filter(Boolean).join(' · ')
 
   return (
     <div className="kin-scroll">
+      {error ? <StaleBanner error={error} retry={retry} label="状态暂时没刷新出来" /> : null}
       <header className="kin-hero">
         <span className="kin-script">Now</span>
         {hero ? <strong className="kin-numeral">{Math.round(hero.value)}</strong> : null}
@@ -74,7 +90,7 @@ export function Now({ home, error, go, talk }: { home: Home | undefined; error?:
       <section className="kin-card" aria-label="她心里的各种感觉">
         <GaugeBoard items={standout.slice(0, 8)} bare />
       </section>
-      <button type="button" className="kin-link kin-more" onClick={() => setAll(!all)}>{all ? '收起' : '看看每一样'}</button>
+      <button type="button" className="kin-link kin-more" aria-expanded={all} onClick={() => setAll(!all)}>{all ? '收起' : '看看每一样'}</button>
       {all ? state.dimension_groups.map((group) => (
         <section key={group.id} className="kin-card">
           <h3 className="kin-card-title">{group.label}</h3>
@@ -120,27 +136,29 @@ export function Now({ home, error, go, talk }: { home: Home | undefined; error?:
         ) : <p className="kin-quiet">{easingTotal ? '此刻没有新挂着的心事' : '心里暂时没有挂着的事'}</p>}
         {easingTotal > 0 ? (
           <>
-            <button type="button" className="kin-link kin-easing-toggle" onClick={() => setShowEasing((v) => !v)}>
+            <button type="button" className="kin-link kin-easing-toggle" aria-expanded={showEasing} onClick={() => setShowEasing((v) => !v)}>
               <ChevronDown size={13} className={showEasing ? 'kin-rot' : undefined} />
               {showEasing ? '收起正在慢慢放下的心事' : `还有 ${easingTotal} 件正在慢慢放下的心事`}
             </button>
             {showEasing ? (
               <>
-                <ul className="kin-list kin-list-scroll kin-list-easing" tabIndex={0} aria-label="慢慢放下的心事">
-                  {easingConcerns.map((concern) => (
-                    <li key={concern.id} className="kin-list-item">
-                      <span className="kin-list-body">
-                        {concern.kind ? <span className="kin-tag">{CONCERN_KINDS[concern.kind] ?? concern.kind}</span> : null}
-                        {concern.content ?? concern.topic}
-                      </span>
-                      {talk ? (
-                        <button type="button" className="kin-say-btn" onClick={() => talk(`想起你之前挂心的「${concern.content ?? concern.topic}」，现在好些了吗？`)}>
-                          <Bubble size={13} /> 和她说说
-                        </button>
-                      ) : null}
-                    </li>
-                  ))}
-                </ul>
+                {easingConcerns.length ? (
+                  <ul className="kin-list kin-list-scroll kin-list-easing" tabIndex={0} aria-label="慢慢放下的心事">
+                    {easingConcerns.map((concern) => (
+                      <li key={concern.id} className="kin-list-item">
+                        <span className="kin-list-body">
+                          {concern.kind ? <span className="kin-tag">{CONCERN_KINDS[concern.kind] ?? concern.kind}</span> : null}
+                          {concern.content ?? concern.topic}
+                        </span>
+                        {talk ? (
+                          <button type="button" className="kin-say-btn" onClick={() => talk(`想起你之前挂心的「${concern.content ?? concern.topic}」，现在好些了吗？`)}>
+                            <Bubble size={13} /> 和她说说
+                          </button>
+                        ) : null}
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
                 {easingOmitted > 0 ? <p className="kin-dim kin-easing-more">其余 {easingOmitted} 件早先的挂念已悄悄沉淀下来</p> : null}
               </>
             ) : null}
@@ -158,7 +176,7 @@ export function Now({ home, error, go, talk }: { home: Home | undefined; error?:
         {liveness.last?.contact_sent_at ? `上次主动找你：${ago(liveness.last.contact_sent_at)}` : '她还没有主动找过你'}
         {decisions ? ` · 这一天里想过 ${decisions} 次要不要找你` : ''}
         <br /><Heartbeat beats={home.heartbeat} thought={Boolean(thought?.reason)} />
-        <HealthNote />
+        <HealthNote openHealth={openHealth} />
       </p>
     </div>
   )
@@ -186,7 +204,7 @@ function Gauge({ label, value, baseline, reason, selected, onSelect }: Pick<Dime
   const deltaText = Math.abs(delta) >= 1 ? (delta > 0 ? `+${delta}` : `${delta}`) : null
   return (
     <button type="button" className="kin-gauge" title={reason} data-selected={selected ? '' : undefined}
-      data-clickable={reason ? '' : undefined} disabled={!reason} onClick={onSelect}>
+      data-clickable={reason ? '' : undefined} aria-expanded={reason ? Boolean(selected) : undefined} disabled={!reason} onClick={onSelect}>
       <span className="kin-gauge-top">
         <span className="kin-gauge-num">{Math.round(value)}</span>
         {deltaText ? <span className="kin-gauge-delta" data-sign={delta > 0 ? 'up' : 'down'}>{deltaText}</span> : null}

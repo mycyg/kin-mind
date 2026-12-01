@@ -205,7 +205,7 @@ def commit_outcomes(commit):
             if ref["authority"] not in {"explicit", "operation"} or never_evidence(ref):
                 raise Conflict("An outcome needs evidence the host verified",
                                code="outcome-not-verifiable", target=ref["record_id"])
-            if ref["occurred_at"] <= prediction["valid_from"]:
+            if moment(ref["occurred_at"]) <= moment(prediction["valid_from"]):
                 raise Conflict("Outcome evidence must be later than the prediction",
                                code="outcome-not-later", target=ref["record_id"])
         knowledge.assess_in(conn, AssessmentInput(

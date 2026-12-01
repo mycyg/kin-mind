@@ -7,7 +7,7 @@
  * A creation runs beside the owner's chat; her decision, a stop or a shutdown ends it.
  */
 import { createHash, randomBytes } from 'node:crypto'
-import { mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { closeSync, createReadStream, mkdirSync, openSync, readSync, realpathSync, statSync } from 'node:fs'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
 import type { Host } from '../index.js'
@@ -15,9 +15,46 @@ import type { Helpers } from './helpers.js'
 import type { Outing } from './explore.js'
 
 const RENEW_MS = 20_000
+const RENEW_MAX_FAILURES = 3
 const TIMEOUT_MS = 1_200_000
 /** How often a completion review that found no free model slot is asked again, keeping the lease. */
 const REVIEW_RETRIES = 15
+
+function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve()
+  return new Promise<void>((resolveSleep) => {
+    const onAbort = () => { clearTimeout(timer); resolveSleep() }
+    const timer = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolveSleep() }, ms)
+    timer.unref()
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+async function sha256File(filePath: string): Promise<string> {
+  return new Promise<string>((resolveHash, rejectHash) => {
+    const hash = createHash('sha256')
+    const stream = createReadStream(filePath)
+    stream.on('data', (chunk) => hash.update(chunk))
+    stream.on('error', rejectHash)
+    stream.on('end', () => resolveHash(hash.digest('hex')))
+  })
+}
+
+function sha256FileSync(filePath: string): string {
+  const hash = createHash('sha256')
+  const fd = openSync(filePath, 'r')
+  const buf = Buffer.allocUnsafe(64 * 1024)
+  try {
+    for (;;) {
+      const read = readSync(fd, buf, 0, buf.length, null)
+      if (read <= 0) break
+      hash.update(read === buf.length ? buf : buf.subarray(0, read))
+    }
+    return hash.digest('hex')
+  } finally {
+    closeSync(fd)
+  }
+}
 
 export const CREATION_SCHEMA: ObjectJsonSchema = {
   type: 'object', additionalProperties: false, required: ['summary', 'artifacts', 'verification', 'remaining'],
@@ -48,8 +85,9 @@ interface Claimed {
 
 export function creating(host: Host, run: Helpers): Outing {
   const { mind } = host
-  // Core's own setting (mind.ts): it checks every artifact is inside it.
-  const root = host.load<{ creation_directory: string }>('mind-config.json', { creation_directory: '' }).creation_directory
+  // Core's own setting (mind.ts): it checks every artifact is inside it; never fall back to CWD.
+  const configuredRoot = host.load<{ creation_directory?: string }>('mind-config.json', {}).creation_directory?.trim()
+  const root = configuredRoot || join(host.config.dataDir, 'KIN', 'creations')
   // This plugin's own lease name: a run a previous one left is Core's to take back (plan-recover).
   const owner = 'kin-creator-' + randomBytes(4).toString('hex')
   let current: { title: string; since: string; stop: AbortController } | null = null
@@ -64,11 +102,20 @@ export function creating(host: Host, run: Helpers): Outing {
     const stop = new AbortController()
     current = { title: plan.goal, since: new Date().toISOString(), stop }
     host.heartbeat.note('creation', { state: 'running' })
+    let renewFailures = 0
     const renew = setInterval(() => {
       mind.call('plan-renew', fence)
-        .then((answer) => { if (answer.state !== 'renewed') stop.abort('plan-changed') })
-        .catch(() => stop.abort('lease-lost'))
+        .then((answer) => {
+          renewFailures = 0
+          if (answer.state !== 'renewed') stop.abort('plan-changed')
+        })
+        .catch((error: Error) => {
+          renewFailures++
+          host.log(`creation: plan-renew transient failure (${renewFailures}/${RENEW_MAX_FAILURES}): ${error.message}`)
+          if (renewFailures >= RENEW_MAX_FAILURES) stop.abort('lease-lost')
+        })
     }, RENEW_MS)
+    renew.unref()
     try {
       const workspace = join(root, digest(plan.id), digest(step.id))
       mkdirSync(workspace, { recursive: true, mode: 0o700 })
@@ -85,14 +132,15 @@ export function creating(host: Host, run: Helpers): Outing {
         executor: 'dsh-helper', model: 'kin/task', run_id: lease.id, thread_id: made.session, exit_code: made.state === 'complete' ? 0 : null,
         workspace, elapsed_ms: Date.now() - begun,
       }
-      const checked = stop.signal.aborted ? null : inspectCreationOutput(made.structured, workspace, lease.id, receipt)
+      const checked = stop.signal.aborted ? null : await inspectCreationOutputAsync(made.structured, workspace, lease.id, receipt)
       const result = stop.signal.aborted ? { state: 'interrupted', reason: String(stop.signal.reason), receipt, checkpoint: workspace }
         : checked?.ok ? checked.result
         : { state: 'failed', reason: made.state === 'complete' ? checked!.reason : 'native-run-incomplete', receipt, checkpoint: workspace }
       // Core reviews the files against the step's goal; a review with no free model slot is asked again.
       let settled = await mind.run('plan-result', { ...fence, result })
       for (let tries = 0; settled.state === 'waiting' && tries < REVIEW_RETRIES && !stop.signal.aborted; tries++) {
-        await new Promise((resolve) => setTimeout(resolve, RENEW_MS))
+        await sleepWithAbort(RENEW_MS, stop.signal)
+        if (stop.signal.aborted) break
         settled = await mind.run('plan-result', { ...fence, result })
       }
       if (settled.state === 'waiting') throw Object.assign(new Error('completion review unavailable'), { code: 'completion-review-unavailable' })
@@ -121,10 +169,7 @@ export function creating(host: Host, run: Helpers): Outing {
 
 const digest = (value: string) => createHash('sha256').update(value).digest('hex').slice(0, 24)
 
-/** Distinguish empty `artifacts` from other malformed creation answers so the review knows files were omitted. */
-export function inspectCreationOutput(value: unknown, workspace: string, runId: string, receipt: object) {
-  const result = produced(value, workspace, runId, receipt)
-  if (result) return { ok: true as const, result }
+function classifyInvalidCreation(value: unknown) {
   const raw = value as { artifacts?: unknown } | null | undefined
   if (raw && typeof raw === 'object' && Array.isArray(raw.artifacts) && raw.artifacts.length === 0) {
     return { ok: false as const, reason: 'empty-artifacts' as const }
@@ -132,15 +177,14 @@ export function inspectCreationOutput(value: unknown, workspace: string, runId: 
   return { ok: false as const, reason: 'invalid-result-shape' as const }
 }
 
-/** The helper's answer with each artifact named by the bytes it is, or nothing when it is not a usable answer. */
-function produced(value: unknown, workspace: string, runId: string, receipt: object) {
+function validateArtifactFiles(value: unknown, workspace: string) {
   const answer = value as { summary?: unknown; artifacts?: unknown; verification?: unknown; remaining?: unknown } | undefined
   const paths = answer?.artifacts
   if (!answer || typeof answer.summary !== 'string' || !Array.isArray(paths) || !paths.length || paths.length > 24) return undefined
   const base = realpathSync(workspace)
   const seen = new Set<string>()
   let total = 0
-  const artifacts = []
+  const files: { index: number; file: string; relative: string; bytes: number }[] = []
   for (const [index, path] of paths.entries()) {
     if (typeof path !== 'string' || isAbsolute(path)) return undefined
     let file: string
@@ -153,13 +197,41 @@ function produced(value: unknown, workspace: string, runId: string, receipt: obj
     total += size.size
     if (!file.startsWith(base + sep) || seen.has(file) || !size.isFile() || !size.size || total > 128 * 1024 * 1024) return undefined
     seen.add(file)
-    artifacts.push({
-      artifact_id: `${runId}:artifact:${index}`, path: file, relative: relative(base, file), bytes: size.size,
-      sha256: createHash('sha256').update(readFileSync(file)).digest('hex'),
-    })
+    files.push({ index, file, relative: relative(base, file), bytes: size.size })
   }
+  return { answer: { summary: answer.summary, verification: answer.verification ?? [], remaining: answer.remaining ?? [] }, files }
+}
+
+/** Async streaming artifact verification used during live creation runs (no 128 MB sync buffer). */
+export async function inspectCreationOutputAsync(value: unknown, workspace: string, runId: string, receipt: object) {
+  const checked = validateArtifactFiles(value, workspace)
+  if (!checked) return classifyInvalidCreation(value)
+  const artifacts = await Promise.all(checked.files.map(async (entry) => ({
+    artifact_id: `${runId}:artifact:${entry.index}`, path: entry.file, relative: entry.relative, bytes: entry.bytes,
+    sha256: await sha256File(entry.file),
+  })))
   return {
-    state: 'produced', produced_at: new Date().toISOString(), receipt, artifacts, summary: answer.summary,
-    verification: answer.verification ?? [], remaining: answer.remaining ?? [],
+    ok: true as const,
+    result: {
+      state: 'produced', produced_at: new Date().toISOString(), receipt, artifacts,
+      summary: checked.answer.summary, verification: checked.answer.verification, remaining: checked.answer.remaining,
+    },
+  }
+}
+
+/** Distinguish empty `artifacts` from other malformed creation answers so the review knows files were omitted. */
+export function inspectCreationOutput(value: unknown, workspace: string, runId: string, receipt: object) {
+  const checked = validateArtifactFiles(value, workspace)
+  if (!checked) return classifyInvalidCreation(value)
+  const artifacts = checked.files.map((entry) => ({
+    artifact_id: `${runId}:artifact:${entry.index}`, path: entry.file, relative: entry.relative, bytes: entry.bytes,
+    sha256: sha256FileSync(entry.file),
+  }))
+  return {
+    ok: true as const,
+    result: {
+      state: 'produced', produced_at: new Date().toISOString(), receipt, artifacts,
+      summary: checked.answer.summary, verification: checked.answer.verification, remaining: checked.answer.remaining,
+    },
   }
 }

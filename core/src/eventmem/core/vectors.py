@@ -15,6 +15,15 @@ OPTIMIZE_KEEP = timedelta(hours=1)
 
 _locks: dict[str, threading.RLock] = {}
 _guard = threading.Lock()
+_registered_indexes: set[tuple[str, int, int, str]] = set()
+
+
+def _db_cache_key(engine, index_id: str):
+    try:
+        st = engine.db.path.stat()
+        return (str(engine.db.path), st.st_ino, st.st_dev, index_id)
+    except OSError:
+        return None
 
 
 class VectorIndex:
@@ -39,6 +48,18 @@ class VectorIndex:
     @staticmethod
     def register(engine, model, dimensions, preprocessing="text-v1"):
         index_id = "vec_" + digest([model, dimensions, preprocessing])[:24]
+        cache_key = _db_cache_key(engine, index_id)
+        if cache_key is not None:
+            with _guard:
+                if cache_key in _registered_indexes:
+                    return index_id
+        with engine.db.connect() as conn:
+            exists = conn.execute("SELECT 1 FROM vector_indexes WHERE id=?", (index_id,)).fetchone()
+        if exists:
+            if cache_key is not None:
+                with _guard:
+                    _registered_indexes.add(cache_key)
+            return index_id
         config = {
             "id": index_id,
             "model": model,
@@ -53,6 +74,9 @@ class VectorIndex:
                 "INSERT OR IGNORE INTO vector_indexes VALUES(?,?)",
                 (index_id, dumps(config)),
             )
+        if cache_key is not None:
+            with _guard:
+                _registered_indexes.add(cache_key)
         return index_id
 
     def table(self):
@@ -124,11 +148,51 @@ class VectorIndex:
             query = query.nprobes(nprobes).ef(ef).refine_factor(4)
         return query.select(["id", "revision", "scope", "_distance"]).to_list()
 
+    def fetch(self, id_revisions: dict[str, int], *, scope: str | None = None) -> dict[str, list[float]]:
+        """Read already-indexed vectors for matching `(id, revision)` pairs from LanceDB."""
+        if not id_revisions:
+            return {}
+        table = self.table()
+        ids = list(id_revisions.keys())
+        out: dict[str, list[float]] = {}
+        for start in range(0, len(ids), 200):
+            page = ids[start : start + 200]
+            clause = "id IN (" + ",".join("'" + i.replace("'", "''") + "'" for i in page) + ")"
+            if scope:
+                clause += " AND scope = '" + scope.replace("'", "''") + "'"
+            rows = (
+                table.search()
+                .where(clause)
+                .select(["id", "revision", "vector"])
+                .limit(max(len(page) * 2, 100))
+                .to_list()
+            )
+            for row in rows:
+                rid = row.get("id")
+                vec = row.get("vector")
+                if rid in id_revisions and row.get("revision") == id_revisions[rid] and vec is not None:
+                    out[rid] = list(vec)
+        return out
+
     def purge(self):
         with self.lock:
-            table = self.table()
             with self.engine.db.connect() as conn:
-                ids = [r[0] for r in conn.execute("SELECT key FROM tombstones")]
+                cfg_row = conn.execute("SELECT data FROM vector_indexes WHERE id=?", (self.id,)).fetchone()
+                if cfg_row:
+                    self.config = json.loads(cfg_row[0])
+                last_rowid = int(self.config.get("purged_tombstone_rowid") or 0)
+                max_row = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM tombstones").fetchone()[0]
+                if max_row < last_rowid:
+                    last_rowid = 0
+                rows = conn.execute(
+                    "SELECT rowid, key FROM tombstones WHERE rowid>? ORDER BY rowid",
+                    (last_rowid,),
+                ).fetchall()
+            if not rows:
+                return 0
+            ids = [r[1] for r in rows]
+            new_watermark = rows[-1][0]
+            table = self.table()
             for start in range(0, len(ids), 100):
                 batch = ids[start : start + 100]
                 table.delete(
@@ -136,30 +200,36 @@ class VectorIndex:
                     + ",".join("'" + i.replace("'", "''") + "'" for i in batch)
                     + ")"
                 )
-            if ids:
-                from datetime import timedelta
+            from datetime import timedelta
 
-                # The erased rows are gone from the current version above, but an
-                # old version still holds their vectors, so the versions have to go
-                # too. `optimize` is the call that does it: `cleanup_old_versions`
-                # has been deprecated since lancedb 0.21 and routes through
-                # `to_lance()`, which needs `pylance` — a package the `vector` extra
-                # does not install, so the old call raised ImportError on the first
-                # erase that left a tombstone. It also merges small files
-                # and folds new rows into the index; neither of those removes a row,
-                # and the only rows this drops are the ones deleted just above.
-                #
-                # `delete_unverified` stays false. It used to be true, and this runs
-                # from a background job on a live store, where lancedb says to set it
-                # only if no other process can be working on the dataset -- which a
-                # background job cannot promise. It is not needed for the erasure
-                # either: dropping the old versions is what takes the erased vectors
-                # with them, and what the flag would additionally remove is files no
-                # manifest references at all, left behind by an interrupted write.
-                # Those cost space until a later pass; the flag costs the store.
-                table.optimize(
-                    cleanup_older_than=timedelta(seconds=0), delete_unverified=False
+            # The erased rows are gone from the current version above, but an
+            # old version still holds their vectors, so the versions have to go
+            # too. `optimize` is the call that does it: `cleanup_old_versions`
+            # has been deprecated since lancedb 0.21 and routes through
+            # `to_lance()`, which needs `pylance` — a package the `vector` extra
+            # does not install, so the old call raised ImportError on the first
+            # erase that left a tombstone. It also merges small files
+            # and folds new rows into the index; neither of those removes a row,
+            # and the only rows this drops are the ones deleted just above.
+            #
+            # `delete_unverified` stays false. It used to be true, and this runs
+            # from a background job on a live store, where lancedb says to set it
+            # only if no other process can be working on the dataset -- which a
+            # background job cannot promise. It is not needed for the erasure
+            # either: dropping the old versions is what takes the erased vectors
+            # with them, and what the flag would additionally remove is files no
+            # manifest references at all, left behind by an interrupted write.
+            # Those cost space until a later pass; the flag costs the store.
+            table.optimize(
+                cleanup_older_than=timedelta(seconds=0), delete_unverified=False
+            )
+            self.config["purged_tombstone_rowid"] = new_watermark
+            with self.engine.db.connect(write=True) as conn:
+                conn.execute(
+                    "UPDATE vector_indexes SET data=? WHERE id=?",
+                    (dumps(self.config), self.id),
                 )
+            return len(ids)
 
 
 def optimize_all(engine, *, keep=None):

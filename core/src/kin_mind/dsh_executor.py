@@ -262,10 +262,12 @@ def run_exploration(topic, directory, *, exchange, budget_seconds=1200, canceled
         turn_completed = (answer.get("state") == "complete" and bool(thread_id)
             and bool(native_receipt.get("native_turn_id")) and native_receipt.get("model") == model)
         if turn_completed:
-            last_file.write_text(dumps(answer["result"]))
+            last_file.write_text(answer["result"] if isinstance(answer["result"], str) else dumps(answer["result"]))
             usages.append(native_receipt.get("usage"))
         elif answer.get("reason") in {"owner-preempted", "assessment-canceled"} or canceled():
             state = "preempted"
+        elif answer.get("reason"):
+            reason = str(answer.get("reason"))
     session_ms = _elapsed_ms(started) if thread_id else None
     ended_ms = _elapsed_ms(started)
     elapsed = round(time.monotonic() - started, 2)
@@ -342,7 +344,7 @@ def run_exploration(topic, directory, *, exchange, budget_seconds=1200, canceled
                     reason = None
                     evidence_coverage = coverage(result, ledger)
         else:
-            reason = "native-run-incomplete"
+            reason = reason or "native-run-incomplete"
             if final_text is not None:
                 partial_findings = final_result(final_text)
     elif final_text is not None:
@@ -472,23 +474,36 @@ def _exchange(relay, request, topic, directory, canceled, on_started):
                   "timeout_ms": request["timeout_ms"]}).encode()
     connection = http.client.HTTPConnection(url.hostname, url.port, timeout=request["timeout_ms"] / 1000 + 60)
     answer = {}
+    accepted = threading.Event()
 
     def post():
         try:
             connection.request("POST", url.path, body, {"content-type": "application/json", "x-api-key": credential(relay)})
+            accepted.set()
             response = connection.getresponse()
             payload = response.read()
             answer.update(json.loads(payload) if response.status == 200 else {"state": "failed", "reason": "helper-refused"})
+        except TimeoutError:
+            answer.setdefault("state", "failed")
+            answer.setdefault("reason", "timed-out")
         except (OSError, http.client.HTTPException, ValueError):
             answer.setdefault("state", "failed")
             answer.setdefault("reason", "helper-unreachable")
+        finally:
+            try:
+                connection.close()
+            except OSError:
+                pass
 
     worker = threading.Thread(target=post, daemon=True)
     worker.start()
-    if on_started:
-        on_started()
+    started_notified = False
     while worker.is_alive():
-        worker.join(1)
+        worker.join(0.2)
+        if not started_notified and accepted.is_set():
+            started_notified = True
+            if on_started:
+                on_started()
         if worker.is_alive() and canceled():
             # The plugin stops the helper once its caller is gone.
             try:
@@ -496,7 +511,14 @@ def _exchange(relay, request, topic, directory, canceled, on_started):
             except OSError:
                 pass
             worker.join(10)
+            try:
+                connection.close()
+            except OSError:
+                pass
             return {"id": request["id"], "state": "waiting", "reason": "owner-preempted", "receipt": {}}
+    if not started_notified and accepted.is_set() and answer.get("reason") not in {"helper-unreachable", "helper-refused"}:
+        if on_started:
+            on_started()
     context = request["context"]
     receipts = [_receipt(read, context) for read in answer.get("reads") or []]
     if receipts:
@@ -504,10 +526,14 @@ def _exchange(relay, request, topic, directory, canceled, on_started):
     text = answer.get("text") or ""
     found = _json_candidates(text)
     session = answer.get("session")
+    usage = answer.get("usage")
+    receipt = {"native_session_id": session, "native_turn_id": session, "model": MODEL} if session else {}
+    if isinstance(usage, dict) and usage:
+        receipt["usage"] = usage
     return {"id": request["id"], "state": answer.get("state"), "reason": answer.get("reason"),
-            # Prose or a broken object goes on as it was written: the repair reads it as the original.
-            "result": found[0] if len(found) == 1 else {"text": text},
-            "receipt": {"native_session_id": session, "native_turn_id": session, "model": MODEL} if session else {}}
+            # Prose or a broken object goes on as raw text so repair() reads it without double-wrapping.
+            "result": found[0] if len(found) == 1 else text,
+            "receipt": receipt}
 
 
 def _receipt(read, context):

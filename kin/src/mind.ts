@@ -28,6 +28,7 @@ export class MindError extends Error {
 
 interface Pending {
   action: string
+  priority: 0 | 1
   resolve: (value: any) => void
   reject: (error: Error) => void
   timer?: NodeJS.Timeout
@@ -45,41 +46,65 @@ export function timeoutOf(action: string): number {
   return 180_000
 }
 
-class ResidentPipe {
+export class ResidentPipe {
   private child?: ChildProcess
   private seq = 0
   private readonly pending = new Map<number, Pending>()
 
-  constructor(private readonly startChild: () => ChildProcess, private readonly log: (message: string) => void) {}
+  constructor(
+    private readonly startChild: () => ChildProcess,
+    private readonly log: (message: string) => void,
+    private readonly killGraceMs = 5_000,
+  ) {}
 
-  call<T = any>(action: string, args: object = {}, timeoutMs = 45_000): Promise<T> {
+  call<T = any>(action: string, args: object = {}, timeoutMs = 45_000, priority: 0 | 1 = 1): Promise<T> {
     const child = this.child ?? this.spawn()
     const id = ++this.seq
     return new Promise<T>((resolve, reject) => {
-      this.pending.set(id, { action, resolve, reject, timeoutMs, frame: JSON.stringify({ id, action, args }) + '\n', child })
+      this.pending.set(id, { action, priority, resolve, reject, timeoutMs, frame: JSON.stringify({ id, action, args }) + '\n', child })
       this.sendNext(child)
     })
   }
 
-  stop(): void {
+  stop(reason = 'stopped'): void {
     const child = this.child
     this.child = undefined
-    child?.stdin?.end()
-    child?.kill()
+    if (!child) return
+    this.rejectFor(child, reason)
+    child.stdin?.end()
+    terminate(child, this.killGraceMs)
   }
 
-  /** Core serves frames serially. Only its executing request owns a deadline: time spent
-   * behind another request is not evidence that this action is stuck. */
+  private rejectFor(child: ChildProcess, code: string): void {
+    // Only what was asked of this process: one started since has requests of its own waiting.
+    for (const [id, request] of this.pending) {
+      if (request.child !== child) continue
+      clearTimeout(request.timer)
+      this.pending.delete(id)
+      request.reject(new MindError(request.action, { code }))
+    }
+  }
+
+  /** Core serves frames serially. Pick the highest-priority (lowest number, FIFO within tier) queued request;
+   * only the executing request owns a deadline so time spent behind another action never causes false timeouts. */
   private sendNext(child: ChildProcess): void {
     if (this.child !== child || [...this.pending.values()].some(p => p.child === child && p.timer)) return
-    const next = [...this.pending.entries()].find(([, p]) => p.child === child)
+    let next: [number, Pending] | undefined
+    for (const entry of this.pending.entries()) {
+      if (entry[1].child !== child) continue
+      if (!next || entry[1].priority < next[1].priority) {
+        next = entry
+        if (next[1].priority === 0) break
+      }
+    }
     if (!next) return
     const [id, request] = next
     request.timer = setTimeout(() => {
       this.pending.delete(id)
       request.reject(new MindError(request.action, { code: 'timeout' }))
-      // Do not replay queued writes after an uncertain result. The exiting worker rejects them.
-      if (this.child === child) this.stop()
+      // Do not replay queued writes after an uncertain result. Tear down the stuck worker
+      // and fail queued callers immediately so none hang if the child ignores SIGTERM.
+      if (this.child === child) this.stop('worker timed out (exited)')
     }, request.timeoutMs)
     child.stdin!.write(request.frame)
   }
@@ -105,42 +130,33 @@ class ResidentPipe {
     child.stdin!.on('error', () => {})
     child.on('exit', (code, signal) => {
       if (this.child === child) this.child = undefined
-      // Only what was asked of this process: one started since has requests of its own waiting.
-      for (const [id, request] of this.pending) {
-        if (request.child !== child) continue
-        clearTimeout(request.timer)
-        request.reject(new MindError(request.action, { code: `exited (${signal ?? code})` }))
-        this.pending.delete(id)
-      }
+      this.rejectFor(child, `exited (${signal ?? code})`)
     })
     child.on('error', (error) => {
       this.log('mind: cannot start python: ' + error.message)
       if (this.child === child) this.child = undefined
       // A failed spawn emits no exit event; queued calls have no execution timers yet.
-      for (const [id, request] of this.pending) {
-        if (request.child !== child) continue
-        clearTimeout(request.timer)
-        request.reject(new MindError(request.action, { code: 'cannot start: ' + error.message }))
-        this.pending.delete(id)
-      }
+      this.rejectFor(child, 'cannot start: ' + error.message)
     })
     this.child = child
     return child
   }
 }
 
-const FAST_ACTIONS = new Set([
-  'ensure-initialized', 'memory-context', 'context-delivery-begin', 'deleted-sources', 'ingest', 'private-notes', 'private-note-save',
-  'state-overview', 'liveness-facts', 'creations', 'traits', 'letters', 'letter-read', 'autonomous-plans',
+/** Priority 0 actions: foreground chat turns preempt background UI polls and bookkeeping on the single resident worker. */
+const FOREGROUND_ACTIONS = new Set([
+  'ensure-initialized', 'memory-context', 'context-delivery-begin', 'context-delivery-ack',
+  'deleted-sources', 'ingest', 'private-notes', 'private-note-save',
+  'chat-tool', 'chat-tools', 'reply-choice', 'observe', 'runtime-event',
 ])
 
 export class Mind {
-  private readonly mainPipe: ResidentPipe
-  private readonly fastPipe: ResidentPipe
+  private readonly pipe: ResidentPipe
   private readonly workers = new Set<ChildProcess>()
   private readonly configFile: string
   private closed = false
   private worker?: ChildProcess
+  private workerRetry?: NodeJS.Timeout
   private resting = false
   private initGate?: Promise<void>
   /** The memory worker, for her health check: its process while it runs, and how it ended lately. */
@@ -152,8 +168,7 @@ export class Mind {
   constructor(private readonly options: MindOptions) {
     this.configFile = join(options.dataDir, 'mind-config.json')
     ;({ root: this.root, scope: this.scope } = writeMindConfig(this.configFile, options.dataDir, options.pace))
-    this.mainPipe = new ResidentPipe(() => this.spawnServe('serve'), options.log)
-    this.fastPipe = new ResidentPipe(() => this.spawnServe('serve-fast'), options.log)
+    this.pipe = new ResidentPipe(() => this.spawnServe('serve'), options.log)
   }
 
   /** Hold other calls until model-config and `ensure-initialized` settle; unit tests that skip `gateInit` are unaffected. */
@@ -169,13 +184,19 @@ export class Mind {
     return join(this.options.dataDir, 'state', 'model-config.json')
   }
 
-  /** Dispatch lightweight foreground-critical and projected page reads/writes to the isolated fast pipe; heavy/background work stays on mainPipe. */
+  /** Dispatch to the single resident Core worker with 2-lane priority (0 = foreground chat turns, 1 = UI/background). */
   async call<T = any>(action: string, args: object = {}, timeoutMs = 45_000): Promise<T> {
     if (this.initGate && action !== 'ensure-initialized') await this.initGate
-    const projection = (args as { projection?: string }).projection
-    const fast = (FAST_ACTIONS.has(action) && (action !== 'memory-context' || (args as { mode?: string }).mode !== 'deep'))
-      || (action === 'read' && (projection === 'settings' || projection === 'page'))
-    return (fast ? this.fastPipe : this.mainPipe).call(action, args, timeoutMs)
+    const priority: 0 | 1 = FOREGROUND_ACTIONS.has(action)
+      && !(action === 'memory-context' && (args as { mode?: string }).mode === 'deep')
+      ? 0 : 1
+    return this.pipe.call(action, args, timeoutMs, priority)
+  }
+
+  /** Explicit high-priority call helper (keeps backward compatibility for callers using `mind.fast(...)`). */
+  async fast<T = any>(action: string, args: object = {}, timeoutMs = 45_000): Promise<T> {
+    if (this.initGate && action !== 'ensure-initialized') await this.initGate
+    return this.pipe.call(action, args, timeoutMs, 0)
   }
 
   /** An action that may call a model, in a process of its own; it ends when the action does or its time is up. */
@@ -191,7 +212,11 @@ export class Mind {
     return new Promise<T>((resolve, reject) => {
       let late = false
       const timer = setTimeout(() => { late = true; end(child) }, timeoutMs)
-      child.on('error', (error) => reject(new MindError(action, { code: 'cannot start: ' + error.message })))
+      child.on('error', (error) => {
+        clearTimeout(timer)
+        this.workers.delete(child)
+        reject(new MindError(action, { code: 'cannot start: ' + error.message }))
+      })
       child.on('close', (code, signal) => {
         clearTimeout(timer)
         this.workers.delete(child)
@@ -221,6 +246,8 @@ export class Mind {
   /** While she is frozen the memory worker rests: it is stopped and not started again until `keepWorker`. */
   restWorker(): void {
     this.resting = true
+    clearTimeout(this.workerRetry)
+    this.workerRetry = undefined
     const worker = this.worker
     this.worker = this.memoryWorker.pid = this.memoryWorker.since = undefined
     if (worker) end(worker)
@@ -228,6 +255,8 @@ export class Mind {
 
   private startWorker(): void {
     if (this.closed || this.resting || this.worker) return
+    clearTimeout(this.workerRetry)
+    this.workerRetry = undefined
     const child = spawn(this.options.python, ['-c', 'import sys; from eventmem.core.cli import main; sys.exit(main())', 'worker', '--root', this.root], {
       env: this.env(), stdio: ['ignore', 'ignore', 'pipe'],
     })
@@ -236,21 +265,37 @@ export class Mind {
     this.memoryWorker.pid = child.pid
     this.memoryWorker.since = new Date().toISOString()
     this.relay(child, 'memory worker')
-    child.on('close', (code, signal) => {
+    let settled = false
+    const onEnded = (how: string) => {
+      if (settled) return
+      settled = true
       this.workers.delete(child)
       // One told to rest is no longer the worker.
       if (this.worker !== child) return
       this.worker = this.memoryWorker.pid = this.memoryWorker.since = undefined
-      if (this.closed) return
-      const how = String(signal ?? code)
+      if (this.closed || this.resting) return
       this.memoryWorker.ends = [...this.memoryWorker.ends, { at: new Date().toISOString(), how }].slice(-10)
       this.options.log(`mind memory worker ended (${how}); starting it again shortly`)
-      setTimeout(() => this.startWorker(), 30_000 * this.options.pace).unref()
+      clearTimeout(this.workerRetry)
+      this.workerRetry = setTimeout(() => {
+        this.workerRetry = undefined
+        this.startWorker()
+      }, 30_000 * this.options.pace)
+      this.workerRetry.unref()
+    }
+    child.on('error', (error) => {
+      this.options.log('mind: cannot start memory worker: ' + error.message)
+      onEnded('cannot start: ' + error.message)
+    })
+    child.on('close', (code, signal) => {
+      onEnded(String(signal ?? code))
     })
   }
 
   close(): void {
     this.closed = true
+    clearTimeout(this.workerRetry)
+    this.workerRetry = undefined
     this.stop()
     for (const worker of this.workers) end(worker)
   }
@@ -286,15 +331,30 @@ export class Mind {
   }
 
   private stop(): void {
-    this.mainPipe.stop()
-    this.fastPipe.stop()
+    this.pipe.stop()
   }
+}
+
+/** Asked to stop, then made to after a bounded grace window. */
+function terminate(child: ChildProcess, graceMs = 5_000): void {
+  if (!child.pid || child.exitCode !== null || child.signalCode !== null) return
+  try {
+    child.kill('SIGTERM')
+  } catch {
+    return
+  }
+  const killTimer = setTimeout(() => {
+    if (child.exitCode === null && child.signalCode === null) {
+      try { child.kill('SIGKILL') } catch {}
+    }
+  }, graceMs)
+  killTimer.unref()
+  child.once('exit', () => clearTimeout(killTimer))
 }
 
 /** Asked to stop, then made to. */
 function end(child: ChildProcess) {
-  child.kill('SIGTERM')
-  setTimeout(() => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL') }, 10_000).unref()
+  terminate(child, 10_000)
 }
 
 /**

@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS mind_graph_nodes(
  occurred_at TEXT NOT NULL,updated_at TEXT NOT NULL,state TEXT NOT NULL,data TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS mind_graph_owner ON mind_graph_nodes(scope,kind,json_extract(data,'$.owner_id'),state);
 CREATE INDEX IF NOT EXISTS mind_graph_node_scope ON mind_graph_nodes(scope,kind,occurred_at DESC,id);
+CREATE INDEX IF NOT EXISTS mind_graph_node_recent ON mind_graph_nodes(scope,state,occurred_at DESC);
 CREATE TABLE IF NOT EXISTS mind_graph_edges(
  id TEXT PRIMARY KEY,scope TEXT NOT NULL,subject TEXT NOT NULL,object TEXT NOT NULL,
  predicate TEXT NOT NULL,layer TEXT NOT NULL,revision INTEGER NOT NULL,state TEXT NOT NULL,data TEXT NOT NULL);
@@ -305,13 +306,13 @@ class EventGraph:
         changed.append(self._put(conn, moved, edge=True))
         changed.append(self._put(conn, {**edge, "state": "retracted", "moved_to": moved_id}, edge=True))
 
-    def proof(self, conn, identifiers, allowed=None):
+    def proof(self, conn, identifiers, allowed=None, *, persist=True):
         roots = []
         for identifier in identifiers:
             if identifier.startswith(("src_", "mem_")):
                 roots.append(identifier)
             else:
-                roots.extend(self.ensure(conn, identifier).get("source_ids", []))
+                roots.extend(self._resolve(conn, identifier, persist=persist).get("source_ids", []))
         refs = self.mind._evidence(conn, list(dict.fromkeys(roots)))
         if not refs or not self.mind._fresh(conn, refs):
             raise Conflict("Graph evidence is missing or needs review")
@@ -398,44 +399,63 @@ class EventGraph:
         except (Missing, Conflict):
             return remember(False)
 
-    def ensure(self, conn, identifier):
-        """Project canonical domain objects without copying their full contents."""
+    def _virtual_node(self, conn, value):
+        value = dict(value)
+        self._guard_fact_proof(conn, value.get("evidence") or [], kind=value.get("kind"), basis=value.get("basis"))
+        value = self._unmixed(conn, value)
+        value.setdefault("revision", 1)
+        value.setdefault("state", "active")
+        value.setdefault("occurred_at", self.mind.clock())
+        value.setdefault("updated_at", value["occurred_at"])
+        return value
+
+    def _resolve(self, conn, identifier, *, persist=False):
+        """Resolve a graph node or project a canonical domain object.
+
+        When `persist` is False (read paths), synthesizes an in-memory node view without
+        mutating database tables or upgrading a deferred read transaction to a write lock.
+        """
         try:
             return self.get(conn, identifier, follow=True)
         except Missing:
             pass
         if identifier.startswith("src_"):
-            return self.ensure(conn, self.proof(conn, [identifier])[0]["record_id"])
+            return self._resolve(conn, self.proof(conn, [identifier], persist=persist)[0]["record_id"], persist=persist)
+        emit = self._put if persist else self._virtual_node
         if identifier.startswith("mem_"):
             record = self.engine._get(conn, identifier)
             if record["scope"] != self.scope.model_dump():
                 raise Conflict("Graph reference crossed memory scopes")
-            refs = self.available_proof(conn,record["source_ids"])
+            refs = self.available_proof(conn, record["source_ids"], persist=persist)
             # A new projection says what its record is. Stored nodes are never rewritten here:
             # a node whose evidence is configuration keeps its basis and is hidden at read time.
-            return self._put(conn, {"id": identifier, "kind": record["kind"], "title": record["title"],
+            return emit(conn, {"id": identifier, "kind": record["kind"], "title": record["title"],
                 "text": "", "record_ids": [identifier], "source_ids": record["source_ids"], "evidence": refs,
                 "basis": self.policy(conn, "audit").basis(record), "occurred_at": record["valid_from"], "reference_revision": record["revision"], "reference_status": record["status"]})
         row = conn.execute("SELECT data FROM mind_memory_nodes WHERE scope=? AND id=?", (self.scope.key(), identifier)).fetchone()
         if row:
             value = json.loads(row[0])
-            refs = self.proof(conn, value.get("source_ids", []))
-            return self._put(conn, {"id": identifier, "kind": value["kind"], "title": value.get("title") or value.get("name") or value.get("topic") or value["kind"],
+            refs = self.proof(conn, value.get("source_ids", []), persist=persist)
+            return emit(conn, {"id": identifier, "kind": value["kind"], "title": value.get("title") or value.get("name") or value.get("topic") or value["kind"],
                 "text": value.get("summary", ""), "record_ids": value.get("record_ids", []), "source_ids": value["source_ids"], "evidence": refs,
                 "reference_revision": value["revision"], "created_by": value.get("created_by"), "basis": "observed",
                 "occurred_at": value.get("first_at") or value.get("last_at") or value["updated_at"]})
         row = conn.execute("SELECT data FROM mind_explorations WHERE scope=? AND id=?", (self.scope.key(), identifier)).fetchone() if conn.execute("SELECT 1 FROM sqlite_master WHERE name='mind_explorations'").fetchone() else None
         if row:
-            value = json.loads(row[0]); refs = self.proof(conn, [value["source_id"]])
-            return self._put(conn, {"id": identifier, "kind": "exploration", "title": value.get("topic") or "Exploration", "text": "",
+            value = json.loads(row[0]); refs = self.proof(conn, [value["source_id"]], persist=persist)
+            return emit(conn, {"id": identifier, "kind": "exploration", "title": value.get("topic") or "Exploration", "text": "",
                 "source_ids": [value["source_id"]], "evidence": refs, "basis": "documented", "occurred_at": value.get("completed_at") or self.mind.clock()})
         raise Missing(identifier)
 
-    def available_proof(self, conn, identifiers):
+    def ensure(self, conn, identifier):
+        """Project canonical domain objects without copying their full contents."""
+        return self._resolve(conn, identifier, persist=True)
+
+    def available_proof(self, conn, identifiers, *, persist=True):
         refs = []
         for identifier in identifiers:
             try:
-                refs.extend(self.proof(conn, [identifier]))
+                refs.extend(self.proof(conn, [identifier], persist=persist))
             except (Missing, Conflict):
                 pass
         return refs
@@ -626,7 +646,16 @@ class EventGraph:
             units = conn.execute("SELECT n.data FROM mind_graph_nodes n JOIN mind_graph_search f ON f.id=n.id WHERE n.scope=? AND n.state='active' AND n.kind IN ('finding','exploration','work','artifact','entity','thread') AND mind_graph_search MATCH ? ORDER BY bm25(mind_graph_search),n.occurred_at DESC LIMIT ?", (self.scope.key(), match, min(16, max(1, limit//2)))).fetchall()
             found = list({n["id"]:n for n in [*[json.loads(r[0]) for r in units], *found]}.values())
         since = (timestamp(self.mind.clock()) - timedelta(hours=72)).isoformat()
-        rows = conn.execute("SELECT data FROM mind_graph_nodes WHERE scope=? AND state='active' AND (occurred_at>=? OR kind='thread') ORDER BY occurred_at DESC LIMIT ?", (self.scope.key(), since, limit)).fetchall()
+        # Split the OR predicate into UNION ALL so SQLite uses `(scope, state, occurred_at DESC)`
+        # for recent nodes and `(scope, kind, occurred_at DESC, id)` for older threads.
+        rows = conn.execute(
+            "SELECT data FROM ("
+            "SELECT data, occurred_at FROM mind_graph_nodes INDEXED BY mind_graph_node_recent WHERE scope=? AND state='active' AND occurred_at>=? "
+            "UNION ALL "
+            "SELECT data, occurred_at FROM mind_graph_nodes INDEXED BY mind_graph_node_scope WHERE scope=? AND state='active' AND kind='thread' AND occurred_at<?"
+            ") ORDER BY occurred_at DESC LIMIT ?",
+            (self.scope.key(), since, self.scope.key(), since, limit),
+        ).fetchall()
         # Filtered before the limit: a hidden projection must not take a candidate's place.
         return self.visible(conn, list({n["id"]: n for n in [*found, *[json.loads(r[0]) for r in rows]]}.values()), policy)[:limit]
 
@@ -655,7 +684,7 @@ class EventGraph:
             # Hidden nodes are also removed from the frontier: a configuration projection is not
             # a bridge this read may cross, so its neighbours are not reached through it.
             if focus:
-                anchor = self.ensure(conn, focus)
+                anchor = self._resolve(conn, focus, persist=False)
                 known, ids = {anchor["id"]: anchor}, set()
                 frontier = {n["id"] for n in self.visible(conn, [anchor], policy)}
                 ids.update(frontier)

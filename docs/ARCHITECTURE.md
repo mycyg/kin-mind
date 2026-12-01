@@ -17,8 +17,8 @@ DeepSeek Harness（桌面版 / 无头）
 ├─ 普通编码会话 ……………… 不受影响
 └─ dsh-kin（bundle）
    ├─ 宿主端 src/
-   │  ├─ mind.ts ………… Core 的三种进程：常驻 serve（短读写）、会调模型的动作各起一个（按旧表限时）、
-   │  │                    常驻的 eventmem 工作者（记忆任务与维护）
+   │  ├─ mind.ts ………… Core 的三种进程：单个带优先级队列的常驻 serve（前台优先于后台/页面短读写）、
+   │  │                    会调模型的动作各起一个（按旧表限时）、常驻的 eventmem 工作者（记忆任务与维护）
    │  ├─ preset.ts ……… 注册 “KIN” 预设：人格 + 每轮回忆注入 + 对话入库 + KIN 工具
    │  │                    （挂在预设内部，只对 KIN 会话生效）
    │  ├─ models.ts ……… 虚拟模型 kin/chat、kin/task：各自有序路线 + 回退（ctx.llm.registerAdapter）
@@ -32,9 +32,9 @@ DeepSeek Harness（桌面版 / 无头）
    │  ├─ steward/ …… 大总管：kin_delegate 把主人的活开成主人文件夹里的 DSH 会话（做事线），kin_work 看进度、捎话、叫停；
    │  │                 顺手的小活交给 DSH 子代理；帮手的权限（默认全权，可选问我 / 自动审核）；
    │  │                 她自己出门探索、做东西（心跳的两道，帮手只在她自己的目录里动手）
-   │  ├─ contact/ …… 她认识的人；各渠道会话（认人 → 20 秒连发合一 → 进会话；群里 @ 才回；字面停止）；
+   │  ├─ contact/ …… 她认识的人；各渠道会话（认人 → 3 秒连发合一 → 进会话；群里 @ 才回；字面停止）；
    │  │                 投递账本（状态不明只按原 id 核对，不重发）；主动联系那一道（聊天线起草，带人设和这个人的回忆）；
-   │  │                 转告 kin_tell，发文件 / 语音 / 表情
+   │  │                 转告 kin_tell，发文件 / 语音 / 表情；日程与提醒（kin_remind / kin_daily_plan / kin_routine / kin_calendar_mark）
    │  ├─ channels/ …… 微信（扫码登录、长轮询、CDN 媒体）、飞书（长连接推送 + 每 15 秒补拉），协议层自己移植、不带 SDK；
    │  │                 以 kinTransports 服务给联系模块用；她的声音、表情包库
    │  └─ health/ …… 5 分钟看护、4 小时自检、每天两次检查（只读）；冻结让心跳和记忆工作者歇着
@@ -67,7 +67,7 @@ DeepSeek Harness（桌面版 / 无头）
 | 对话入库 | `session/event`（`user/message`、`assistant/message`、`turn/end`、`compaction/summary`） |
 | 外部消息进会话 | 每段对话一个 KIN 会话（`sessionController.create`，在 KIN 工作区下）+ `agent.followup()`，消息带 `kin-channel` 来源（谁说的、Core 里的编号） |
 | 派活 / 大总管 | 主人的活：`sessionController.create({cwd: 主人文件夹, agentPreset:'standard'})` 开顶层会话，回合开始时用 `agent.model.select()` 选择做事线，`agent/status` 收结果；顺手的小活：`dsh-tool-subagent`（standard 预设、做事线）；权限：`dsh-permission-presets`（问我 / 自动审核 / 全权） |
-| 心跳 | 宿主定时器，各模块用 `heartbeat.every` 加自己的一道；用户可见的提醒用 DSH 的 schedule 工具 |
+| 心跳 | 宿主定时器，各模块用 `heartbeat.every` 加自己的一道；提醒由 `kin_remind` / `kin_routine` 接 DSH 的 schedule 工具 |
 | 模型回退 | `ctx.llm.registerAdapter(['kin'], …)` 自写包装（DSH 无原生跨供应商回退）；KIN 会话在回合开始时用 `agent.model.select()` 指向 `kin/chat`，帮手用 subagent 的 `agentOptions` 指向 `kin/task` |
 | 页面 | `sidebar.panellist` + `main` 键 `kin`；聊天框用 `ctx.sessions.retain()` 的 `eventSource` / `session.prompt()`；`--dsw-*` 主题色 |
 | 设置 | KIN 页面里的设置视图 + `/api/kin/*` 路由，存 KIN 数据目录；插件行配置只留启动路径 |
@@ -80,14 +80,14 @@ DeepSeek Harness（桌面版 / 无头）
 
 - **聊天线默认“少想”**：DeepSeek 不指定时是 `high`，每句话都先长时间推理。聊天线没指定的路线用 `low`，做事线保持模型默认；每条路线都能在设置里单独选（不想 / 少想 / 多想 / 使劲想）。
 - **只带用得上的工具**：去掉 todo 和 jobs（KIN 没有 shell），每次请求少约 500 token（固定部分 4,577 → 3,985）。
-- **回忆不重复**：每轮最多 800 token；Core 记得这个会话已经给过哪些记忆，不再给；心情没变就不重复说。
+- **回忆不重复**：每轮聊天最多 1800 token（主动联系起草 2200 token）；Core 记得这个会话已经给过哪些记忆，不再给；心情没变就不重复说。
 - **长聊不断回忆**：DSH 压缩会话时告诉 Core（`memory-compact-ack`），被压掉的记忆可以再想起；同时打开 Core 的 `native_window_context`，去掉“一个会话最多 12K 回忆”的上限（到上限后回忆会悄悄停掉）。
 - **不让 DSH 起标题**：桌面会话创建时就命名，省掉一次模型调用。
 - **前缀不变**：人设、工具表不随轮次变化，回忆附在当轮末尾，DeepSeek 的前缀缓存能命中整段历史。
 
 - **心跳有活才叫模型**：每分钟只问常驻进程一句 `review-due`；有评估要做才起进程。聊着天时后台让路（Core 的前台租约，回忆后 3 分钟），聊完再一起想。
 
-接下来：Core 给评估的上下文瘦身（JSON 套 JSON、全量维度、假心率）；提醒接进来时再看要不要把 DSH 的 schedule 工具（说明约 1.6K token）换成精简的 KIN 提醒工具。
+已接 `kin_remind` / `kin_daily_plan` / `kin_routine` / `kin_calendar_mark` 精简日程工具（底层复用 DSH schedule）；接下来继续推进 Core 评估上下文瘦身与性能优化。
 
 **她怎么带着心情说话**（AI 原生，不写死规则）：每轮回话前给她的是她自己的东西——此刻的感受、心里还留着的、她上次评估里自己定的“想怎么在场”（态度、想接着聊的、先不碰的）、她对眼下的理解、心事；比平时明显的分数只当事实附上。语气怎么变由模型按人设自己拿捏，插件不把分数翻译成固定说法。
 
@@ -97,7 +97,7 @@ DeepSeek Harness（桌面版 / 无头）
 
 | 阶段 | 内容 | 可见结果 | 状态 |
 |---|---|---|---|
-| M0 | 基线；旧代码挪到 `legacy/`；隔离的 DSH 开发实例（独立 DSH_HOME，不碰你本机的 `~/.dsh`）；离线假模型 | 能在浏览器里打开开发版 DSH | ✅ |
+| M0 | 基线；旧代码曾暂放 `legacy/`（现已退役至 git 历史）；隔离的 DSH 开发实例（独立 DSH_HOME，不碰你本机的 `~/.dsh`）；离线假模型 | 能在浏览器里打开开发版 DSH | ✅ |
 | M1 | `dsh-kin` 骨架：心智常驻进程、KIN 预设、人格、回忆注入、对话入库 | 在 DSH 原生对话里选 KIN 聊天，KIN 记得聊过的事 | ✅ `npm run e2e` 12 项 |
 | M2 | KIN 页面：自己的聊天框、她的小世界（此刻 / 探索 / 日记 / 梦 / 信 / 回忆）、页面内设置 | 侧栏点 KIN 就能聊、能看她、能改她 | ✅ `npm run e2e` 15 项（含各页面路由） |
 | M3 | 两条模型线 + 回退 + 拖动排序 | 设置里拖动排序，故障自动切换 | ✅ e2e 里第一条路线不存在，自动换到第二条 |
@@ -112,4 +112,4 @@ Core 瘦身已做一轮：core 152K → 93K 行（src 61K → 52K，tests 43K �
 ## 边界
 
 - 开发全程用合成数据和本地假模型；真实模型、真实微信 / 飞书账号、上线和上线后观察由你来做。
-- 目标 DSH 版本：你桌面版当前的 0.2.1-rc.5（`engines.dsh` 声明），避免只在 0.2.2 才有的接口。
+- 目标 DSH 版本：`>=0.2.2-rc.5 <0.3.0`（`kin/package.json` 的 `engines.dsh` 声明），需要 Node `>=24.9.0`。

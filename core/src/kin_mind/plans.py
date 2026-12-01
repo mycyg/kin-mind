@@ -19,12 +19,14 @@ from .model_runtime import verified_decision
 from .state import project, timestamp
 
 
-def local_time(value):
+def local_time(value, *, mind=None, zone=None):
     if value is None:
         return None
     dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=ZoneInfo("Asia/Singapore"))
+        from .dialogue import configured_zoneinfo
+        tz = ZoneInfo(zone) if isinstance(zone, str) else (zone or configured_zoneinfo(mind))
+        dt = dt.replace(tzinfo=tz)
     return dt.isoformat()
 
 
@@ -190,8 +192,9 @@ class AutonomousPlans:
                 found=json.loads(existing[0])
                 if not recipient.belongs(found):raise Missing("Plan belongs to another recipient")
                 return found
+            from .dialogue import configured_timezone
             plan = {"recipient_person_id": recipient.current(), "id": identifier, "key": p.key, "revision": 1, "status": "active", "created_at": self.mind.clock(),
-                    "desire_id": p.desire_id, "steps": [], "timezone": "Asia/Singapore"}
+                    "desire_id": p.desire_id, "steps": [], "timezone": configured_timezone(self.mind, conn=conn)}
         else:
             plan = self.get(conn, identifier)
             if plan["revision"] != p.expected_revision:
@@ -219,7 +222,8 @@ class AutonomousPlans:
                         raise Conflict("Only contact plan steps link an activity sharing reference")
                     from .activities import validate_activity_ref
                     definition["activity_ref"] = validate_activity_ref(self.mind, definition["activity_ref"], conn=conn)
-                definition.update(not_before=local_time(s.not_before), not_after=local_time(s.not_after))
+                definition.update(not_before=local_time(s.not_before, zone=plan["timezone"]),
+                                  not_after=local_time(s.not_after, zone=plan["timezone"]))
                 if s.not_before and s.not_after and timestamp(definition["not_before"]) >= timestamp(definition["not_after"]):
                     raise ValueError("Time window must end after it begins")
                 old = previous.get(s.id)
@@ -239,7 +243,7 @@ class AutonomousPlans:
             if any(previous[i]["state"] in {"running", "completed", "unconfirmed"} for i in removed):
                 raise Conflict("Keep executed steps in plan history")
             plan["steps"] = updated
-        review_at = local_time(p.next_review_at)
+        review_at = local_time(p.next_review_at, zone=plan["timezone"])
         if not review_at or timestamp(review_at) <= timestamp(self.mind.clock()):
             # As when omitted: review this revision now. A time already past may have fired
             # before, and a due review wakes only once per distinct time.
@@ -284,7 +288,7 @@ class AutonomousPlans:
         goal = str(request.get("goal") or request.get("request") or "").strip()
         reason = str(request.get("reason") or "").strip() or goal
         try:
-            not_before = local_time(request.get("not_before"))
+            not_before = local_time(request.get("not_before"), mind=self.mind)
         except (TypeError, ValueError):
             not_before = None
         if not task_id or not goal:
@@ -380,7 +384,7 @@ class AutonomousPlans:
                        and d.procedure_ids == stored.get("procedure_ids", []) and d.conditions_met == stored.get("conditions_met", [])
                        and optimized(conn, self.scope, "plan_review_record_only"))
         now = timestamp(self.mind.clock())
-        review_at = local_time(d.next_review_at) or (now + timedelta(minutes=20)).isoformat()
+        review_at = local_time(d.next_review_at, zone=plan["timezone"]) or (now + timedelta(minutes=20)).isoformat()
         if timestamp(review_at) <= now:
             # A due review wakes once per distinct time. A time already past may be one that has
             # fired, which would leave this plan without any due review: treat it as omitted.
@@ -716,9 +720,10 @@ class AutonomousPlans:
             shown = self.manifest(conn, plans) if manifest else None
         # The page size the query used, not the one asked for (K2-07).
         from .decision_context import PLAN_STATE_MEANINGS
+        from .dialogue import configured_timezone
         result = {"plans": plans, "state_meanings": PLAN_STATE_MEANINGS,
                   "next_cursor": cursor + taken if len(plans) == min(100, max(1, limit)) and not identifier else None,
-                  "timezone": "Asia/Singapore"}
+                  "timezone": configured_timezone(self.mind)}
         return {**result, "manifest": shown} if manifest else result
 
     def _execution_view(self, conn, plan, step, state):
@@ -816,56 +821,80 @@ class AutonomousPlans:
                     emitted.append(review)
         return emitted
 
-    def claim(self, actor, owner, *, foreground=False):
+    @staticmethod
+    def _explicit_scope():
+        from .companion_view import ACTIVE_VIEW
+        return recipient.OPERATIONAL_TARGET.get() is not None or ACTIVE_VIEW.get() is not None
+
+    @staticmethod
+    def _run_recipient(run_data):
+        from .companions import person_a
+        return run_data.get("recipient_person_id") or person_a
+
+    def claim(self, actor, owner, *, foreground=False, recipient_person_id=None):
         if actor not in {"create", "explore", "contact"}:
             raise ValueError("Only Kin executors can claim a step")
-        with self.engine.db.connect(write=True) as conn:
-            if foreground or not enabled(conn, self.scope, "autonomous_plans") or (actor == "create" and not enabled(conn, self.scope, "creative_execution")):
-                return {"state": "waiting", "reason": "foreground-or-feature-disabled"}
-            from .model_lanes import foreground_active
-            # Machine-wide, like every other yield to the user: a scope isolates data, not attention.
-            # Kin's own creation runs beside 用户甲's chat instead (model_lanes.FOREGROUND_EXEMPT).
-            if actor != "create" and foreground_active(conn, self.scope):
-                return {"state": "waiting", "reason": "user-work-priority"}
-            if actor == "create" and not enabled(conn, self.scope, "records"):
-                return {"state": "waiting", "reason": "result-memory-disabled"}
-            # A run whose lease has run out has no executor left: the one that held it lived in a
-            # host that is gone, or lost the claim's answer. It is taken back here, on the next
-            # claim, not only at a start-up that happens to come late enough (K2-01).
-            for row in conn.execute("SELECT * FROM mind_plan_runs WHERE scope=? AND " + recipient.predicate() + " AND actor=? AND state='running' AND lease_until<=?",
-                                    (self.scope, actor, time.time())).fetchall():
-                self._reclaim(conn, row, "lease-expired")
-            active = conn.execute("SELECT id FROM mind_plan_runs WHERE scope=? AND " + recipient.predicate() + " AND actor=? AND state IN ('running','unconfirmed')", (self.scope, actor)).fetchone()
-            if active:
-                return {"state": "waiting", "reason": "executor-reserved", "run_id": active[0]}
-            rows = conn.execute("SELECT data FROM mind_plans WHERE scope=? AND " + recipient.predicate() + " AND status='active' ORDER BY next_review,id", (self.scope,)).fetchall()
-            state = self.mind._load(conn) if rows else None
-            # Kin's own creations stop for the day at a cap the operator set; 用户甲's go on (play.left).
-            # No cap set (`None`) is not a cap of zero: only an explicit count that ran out stops her.
-            from .play import config as play_config, left
-            room = left(conn, self.scope, self.mind.clock(), play_config(conn))["create"]
-            capped = actor == "create" and room is not None and room <= 0
-            limited = False
-            for row in rows:
-                plan = json.loads(row[0])
-                for step in plan["steps"]:
-                    if step["actor"] != actor or self.waiting_reason(conn, plan, step, state):
-                        continue
-                    origin = owner_origin(plan, step)
-                    if capped and not origin:
-                        limited = True
-                        continue
-                    run_id = "plan_run_" + digest([self.scope, plan["id"], step["id"], step["revision"]])[:32]
-                    attempt = {"recipient_person_id": recipient.current(), "id": run_id, "plan_id": plan["id"], "step_id": step["id"], "plan_revision": plan["revision"],
-                               "step_revision": step["revision"], "actor": actor, "decision": step["decision"], "state": "running",
-                               "energy_activity_id": "plan:" + digest([plan["id"], step["id"], step["goal"], step["completion"]])[:40],
-                               "started_at": self.mind.clock(), "owner": owner, "fence": 1, **({"origin": "owner"} if origin else {})}
-                    conn.execute("INSERT INTO mind_plan_runs VALUES(?,?,?,?,?,?,?,?,?,?)", (run_id, self.scope, plan["id"], step["id"], actor, "running", time.time() + 90, owner, 1, self._row(conn, "mind_plan_runs", attempt)))
-                    step.update(state="running", run_id=run_id)
-                    plan["revision"] += 1
-                    self._save(conn, plan, "claim:" + run_id)
-                    return {"state": "claimed", "run": attempt, "plan": plan, "step": step}
-        return {"state": "waiting", "reason": "daily-limit-reached" if limited else "no-current-decision"}
+        from contextlib import nullcontext
+        from .companions import person_a
+        if recipient_person_id in ("all", "any"):
+            all_recipients, scope_ctx = True, nullcontext()
+        elif recipient_person_id is not None:
+            all_recipients, scope_ctx = False, recipient.target_scope(self.mind, recipient_person_id)
+        elif self._explicit_scope():
+            all_recipients, scope_ctx = False, nullcontext()
+        else:
+            all_recipients, scope_ctx = True, nullcontext()
+        with scope_ctx:
+            pred = "" if all_recipients else (" AND " + recipient.predicate())
+            with self.engine.db.connect(write=True) as conn:
+                if foreground or not enabled(conn, self.scope, "autonomous_plans") or (actor == "create" and not enabled(conn, self.scope, "creative_execution")):
+                    return {"state": "waiting", "reason": "foreground-or-feature-disabled"}
+                from .model_lanes import foreground_active
+                # Machine-wide, like every other yield to the user: a scope isolates data, not attention.
+                # Kin's own creation runs beside 用户甲's chat instead (model_lanes.FOREGROUND_EXEMPT).
+                if actor != "create" and foreground_active(conn, self.scope):
+                    return {"state": "waiting", "reason": "user-work-priority"}
+                if actor == "create" and not enabled(conn, self.scope, "records"):
+                    return {"state": "waiting", "reason": "result-memory-disabled"}
+                # A run whose lease has run out has no executor left: the one that held it lived in a
+                # host that is gone, or lost the claim's answer. It is taken back here, on the next
+                # claim, not only at a start-up that happens to come late enough (K2-01).
+                for row in conn.execute("SELECT * FROM mind_plan_runs WHERE scope=?" + pred + " AND actor=? AND state='running' AND lease_until<=?",
+                                        (self.scope, actor, time.time())).fetchall():
+                    self._reclaim(conn, row, "lease-expired")
+                active = conn.execute("SELECT id FROM mind_plan_runs WHERE scope=?" + pred + " AND actor=? AND state IN ('running','unconfirmed')", (self.scope, actor)).fetchone()
+                if active:
+                    return {"state": "waiting", "reason": "executor-reserved", "run_id": active[0]}
+                rows = conn.execute("SELECT data FROM mind_plans WHERE scope=?" + pred + " AND status='active' ORDER BY next_review,id", (self.scope,)).fetchall()
+                state = self.mind._load(conn) if rows else None
+                # Kin's own creations stop for the day at a cap the operator set; 用户甲's go on (play.left).
+                # No cap set (`None`) is not a cap of zero: only an explicit count that ran out stops her.
+                from .play import config as play_config, left
+                room = left(conn, self.scope, self.mind.clock(), play_config(conn))["create"]
+                capped = actor == "create" and room is not None and room <= 0
+                limited = False
+                for row in rows:
+                    plan = json.loads(row[0])
+                    plan_person = plan.get("recipient_person_id") or person_a
+                    with recipient.target_scope(self.mind, plan_person):
+                        for step in plan["steps"]:
+                            if step["actor"] != actor or self.waiting_reason(conn, plan, step, state):
+                                continue
+                            origin = owner_origin(plan, step)
+                            if capped and not origin:
+                                limited = True
+                                continue
+                            run_id = "plan_run_" + digest([self.scope, plan["id"], step["id"], step["revision"]])[:32]
+                            attempt = {"recipient_person_id": plan_person, "id": run_id, "plan_id": plan["id"], "step_id": step["id"], "plan_revision": plan["revision"],
+                                       "step_revision": step["revision"], "actor": actor, "decision": step["decision"], "state": "running",
+                                       "energy_activity_id": "plan:" + digest([plan["id"], step["id"], step["goal"], step["completion"]])[:40],
+                                       "started_at": self.mind.clock(), "owner": owner, "fence": 1, **({"origin": "owner"} if origin else {})}
+                            conn.execute("INSERT INTO mind_plan_runs VALUES(?,?,?,?,?,?,?,?,?,?)", (run_id, self.scope, plan["id"], step["id"], actor, "running", time.time() + 90, owner, 1, self._row(conn, "mind_plan_runs", attempt)))
+                            step.update(state="running", run_id=run_id)
+                            plan["revision"] += 1
+                            self._save(conn, plan, "claim:" + run_id)
+                            return {"state": "claimed", "run": attempt, "plan": plan, "step": step}
+            return {"state": "waiting", "reason": "daily-limit-reached" if limited else "no-current-decision"}
 
     def note_shown(self, run_id, shown, mark=None):
         """What a claimed run's brief showed its executor besides the decision's evidence -- the
@@ -968,9 +997,45 @@ class AutonomousPlans:
             plan.update(revision=plan["revision"] + 1, **({} if held_off else {"next_review_at": self.mind.clock()}))
             self._finish(plan)
             self._save(conn, plan, "settle:" + run_id)
+            if state == "completed" and row["actor"] != "contact":
+                from .procedures import Procedures
+                Procedures(self.mind).record_plan_outcome(conn, run_id, plan, step, run)
             return run
 
-    def recover(self, *, workers_stopped=False):
+    def reopen_for_review(self, run_id, owner, fence):
+        """Re-open an interrupted `needs_verification` creation run so completion-review can resume
+        using the already-written workspace artifacts without re-running the creator."""
+        with self.engine.db.connect(write=True) as conn:
+            row = conn.execute("SELECT * FROM mind_plan_runs WHERE scope=? AND " + recipient.predicate() + " AND id=?", (self.scope, run_id)).fetchone()
+            if not row or row["owner"] != owner or row["fence"] != fence:
+                raise Conflict("Execution fence mismatch", target=run_id)
+            run = json.loads(row["data"])
+            res = run.get("result") or {}
+            if row["state"] != "interrupted" or res.get("resume_action") != "review-existing-artifacts":
+                raise Conflict("Run is not eligible to resume completion review",
+                               kind="runtime", code="creation-review-not-resumable", target=run_id)
+            plan = self.get(conn, row["plan_id"])
+            step = next(s for s in plan["steps"] if s["id"] == row["step_id"])
+            if plan["status"] != "active" or step.get("run_id") != run_id:
+                raise Conflict("Plan step is no longer active for this run",
+                               kind="runtime", code="creation-step-inactive", target=run_id)
+            if not self.mind._fresh(conn, run["decision"]["evidence"]) or not self.mind._fresh(conn, plan["evidence"]):
+                raise Conflict("Completion review dependencies changed before resume",
+                               kind="runtime", code="creation-dependencies-changed", target=run_id)
+            run["state"] = "running"
+            run.pop("finished_at", None)
+            conn.execute(
+                "UPDATE mind_plan_runs SET state='running',lease_until=?,data=? WHERE id=?",
+                (time.time() + 120, self._row(conn, "mind_plan_runs", run), run_id),
+            )
+            step["state"] = "running"
+            step["decision"] = run["decision"]
+            step["revision"] += 1
+            plan["revision"] += 1
+            self._save(conn, plan, "resume-review:" + run_id)
+            return run, plan, step
+
+    def recover(self, *, workers_stopped=False, all_recipients=False):
         """Return the executions a stopped host left running, and only those.
 
         The caller's `workers_stopped` is kept for the hosts that still send it and
@@ -982,9 +1047,10 @@ class AutonomousPlans:
             evidence = liveness.checks_enabled(conn, self.scope)
         if not evidence and not workers_stopped:
             raise Conflict("Recovery requires verified termination of previous executors")
+        pred = "" if all_recipients else (" AND " + recipient.predicate())
         recovered, held = [], []
         with self.engine.db.connect(write=True) as conn:
-            for row in conn.execute("SELECT * FROM mind_plan_runs WHERE scope=? AND " + recipient.predicate() + " AND state='running'", (self.scope,)).fetchall():
+            for row in conn.execute("SELECT * FROM mind_plan_runs WHERE scope=?" + pred + " AND state='running'", (self.scope,)).fetchall():
                 if evidence and row["lease_until"] > time.time():
                     held.append({"id": row["id"], "lease_until": row["lease_until"]})
                     continue
@@ -1004,14 +1070,15 @@ class AutonomousPlans:
         finish_recorded_execution(conn, self.mind, "work", run.get("energy_activity_id"), row["id"])
         run.update(state=state, reason=reason, checkpoint_retained=True, fence=row["fence"] + 1)
         conn.execute("UPDATE mind_plan_runs SET state=?,lease_until=0,fence=fence+1,data=? WHERE id=?", (state, self._row(conn, "mind_plan_runs", run), row["id"]))
-        plan = self.get(conn, row["plan_id"])
-        step = next(s for s in plan["steps"] if s["id"] == row["step_id"])
-        if step.get("run_id") == row["id"]:
-            step.update(state="unconfirmed" if state == "unconfirmed" else "waiting", revision=step["revision"] + 1)
-            step.pop("decision", None)
-            step.setdefault("receipts", []).append({"run_id": row["id"], "state": state, "reason": reason, "checkpoint_retained": True})
-        plan.update(revision=plan["revision"] + 1, next_review_at=self.mind.clock())
-        self._save(conn, plan, "reclaim:" + row["id"])
+        with recipient.target_scope(self.mind, self._run_recipient(run)):
+            plan = self.get(conn, row["plan_id"])
+            step = next(s for s in plan["steps"] if s["id"] == row["step_id"])
+            if step.get("run_id") == row["id"]:
+                step.update(state="unconfirmed" if state == "unconfirmed" else "waiting", revision=step["revision"] + 1)
+                step.pop("decision", None)
+                step.setdefault("receipts", []).append({"run_id": row["id"], "state": state, "reason": reason, "checkpoint_retained": True})
+            plan.update(revision=plan["revision"] + 1, next_review_at=self.mind.clock())
+            self._save(conn, plan, "reclaim:" + row["id"])
 
     def migrate_desires(self):
         """Preserve existing identities; migration grants no execution decision."""
@@ -1090,10 +1157,18 @@ class AutonomousPlans:
                         dimension = "initiative" if step["actor"] == "contact" else "curiosity"
                         strength = desire["strength"] if desire else round(project(state["dimensions"][dimension], self.mind.clock()))
                     command = step["decision"]["id"] + ":wish"
+                    now_ts = timestamp(self.mind.clock())
+                    review_ts = timestamp(plan["next_review_at"])
+                    floor_ts = now_ts + timedelta(hours=12)
+                    if step.get("not_after"):
+                        window_end = timestamp(step["not_after"])
+                        wish_expires_at = max(review_ts, min(floor_ts, window_end)).isoformat()
+                    else:
+                        wish_expires_at = max(review_ts, floor_ts).isoformat()
                     args = dict(command_id=command, agent_version=state["agent_version"], expected_revision=state["revision"],
                         evidence_ids=[r["record_id"] for r in step["decision"]["evidence"]], reason=step["decision"]["reason"],
                         content=step["goal"], topic=plan["goal"][:500], kind=step["actor"], strength=strength,
-                        expires_at=plan["next_review_at"], completion=step["completion"])
+                        expires_at=wish_expires_at, completion=step["completion"])
                     activity = step.get("activity_ref") or plan.get("activity_ref") or (desire or {}).get("activity_ref")
                     if activity and step["actor"] == "contact":
                         args["activity_ref"] = activity

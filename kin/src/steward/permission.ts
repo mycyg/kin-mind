@@ -14,7 +14,7 @@
  */
 import type {} from '@deepseek-ai/dsh-permission-presets'
 import type { Session } from '@deepseek-ai/dsh-session'
-import type { Host } from '../index.js'
+import { BadRequestError, type Host } from '../index.js'
 
 /** What the page can offer, in DSH's preset names, most careful first. */
 const OFFERED = ['workspace-write', 'auto', 'danger-full-access']
@@ -25,7 +25,10 @@ export type Permit = (session: Session, preset?: string) => void
 export function permission(host: Host): Permit {
   const saved = host.load<{ preset?: string }>('permission.json', {})
   const presets = () => host.ctx.get('permissionPresets')
-  const offered = () => OFFERED.filter((name) => presets()?.names.includes(name))
+  const offered = () => {
+    const names = presets()?.names
+    return Array.isArray(names) ? OFFERED.filter((name) => names.includes(name)) : []
+  }
   const current = () => {
     const names = offered()
     return names.find((name) => name === saved.preset) ?? (names.includes('danger-full-access') ? 'danger-full-access' : names[0])
@@ -35,7 +38,7 @@ export function permission(host: Host): Permit {
     GET: async () => ({ offered: offered(), current: current() ?? null }),
     POST: async (request) => {
       const { preset } = await host.body<{ preset: string }>(request)
-      if (!preset || !offered().includes(preset)) throw new Error('这个 DSH 里没有这一档权限')
+      if (!preset || !offered().includes(preset)) throw new BadRequestError('这个 DSH 里没有这一档权限')
       saved.preset = preset
       host.save('permission.json', saved)
       return { saved: true }
@@ -43,8 +46,9 @@ export function permission(host: Host): Permit {
   })
 
   return (session, preset) => {
+    const svc = presets()
     const name = preset ?? current()
     // DSH writes only what differs, so the same choice again changes nothing.
-    if (name) presets()!.set(session, name)
+    if (name && svc && (!Array.isArray(svc.names) || svc.names.includes(name))) svc.set(session, name)
   }
 }

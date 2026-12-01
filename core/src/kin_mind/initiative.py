@@ -206,17 +206,56 @@ def not_raised(conn, mind, ids):
     return frozenset(found)
 
 
+_MOMENTS_CACHE: dict[tuple, list[dict]] = {}
+_MOMENTS_CACHE_MAX = 32
+
+
 def _owner_message(ref):
+    from .companions import person_a
     metadata = ref.get("metadata") or {}
-    return (ref.get("authority") == "explicit" and metadata.get("role") == "user"
-            and metadata.get("host_event") == "message")
+    if not (ref.get("authority") == "explicit" and metadata.get("role") == "user"
+            and metadata.get("host_event") == "message"):
+        return False
+    speaker = metadata.get("speaker_person_id")
+    if speaker is not None and speaker != person_a:
+        return False
+    recip = metadata.get("recipient_person_id")
+    if recip is not None and recip != person_a:
+        return False
+    if metadata.get("conversation_kind") == "group":
+        return False
+    return True
+
+
+def _moments_signature(conn, mind, zone_name):
+    scope = mind.scope.key()
+    affect = conn.execute(
+        "SELECT COALESCE(MAX(revision),0), COUNT(*) FROM mind_events WHERE scope=? AND kind='affect'",
+        (scope,),
+    ).fetchone()
+    srcs = conn.execute(
+        "SELECT COUNT(*), COALESCE(SUM(deleted),0) FROM sources WHERE scope=?",
+        (scope,),
+    ).fetchone()
+    recs = conn.execute(
+        "SELECT COALESCE(MAX(revision),0), COALESCE(SUM(deleted),0) FROM records WHERE scope=?",
+        (scope,),
+    ).fetchone()
+    db_id = str(getattr(mind.engine.db, "path", id(mind.engine.db)))
+    return (db_id, scope, zone_name, tuple(affect), tuple(srcs), tuple(recs))
 
 
 def moments(conn, mind):
     """The shared moments the history holds, one per local day: {moment_id, date, topic, importance,
     cited}. See the module docstring for the rule."""
     from eventmem.core.db import Conflict, Missing
-    zone, best = ZoneInfo(ZONE), {}
+    from .dialogue import configured_timezone
+    zone_name = configured_timezone(mind, conn=conn)
+    sig = _moments_signature(conn, mind, zone_name)
+    cached = _MOMENTS_CACHE.get(sig)
+    if cached is not None:
+        return [dict(m, cited=list(m["cited"])) for m in cached]
+    zone, best = ZoneInfo(zone_name), {}
     rows = conn.execute("SELECT id,json_extract(data,'$.request.understanding') AS understanding FROM mind_events "
                         "WHERE scope=? AND kind='affect' AND json_extract(data,'$.request.understanding.basis') IN (?,?) "
                         "AND CAST(json_extract(data,'$.request.understanding.importance') AS INTEGER)>=? ORDER BY revision",
@@ -245,11 +284,17 @@ def moments(conn, mind):
                   "importance": importance, "cited": sorted({*cited, *(r["source_id"] for r in refs)})}
         if day not in best or importance > best[day]["importance"]:
             best[day] = moment
-    return [best[day] for day in sorted(best)]
+    result = [best[day] for day in sorted(best)]
+    if len(_MOMENTS_CACHE) >= _MOMENTS_CACHE_MAX:
+        _MOMENTS_CACHE.pop(next(iter(_MOMENTS_CACHE)))
+    _MOMENTS_CACHE[sig] = [dict(m, cited=list(m["cited"])) for m in result]
+    return result
 
 
-def local_day(at):
-    return timestamp(at).astimezone(ZoneInfo(ZONE)).date()
+def local_day(at, *, mind=None, conn=None, zone=None):
+    from .dialogue import configured_zoneinfo
+    tz = ZoneInfo(zone) if isinstance(zone, str) else (zone or configured_zoneinfo(mind, conn=conn))
+    return timestamp(at).astimezone(tz).date()
 
 
 def anniversaries_on(conn, mind, day, shared=None):
@@ -266,7 +311,7 @@ def anniversaries_on(conn, mind, day, shared=None):
 
 def anniversaries_today(conn, mind, at):
     """Today's anniversaries of shared moments, oldest moment first, at most ANNIVERSARIES_SHOWN."""
-    return anniversaries_on(conn, mind, local_day(at))
+    return anniversaries_on(conn, mind, local_day(at, mind=mind, conn=conn))
 
 
 # The calendar page's read (`anniversaries`): how many days one request may cover, and the words

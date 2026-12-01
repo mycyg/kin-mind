@@ -36,6 +36,8 @@ CREATE TABLE IF NOT EXISTS mind_runtime_events(
  kind TEXT NOT NULL,occurred_at TEXT NOT NULL,digest TEXT NOT NULL,data TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS mind_runtime_scope ON mind_runtime_events(scope,seq);
 CREATE INDEX IF NOT EXISTS mind_runtime_time ON mind_runtime_events(scope,julianday(occurred_at),seq);
+CREATE INDEX IF NOT EXISTS mind_runtime_source ON mind_runtime_events(json_extract(data,'$.source_id'));
+CREATE INDEX IF NOT EXISTS mind_runtime_scope_source ON mind_runtime_events(scope,json_extract(data,'$.source_id'));
 CREATE TABLE IF NOT EXISTS mind_memory_nodes(
  id TEXT PRIMARY KEY,scope TEXT NOT NULL,kind TEXT NOT NULL,revision INTEGER NOT NULL,
  updated_at TEXT NOT NULL,data TEXT NOT NULL);
@@ -140,6 +142,7 @@ DEFAULTS = {"native_window_context": False, "records": False, "semantic": False,
             # document keeps the wishes active within `desire_retention_days`, at most the
             # `desire_retention_keep` newest, and whatever an open execution still holds.
             "desire_archive": False, "desire_retention_days": 7, "desire_retention_keep": 10,
+            "concern_archive": True, "concern_retention_days": 7, "concern_retention_keep": 10,
             # Default on, read through autonomy_schema.optimized(): an archived record becomes a
             # short memory in Kin's own voice, written by DeepSeek in the background
             # (archive_memory). Off, nothing is sent and the queue waits.
@@ -162,7 +165,7 @@ DEFAULTS = {"native_window_context": False, "records": False, "semantic": False,
             # `metrics_name_ring` gives the telemetry table a ring per name instead of one
             # shared ring; off is the shared ring, unchanged. `vector_optimize` unlocked an
             # operator command that is gone; the key stays so a store that set it still reads.
-            "context_cache_sweep": False, "metrics_name_ring": False, "vector_optimize": False,
+            "context_cache_sweep": False, "metrics_name_ring": True, "vector_optimize": False,
             # Companion continuity (2026-10-01), all four off and all four read as an explicit true
             # (autonomy_schema.enabled() or the stored settings); off, each is the previous
             # behaviour byte for byte. `checkpoint_texture`: the checkpoint's sourced summary also
@@ -402,7 +405,7 @@ class MemoryContinuity:
                     "trait_ledger", "behavior_chain", "expression_intent", "next_move_audit",
                     "wish_version_review",
                     "evidence_key_index", "history_legacy_guard", "liveness_checks",
-                    "history_patches", "desire_archive", "archive_memory",
+                    "history_patches", "desire_archive", "concern_archive", "archive_memory",
                     "exploration_decision_archive", "sealed_entries",
                     "context_cache_sweep", "metrics_name_ring", "vector_optimize", "deferred_routes",
                     "checkpoint_texture", "window_notes", "timed_concerns", "anti_retreat", "dreams", "diary_replies", "anniversaries",
@@ -417,6 +420,12 @@ class MemoryContinuity:
         if "desire_retention_keep" in values and (type(values["desire_retention_keep"]) is not int
                                                   or not max(1, KEEP_RANGE[0]) <= values["desire_retention_keep"] <= KEEP_RANGE[1]):
             raise ValueError("A wish retention cap is a whole number of wishes, at least one")
+        if "concern_retention_days" in values and (type(values["concern_retention_days"]) is not int
+                                                   or not DAYS_RANGE[0] <= values["concern_retention_days"] <= DAYS_RANGE[1]):
+            raise ValueError("A concern retention window is a whole number of days")
+        if "concern_retention_keep" in values and (type(values["concern_retention_keep"]) is not int
+                                                   or not KEEP_RANGE[0] <= values["concern_retention_keep"] <= KEEP_RANGE[1]):
+            raise ValueError("A concern retention cap is a whole number of concerns")
         with self.engine.db.connect(write=True) as conn:
             previous = self.settings(conn)
             config = previous | values
@@ -1133,7 +1142,10 @@ class MemoryContinuity:
 
         Returns what the host dropped item by item (memory_items), shaped like a refused section."""
         items = memory_items.Items(conn, optimized(conn, self.scope.key(), memory_items.SWITCH))
-        routes = items.run(lambda: self._apply_items(conn, items, assessment, refs, event_id, receipt))
+        soft_about_ids = bool(job and job.get("stimulus") in {"memory-enrichment", "memory-backfill"})
+        attempt = int((job or {}).get("attempts") or 1)
+        routes = items.run(lambda: self._apply_items(conn, items, assessment, refs, event_id, receipt,
+                                                     soft_about_ids=soft_about_ids, attempt=attempt))
         if deferrals_shown is not None:
             from . import event_deferrals
             # After the routes: one this assessment placed is gone, every other it was shown is looked at once more.
@@ -1166,7 +1178,7 @@ class MemoryContinuity:
             recipient.save_cursor(conn,self.scope.key(),"mind_semantic_cursor",seq=through_seq,next_at=next_at,data=data)
         return items.records()
 
-    def _apply_items(self, conn, items, assessment, refs, event_id, receipt):
+    def _apply_items(self, conn, items, assessment, refs, event_id, receipt, *, soft_about_ids=False, attempt=1):
         """One pass over every item of the section; memory_items repeats it when a cascade reaches back.
         Returns what the committed event routes answered, which memory_formation reads."""
         allowed_sources = {r["source_id"] for r in refs}
@@ -1231,17 +1243,37 @@ class MemoryContinuity:
             with items.item("note", key) as live:
                 if not live:
                     continue
+                kept_about, dropped_about = [], []
                 for index, identifier in enumerate(note.about_ids):
+                    resolved = resolve(identifier)
                     try:
-                        roots = self._record_ids(conn, resolve(identifier))
+                        roots = self._record_ids(conn, resolved)
                     except Missing as error:
+                        # In background enrichment/backfill, drop unrecognized optional about_ids
+                        # with a soft warning rather than failing/quarantining the whole run
+                        # (still surfacing attempt-1 person:/group: identity ID hints).
+                        if soft_about_ids and not (attempt <= 1 and identifier.startswith(("person:", "group:"))):
+                            dropped_about.append(identifier)
+                            conn.execute(
+                                "INSERT INTO metrics(name,value,created_at,data) VALUES(?,?,?,?)",
+                                ("memory_about_id_dropped", 1, self.mind.clock(),
+                                 dumps({"field": "memory." + key + ".about_ids[" + str(index) + "]"})))
+                            continue
                         error.target = identifier
                         error.field = "memory." + key + ".about_ids[" + str(index) + "]"
                         error.hint = MEMORY_LINK_HELP
                         raise
+                    kept_about.append(resolved)
                     for root in roots:
                         if aliases[note.key] != root:
                             self.engine._relation(conn, aliases[note.key], "about", root, {"basis": "inferred", "event_id": event_id})
+                if dropped_about:
+                    rec_row = conn.execute("SELECT data FROM records WHERE id=?", (aliases[note.key],)).fetchone()
+                    if rec_row:
+                        rec_data = json.loads(rec_row[0])
+                        rec_data.setdefault("attributes", {})["about_ids"] = kept_about
+                        rec_data["attributes"]["about_ids_dropped_count"] = len(dropped_about)
+                        conn.execute("UPDATE records SET data=? WHERE id=?", (dumps(rec_data), aliases[note.key]))
         for key, link in zip(memory_items.positions("links", assessment.links), assessment.links):
             with items.item("link", key, needs=(link.subject, link.object)) as live:
                 if not live:
@@ -1308,15 +1340,37 @@ class MemoryContinuity:
             raise Conflict("Linked memory needs review")
         return node.get("record_ids", []) or [r["record_id"] for r in self.mind._evidence(conn, node["source_ids"])]
 
-    def access(self, session, identifier, revision, depth, *, origin="automatic_injection", usage_id=None):
-        if depth not in {"index", "summary", "original", "used", "shared"}:
-            raise ValueError("Unknown access depth")
-        with self.engine.db.connect(write=True) as conn:
-            conn.execute("INSERT OR IGNORE INTO mind_memory_access VALUES(?,?,?,?,?,?)",
-                         (self.scope.key(), session, identifier, revision, depth, self.mind.clock()))
-            if depth != "index" and (self.settings(conn)["temperature_shadow"] or self.settings(conn)["usage_reinforcement"]):
-                from .lifecycle import record_usage
-                from .reinforcement import input_key
-                record_usage(conn, self.scope.key(), identifier,
-                             input_key(conn, self.scope.key(), usage_id) or digest([session, self.mind.clock()[:10]]),
-                             origin, self.mind.clock(), {"depth": depth, "revision": revision})
+    def access(self, session, identifier, revision, depth, *, origin="automatic_injection", usage_id=None, conn=None):
+        self.access_many(session, [(identifier, revision, depth)], origin=origin, usage_id=usage_id, conn=conn)
+
+    def access_many(self, session, entries, *, origin="automatic_injection", usage_id=None, conn=None):
+        """Record one or more memory accesses in a single write transaction."""
+        entries = list(entries)
+        for _, _, depth in entries:
+            if depth not in {"index", "summary", "original", "used", "shared"}:
+                raise ValueError("Unknown access depth")
+        if not entries:
+            return
+
+        def _apply(tx):
+            at = self.mind.clock()
+            scope_key = self.scope.key()
+            tx.executemany(
+                "INSERT OR IGNORE INTO mind_memory_access VALUES(?,?,?,?,?,?)",
+                [(scope_key, session, identifier, revision, depth, at) for identifier, revision, depth in entries],
+            )
+            non_index = [(identifier, revision, depth) for identifier, revision, depth in entries if depth != "index"]
+            if non_index:
+                cfg = self.settings(tx)
+                if cfg["temperature_shadow"] or cfg["usage_reinforcement"]:
+                    from .lifecycle import record_usage
+                    from .reinforcement import input_key
+                    resolved_key = input_key(tx, scope_key, usage_id) or digest([session, at[:10]])
+                    for identifier, revision, depth in non_index:
+                        record_usage(tx, scope_key, identifier, resolved_key, origin, at, {"depth": depth, "revision": revision})
+
+        if conn is not None:
+            _apply(conn)
+            return
+        with self.engine.db.connect(write=True) as tx:
+            _apply(tx)

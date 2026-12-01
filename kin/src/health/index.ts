@@ -7,7 +7,7 @@
  * plugin's own reload, so what is left is the owner's: freeze her heartbeat (every lane, her proactive contact
  * with it) and the memory worker, and see what is still under way.
  */
-import type { Host } from '../index.js'
+import { BadRequestError, type Host } from '../index.js'
 import { daily, LANE_NAMES, selfCheck, watch, type Finding } from './checks.js'
 
 const MINUTE = 60_000
@@ -115,7 +115,7 @@ export function health(host: Host) {
     replies: host.timeline.list(),
   })
 
-  host.route('/api/kin/health', { GET: async () => view() })
+  host.route('/api/kin/health', { GET: async () => view() }, { allowBeforeReady: true })
   host.route('/api/kin/health/check', {
     POST: async () => {
       const needsDaily = Object.values(state.problems).some((problem) => problem.from === 'daily') || state.days.at(-1)?.ok === false
@@ -126,7 +126,7 @@ export function health(host: Host) {
   host.route('/api/kin/health/freeze', {
     POST: async (request) => {
       const { frozen } = await host.body<{ frozen: boolean }>(request)
-      if (typeof frozen !== 'boolean') throw new Error('要说清楚是冻结还是解冻')
+      if (typeof frozen !== 'boolean') throw new BadRequestError('要说清楚是冻结还是解冻')
       if (frozen !== Boolean(state.frozen)) {
         state.frozen = frozen ? { since: new Date().toISOString() } : null
         heartbeat.freeze(frozen)
@@ -135,7 +135,20 @@ export function health(host: Host) {
         void host.ctx.get('kinCalendar')?.rest()
         host.log(frozen ? 'frozen by the owner: her heartbeat and memory worker rest' : 'thawed by the owner')
       }
+      // If thawing right after a restart while startup recovery is still in flight, wait briefly for
+      // `host.ready` (never failing the route if boot fails) so the heartbeat timer & worker arm before returning.
+      if (!frozen && (!heartbeat.running || !heartbeat.lastMinute)) {
+        let timer: NodeJS.Timeout | undefined
+        const settled = await Promise.race([
+          host.ready.then(() => true, () => false),
+          new Promise<boolean>((resolve) => {
+            timer = setTimeout(() => resolve(false), 15_000)
+            timer.unref()
+          }),
+        ]).finally(() => clearTimeout(timer))
+        if (settled && !heartbeat.frozen) heartbeat.ensureBeating?.()
+      }
       return view()
     },
-  })
+  }, { allowBeforeReady: true })
 }

@@ -1,0 +1,26 @@
+{
+  "mode": "offline-static-development",
+  "provider": {
+    "id": "provider-a",
+    "baseUrl": "https://model.invalid",
+    "apiKey": "SYNTHETIC_UNUSED"
+  },
+  "participants": [
+    {
+      "id": "person_a",
+      "name": "用户甲"
+    },
+    {
+      "id": "person-b",
+      "name": "用户乙"
+    }
+  ],
+  "channels": [
+    "web",
+    "channel-a",
+    "channel-b"
+  ],
+  "memory": [],
+  "agenda": [],
+  "productionAccess": false
+}

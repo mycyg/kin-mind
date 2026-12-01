@@ -25,6 +25,8 @@
   background: rgb(226 119 159 / .12); color: color-mix(in srgb, var(--kin-rose) 70%, var(--kin-ink));
 }
 .kin-sent { margin-top: 6px; padding-top: 4px; border-top: 1px solid var(--kin-hairline); font-size: 13px; }
+.kin-sent-row { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.kin-sent-acts { display: inline-flex; align-items: center; gap: 8px; flex: none; }
 .kin-sent-words { font-family: var(--kin-voice); }
 .kin-reach-rules { margin: 8px 0 0; }
 
@@ -32,6 +34,5 @@
   .kin-reach-row { grid-template-columns: 7em minmax(0, 1fr) auto; grid-template-areas: "name why last"; align-items: baseline; }
 }
 
-/* A sticker sits in her bubble at sticker size; a voice clip is a player with her words under it. */
+/* A sticker sits in her bubble at sticker size. */
 .kin-sticker { display: block; max-width: 140px; max-height: 140px; border-radius: 12px; }
-.kin-audio { display: block; width: 240px; max-width: 100%; height: 34px; margin-bottom: 4px; }

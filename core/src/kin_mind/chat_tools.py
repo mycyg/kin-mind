@@ -17,6 +17,8 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import threading
+import weakref
 
 from mcp.server.fastmcp.exceptions import ToolError
 
@@ -37,9 +39,29 @@ CHAT_TOOLS = (
 )
 
 
+_SERVERS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_SERVER_LOCK = threading.Lock()
+
+
 def _server(engine):
-    from eventmem.core.mcp import create_mcp
-    return create_mcp(engine)
+    """Cache the FastMCP server per Engine instance instead of rebuilding on every chat tool call."""
+    with _SERVER_LOCK:
+        try:
+            cached = _SERVERS.get(engine)
+        except TypeError:
+            cached = getattr(engine, "_chat_mcp_server", None)
+        if cached is not None:
+            return cached
+        from eventmem.core.mcp import create_mcp
+        server = create_mcp(engine)
+        try:
+            _SERVERS[engine] = server
+        except TypeError:
+            try:
+                setattr(engine, "_chat_mcp_server", server)
+            except Exception:  # noqa: BLE001 - uncacheable synthetic stub
+                pass
+        return server
 
 
 def _unscoped(schema):

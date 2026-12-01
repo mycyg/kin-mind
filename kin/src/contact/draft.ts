@@ -146,9 +146,9 @@ export function decide(text: string): Decision | undefined {
   return { action: 'wait', bubbles: [], ...common, condition, ...(condition === 'time' ? { retry_after_seconds: seconds } : {}) }
 }
 
-/** The last JSON object the text ends with, whatever comes before it. */
+/** The last JSON object the text ends with (allowing trailing fences/punctuation), whatever comes before it. */
 function finalObject(text: string): unknown {
-  const end = text.replace(/[\s`~]*$/, '').length
+  const end = text.replace(/[\s`~。．.！!？?；;，,）)\]]*$/, '').length
   if (text[end - 1] !== '}') return
   for (let start = text.lastIndexOf('{', end - 1); start >= 0; start = start > 0 ? text.lastIndexOf('{', start - 1) : -1) {
     try {

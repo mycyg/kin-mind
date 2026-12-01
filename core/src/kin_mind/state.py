@@ -405,11 +405,12 @@ class Mind(Continuity):
         from .drives import SCHEMA as DRIVES_SCHEMA
         from .archive_memory import SCHEMA as ARCHIVE_MEMORY_SCHEMA
         from .autonomy_schema import SCHEMA as AUTONOMY_SCHEMA
+        from .concern_archive import SCHEMA as CONCERN_ARCHIVE_SCHEMA
         from .desire_archive import SCHEMA as DESIRE_ARCHIVE_SCHEMA
         from .evidence_refs import SCHEMA as EVIDENCE_REF_SCHEMA
         from .exploration_decision_archive import SCHEMA as DECISION_ARCHIVE_SCHEMA
         if not ensure_schema(self.engine, "mind", SCHEMA + recipient.CURSOR_SCHEMA + ";" + CONTINUITY_SCHEMA + AUTONOMY_SCHEMA
-                             + DESIRE_ARCHIVE_SCHEMA + DECISION_ARCHIVE_SCHEMA + ARCHIVE_MEMORY_SCHEMA
+                             + DESIRE_ARCHIVE_SCHEMA + CONCERN_ARCHIVE_SCHEMA + DECISION_ARCHIVE_SCHEMA + ARCHIVE_MEMORY_SCHEMA
                              + EVIDENCE_REF_SCHEMA + ENERGY_SCHEMA + DRIVES_SCHEMA):
             return
         with self.engine.db.connect() as conn:
@@ -1497,7 +1498,9 @@ class Mind(Continuity):
         if desire.get("exploration_id") and request.action in {"create", "start", "resume", "update"}:
             # The decision this wish now rests on is in the document, brought back if it had moved.
             from .exploration_decision_archive import revive
-            desire["sharing_revision"] = revive(self, conn, state, desire["exploration_id"])["revision"]
+            from .exploration_decisions import decision_key
+            key = decision_key(desire["exploration_id"], desire.get("recipient_person_id"))
+            desire["sharing_revision"] = revive(self, conn, state, key)["revision"]
         if request.concern_ids is not None:
             links = self._resolve_concern_links(conn, state, request.concern_ids)
             desire.update(concern_ids=list(links), concern_revisions=links)
@@ -1851,6 +1854,10 @@ class Mind(Continuity):
             # here does not read the move as a hundred wishes having ceased to exist. Present only
             # once something has moved, so a store that never archives sees the view it always did.
             view[DESIRE_ARCHIVE] = {"count": moved}
+        from .concern_archive import STATE_KEY as CONCERN_ARCHIVE
+        moved_concerns = (state.get(CONCERN_ARCHIVE) or {}).get("count") or 0
+        if moved_concerns:
+            view[CONCERN_ARCHIVE] = {"count": moved_concerns}
         # What a reader of the view is shown of a reference -- the read, and the wishes a contact
         # attempt is offered and keeps -- is what the document keeps of one once it is marked:
         # never its source's metadata, marked or not (evidence_refs, 2026-09-28).
@@ -1967,7 +1974,7 @@ class Mind(Continuity):
                             "AND json_extract(data,'$.authority')='explicit' "
                             "AND json_extract(data,'$.metadata.role')='user' "
                             "AND json_extract(data,'$.metadata.host_event')='message' "
-                            "AND json_extract(data,'$.metadata.channel') IN ('wechat','feishu') "
+                            "AND json_extract(data,'$.metadata.channel') IN ('wechat','feishu','app','desktop') "
                             "AND COALESCE(json_extract(data,'$.metadata.recipient_person_id'),json_extract(data,'$.metadata.speaker_person_id'),'person:person_a')=? LIMIT 1",
                             (self.scope.key(), wait.get("since", at), recipient.current()),
                         ).fetchone())

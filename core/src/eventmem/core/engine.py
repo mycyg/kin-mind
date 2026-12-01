@@ -129,109 +129,127 @@ class Engine:
             and source.metadata.get("role") == "user"
         ):
             record_text = current_message(record_text)
-        with self.db.connect(write=True) as conn:
-            previous = conn.execute(
+        # Cheap read-only pre-check before touching disk or acquiring BEGIN IMMEDIATE.
+        with self.db.connect() as rconn:
+            previous = rconn.execute(
                 "SELECT * FROM sources WHERE namespace=? AND source_key=? AND version=? AND scope=?", identity
             ).fetchone()
             sid = previous["id"] if previous else "src_" + digest(identity)[:32]
-            if conn.execute("SELECT 1 FROM tombstones WHERE key=?", (sid,)).fetchone():
+            if rconn.execute("SELECT 1 FROM tombstones WHERE key=?", (sid,)).fetchone():
                 raise Deleted("This source was explicitly deleted")
             if previous:
                 return self._source(previous)
-            rests_on = []
-            if derived_from is not None or shown:
-                if attachment is not None or not source.text or len(source.text) > 1_000_000:
-                    raise ValueError("A derived source is inline text")
-                kept, rests_on = self._derivable(conn, derived_from or (), source.scope, shown or ())
-                derived_from = kept if derived_from is not None else None
-            # Source identity and dependencies are settled before bytes are stored. The source
-            # row owns this UUID blob reference; a retry reuses it through its existing receipt.
-            blob = self.db.blob(raw)
-            stamp = now()
-            data = source.model_dump(exclude={"text"})
-            data["byte_length"] = len(raw)
-            if derived_from is not None:
-                data["derived_from"] = derived_from
-            conn.execute(
-                "INSERT INTO sources(id,namespace,source_key,version,scope,session,received_at,occurred_at,hash,blob,data,model) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                (
-                    sid,
-                    source.namespace,
-                    source.key,
-                    source.version,
-                    source.scope.key(),
-                    source.session,
-                    stamp,
-                    source.occurred_at,
-                    "",
-                    blob,
-                    dumps(data),
-                    "pending"
-                    if source.extract
-                    or (
-                        attachment is not None
-                        and source.media_type.startswith(("image/", "audio/", "video/"))
-                    )
-                    else "not_requested",
-                ),
-            )
-            # What a source is gets decided once, as it arrives. Its row and the root record's
-            # stamp belong to the first revision, so no stored record is rewritten to mark it.
-            from .read_policy import STAMP, classify_receipt, indexed
-
-            found = classify_receipt(self, conn, sid, source, record_text)
-            origin = (found.label or found.kind) if found else None
-            # Deterministic text imports can be committed with the receipt.
-            if attachment is None and source.text and len(source.text) <= 1_000_000:
-                confirmation = {
-                    "explicit": "explicit",
-                    "operation": "observed",
-                    "document": "documented",
-                    "model": "inferred",
-                }[source.authority]
-                record = RecordInput(
-                    id="mem_" + digest([sid, "root"])[:32],
-                    kind=source.kind,
-                    title=source.title,
-                    content=record_text,
-                    scope=source.scope,
-                    source_ids=[sid],
-                    valid_from=source.occurred_at,
-                    confirmation=confirmation,
-                    generated=source.authority == "model",
-                    evidence_ids=rests_on,
-                    # The stamp is the engine's word: a caller cannot supply one it did not earn.
-                    attributes={k: v for k, v in source.metadata.items() if k != STAMP}
-                    | ({STAMP: origin} if origin else {}),
-                )
-                # The host's own bookkeeping is kept and classified, and never offered as a
-                # recall candidate: it stays out of the text index and the organise queue.
-                self._insert(conn, record, index=indexed(found))
-                self.supersede_source_versions(conn, sid)
+        if derived_from is not None or shown:
+            if attachment is not None or not source.text or len(source.text) > 1_000_000:
+                raise ValueError("A derived source is inline text")
+        # Write and fsync the blob file outside SQLite BEGIN IMMEDIATE so disk sync
+        # never holds the database write lock.
+        blob = self.db.blob(raw)
+        committed_blob = False
+        try:
+            with self.db.connect(write=True) as conn:
+                previous = conn.execute(
+                    "SELECT * FROM sources WHERE namespace=? AND source_key=? AND version=? AND scope=?", identity
+                ).fetchone()
+                sid = previous["id"] if previous else "src_" + digest(identity)[:32]
+                if conn.execute("SELECT 1 FROM tombstones WHERE key=?", (sid,)).fetchone():
+                    raise Deleted("This source was explicitly deleted")
+                if previous:
+                    return self._source(previous)
+                rests_on = []
+                if derived_from is not None or shown:
+                    kept, rests_on = self._derivable(conn, derived_from or (), source.scope, shown or ())
+                    derived_from = kept if derived_from is not None else None
+                stamp = now()
+                data = source.model_dump(exclude={"text"})
+                data["byte_length"] = len(raw)
+                if derived_from is not None:
+                    data["derived_from"] = derived_from
                 conn.execute(
-                    "UPDATE sources SET mechanical='complete' WHERE id=?", (sid,)
+                    "INSERT INTO sources(id,namespace,source_key,version,scope,session,received_at,occurred_at,hash,blob,data,model) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        sid,
+                        source.namespace,
+                        source.key,
+                        source.version,
+                        source.scope.key(),
+                        source.session,
+                        stamp,
+                        source.occurred_at,
+                        "",
+                        blob,
+                        dumps(data),
+                        "pending"
+                        if source.extract
+                        or (
+                            attachment is not None
+                            and source.media_type.startswith(("image/", "audio/", "video/"))
+                        )
+                        else "not_requested",
+                    ),
                 )
-            else:
-                self.enqueue("parse", {"source_id": sid}, f"parse:{sid}", conn=conn)
-            if source.extract:
-                dependencies = (
-                    ["job_" + digest(f"parse:{sid}")[:32]]
-                    if attachment is not None
-                    or not source.text
-                    or len(source.text) > 1_000_000
-                    else []
+                # What a source is gets decided once, as it arrives. Its row and the root record's
+                # stamp belong to the first revision, so no stored record is rewritten to mark it.
+                from .read_policy import STAMP, classify_receipt, indexed
+
+                found = classify_receipt(self, conn, sid, source, record_text)
+                origin = (found.label or found.kind) if found else None
+                # Deterministic text imports can be committed with the receipt.
+                if attachment is None and source.text and len(source.text) <= 1_000_000:
+                    confirmation = {
+                        "explicit": "explicit",
+                        "operation": "observed",
+                        "document": "documented",
+                        "model": "inferred",
+                    }[source.authority]
+                    record = RecordInput(
+                        id="mem_" + digest([sid, "root"])[:32],
+                        kind=source.kind,
+                        title=source.title,
+                        content=record_text,
+                        scope=source.scope,
+                        source_ids=[sid],
+                        valid_from=source.occurred_at,
+                        confirmation=confirmation,
+                        generated=source.authority == "model",
+                        evidence_ids=rests_on,
+                        # The stamp is the engine's word: a caller cannot supply one it did not earn.
+                        attributes={k: v for k, v in source.metadata.items() if k != STAMP}
+                        | ({STAMP: origin} if origin else {}),
+                    )
+                    # The host's own bookkeeping is kept and classified, and never offered as a
+                    # recall candidate: it stays out of the text index and the organise queue.
+                    self._insert(conn, record, index=indexed(found))
+                    self.supersede_source_versions(conn, sid)
+                    conn.execute(
+                        "UPDATE sources SET mechanical='complete' WHERE id=?", (sid,)
+                    )
+                else:
+                    self.enqueue("parse", {"source_id": sid}, f"parse:{sid}", conn=conn)
+                if source.extract:
+                    dependencies = (
+                        ["job_" + digest(f"parse:{sid}")[:32]]
+                        if attachment is not None
+                        or not source.text
+                        or len(source.text) > 1_000_000
+                        else []
+                    )
+                    self.enqueue(
+                        "extract",
+                        {"source_id": sid},
+                        f"extract:{sid}",
+                        dependencies,
+                        conn=conn,
+                    )
+                self.db.bump(conn)
+                result = self._source(
+                    conn.execute("SELECT * FROM sources WHERE id=?", (sid,)).fetchone()
                 )
-                self.enqueue(
-                    "extract",
-                    {"source_id": sid},
-                    f"extract:{sid}",
-                    dependencies,
-                    conn=conn,
-                )
-            self.db.bump(conn)
-            return self._source(
-                conn.execute("SELECT * FROM sources WHERE id=?", (sid,)).fetchone()
-            )
+            committed_blob = True
+            return result
+        finally:
+            if not committed_blob:
+                (self.db.blobs / blob).unlink(missing_ok=True)
 
     def supersede_source_versions(self, conn, sid):
         source = conn.execute("SELECT * FROM sources WHERE id=?", (sid,)).fetchone()
@@ -419,10 +437,16 @@ class Engine:
                 dumps(data),
             ),
         )
-        conn.execute(
-            "INSERT INTO revisions VALUES(?,?,?,?,?,?)",
-            (rid, 1, stamp, "create", "", dumps(data)),
-        )
+        # Revision 1 lives in `records.data` until the record is revised to rev 2;
+        # `_save_revision` snapshots rev 1 into `revisions` before writing rev 2.
+        # Standalone blob-locator records without a backing `sources` row still record
+        # rev 1 so backup `_referenced_blobs` retains historical blob references even
+        # across direct row updates.
+        if data.get("locator", {}).get("blob") and not data.get("source_ids"):
+            conn.execute(
+                "INSERT INTO revisions VALUES(?,?,?,?,?,?)",
+                (rid, 1, stamp, "create", "", dumps(data)),
+            )
         for sid in data["source_ids"]:
             conn.execute("INSERT INTO evidence VALUES(?,?)", (rid, sid))
         for evidence in data["evidence_ids"]:
@@ -456,6 +480,11 @@ class Engine:
         from kin_mind.judgment_cache import invalidate
         # A revised record ends every judgment that rested on its earlier revision.
         invalidate(conn, [data["id"]])
+        if data.get("status") != "active":
+            # Organising and embedding operate on active records only; non-active records
+            # (unverified, archived, superseded, retracted) must not accumulate in dirty or embed.
+            conn.execute("DELETE FROM dirty WHERE record_id=?", (data["id"],))
+            return
         conn.execute(
             "INSERT INTO dirty VALUES(?,?) ON CONFLICT(record_id) DO UPDATE SET revision=excluded.revision",
             (data["id"], data["revision"]),
@@ -497,9 +526,11 @@ class Engine:
                 "SELECT data FROM revisions WHERE record_id=? AND changed_at<=? ORDER BY revision DESC LIMIT 1",
                 (rid, known_at),
             ).fetchone()
-            if not row:
-                raise Missing(rid)
-            return json.loads(row[0])
+            if row:
+                return json.loads(row[0])
+            if current["revision"] == 1 and current["received_at"] <= known_at:
+                return json.loads(current["data"])
+            raise Missing(rid)
         return json.loads(current["data"])
 
     def get(self, rid, at=None, known_at=None):
@@ -517,7 +548,13 @@ class Engine:
 
     def history(self, rid, cursor=2147483647, limit=50):
         with self.db.connect() as conn:
-            current = self._get(conn, rid)
+            record_row = conn.execute(
+                "SELECT received_at,revision,data FROM records WHERE id=? AND deleted=0",
+                (rid,),
+            ).fetchone()
+            if not record_row:
+                raise Missing(rid)
+            current = json.loads(record_row["data"])
             rows = [
                 dict(r) | {"data": json.loads(r["data"])}
                 for r in conn.execute(
@@ -525,6 +562,22 @@ class Engine:
                     (rid, cursor, limit),
                 )
             ]
+            if (
+                record_row["revision"] == 1
+                and 1 < cursor
+                and len(rows) < limit
+                and not any(r["revision"] == 1 for r in rows)
+            ):
+                rows.append(
+                    {
+                        "record_id": rid,
+                        "revision": 1,
+                        "changed_at": record_row["received_at"],
+                        "action": "create",
+                        "reason": "",
+                        "data": json.loads(record_row["data"]),
+                    }
+                )
             # Reading the versions of a record is an audit read: every revision is there, and
             # what is not experience says so instead of showing the stored confirmation.
             from .read_policy import ReadPolicy
@@ -538,6 +591,16 @@ class Engine:
         return rows
 
     def _save_revision(self, conn, data, action, reason):
+        prior = conn.execute(
+            "SELECT received_at,revision,data FROM records WHERE id=?",
+            (data["id"],),
+        ).fetchone()
+        if prior and prior["revision"] == 1:
+            # Persist the initial rev-1 snapshot into `revisions` before moving to rev 2.
+            conn.execute(
+                "INSERT OR IGNORE INTO revisions VALUES(?,?,?,?,?,?)",
+                (data["id"], 1, prior["received_at"], "create", "", prior["data"]),
+            )
         data["revision"] += 1
         data["updated_at"] = now()
         checked = RecordInput.model_validate(
@@ -622,9 +685,12 @@ class Engine:
                         "SELECT data FROM revisions WHERE record_id=? AND revision=?",
                         (rid, change.target_revision),
                     ).fetchone()
-                    if not old:
+                    if old:
+                        restored = json.loads(old[0])
+                    elif change.target_revision == 1 and data["revision"] == 1:
+                        restored = dict(data)
+                    else:
                         raise Missing("Revision")
-                    restored = json.loads(old[0])
                     for key in (
                         "content",
                         "status",
@@ -926,12 +992,24 @@ class Engine:
             queue_history(self, conn, erased)
             # A job about something erased keeps its row and loses its payload; one still to
             # run is canceled. Found by the identifiers in the payload, not by reading them all.
-            for job in mentions(conn, "jobs", erased, "id,state,payload", column="payload"):
+            # Never cancel `erase_history` jobs whose payload intentionally lists erased IDs.
+            for job in mentions(conn, "jobs", erased, "id,kind,state,payload", column="payload"):
+                if job["kind"] == "erase_history":
+                    continue
                 try:
                     payload = json.loads(job["payload"])
                 except ValueError:
                     payload = {}
-                if not (payload.get("record_id") in deleted or payload.get("source_id") in source_ids):
+                if not isinstance(payload, dict):
+                    continue
+                hit = payload.get("record_id") in deleted or payload.get("source_id") in source_ids
+                if not hit:
+                    for list_key in ("ids", "record_ids", "source_ids"):
+                        vals = payload.get(list_key)
+                        if isinstance(vals, list) and any(isinstance(v, str) and v in erased for v in vals):
+                            hit = True
+                            break
+                if not hit:
                     continue
                 conn.execute(
                     "UPDATE job_recovery SET target='[deleted]',prev_error=NULL WHERE job_id=?",
@@ -970,11 +1048,13 @@ class Engine:
         }
 
     def gc_blobs(self):
-        # A write lock prevents GC racing a committed receipt; recent orphan blobs
-        # are retained briefly because blob creation intentionally precedes receipt.
-        with self.db.connect(write=True) as conn:
+        # Perform the filesystem walk outside SQLite BEGIN IMMEDIATE so scanning thousands
+        # of blob files never blocks writers. Recent orphan blobs (<60s) stay untouched
+        # because blob creation intentionally precedes the receipt transaction.
+        cutoff = time.time() - 60
+        with self.db.connect() as conn:
             used = {
-                r[0] for r in conn.execute("SELECT blob FROM sources WHERE deleted=0")
+                r[0] for r in conn.execute("SELECT blob FROM sources WHERE deleted=0 AND blob IS NOT NULL")
             }
             used.update(
                 r[0]
@@ -982,9 +1062,40 @@ class Engine:
                     "SELECT json_extract(data,'$.locator.blob') FROM records WHERE deleted=0 AND json_extract(data,'$.locator.blob') IS NOT NULL"
                 )
             )
-            for path in self.db.blobs.iterdir():
-                if path.name not in used and path.stat().st_mtime < time.time() - 60:
-                    path.unlink(missing_ok=True)
+            used.update(
+                r[0]
+                for r in conn.execute(
+                    "SELECT json_extract(v.data,'$.locator.blob') FROM revisions v JOIN records r ON r.id=v.record_id "
+                    "WHERE r.deleted=0 AND json_extract(v.data,'$.locator.blob') IS NOT NULL"
+                )
+            )
+        candidates = []
+        for path in self.db.blobs.iterdir():
+            if path.name in used:
+                continue
+            try:
+                if path.stat().st_mtime < cutoff:
+                    candidates.append(path)
+            except OSError:
+                continue
+        if not candidates:
+            return
+        # Re-verify only the few stale candidate names via indexed lookups before unlinking.
+        still_used = set()
+        with self.db.connect() as conn:
+            for path in candidates:
+                name = path.name
+                if (
+                    conn.execute("SELECT 1 FROM sources WHERE blob=? AND deleted=0 LIMIT 1", (name,)).fetchone()
+                    or conn.execute(
+                        "SELECT 1 FROM records WHERE json_extract(data,'$.locator.blob')=? AND deleted=0 LIMIT 1",
+                        (name,),
+                    ).fetchone()
+                ):
+                    still_used.add(name)
+        for path in candidates:
+            if path.name not in still_used:
+                path.unlink(missing_ok=True)
 
     def enqueue(self, kind, payload, key, dependencies=(), *, conn=None, priority=100):
         if conn is None:

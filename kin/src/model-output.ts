@@ -7,16 +7,23 @@ const ENVELOPES = [
 ] as const
 type Envelope = (typeof ENVELOPES)[number]
 
+export interface ModelOutputOptions {
+  /** On non-chat task prose (diaries, summaries, creative output), keep `💭 ...` text lacking `\n\n` instead of stripping it to empty. */
+  keepUnclosedThought?: boolean
+}
+
 /** Decode the relay's explicit thought/answer envelope; ordinary text and emoji stay intact. */
-export function answerText(text: string): string {
+export function answerText(text: string, options?: ModelOutputOptions): string {
   const envelope = ENVELOPES.find(({ thinking }) => text.startsWith(thinking))
   if (!envelope) return text
   const end = text.indexOf(envelope.answer, envelope.thinking.length)
-  return end < 0 ? '' : text.slice(end + envelope.answer.length)
+  if (end >= 0) return text.slice(end + envelope.answer.length)
+  if (options?.keepUnclosedThought && envelope.thinking === '💭 ') return text
+  return ''
 }
 
 /** Decode before any text delta reaches the desktop, a channel, or the remembered assistant message. */
-export async function* modelOutput(source: AsyncIterable<StreamChunk>): AsyncIterable<StreamChunk> {
+export async function* modelOutput(source: AsyncIterable<StreamChunk>, options?: ModelOutputOptions): AsyncIterable<StreamChunk> {
   const blocks = new Map<number, { mode: 'prefix' | 'thinking' | 'answer'; held: string; envelope?: Envelope }>()
   for await (const chunk of source) {
     if (chunk.type === 'text-delta') {
@@ -40,9 +47,11 @@ export async function* modelOutput(source: AsyncIterable<StreamChunk>): AsyncIte
       state.held = ''
     } else if (chunk.type === 'block-end' && chunk.block.type === 'text') {
       const state = blocks.get(chunk.index)
-      const text = answerText(chunk.block.text)
-      // A short ordinary emoji may also be a prefix of the envelope. Release it once the block ends.
-      if (state?.mode === 'prefix' && text) yield { type: 'text-delta', index: chunk.index, text }
+      const text = answerText(chunk.block.text, options)
+      // A short ordinary emoji or unclosed task-lane `💭 ` prose may still be buffered. Release it once the block ends.
+      if ((state?.mode === 'prefix' || (state?.mode === 'thinking' && options?.keepUnclosedThought)) && text) {
+        yield { type: 'text-delta', index: chunk.index, text }
+      }
       blocks.delete(chunk.index)
       yield { ...chunk, block: { ...chunk.block, text } }
     } else yield chunk

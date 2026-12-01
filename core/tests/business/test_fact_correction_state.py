@@ -99,7 +99,14 @@ def test_correction_replaces_live_premises_and_reaches_next_contact(setup, monke
     assert result["state"] == "complete", result
     assert not result.get("rejected_sections"), result
     assert len(requests) == 1
-    sent = json.loads(requests[0]["messages"][0]["content"])
+    content = requests[0]["messages"][0]["content"]
+    if isinstance(content, list):
+        sent = {}
+        for block in content:
+            if block.get("type") == "text":
+                sent.update(json.loads(block["text"]))
+    else:
+        sent = json.loads(content)
     assert any(e["text"] == CORRECTION and e["role"] == "user" for e in sent["new_evidence"])
     assert any(c["id"] == concern["id"] and c["content"] == WRONG for c in sent["state"]["concerns"])
 

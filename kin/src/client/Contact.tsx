@@ -2,7 +2,8 @@
  * 此刻: whom she reaches out to and why not, in words. Each person and group with what held her back this
  * minute (her own choice, or the owner's rules), what has gone quiet too long, and what she sent lately.
  */
-import { api, useApi } from './api.js'
+import { useState } from 'react'
+import { api, invalidateApi, useApi } from './api.js'
 import { OWNER, type Rules } from './People.js'
 import { ago, clock, day, soon } from './time.js'
 
@@ -44,9 +45,30 @@ const STATES: Record<string, string> = { pending: '等着发', accepted: '送到
 
 export function Contact() {
   const { data, reload } = useApi<Contact>('api/kin/contact', 30_000)
+  const [clearing, setClearing] = useState<string>()
+  const [acting, setActing] = useState<string>()
+  const [problem, setProblem] = useState<string>()
   if (!data) return null
   const targets = Object.entries(data.people)
   const sent = data.deliveries.filter((delivery) => delivery.kind !== 'reply').slice(0, 6)
+  const clearWait = (id: string) => {
+    if (clearing === id) return
+    setClearing(id)
+    setProblem(undefined)
+    void api('api/kin/contact/wait', { id })
+      .then(() => { invalidateApi('api/kin/contact'); return reload() })
+      .catch((reason: Error) => setProblem(reason.message))
+      .finally(() => setClearing((now) => (now === id ? undefined : now)))
+  }
+  const deliveryAct = (id: string, action: 'retry' | 'cancel' | 'dismiss') => {
+    if (acting === id) return
+    setActing(id)
+    setProblem(undefined)
+    void api('api/kin/contact/delivery', { action, id })
+      .then(() => { invalidateApi('api/kin/contact'); return reload() })
+      .catch((reason: Error) => setProblem(reason.message))
+      .finally(() => setActing((now) => (now === id ? undefined : now)))
+  }
   return (
     <section className="kin-card kin-reach">
       <h3 className="kin-card-title">主动联系</h3>
@@ -68,26 +90,45 @@ export function Contact() {
               <span className="kin-reach-name">{name}{group ? <span className="kin-tag">群</span> : id === OWNER ? <span className="kin-tag">你</span> : null}</span>
               <span className="kin-dim" title={status?.reason}>
                 {wait ? `${id === OWNER ? '你' : '对方'}说了先别找，到${day(wait) === '今天' ? '' : day(wait)} ${clock(wait)}` : note}
-                {wait ? <> · <button type="button" className="kin-link" onClick={() => void api('api/kin/contact/wait', { id }).then(reload)}>不用等了</button></> : null}
+                {wait ? <> · <button type="button" className="kin-link" disabled={clearing === id} onClick={() => clearWait(id)}>{clearing === id ? '取消中…' : '不用等了'}</button></> : null}
               </span>
               <span className="kin-dim">{last ? `上次 ${ago(last)}` : ''}</span>
             </li>
           )
         })}
       </ul>
+      {problem ? <p className="kin-error">{problem}</p> : null}
       {sent.length ? (
         <ul className="kin-list kin-sent kin-list-scroll" tabIndex={0}>
-          {sent.map((delivery) => (
-            <li key={delivery.id}>
-              <span className="kin-tag">{KINDS[delivery.kind] ?? delivery.kind}</span>
-              <span>给{delivery.name}</span>
-              {delivery.excerpt ? <span className="kin-sent-words">「{delivery.excerpt}」</span> : null}
-              <span className="kin-dim"> · {STATES[delivery.state] ?? delivery.state}
-                {delivery.state === 'pending' && delivery.notBefore ? `，${soon(delivery.notBefore)}发` : ''}
-                {delivery.state === 'unknown' && delivery.checkAt ? `，${soon(delivery.checkAt)}再问` : ''}
-                {' · '}{clock(delivery.at)}</span>
-            </li>
-          ))}
+          {sent.map((delivery) => {
+            const actionable = delivery.state === 'pending' || delivery.state === 'unknown' || delivery.state === 'needs-review'
+            const busy = acting === delivery.id
+            return (
+              <li key={delivery.id} className="kin-sent-row">
+                <div>
+                  <span className="kin-tag">{KINDS[delivery.kind] ?? delivery.kind}</span>
+                  <span>给{delivery.name}</span>
+                  {delivery.excerpt ? <span className="kin-sent-words">「{delivery.excerpt}」</span> : null}
+                  <span className="kin-dim"> · {STATES[delivery.state] ?? delivery.state}
+                    {delivery.state === 'pending' && delivery.notBefore ? `，${soon(delivery.notBefore)}发` : ''}
+                    {delivery.state === 'unknown' && delivery.checkAt ? `，${soon(delivery.checkAt)}再问` : ''}
+                    {' · '}{clock(delivery.at)}</span>
+                </div>
+                {actionable ? (
+                  <span className="kin-sent-acts">
+                    {delivery.state === 'needs-review' ? (
+                      <button type="button" className="kin-link" disabled={busy} onClick={() => deliveryAct(delivery.id, 'dismiss')}>忽略</button>
+                    ) : (
+                      <>
+                        <button type="button" className="kin-link" disabled={busy} onClick={() => deliveryAct(delivery.id, 'retry')}>重试</button>
+                        <button type="button" className="kin-link kin-channel-danger" disabled={busy} onClick={() => deliveryAct(delivery.id, 'cancel')}>取消</button>
+                      </>
+                    )}
+                  </span>
+                ) : null}
+              </li>
+            )
+          })}
         </ul>
       ) : null}
       <p className="kin-dim kin-reach-rules">

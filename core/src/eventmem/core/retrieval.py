@@ -317,8 +317,8 @@ def candidates(engine, request, *, full_lexical=False, policy=None):
             # Historical evaluation uses revisions available at the cutoff, not a
             # current index whose future words could change candidate selection.
             rows = conn.execute(
-                f"SELECT r.id,(SELECT v.data FROM revisions v WHERE v.record_id=r.id AND v.changed_at<=? ORDER BY v.revision DESC LIMIT 1) data FROM records r WHERE r.scope IN ({placeholders}) AND r.deleted=0 AND r.received_at<=?",
-                [request.known_at] + scopes + [request.known_at],
+                f"SELECT r.id,COALESCE((SELECT v.data FROM revisions v WHERE v.record_id=r.id AND v.changed_at<=? ORDER BY v.revision DESC LIMIT 1), CASE WHEN r.revision=1 AND r.received_at<=? THEN r.data ELSE NULL END) data FROM records r WHERE r.scope IN ({placeholders}) AND r.deleted=0 AND r.received_at<=?",
+                [request.known_at, request.known_at] + scopes + [request.known_at],
             ).fetchall()
             terms = set(tokenize(request.query).split())
             historic = []
@@ -431,6 +431,16 @@ def candidates(engine, request, *, full_lexical=False, policy=None):
                     degrade(trace, "visual_search_unavailable:" + type(exc).__name__)
             found = dict.fromkeys(x for rows in channels.values() for x in rows)
             prefill(list(found))
+            # Filter stale vector_revisions before graph expansion, reusing `prefill()`/`load()`.
+            for rid, revision in list(vector_revisions.items()):
+                data = load(rid)
+                if not data or data.get("revision") != revision:
+                    if rid in channels["vector"]:
+                        channels["vector"].remove(rid)
+                    trace["filtered"].append(
+                        {"id": rid, "reason": "stale_vector_revision"}
+                    )
+            found = dict.fromkeys(x for rows in channels.values() for x in rows)
             if policy.enabled:
                 # The policy is asked before a hit may seed the relation channel: a claim or a
                 # configuration this read refuses no longer ranks what it is related to. Status,
@@ -470,15 +480,6 @@ def candidates(engine, request, *, full_lexical=False, policy=None):
                         [match] + scopes,
                     ).fetchall()
                     channels[f"followup_{round_ + 1}"] = [r[0] for r in rows]
-            for rid, revision in list(vector_revisions.items()):
-                row = conn.execute(
-                    "SELECT revision FROM records WHERE id=? AND deleted=0", (rid,)
-                ).fetchone()
-                if not row or row[0] != revision:
-                    channels["vector"].remove(rid)
-                    trace["filtered"].append(
-                        {"id": rid, "reason": "stale_vector_revision"}
-                    )
         for channel, ids in channels.items():
             trace["channels"][channel] = ids[:100]
             for rank, rid in enumerate(ids):

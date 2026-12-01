@@ -8,6 +8,7 @@ Scores describe recorded assessments, not an independent verification of the ass
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from typing import Literal
 
 from pydantic import Field, field_validator, model_validator
@@ -15,6 +16,11 @@ from pydantic import Field, field_validator, model_validator
 from .db import Conflict, Missing, digest
 from .models import Model, RecordInput, Scope, now
 from .retrieval import tokens
+
+
+def _ts(value: str) -> datetime:
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
 class ClaimInput(Model):
@@ -127,11 +133,11 @@ class SelfKnowledge:
                     raise Conflict(
                         "Evidence does not have the required source authority"
                     )
-                if after and source["occurred_at"] <= after:
+                if after and _ts(source["occurred_at"]) <= _ts(after):
                     # The same moment is not later: evidence recorded with the prediction was
                     # available to whoever made it, and tests nothing.
                     raise Conflict("Outcome evidence must be later than the prediction")
-                if source["occurred_at"] > stamp:
+                if _ts(source["occurred_at"]) > _ts(stamp):
                     raise Conflict("Evidence has not occurred yet")
                 sources.add(sid)
                 hashes.add(source["hash"])
@@ -413,8 +419,8 @@ class SelfKnowledge:
     @staticmethod
     def _current(row, stamp):
         return (
-            row["valid_from"] <= stamp
-            and (not row["valid_until"] or row["valid_until"] > stamp)
+            _ts(row["valid_from"]) <= _ts(stamp)
+            and (not row["valid_until"] or _ts(row["valid_until"]) > _ts(stamp))
             and not row["attributes"].get("stale_evidence")
             and not row["attributes"].get("analysis_pending")
         )

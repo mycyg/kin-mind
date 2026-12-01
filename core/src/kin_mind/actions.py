@@ -157,7 +157,9 @@ class ActionEvents:
                 "desire_id": desire["id"], "reason": "This contact wish has stood a day or more without being sent",
                 "evidence_ids": [r["record_id"] for r in refs], "agent_version": state["agent_version"]}))
         expired = sorted(d["id"] for d in state["desires"].values()
-                         if d["status"] in {"wanted", "waiting", "in_progress"} and timestamp(d["expires_at"]) <= timestamp(now))
+                         if recipient.belongs(d)
+                         and d["status"] in {"wanted", "waiting", "in_progress"}
+                         and timestamp(d["expires_at"]) <= timestamp(now))
         if expired:
             # One question for the wishes whose window closed unsettled; asked again only when that set changes.
             fresh = []
@@ -414,11 +416,14 @@ class ActionEvents:
             if pausing:
                 return {"state": "waiting", "reason": "exploration-retry-pending", "next_at": min(pausing, key=timestamp)}
             return {"state": "waiting", "reason": "daily-limit-reached" if limited else "no-exploration-intent"}
+        from .play import recent_target_balance
+        with self.mind.engine.db.connect() as conn:
+            play_boost = 15 if recent_target_balance(conn, self.mind.scope.key())["play_underrepresented"] else 0
         desire = min(
             choices,
             key=lambda d: (
                 0 if current_person == person_a or d.get("recipient_person_id", person_a) == current_person else 1,
-                -d["strength"],
+                -(d["strength"] + (play_boost if d.get("exploration_target") == "play" else 0)),
                 d["created_at"],
                 d["id"],
             ),

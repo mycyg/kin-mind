@@ -191,9 +191,9 @@ def record(conn, mind, kind, activity_id, *, metadata=None):
         raise ValueError("Energy activity requires a supported kind and stable logical id")
     scope, now = mind.scope.key(), mind.clock()
     from .drives import engaged
-    engaged(conn, mind, kind, activity_id)
     revision, data = _load(conn, scope)
     if not data or not data["config"]["enabled"]:
+        engaged(conn, mind, kind, activity_id)
         return {"state": "disabled", "energy_context": view(conn, scope, now)}
     at = max(stamp(now), stamp(data["as_of"])).astimezone(timezone.utc).isoformat()
     event_id = kind + ":" + activity_id
@@ -204,6 +204,8 @@ def record(conn, mind, kind, activity_id, *, metadata=None):
         _settle(data, at)
         data.update(value=max(0.0, data["value"] - cost), last_event_id=event_id, last_activity_at=at)
         conn.execute("UPDATE mind_energy_state SET revision=?,data=? WHERE scope=?", (revision + 1, dumps(data), scope))
+    # Deduct energy first so `drives.engaged()` settles against the post-activity energy tier.
+    engaged(conn, mind, kind, activity_id)
     return {"state": "applied" if inserted else "duplicate", "energy_context": view(conn, scope, at)}
 
 
@@ -264,6 +266,48 @@ def finish_recorded_execution(conn, mind, kind, activity_id, execution_id):
                        (mind.scope.key(), kind + ":" + activity_id)).fetchone()
     if row and json.loads(row[0]).get("executions", {}).get(execution_id) == "started":
         execution(conn, mind, kind, activity_id, execution_id, "finished")
+
+
+def reconcile_executions(conn, mind):
+    """Release any `active_executions` whose exploration or plan run is no longer running."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='mind_energy_state'").fetchone():
+        return []
+    scope = mind.scope.key()
+    _, data = _load(conn, scope)
+    if not data or not data["active_executions"]:
+        return []
+    has_explorations = bool(conn.execute("SELECT 1 FROM sqlite_master WHERE name='mind_explorations'").fetchone())
+    has_plan_runs = bool(conn.execute("SELECT 1 FROM sqlite_master WHERE name='mind_plan_runs'").fetchone())
+    orphans = []
+    for execution_id, meta in list(data["active_executions"].items()):
+        kind = meta.get("kind") if isinstance(meta, dict) else None
+        activity_id = meta.get("activity_id") if isinstance(meta, dict) else None
+        if kind == "explore":
+            row = (conn.execute("SELECT state FROM mind_explorations WHERE scope=? AND id=?", (scope, execution_id)).fetchone()
+                   if has_explorations else None)
+            if row and row["state"] == "running":
+                continue
+        elif kind == "work":
+            row = (conn.execute("SELECT state FROM mind_plan_runs WHERE scope=? AND id=?", (scope, execution_id)).fetchone()
+                   if has_plan_runs else None)
+            if row and row["state"] == "running":
+                continue
+        orphans.append((execution_id, kind, activity_id))
+    if not orphans:
+        return []
+    released = []
+    for execution_id, kind, activity_id in orphans:
+        if kind in {"explore", "work"} and isinstance(activity_id, str) and activity_id.strip():
+            execution(conn, mind, kind, activity_id, execution_id, "finished")
+        revision, current = _load(conn, scope)
+        if current and execution_id in current["active_executions"]:
+            at = _at(current, mind.clock())
+            _settle(current, at)
+            current["active_executions"].pop(execution_id, None)
+            conn.execute("UPDATE mind_energy_state SET revision=?,data=? WHERE scope=?",
+                         (revision + 1, dumps(current), scope))
+        released.append(execution_id)
+    return released
 
 
 def activity(mind, request):

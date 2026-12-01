@@ -22,7 +22,7 @@ DIGEST_RETRY_COOLDOWN = 6 * 3600
 DIGEST_RETRY_LIMIT = 3
 # Why a digest is dirty, and the queue priority it is recomputed at. Work somebody waits for
 # first; history, operator recovery and retries of failures last (K4-05).
-DIGEST_PRIORITIES = {"source-revision": 20, "historical-backfill": 200, "derivative-recovery": 200, "failed-retry": 200}
+DIGEST_PRIORITIES = {"source-revision": 20, "erased-evidence": 20, "historical-backfill": 200, "derivative-recovery": 200, "failed-retry": 200}
 
 
 class EventIdentityJudgement(Model):
@@ -101,7 +101,7 @@ def mark_dirty(conn, scope, identifiers, at, reason="membership"):
             continue
         first = row["dirty_at"] if row and row["state"] in {"dirty", "refreshing"} else at
         due = min(timestamp(at).timestamp() + 30, timestamp(first).timestamp() + 300)
-        data = json.loads(row["data"]) if row else {}
+        data = {} if reason == "erased-evidence" else (json.loads(row["data"]) if row else {})
         data["dirty_reason"] = reason
         conn.execute(
             "INSERT INTO mind_event_digests(scope,event_id,state,generation,dirty_at,due_at,data) VALUES(?,?,'dirty',1,?,?,?) "
@@ -118,7 +118,7 @@ def graph_changed(conn, scope, value, previous, at):
     invalidate(conn, identifiers)
 
 
-def record_changed(conn, record):
+def record_changed(conn, record, *, reason="source-revision"):
     scope = Scope(**record["scope"]).key()
     if not configured(conn, scope) and not conn.execute("SELECT 1 FROM mind_event_digests WHERE scope=? LIMIT 1", (scope,)).fetchone():
         return
@@ -129,16 +129,16 @@ def record_changed(conn, record):
     ids.update(r[0] for r in conn.execute(
         "SELECT node_id FROM mind_graph_record_refs WHERE scope=? AND record_id=?",
         (scope, record["id"])))
-    mark_dirty(conn, scope, ids, record["updated_at"], "source-revision")
+    mark_dirty(conn, scope, ids, record["updated_at"], reason)
 
 
 def record_deleted(conn, record, at):
     scope = Scope(**record["scope"]).key()
-    record_changed(conn, {**record, "updated_at": at})
+    record_changed(conn, {**record, "updated_at": at}, reason="erased-evidence")
     # An explicitly erased source must not survive in our stale digest view.
-    conn.execute("UPDATE mind_event_digests SET data='{}' WHERE scope=? AND event_id IN "
+    conn.execute("UPDATE mind_event_digests SET data=? WHERE scope=? AND event_id IN "
                  "(SELECT event_id FROM mind_event_dependencies WHERE scope=? AND record_id=?)",
-                 (scope, scope, record["id"]))
+                 (dumps({"dirty_reason": "erased-evidence"}), scope, scope, record["id"]))
     # Nor inside a cached judgment: an erasure purges the rows, it does not wait for a
     # TTL. Callers cite raw sources as well as records, so both identities are purged.
     from .judgment_cache import invalidate
@@ -489,7 +489,8 @@ class EventLifecycle:
                       "conclusions": [], "pending": [], "corrections": [], "unresolved": [],
                       "summarized_at": self.mind.clock(), "occurred_at": event.get("occurred_at"),
                       "model_receipt": {"method": "saved-experience-projection", "model_requests": 0},
-                      "source_versions": {}, "prompt_version": DIGEST_VERSION}
+                      "source_versions": {}, "prompt_version": DIGEST_VERSION,
+                      "source_ids": list(event.get("source_ids") or []), "node_ids": [identifier]}
             def project_experience(conn):
                 current = self.graph.get(conn, identifier)
                 row = conn.execute("SELECT generation FROM mind_event_digests WHERE scope=? AND event_id=?",
@@ -676,9 +677,19 @@ class EventLifecycle:
                            dumps({"last_activity": activity, "age_days": age, "source_revision": item["revision"],
                                   "time_needs_review": bool(times) and not known, "historical_access": False})))
         def apply(conn):
-            conn.executemany("INSERT INTO mind_memory_temperature VALUES(?,?,?,?,?,?) ON CONFLICT(scope,identifier) DO UPDATE SET tier=excluded.tier,protected=excluded.protected,updated_at=excluded.updated_at,data=excluded.data", values)
-            from .reinforcement import observe, strengths
-            observe(conn, self.scope.key(), at, {"strengths": strengths(conn, self.scope.key(), [i["id"] for i in [*records, *nodes]], at), "ranking_active": False})
+            if configured(conn, self.scope.key(), "temperature_shadow"):
+                conn.executemany("INSERT INTO mind_memory_temperature VALUES(?,?,?,?,?,?) ON CONFLICT(scope,identifier) DO UPDATE SET tier=excluded.tier,protected=excluded.protected,updated_at=excluded.updated_at,data=excluded.data", values)
+            from .reinforcement import observe
+            ranking_active = configured(conn, self.scope.key(), "reinforcement_ranking")
+            nonzero = conn.execute(
+                "SELECT COUNT(DISTINCT identifier) FROM mind_reinforcement WHERE scope=?",
+                (self.scope.key(),),
+            ).fetchone()[0]
+            observe(conn, self.scope.key(), at, {
+                "observed_count": len(records) + len(nodes),
+                "nonzero_count": nonzero,
+                "ranking_active": ranking_active,
+            })
         return apply
 
     def status(self):
@@ -773,8 +784,11 @@ def schedule(engine, conn, at):
                     priority = DIGEST_PRIORITIES.get(reason, 40)
                     engine.enqueue("event_digest", {"scope": scope, "event_id": row["event_id"]},
                                    f"event-digest:{digest(raw_scope)}:{row['event_id']}:{row['generation']}", conn=conn, priority=priority)
-        for kind, flag, priority in (("volumes", "auto_volumes", 150), ("temperature", "temperature_shadow", 180)):
-            if not config.get(flag):
+        for kind, flags, priority in (
+            ("volumes", ("auto_volumes",), 150),
+            ("temperature", ("temperature_shadow", "usage_reinforcement"), 180),
+        ):
+            if not any(config.get(flag) for flag in flags):
                 continue
             slot = due_slot(at, kind)
             old = conn.execute("SELECT 1 FROM mind_lifecycle_runs WHERE scope=? AND kind=? AND slot=?", (raw_scope, kind, slot)).fetchone()
@@ -796,10 +810,15 @@ def prepare_job(engine, job, payload):
 
     from .state import Mind
     lifecycle = EventLifecycle(Mind(engine, Scope(**payload["scope"])))
-    flag = {"event_digest": "event_lifecycle", "lifecycle_backfill": "event_lifecycle", "lifecycle_volumes": "auto_volumes", "lifecycle_temperature": "temperature_shadow"}[job["kind"]]
+    flags = {
+        "event_digest": ("event_lifecycle",),
+        "lifecycle_backfill": ("event_lifecycle",),
+        "lifecycle_volumes": ("auto_volumes",),
+        "lifecycle_temperature": ("temperature_shadow", "usage_reinforcement"),
+    }[job["kind"]]
     def check(conn):
-        if not configured(conn, lifecycle.scope.key(), flag):
-            raise NotConfigured("Lifecycle feature disabled: " + flag)
+        if not any(configured(conn, lifecycle.scope.key(), f) for f in flags):
+            raise NotConfigured("Lifecycle feature disabled: " + "/".join(flags))
     with engine.db.connect() as conn:
         check(conn)
     if job["kind"] == "lifecycle_backfill":
