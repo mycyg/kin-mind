@@ -69,12 +69,13 @@ export class Heartbeat {
   readonly rounds = new Map<Lane, string>()
   /** When the minute last started its rounds. */
   lastMinute?: string
-  private readonly lanes = new Map<Lane, { round: () => Promise<Answer | void>; whileReplying: boolean }>()
+  private readonly lanes = new Map<Lane, { round: () => Promise<Answer | void>; whileReplying: boolean; everyMinutes: number }>()
   private timer?: NodeJS.Timeout
   private retry?: NodeJS.Timeout
   private nudgeTimer?: NodeJS.Timeout
   private closed = false
   private paused = false
+  private tickCount = 0
   private preparationDue = false
   private dailyDue = false
   private dailyRetryAt = 0
@@ -192,16 +193,21 @@ export class Heartbeat {
    * time, none while she is replying (unless it thinks nothing new: `whileReplying`), a failure noted rather
    * than thrown. What the round returns is noted.
    */
-  every(lane: Lane, round: () => Promise<Answer | void>, { whileReplying = false } = {}) {
-    this.lanes.set(lane, { round, whileReplying })
+  every(lane: Lane, round: () => Promise<Answer | void>, { whileReplying = false, everyMinutes = 1 } = {}) {
+    this.lanes.set(lane, { round, whileReplying, everyMinutes: Math.max(1, Math.floor(everyMinutes)) })
   }
 
   private minute() {
     if (this.paused) return
+    const tick = this.tickCount++
     this.lastMinute = new Date().toISOString()
+    // When `review` is idle it performs the single `review-due` tick and directly kicks `enrich`
+    // if enrichment work is due; only poll `enrich` independently when `review` is already busy.
+    const reviewBusy = this.rounds.has('review')
     void this.review()
-    void this.enrich()
-    for (const [lane, { round, whileReplying }] of this.lanes) {
+    if (reviewBusy || this.pace < 1) void this.enrich()
+    for (const [lane, { round, whileReplying, everyMinutes }] of this.lanes) {
+      if (everyMinutes > 1 && this.pace >= 1 && tick % everyMinutes !== 0) continue
       void this.lane(lane, async () => {
         const answer = await round()
         if (answer) this.note(lane, answer)
@@ -249,6 +255,8 @@ export class Heartbeat {
       for (let round = 0; round < ROUNDS && !this.closed && !this.paused && !(round && this.replying()); round++) {
         // The minute's bookkeeping happens in this call; the answer says whether a review is waiting.
         const due = await this.mind.call<Due>('review-due', {})
+        if (due.enrichment === true) void this.enrich(true)
+        else if (due.state === 'paused' || this.beats.enrichment?.state === 'failed') this.quiet('enrichment', due)
         if (due.daily && !this.dailyWaitingForAppraisal && (!this.dailyRetryAt || Date.now() >= this.dailyRetryAt)) {
           this.dailyDue = true
         }
@@ -330,10 +338,12 @@ export class Heartbeat {
   }
 
   /** The enrichment lane: this stretch's note, memories of archived wishes, and memory jobs. */
-  private enrich() {
+  private enrich(knownDue = false) {
     return this.lane('enrichment', async () => {
-      const due = await this.mind.call<Due>('review-due', { tick: false })
-      if (due.enrichment !== true) return this.quiet('enrichment', due)
+      if (!knownDue) {
+        const due = await this.mind.call<Due>('review-due', { tick: false })
+        if (due.enrichment !== true) return this.quiet('enrichment', due)
+      }
       this.note('enrichment', { state: 'running' })
       this.note('enrichment', await this.mind.run<Answer>('review-enrichment'))
     })

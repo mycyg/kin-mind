@@ -158,7 +158,7 @@ export function creating(host: Host, run: Helpers): Outing {
       clearInterval(renew)
       current = null
     }
-  })
+  }, { everyMinutes: 2 })
 
   return {
     current: () => (current ? { title: current.title, since: current.since } : null),

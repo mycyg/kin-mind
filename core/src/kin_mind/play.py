@@ -291,6 +291,16 @@ def wake(mind, actions, memory):
         if due_at and stamp(due_at) <= stamp(at):
             # review_minute already queued the saved deadline through memory.queue_idle.
             return None
+        from .memory import in_quiet_hours
+        if settings.get("idle_quiet_minutes") is not None and in_quiet_hours(mind, conn, at):
+            return None
+        idle_min = settings.get("idle_min_minutes")
+        if idle_min is not None and row:
+            cooldown_min = min(int(idle_min), 30)
+            row_data = json.loads(row["data"]) if isinstance(row.get("data"), str) else (row.get("data") or {})
+            last_ok = row_data.get("last_success") if isinstance(row_data, dict) else None
+            if last_ok and (stamp(at) - stamp(last_ok)).total_seconds() < cooldown_min * 60:
+                return None
         state = mind._load(conn)
         refs = (state.get("action_policy") or {}).get("evidence") or []
         if not refs or not mind._fresh(conn, refs):

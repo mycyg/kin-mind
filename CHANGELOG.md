@@ -1,3 +1,16 @@
+## 2026-12-02 — Natural secondary-contact outreach, idle-review & heartbeat pacing, recipient_targets deduplication, and KV-cache prefix hardening
+
+- **Natural secondary-contact presence in unified `idle-review`** (`core/src/kin_mind/{companion_host,appraisal}.py`):
+  - Enrich `companion-context` (`agenda_only=True`) with human-readable silence hours (`hours_since_heard`, `hours_since_proactive`) in `interaction_timing`, plus compact per-person `recent_dialogue` (last 4 turns scoped strictly to that conversation/recipient, capped at 240 chars) and up to 3 active/easing `concerns` for bound secondary contacts.
+  - Gently note in `RECIPIENT_TARGETS_PROMPT` that Kin can naturally recall other close bound contacts during quiet `idle-review`s (without scripted quotas or per-recipient override rules).
+- **Idle-review pacing, quiet-hours deferral, event coalescing & quieter host heartbeat** (`core/src/kin_mind/{memory,play,actions,host,appraisal}.py`, `kin/src/{heartbeat,steward/create,contact/index,contact/proactive}.ts`):
+  - Add optional `idle_min_minutes`, `idle_max_minutes`, and `idle_quiet_minutes` to `MemoryContinuity` (configured to `45` / `240` / `180` in `FRESH_MEMORY`; `None` defaults keep legacy/unit-test behavior unconstrained), clamping `commit_action()` daytime intervals and stretching quiet-hours intervals via `in_quiet_hours()`.
+  - Prevent boredom `play.wake()` early double-fires during quiet hours and within the post-review cooldown (`min(idle_min_minutes, 30)` minutes after `last_success`), defer timed-concern `surface_after` wakeups during quiet hours, and coalesce same-tick pending `idle-review` `mind_action_events` in `ActionEvents.drain()` into a single `mind_appraisals` job.
+  - Share `review()`'s `review-due` result directly with `enrich(true)` on idle minutes (eliminating redundant per-minute `review-due` IPCs), add `everyMinutes` throttling for low-frequency lanes (`creation`, `others` at 2 min under real pace), and deduplicate identical `contact-gate` IPC reports in `Reaching`.
+- **`recipient_targets` deduplication & remaining `block[0]` KV-cache prefix hardening** (`core/src/kin_mind/appraisal.py`):
+  - Deduplicate `person:person_a`'s `wishes`/`plans` via `wishes_ref: "state.desires"` and `plans_ref: "autonomy_context.plans"` in `_appraisal_context` when primary state is present, drop duplicate `kin_interests` when `autonomy_context.play` is present, cap `sharing_candidates` / `tasks` / secondary settled wishes & plans, and strip empty default boilerplate keys (cutting live `recipient_targets` payload by ~90%).
+  - Move remaining volatile fields (`autonomy_context.plans`, `state.contact.host_gate`, `state.continuity.expression_intent`, and `state.open_predictions`) out of `block[0]` into `block[1]` in `DeepSeek._appraisal_user_blocks`, keeping the cached static prefix byte-identical across plan/gate/expression churn.
+
 ## 2026-12-02 — Enrichment reference hardening, appraisal context diet & KV-cache boost, and natural prompt/Moments wording
 
 - **Memory enrichment reference hardening** (`core/src/kin_mind/{lifecycle,sharing,conflicts,appraisal}.py`):

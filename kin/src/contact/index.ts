@@ -693,7 +693,7 @@ export function contact(host: Host) {
     { whileReplying: true })
 
   // Someone else's review can think for minutes, in a lane of its own.
-  host.heartbeat.every('others', () => reaching.othersReview())
+  host.heartbeat.every('others', () => reaching.othersReview(), { everyMinutes: 2 })
 
   // Her minute for reaching out, and every hour the words of a deleted source leave what is kept here.
   let swept = 0

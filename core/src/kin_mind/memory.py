@@ -67,6 +67,27 @@ CREATE TABLE IF NOT EXISTS mind_memory_migrations(
 # Legacy review_min/max_minutes remain readable and do not narrow Kin's choices.
 REVIEW_FLOOR_MINUTES, REVIEW_CEILING_MINUTES = 1, None
 
+def in_quiet_hours(mind, conn, at=None) -> bool:
+    """Whether `at` (default mind.clock()) falls inside the configured contact quiet-hours window."""
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+    try:
+        state = mind._load(conn)
+        contact = mind._contact_view(conn, state) or {}
+    except Exception:
+        return False
+    start = contact.get("quiet_start")
+    end = contact.get("quiet_end")
+    if not isinstance(start, int) or not isinstance(end, int) or start == end:
+        return False
+    tz_name = contact.get("timezone") or "Asia/Singapore"
+    try:
+        tz = ZoneInfo(tz_name)
+    except ZoneInfoNotFoundError:
+        tz = ZoneInfo("Asia/Singapore")
+    hour = timestamp(at or mind.clock()).astimezone(tz).hour
+    return (hour >= start or hour < end) if start > end else (start <= hour < end)
+
+
 def review_minutes(value, maximum=None):
     if type(value) is not int or value <= 0:
         raise ValueError("Review interval must be a positive whole number of minutes")
@@ -192,6 +213,10 @@ DEFAULTS = {"native_window_context": False, "records": False, "semantic": False,
             "reinforcement_started_at": None, "reinforcement_validation": None,
             "version": "memory-continuity-v1", "review_min_minutes": 20,
             "review_max_minutes": 120, "first_review_minutes": 20,
+            # Optional idle-review pacing bounds (minutes, None = unconstrained for legacy/test defaults).
+            # When set, `commit_action` clamps the idle schedule to [idle_min_minutes, idle_max_minutes],
+            # and stretches nighttime quiet-hours reviews to at least `idle_quiet_minutes`.
+            "idle_min_minutes": None, "idle_max_minutes": None, "idle_quiet_minutes": None,
             # What the owner is called, for the recall lane that looks for their own words. Empty
             # by default: with none configured that lane uses generic first/second-person words.
             "recall_owner_aliases": [],
@@ -457,6 +482,12 @@ class MemoryContinuity:
             initial_minutes = [config[k] for k in ("review_min_minutes", "first_review_minutes", "review_max_minutes")]
             if any(type(value) is not int or value <= 0 for value in initial_minutes) or initial_minutes != sorted(initial_minutes):
                 raise ValueError("Initial review settings must be positive ordered whole minutes")
+            for key in ("idle_min_minutes", "idle_max_minutes", "idle_quiet_minutes"):
+                val = config[key]
+                if val is not None and (type(val) is not int or not 1 <= val <= 1440):
+                    raise ValueError(f"{key} must be a whole number of minutes (1..1440) or null")
+            if config["idle_min_minutes"] and config["idle_max_minutes"] and config["idle_min_minutes"] > config["idle_max_minutes"]:
+                raise ValueError("idle_min_minutes cannot exceed idle_max_minutes")
             budget = config["appraisal_input_budget"]
             if budget is not None and (type(budget) is not int or not APPRAISAL_BUDGET_RANGE[0] <= budget <= APPRAISAL_BUDGET_RANGE[1]):
                 raise ValueError("An appraisal input budget is a whole number of tokens, "
@@ -1044,6 +1075,16 @@ class MemoryContinuity:
         Only a review that answered the idle stimulus consumes the saved deadline.
         Other assessments may advance it, but cannot postpone an earlier review."""
         minutes = review_minutes(next_minutes, max_minutes)
+        cfg = self.settings(conn)
+        idle_min = cfg.get("idle_min_minutes")
+        idle_max = cfg.get("idle_max_minutes")
+        idle_quiet = cfg.get("idle_quiet_minutes")
+        if idle_max is not None:
+            minutes = min(minutes, idle_max)
+        if idle_min is not None:
+            minutes = max(minutes, idle_min)
+        if idle_quiet is not None and in_quiet_hours(self.mind, conn):
+            minutes = max(minutes, idle_quiet)
         next_at = (timestamp(self.mind.clock()) + timedelta(minutes=minutes)).isoformat()
         existing = recipient.cursor(conn, self.scope.key(), "mind_action_schedule")
         if idle_review or not existing or not existing.get("revision") or timestamp(next_at) < timestamp(existing["next_review"]):

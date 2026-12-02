@@ -182,13 +182,45 @@ def dispatch_companion(engine, config, action, request):
         agenda={}
         if request.get('agenda_only'):
             from .companion_view import CompanionView, companion_scope
+            from .dialogue import recent_dialogue
             from .state import Mind
             from .plans import AutonomousPlans
             with companion_scope(CompanionView(engine,scope,person,conversation)):
                 mind=Mind(engine,scope)
                 status=mind.read()
+                timing=dict(status.get('interaction_timing') or {})
+                if isinstance(timing.get('owner_silence_seconds'),(int,float)):
+                    timing['hours_since_heard']=round(timing['owner_silence_seconds']/3600,1)
+                if timing.get('last_proactive_accepted_at'):
+                    from .state import timestamp
+                    try:
+                        gap=(timestamp(mind.clock())-timestamp(timing['last_proactive_accepted_at'])).total_seconds()
+                        timing['hours_since_proactive']=round(max(0.0,gap)/3600,1)
+                    except ValueError:
+                        pass
                 agenda={'wishes':status.get('desires',[]),'plans':AutonomousPlans(mind).read(limit=20)['plans'],
-                        'interaction_timing':status.get('interaction_timing',{})}
+                        'interaction_timing':timing}
+                if person!=person_a and not is_group(person):
+                    turns=recent_dialogue(mind,exchanges=2,conversation=conversation)[-4:] if conversation else []
+                    if not turns:
+                        turns=recent_dialogue(mind,exchanges=2,recipient=person)[-4:]
+                    agenda['recent_dialogue']=[
+                        {k:v for k,v in {
+                            'role':t.get('role'),'text':str(t.get('text') or '')[:240],
+                            'at':t.get('occurred_at'),'speaker_person_id':t.get('speaker_person_id') or ('agent:kin' if t.get('role')=='assistant' else person),
+                            'channel':t.get('channel'),
+                        }.items() if v is not None}
+                        for t in turns if str(t.get('text') or '').strip()
+                    ]
+                    related_concerns=[
+                        {k:c.get(k) for k in ('id','kind','topic','content','status','intensity','revision') if c.get(k) is not None}
+                        for c in (status.get('concerns') or [])
+                        if c.get('status') in {'active','easing'} and (
+                            c.get('target')==person or c.get('recipient_person_id')==person
+                        )
+                    ][:3]
+                    if related_concerns:
+                        agenda['concerns']=related_concerns
         return {**agenda,**({'quoted_messages':quotes} if quotes else {}),'person_id':person,'sources':views,'relationship':memory.relationship(person),
                 'contact_preferences':__import__('kin_mind.companions',fromlist=['contact_preference']).contact_preference(memory,person) if not is_group(person) else {},'preferences':preferences,'tasks':tasks,'kin_interests':kin_interests(engine,scope,memory,person),'sharing_candidates':select_sharing_topics(sharing_candidates(engine,scope,memory,person),preferences)}
     if action=='companion-output':

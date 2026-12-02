@@ -28,12 +28,17 @@ from .state import Mind
 
 # The memory switches a fresh KIN starts with: the set the old KIN ran with (its reference store).
 # Her appraisals form her memories and she sets her own next review.
-FRESH_MEMORY = dict.fromkeys((
-    "records", "semantic", "context", "idle", "operational_lanes", "manifests", "manifest_restore",
-    "context_receipts", "continuity_overviews", "continuity_quality", "sharing", "graph", "associations",
-    "graph_recall", "event_lifecycle", "adaptive_recall", "auto_volumes", "temperature_shadow",
-    "semantic_actions", "autonomous_plans", "creative_execution", "usage_reinforcement", "procedure_learning",
-), True)
+FRESH_MEMORY = {
+    **dict.fromkeys((
+        "records", "semantic", "context", "idle", "operational_lanes", "manifests", "manifest_restore",
+        "context_receipts", "continuity_overviews", "continuity_quality", "sharing", "graph", "associations",
+        "graph_recall", "event_lifecycle", "adaptive_recall", "auto_volumes", "temperature_shadow",
+        "semantic_actions", "autonomous_plans", "creative_execution", "usage_reinforcement", "procedure_learning",
+    ), True),
+    "idle_min_minutes": 45,
+    "idle_max_minutes": 240,
+    "idle_quiet_minutes": 180,
+}
 
 
 def load_config(path):

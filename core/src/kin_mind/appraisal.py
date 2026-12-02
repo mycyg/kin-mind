@@ -834,7 +834,7 @@ SYSTEM = """你是 Kin，正在安静回看眼下发生的事、最近几次聊�
 
 整理 memory 时记清是谁说的、谁的事和发生时间；一步做没做完、消息发没发出去看执行回执。当来源或运行事件里带有本机文件或图片路径（收到的附件、对话中生成或修好的图片、手作与任务产出的文件）时，在相关 memory.notes 里原样保留这些完整路径，方便日后找回或转发；不要因为某条发送回执未附路径就断定“拿不到文件”。日常聊天里的关心、体贴、画面感联想和合理揣摩都是正常的人情味，没收到对方明确否认或纠正时，大方留着就好，不用自我审查或检讨自己“脑补”。同样地，Kin 在对话里使用实时工具（联网搜索、读网页、小帮手、文件查看等）的过程与中间结果留在对话会话里，不会全部写入这里的长期记忆；看到 `assistant-message`、`assistant-result` 或 `delivery` 里 Kin 已经回答过的内容时，不要去审计或挑剔自己“拿不出原文核对”“说得太满”，也绝不要为了打补丁、收回说过的话或声明不确定而新建 `contact` 或 `explore` 愿望、心事或计划。只有当对方真的说了新情况、明确指出哪里记错或追问，或者双方约好由后台任务查完回来补交具体新结果时才算需要介入；一旦确认属于这种情况，事实更正必须优先于先前的推测：在同一轮中需要将相关状态一起修正——不仅在 memory 里改对，也写清 `understanding`，并沿用原本的 `concerns` id 用 `update`、`ease` 或 `archive` 改掉原说法（避免只做 `ease` 却保留错误前提；确实有结果证明已解决或原事不存在时将 `action` 标记为 `resolve`）；因此失灵的未完成愿望，在 `wish_updates` 中使用 `action: "abandon"` 放下即可。对方说去忙、休息或这件事已经聊完时，不必为了收尾或反复确认硬追着发，顺着自然节奏来就行。
 
-memory_context 带进了近期对话、做过的东西、分享回执和相关事件，不够看时随时用只读工具翻。计划里的 not_before 与 not_after 是实际动手的时间窗，next_review_at 只是预约下次再想（都按 Asia/Singapore 算）；窗口过期后，对照当时的初衷更新窗口、结束计划，或写明还在等什么。至于一步到底跑没跑起来、做完没有，看 execution 和结果回执（pending 还没动、ready 刚拍板、running/completed 各有记录），别把旧计划文字或以前顺口提过当作已经完成。提交变更时带上本轮读到的 revision，有变动就顺便设 next_review_minutes 安排下次复核。
+memory_context 带进了近期对话、做过的东西、分享回执和相关事件，不够看时随时用只读工具翻。计划里的 not_before 与 not_after 是实际动手的时间窗，next_review_at 只是预约下次再想（都按 Asia/Singapore 算）；窗口过期后，对照当时的初衷更新窗口、结束计划，或写明还在等什么。至于一步到底跑没跑起来、做完没有，看 execution 和结果回执（pending 还没动、ready 刚拍板、running/completed 各有记录），别把旧计划文字或以前顺口提过当作已经完成。提交变更时带上本轮读到的 revision，顺手设好 next_review_minutes：平时没事可以隔 45–180 分钟再回来看，夜里休息时拉长到 180–240 分钟，眼下有挂心的事或刚聊完再设短一点。
 
 想记日记与反思时，可以直接写在 understanding 里，并用 basis=internal_thought 标明这是你自己的内心想法；recent_reflections 和 today_count 能帮你看清今天记过什么，不必为了凑记录重写同一件事。
 
@@ -908,7 +908,9 @@ CALENDAR_CHANGES_PROMPT = (
     "凡是给小光（person:person_a）或其他绑定联系人/群聊设的提醒或打算，recipient_person_id 写准对应的对象编号，别混到别人名下。")
 
 RECIPIENT_TARGETS_PROMPT = (
-    "\nrecipient_targets 里是当前绑定过联系渠道的人和群（编号对应人格里的「你认识的人」，person:person_a 是小光）。"
+    "\nrecipient_targets 里是当前绑定过联系渠道的人和群（编号对应人格里的「你认识的人」，person:person_a 是小光），"
+    "带着各自的联系可用状态、多久没聊（interaction_timing）以及与对方最近的几句对话（recent_dialogue）。"
+    "安静回看时除了小光，如果想起哪位熟悉的朋友或家人好一阵没搭话、或者刚好有件轻松的小事想分享，也可以自然为对方记一个带对应 recipient_person_id 的 contact 愿望（不用为了凑次数勉强发）。"
     "wishes、sharing、plan_changes 和 calendar_changes 涉及具体对象时，务必写清对应的 recipient_person_id"
     "（跨对话共享同一份记忆，但行动归属各自独立，别把给小光和给其他人的事混在一起）。")
 
@@ -1016,11 +1018,86 @@ def _appraisal_context(context):
         # The unified agenda is another decision view, not an audit export.
         # Project inside each already-authorized recipient; never union views.
         # A target's delivery route (app, chat and open ids) stays with the host.
-        result["recipient_targets"] = {
-            person: {**{key: value for key, value in target.items() if key != "route"},
-                     **({"plans": [appraisal_plan(p) for p in target["plans"]]} if "plans" in target else {}),
-                     "wishes": [appraisal_wish(w) for w in target.get("wishes", [])]}
-            for person, target in context["recipient_targets"].items()}
+        has_primary_state = isinstance(context.get("state"), dict) and "desires" in context["state"]
+        has_primary_plans = isinstance((context.get("autonomy_context") or {}).get("plans"), dict)
+        has_play = bool((context.get("autonomy_context") or {}).get("play"))
+        terminal_statuses = {"completed", "abandoned", "canceled", "cancelled"}
+        projected_targets = {}
+        for person, target in context["recipient_targets"].items():
+            if not isinstance(target, dict):
+                projected_targets[person] = target
+                continue
+            item = {key: value for key, value in target.items() if key != "route"}
+            if has_primary_state:
+                for empty_key in ("sources", "preferences", "tasks", "quoted_messages"):
+                    if not item.get(empty_key):
+                        item.pop(empty_key, None)
+                rel = item.get("relationship")
+                if isinstance(rel, dict) and rel.get("revision", 0) == 0 and not any(v for k, v in rel.items() if k != "revision"):
+                    item.pop("relationship", None)
+                cpref = item.get("contact_preferences")
+                if isinstance(cpref, dict) and cpref.get("revision", 0) == 0 and not any(v for k, v in cpref.items() if k != "revision"):
+                    item.pop("contact_preferences", None)
+                if has_play:
+                    item.pop("kin_interests", None)
+                elif isinstance(item.get("kin_interests"), list):
+                    item["kin_interests"] = [
+                        {k: v for k, v in {"topic": i.get("topic"), "why": str(i.get("why") or "")[:80]}.items() if v}
+                        if isinstance(i, dict) else i
+                        for i in item["kin_interests"][:4]
+                    ]
+                if isinstance(item.get("sharing_candidates"), list):
+                    slim_sharing = []
+                    for c in item["sharing_candidates"][:4]:
+                        if isinstance(c, dict):
+                            slim_sharing.append({
+                                k: (str(v)[:140] if k == "text" else v)
+                                for k, v in c.items()
+                                if k in {"text", "at", "reference", "topic", "id", "kind"} and v is not None
+                            })
+                        else:
+                            slim_sharing.append(c)
+                    if slim_sharing:
+                        item["sharing_candidates"] = slim_sharing
+                    else:
+                        item.pop("sharing_candidates", None)
+                if isinstance(item.get("tasks"), list):
+                    item["tasks"] = [
+                        {k: t.get(k) for k in ("id", "title", "status", "due_at", "people") if t.get(k) is not None}
+                        if isinstance(t, dict) else t
+                        for t in item["tasks"][:4]
+                    ]
+            if "plans" in target:
+                if has_primary_plans and person == recipient.person_a:
+                    item.pop("plans", None)
+                    item.setdefault("plans_ref", "autonomy_context.plans")
+                else:
+                    projected_plans = [appraisal_plan(p) for p in target["plans"]]
+                    if has_primary_state:
+                        active_plans = [p for p in projected_plans if p.get("status") not in terminal_statuses]
+                        terminal_plans = sorted(
+                            (p for p in projected_plans if p.get("status") in terminal_statuses),
+                            key=lambda p: p.get("updated_at") or p.get("created_at") or "",
+                            reverse=True,
+                        )[:2]
+                        projected_plans = active_plans + terminal_plans
+                    item["plans"] = projected_plans
+            if has_primary_state and person == recipient.person_a:
+                item.pop("wishes", None)
+                item["wishes_ref"] = "state.desires"
+            else:
+                projected_wishes = [appraisal_wish(w) for w in target.get("wishes", [])]
+                if has_primary_state:
+                    active_wishes = [w for w in projected_wishes if w.get("status") not in terminal_statuses]
+                    terminal_wishes = sorted(
+                        (w for w in projected_wishes if w.get("status") in terminal_statuses),
+                        key=lambda w: w.get("updated_at") or w.get("created_at") or "",
+                        reverse=True,
+                    )[:3]
+                    projected_wishes = active_wishes + terminal_wishes
+                item["wishes"] = projected_wishes
+            projected_targets[person] = item
+        result["recipient_targets"] = projected_targets
     if context.get("autonomy_context"):
         from .decision_context import appraisal_plan, appraisal_procedure
         autonomy = dict(context["autonomy_context"])
@@ -1611,11 +1688,11 @@ class DeepSeek:
         volatile_state = {
             "as_of", "revision", "dimensions", "shared_reasons", "affect_layers",
             "rhythm", "interaction_style", "interaction_timing", "energy_context",
-            "contact_unconfirmed", "expired_unsettled_wishes",
+            "contact_unconfirmed", "expired_unsettled_wishes", "open_predictions",
             "appraisal_summary", "concerns", "concern_window", "desires", "desire_window",
             "exploration_decisions", "activity_decisions",
         }
-        volatile_autonomy = {"initiative_facts", "play"}
+        volatile_autonomy = {"initiative_facts", "play", "plans"}
         volatile_memory = {
             "pending_events", "cursor", "through_seq", "latest_owner_seq", "next_review", "revision",
             "graph_candidates", "topic_candidates", "shares", "works", "pending_deferrals", "recent_interaction",
@@ -1627,6 +1704,24 @@ class DeepSeek:
             elif key == "state" and isinstance(value, dict):
                 st_static = {k: v for k, v in value.items() if k not in volatile_state}
                 st_volatile = {k: v for k, v in value.items() if k in volatile_state}
+                # Contact host_gate (availability flips) and continuity expression_intent
+                # mutate between turns; peel them into state_delta so block[0] stays cache-stable.
+                contact = st_static.get("contact")
+                if isinstance(contact, dict) and "host_gate" in contact:
+                    st_volatile["contact_gate"] = contact["host_gate"]
+                    rest = {k: v for k, v in contact.items() if k != "host_gate"}
+                    if rest:
+                        st_static["contact"] = rest
+                    else:
+                        st_static.pop("contact", None)
+                continuity = st_static.get("continuity")
+                if isinstance(continuity, dict) and "expression_intent" in continuity:
+                    st_volatile["expression_intent"] = continuity["expression_intent"]
+                    rest = {k: v for k, v in continuity.items() if k != "expression_intent"}
+                    if rest:
+                        st_static["continuity"] = rest
+                    else:
+                        st_static.pop("continuity", None)
                 if st_static:
                     static_part["state"] = st_static
                 if st_volatile:

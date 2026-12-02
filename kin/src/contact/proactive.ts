@@ -28,6 +28,7 @@ export interface Place {
 
 export class Reaching {
   readonly status: Record<string, Reach> = {}
+  private readonly lastGate = new Map<string, string>()
 
   constructor(
     private readonly host: Host,
@@ -150,8 +151,13 @@ export class Reaching {
       this.host.mind.call<T>(action, { ...args, recipient_person_id: target.id, conversation_key: place?.key ?? 'app' })
     // The rules hold what is new; a message under way or of unknown outcome is its delivery's to finish.
     const held = this.held(target)
-    // Record even a pre-draft hold: linked plans and her next review can see the real blocker.
-    await call('contact-gate', { reason: held ?? null, ...budget(this.rules(), this.activity(target.id)) })
+    // Record even a pre-draft hold, skipping redundant identical reports on quiet idle minutes.
+    const gateBudget = budget(this.rules(), this.activity(target.id))
+    const gateSig = `${held ?? ''}|${gateBudget.sent_today}|${gateBudget.max_per_day}`
+    if (this.lastGate.get(target.id) !== gateSig) {
+      await call('contact-gate', { reason: held ?? null, ...gateBudget })
+      this.lastGate.set(target.id, gateSig)
+    }
     if (held) return { state: 'waiting', reason: held }
     const epoch = this.activity(target.id).heard ?? ''
     // Waits she set herself (a time, their reply) come round.
