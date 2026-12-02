@@ -135,6 +135,13 @@ def _dispatch(config, action, request):
             return _dispatch(config, action, request)
     mind = Mind(engine, Scope.model_validate(config["scope"]))
     mind.unified_targets = request.get("unified_targets") or {}
+    mind.workspace_activity = request.get("workspace_activity") if isinstance(request.get("workspace_activity"), dict) else None
+    workspace_roots = list(
+        (mind.workspace_activity or {}).get("roots")
+        or request.get("workspace_roots")
+        or config.get("exploration_workspace_roots")
+        or ()
+    )
     def review_provider():
         if config.get("main_session_review") or config.get("companion", {}).get("shared_session"):
             from .appraisal import NativeReview
@@ -281,7 +288,7 @@ def _dispatch(config, action, request):
     if observation_file and Path(observation_file).exists():
         session_context = json.loads(Path(observation_file).read_text())
     from .dsh_executor import exploration_capabilities
-    jobs = Appraisals(mind, exploration_capabilities=exploration_capabilities(config),
+    jobs = Appraisals(mind, exploration_capabilities=exploration_capabilities(config, workspace_roots=workspace_roots),
                       session_context=session_context)
     explorer = Explorations(mind)
     cadence = ExplorationCadence(mind)
@@ -1167,6 +1174,8 @@ def _dispatch(config, action, request):
             desire_id=request.get("desire_id"),
             budget_seconds=int(request.get("budget_seconds") or prepared["budget_seconds"]),
             web=web,
+            workspace_roots=workspace_roots,
+            workspace_activity=mind.workspace_activity,
         )
     if action == "contact-gate":
         return mind.observe_contact_gate(request)

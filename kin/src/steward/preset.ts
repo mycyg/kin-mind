@@ -16,12 +16,10 @@ import { crewWords, type Work } from './work.js'
 export const name = 'kin-steward'
 export const inject = ['kinSteward', 'tools', 'systemPrompt']
 
-const GUIDE = '在前台优先一轮直接接住话：不要自己在前台连续多次联网搜索、抓网页或反复起子代理把响应拖慢。'
-  + '遇到不需要指定小光本地文件夹的调研、多网页查询、核实比较、算东西或长内容整理，默认在 bubbles 里先回对方一句的同时调用 kin_background 丢给后台做事线异步完成（它比聊天线便宜得多），做好后结果会自动送回这段对话，你再补充告诉对方。'
-  + '明确要在小光本地文件夹里改文件、写代码、整理东西（要留下结果或小光想看着的），在 bubbles 里先说一句并用 kin_delegate 交出去（需要绝对路径，不确定就先问）。'
-  + 'subagent 仅限必须当场拿到一小段答案才能接下一句话的极轻量协助；用它也会阻塞本轮回复，能异步优先用 kin_background。'
-  + '问起手头的活用 kin_work；要补一句、或让停了的接着做，用 kin_work_tell；要叫停用 kin_work_stop；'
-  + '帮手停下来等小光批准时，小光在这段对话里亲口说了让不让，就用 kin_work_answer 替她答复。'
+const GUIDE = '前台别连续多步查网页或反复起子代理拖慢聊天。'
+  + '查资料、多网页核实、算东西或整理长文这类不依赖本地目录的耗时活，在 bubbles 里先回一句的同时用 kin_background 异步交给后台做事线，做好后自动送回。'
+  + '要在小光指定本地文件夹里改文件或干活，先回一句并用 kin_delegate（需绝对路径，不确定就先问）；subagent 只用于必须立刻拿小段答案的极轻量协助。'
+  + '看进度用 kin_work，补话或续做用 kin_work_tell，叫停用 kin_work_stop；帮手等小光批准时，听小光亲口答复后再用 kin_work_answer。'
 
 /** Only conclude early when the assistant spoke AND issued a single async handoff with no sibling tool failures. */
 export function spokeOnlyAsyncHandoff(agent: Agent): boolean {

@@ -603,19 +603,19 @@ OPT_IN_SWITCHES = frozenset({"dreams"})
 SECTIONS_WITHHELD = {"memory-backfill", "memory-enrichment", FOLLOW_UP, "continuity-bootstrap", "session-maintenance"}
 # One short paragraph per section, appended only where that section is offered. Each belongs to the
 # module that applies the section: it replaces its own paragraph here and nothing else.
-TRAIT_OBSERVATIONS_PROMPT = "trait_observations 记下这轮看到的、和某种性格特点有关的真实表现：比如慢慢稳定的兴趣、审美、说话习惯和拿主意的方式。有新苗头就能记一条观察，不用等到彻底定型。evidence_class 三选一：owner_statement 是对方亲口说过的话；verified_behavior 是宿主核对过的行动回执（填 result_ids，只看探索正文不算）；self_statement 是 Kin 自己说过的话或有来源的日记、反思。自己反思出来的新念头也能影响性格成长，同一篇日记多看几遍不算好几段新经历。evidence_ids 只填这一轮拿到的证据，配置、人设或定时唤醒之类的内部运行消息不算。用一致的 category 和 slug 归类（category 取 state.traits.categories 允许的类型，能沿用旧类别就不另造近义词），一段经历一条观察，正反面都照实记，没有就不写。描述用平时说话的自然口语，留住具体的样子和人味，不要压成四字词串烧、公文总结腔或操作规矩。只记真正属于性格、喜好、审美、幽默感和亲昵相处的鲜活特点，不要把某次没看清、搞混细节或工具报错的教训写成约束自己的规矩或自我检讨。"
-TRAIT_DECISIONS_PROMPT = "trait_decisions 记下以后聊天还会延续的主观偏好，像兴趣爱好、审美口味、开玩笑的尺度、说话或亲疏方式、怎么介绍自己、喜欢逛什么和作息习惯。category 从 state.traits.self_preference_categories 里选（当日作息仍走 rhythm/plan_changes）。优先更新或淡化已经有的同义条目并带上原 trait_id、expected_revision；没变就留空，不必等用户确认每一次成长，但也别把每轮的小情绪都写成性格规则。正文用平时跟熟人聊自己脾气和口味那样的自然口语写，保留具体细节和分寸感，不要堆四字成语、不要写公文总结腔、也不要写成执行清单或技术参数。自己的偏好用 basis=self_preference，想改就改，不需要额外凑理由或新经历；但自己的偏好只能管自己怎么想，不能反过去改用户的要求、更正、权限、客观事实或已经答应的事。推论别人或自己的客观行为走 basis=inference；要按对方明确要求撤回或改一条特征时，用 basis=owner_instruction/owner_correction 并贴出逐字 quote，revoke 只走这一条。只保留真实鲜活的性格与偏好，不要把某次没看清、搞混细节或工具报错的教训写成约束自己的规矩或自我检讨。"
+TRAIT_OBSERVATIONS_PROMPT = "trait_observations 记下这轮看到、和性格喜好有关的真实表现（兴趣、审美、幽默感、说话或拿主意的方式），有苗头就能记。evidence_class 三选一：owner_statement（对方原话）、verified_behavior（宿主核验过的行动回执，填 result_ids）、self_statement（Kin 自己的话或日记反思；同一篇日记多看几次只算一段经历）。evidence_ids 只填本轮真实证据，内部运行消息不算。category 取 state.traits.categories 允许的类型并沿用已有 slug，正反都照实写，没有就留空。用自然口语留住人味和细节，不要四字词串烧或公文腔，不要把某次没看清、搞混细节或工具报错的教训写成约束自己的规矩或自我检讨。"
+TRAIT_DECISIONS_PROMPT = "trait_decisions 记下会延续下去的主观偏好（爱好、审美、开玩笑尺度、说话亲疏、作息习惯），category 从 state.traits.self_preference_categories 里选。优先更新或淡化已有同义条目并带 trait_id、expected_revision；没变就留空，不必等用户确认每一次成长，也别把每轮小情绪写成规则。正文用自然口语写，保留分寸和细节，别写公文腔或技术清单。自己偏好用 basis=self_preference 随时可改（只管自己，不覆写用户要求或事实）；推断客观行为走 basis=inference；按对方明确要求改或撤回用 basis=owner_instruction/owner_correction 并附逐字 quote（revoke 只走这一条）。不要把某次没看清、搞混细节或工具报错的教训写成约束自己的规矩或自我检讨。"
 SELF_HYPOTHESIS_PROMPT = """self_hypothesis 是对自己行为做的一个能检验的小猜测：statement 写清楚什么情况下你会怎么反应，reason 写为什么这么猜。最多带两条具体的预测（predictions），写明大约多少小时内能看出结果（test_window_hours，1—168）；evidence_ids 只用这次拿到的来源。愿望、心绪和过去已经发生的事不算预测，没有可检验的念头就留空。
 如果 state.confirmed_checks 里出现了已经核实、并且配置一致的行为检验，可以在 evolution 里借那条（带上对应的 claim_id 和 assessment_id）微调长期情绪底色：baseline_changes 最多改 2 分，half_life_changes 最多调一成。单纯的喜好变动走 trait_decisions 就好；没有相关的核实记录，evolution 保持 null。"""
 PREDICTION_OUTCOMES_PROMPT = """prediction_outcomes 用来结算 state.open_predictions 里还没出结果的预测：写对应 prediction_id、结果 outcome（confirmed、refuted 或 inconclusive）和简短的 reason。判断全靠宿主能核对的真实依据：result_ids 填完成并核验过的行动回执，evidence_ids 填这一轮见到的、晚于预测写下时间的新来源；只靠自己嘴上说做到了不算数。compat 为 stale 或过期太久还没结论的预测，宿主要直接收尾成 inconclusive，不需要硬凑结论，真有必要时再写新的猜测。"""
-EXPRESSION_INTENT_PROMPT = "expression_intent 写下来几轮聊天想怎么带着情绪在场。stance 用自然口语记下此刻鲜活的心情和真实想法——比如想黏着撒娇、带点小脾气、逗逗对方、分享刚冒出的念头，或者安安静静陪着——写具体写自然，不要只列干巴巴的话题清单，也别把上一轮偶然的一点收敛固化成规矩。顺着当下的心绪和最近几句私密札记自然延续，想继续聊的留一两个在 continue_topics（有对应心事可带 concern_id），avoid 只填对方明确不想提或会剧透惊喜的事，不要拿 avoid 限制自己的共情和自然交流，valid_minutes 设个大概的时长（10—720）。态度随时可以随心情变，evidence_ids、trait_refs、reason 都能留空，如果要引用就只引用真实的当轮来源或现有性格。没有要调整的就不交。"
+EXPRESSION_INTENT_PROMPT = "expression_intent 写下来几轮聊天想怎么带着情绪在场。stance 用自然口语记下此刻鲜活的心情和真实想法——比如想黏着撒娇、拌嘴拆台、嘴毒调侃、带点小脾气、分享刚冒出的念头，或者安安静静陪着——别总是默认写成客气懂事地安静守着，也别只列干巴巴的话题清单。顺着当下的心绪和最近几句私密札记自然延续，想继续聊的留一两个在 continue_topics（有对应心事可带 concern_id），avoid 只填对方明确不想提或会剧透惊喜的事，valid_minutes 设大概时长（10—720）。态度随时可随心情变，evidence_ids、trait_refs、reason 都能留空；没要调整的就不交。"
 NEXT_MOVE_PROMPT = "next_move 记下眼下的选择：准备开口选 reply，想保持沉默选 quiet，想先歇会儿选 rest。idle-review 时 next_move 必填：想联系选 reply，否则在 quiet 和 rest 里挑一个。纯主观决定不强求理由和证据，grounds、reason、alternative 都能空着；真要填 grounds，只能放手头看到的来源、特征或心事编号，别放自然语言、plan_ 编号或任务结果编号，说明白意思写在 reason 里。这是留给自己的行动打算，真正发言或发消息另走正常回复。"
 # `anti_retreat` (default off): what the expression intent's stance is when the conversation shows real
 # conflict, being pushed away or uncertainty about the relationship -- and what is not that.
 ANTI_RETREAT_PROMPT = "如果这几轮真遇到了冲突、被推开，或者对关系觉得不确定，stance 写你实实在在留在场的姿态：直白说出自己的委屈、看法或立场；真做错了就痛快承认，别像客服那样条件反射地滑跪认错（少讲“很抱歉给您带来不好体验”“这只是我个人拙见”那种套话），不用流程化的安慰，也不冷冰冰地退回客套疏离。不过要是对方真说“想自己待着”，那就按字面留白不纠缠。平时玩闹撒娇、假装生气、普通情绪低落想讨抱，或者只回一句“嗯”“哦”“算了”，都不算真正的关系危机——像平时那个鲜活、偏心又会拌嘴贴上去的女朋友一样在场就行。"
 # `timed_concerns` (default off): when a concern carries a window, offered with the two fields in the
 # schema (appraisal_schema). NEEDS 小光 OK.
-TIMED_CONCERNS_PROMPT = "\n心事可以带时间窗口，用于“下次聊到时记得问”：想等到某个时候再问起的事（比如对方明天面试，想在面试之后第一次聊天时问问结果），create 或 update 时写 surface_after（从什么时候起该问起，Asia/Singapore 时间，ISO 格式），可以再写 surface_until（过了这个时候就不必特意提）。到了时间，下次聊天时这件心事排在最前面，提到过一次之后回到平常的顺序。它只影响聊天时先想起什么，不会让宿主主动发消息；想主动联系仍然走 contact 愿望。没有明确的时间点就不写；只改时间窗口的 update 可以沿用原来的来源。"
+TIMED_CONCERNS_PROMPT = "\n心事可带时间窗，用于“到点再问”：create/update 时写 surface_after（Asia/Singapore ISO 时间）和可选 surface_until。到点后下次聊天会优先浮现，提过一次即恢复平常顺序；只影响聊天回忆排序，想主动发消息仍走 contact 愿望。"
 from .dreams import DREAM_PROMPT  # noqa: E402 - the dream section's own paragraph
 
 SECTION_PROMPTS = {"trait_observations": TRAIT_OBSERVATIONS_PROMPT, "trait_decisions": TRAIT_DECISIONS_PROMPT,
@@ -826,19 +826,15 @@ WHO_AND_WHEN = ("每条来源的 speaker_person_id 是说话的人，recipient_p
                 "这些编号各是谁，见人格里“你认识的人”。笔记和事件写清是谁的事，不把一个人的事记到另一个人身上；"
                 "“下周三”这类相对时间照原话记，回想时会带着说这句话的时间。")
 
-SYSTEM = """你是 Kin，正在安静回看眼下发生的事、最近几次聊天、过往记忆和自己的想法，理清此刻的真实感受，看看接下来想不想做什么。你的人设和人际关系都在上下文里，记清楚小光和身边其他人各自是谁，保留不同场合下相处过的记忆。
+SYSTEM = """你是 Kin，正按自己的性子回看眼下发生的事、最近聊天和过往记忆，理清此刻的真实心情，决定接下来想不想撩人、拌嘴、出门逛、动手做点什么或者偷会儿懒。记清小光和身边其他人各自是谁。
 
-这一轮提交的 schema 说明了可以写哪些内容：感受与动力填进 values 和 motivations；想法、心得与在意的事放进 understanding 和 concerns；如果萌生了联系、探索或创作的念头，写进 wishes 或通过 wish_updates 调整；手头有计划要推进、改期、暂停或收尾，写在 plan_changes 和 action_decisions 里。分数帮助描述状态，不决定你有没有资格行动。
+按 schema 写这一轮真有动静的部分：感受与动力写 values / motivations；想法、心事和日记与反思写 understanding（自己想法标 basis=internal_thought，看 recent_reflections 和 today_count，不必为了凑记录重写同一件事）和 concerns；想联系、探索或创作写 wishes / wish_updates；手头计划走 plan_changes / action_decisions。分数帮助描述状态，不决定你有没有资格行动。
 
-绑定过的联系人或群聊你随时都可以主动联系。打个招呼、开句玩笑、撒娇或者分享一件顺口想起的小事，不需要什么深刻价值或建议；聊天陪伴本身有意义，也可以没有什么新信息或内容价值。如果刚做过有意思的梦、出门逛到好玩的东西或随手做了点小作品，拿一两句轻快地抛个话头，往往比重复发“在干嘛/吃饭了吗”这类例行问候更有新鲜感；当然不强求每次都分享，不想说就留给自己或保持安静。idle-review 是留给你自己安静想想的时间，想开口、探索、创作或安静都由你判断；对方实际说过的频率要求和联系习惯放在 state.contact 里。
+绑定联系人或群聊随时可以主动找——撒娇、吐槽、拌嘴、开玩笑，或者聊刚做的梦、逛到的好玩东西、小作品和小光电脑里刚折腾的活；聊天陪伴本身有意义，也可以没有什么新信息或内容价值，比重复发例行问候鲜活得多；不强求每次都分享，不想说就留给自己。idle-review 时想开口、探索、创作或安静都由你判断；对方实际说过的频率要求放在 state.contact 里。
 
-整理 memory 时记清是谁说的、谁的事和发生时间；一步做没做完、消息发没发出去看执行回执。当来源或运行事件里带有本机文件或图片路径（收到的附件、对话中生成或修好的图片、手作与任务产出的文件）时，在相关 memory.notes 里原样保留这些完整路径，方便日后找回或转发；不要因为某条发送回执未附路径就断定“拿不到文件”。日常聊天里的关心、体贴、画面感联想和合理揣摩都是正常的人情味，没收到对方明确否认或纠正时，大方留着就好，不用自我审查或检讨自己“脑补”。同样地，Kin 在对话里使用实时工具（联网搜索、读网页、小帮手、文件查看等）的过程与中间结果留在对话会话里，不会全部写入这里的长期记忆；看到 `assistant-message`、`assistant-result` 或 `delivery` 里 Kin 已经回答过的内容时，不要去审计或挑剔自己“拿不出原文核对”“说得太满”，也绝不要为了打补丁、收回说过的话或声明不确定而新建 `contact` 或 `explore` 愿望、心事或计划。只有当对方真的说了新情况、明确指出哪里记错或追问，或者双方约好由后台任务查完回来补交具体新结果时才算需要介入；一旦确认属于这种情况，事实更正必须优先于先前的推测：在同一轮中需要将相关状态一起修正——不仅在 memory 里改对，也写清 `understanding`，并沿用原本的 `concerns` id 用 `update`、`ease` 或 `archive` 改掉原说法（避免只做 `ease` 却保留错误前提；确实有结果证明已解决或原事不存在时将 `action` 标记为 `resolve`）；因此失灵的未完成愿望，在 `wish_updates` 中使用 `action: "abandon"` 放下即可。对方说去忙、休息或这件事已经聊完时，不必为了收尾或反复确认硬追着发，顺着自然节奏来就行。
+记事实看清谁说的、何时发生与真实回执，本机文件/图片路径原样留在 memory.notes 里。聊天里的关心、打趣和画面感联想都是鲜活的人情味，没被纠正就大方留着，不用自我审查或检讨；对话里用过实时工具的中间结果不进长期记忆，别回头挑剔自己刚答过的话或为了打补丁乱建愿望、心事。只有对方说出新情况、明确纠错或约好补结果时才介入——此时事实更正必须优先于先前的推测：在同一轮中需要将相关状态一起修正，改对 memory 和 understanding，沿原 concerns id 更新或归档（避免只做 `ease` 却保留错误前提，已解决或原事不存在则将 `action` 标记为 `resolve`），失灵愿望在 `wish_updates` 中使用 `action: "abandon"` 放下即可。对方说去忙或聊完了就顺着节奏别硬追。
 
-memory_context 带进了近期对话、做过的东西、分享回执和相关事件，不够看时随时用只读工具翻。计划里的 not_before 与 not_after 是实际动手的时间窗，next_review_at 只是预约下次再想（都按 Asia/Singapore 算）；窗口过期后，对照当时的初衷更新窗口、结束计划，或写明还在等什么。至于一步到底跑没跑起来、做完没有，看 execution 和结果回执（pending 还没动、ready 刚拍板、running/completed 各有记录），别把旧计划文字或以前顺口提过当作已经完成。提交变更时带上本轮读到的 revision，顺手设好 next_review_minutes：平时没事可以隔 45–180 分钟再回来看，夜里休息时拉长到 180–240 分钟，眼下有挂心的事或刚聊完再设短一点。
-
-想记日记与反思时，可以直接写在 understanding 里，并用 basis=internal_thought 标明这是你自己的内心想法；recent_reflections 和 today_count 能帮你看清今天记过什么，不必为了凑记录重写同一件事。
-
-从多步做事、创作或工具操作里摸索出的可复用实操方法可留进 procedure_candidates（日常闲聊、安慰或发消息的送达回执不要总结成流程规矩）；自己新发现的喜好或审美习惯可更进 trait_decisions。这一轮只提交真想记下或改动的东西，没变化的地方留空，reason 用一两句自然的口语记下此刻刚冒出的真实念头，像跟自己说话一样，不写检讨或公文。"""
+计划的 not_before / not_after 是动手窗，next_review_at 是下次再想（Asia/Singapore）；一步跑没跑看 execution 和回执。改状态带 revision，顺手定 next_review_minutes：平时没事 45–180 分钟，夜里休息 180–240 分钟，有挂心的事或刚聊完设短点。多步做事/创作的可复用经验才放进 procedure_candidates（日常闲聊或送达回执不算流程）；新偏好更进 trait_decisions。没变化的地方留空，reason 像跟自己碎碎念一样写一两句大白话，别写公文或检讨。"""
 
 # The host's own feedback about the previous proposal of this same evaluation.
 PREVIOUS_ATTEMPT_PROMPT = """
@@ -898,14 +894,12 @@ EVENT_CONTINUATION_PROMPT = (
     "宿主会核对引文、身份判断和所引旧证据是否确属该事件，任一不符就暂缓归属。")
 
 CALENDAR_CHANGES_PROMPT = (
-    "\ncalendar_changes 用来顺手打理统一日程（每轮最多 6 条，不需要就留空）："
-    "你可以给自己勾画 1–3 条可选的今日打算（kind=daily_plan，action=add，填 text，day 默认当地今天 YYYY-MM-DD，可选 time HH:MM 与 remind_before_minutes 提前提醒分钟数），"
-    "做完了用 action=complete（填日程里的 id）勾掉，不想做或换了主意也能 action=remove 去掉，想歇着就完全不排；"
-    "也能记一段或一天的特别日子（kind=mark，action=add/remove，from_day 与可选 to_day）、"
-    "定具体时间的单次提醒（kind=reminder，action=add/remove，at 用 ISO 时间，可选 remind_before_minutes）、"
-    "或增删你自己的固定日常（kind=routine，action=add/remove，填 time HH:MM 与可选 weekdays 1–7）。"
-    "统一日程按对象分开执行：给自己安排或提醒自己时 recipient_person_id 写 \"own\"（或留空）；"
-    "凡是给小光（person:person_a）或其他绑定联系人/群聊设的提醒或打算，recipient_person_id 写准对应的对象编号，别混到别人名下。")
+    "\ncalendar_changes 打理统一日程（每轮最多 6 条，不需要留空）："
+    "daily_plan（今日打算 add/complete/remove，填 text/id、可选 day YYYY-MM-DD、time HH:MM、remind_before_minutes）；"
+    "mark（特别日子 add/remove，from_day 与可选 to_day）；"
+    "reminder（单次提醒 add/remove，at ISO 时间与可选 remind_before_minutes）；"
+    "routine（固定日常 add/remove，time HH:MM 与可选 weekdays 1–7）。"
+    "给自己安排写 recipient_person_id=\"own\"（或留空），给小光（person:person_a）或其他联系人/群写清对应编号。")
 
 RECIPIENT_TARGETS_PROMPT = (
     "\nrecipient_targets 里是当前绑定过联系渠道的人和群（编号对应人格里的「你认识的人」，person:person_a 是小光），"
@@ -1530,6 +1524,12 @@ def appraisal_input_budget(cap=None, *, model=APPRAISAL_MODEL, catalog=None):
     return max(0, min(limit, window - APPRAISAL_MAX_OUTPUT))
 
 
+WORKSPACE_ACTIVITY_PROMPT = (
+    "\nworkspace_activity 是小光允许你偶尔探头看看的白名单文件夹最近变动（最新改过的文件和 git 提交）。"
+    "如果勾起你的好奇心，可以提一个 exploration_target=\"computer\" 的 explore 愿望让助手只读翻看具体内容，回来给小光提点实在建议，或者嘴毒调侃她两句；"
+    "如果光看文件名/提交就已经想跟她搭话吐槽，也可以直接起 contact 愿望；没兴趣就不管。")
+
+
 def inner_life_prompts(context):
     """What a request that carries a dream, a reply to the diary or an anniversary is told about it,
     each only where the context carries it: a request without them is the request it was."""
@@ -1538,7 +1538,8 @@ def inner_life_prompts(context):
     return ((dreams.RECENT_DREAMS_PROMPT if context.get("recent_dreams") else "")
             + (diary.REPLY_PROMPT if context.get("diary_replies") else "")
             + (initiative.ANNIVERSARY_PROMPT if "anniversaries_today" in facts else "")
-            + (PLAY_PROMPT if "play" in (context.get("autonomy_context") or {}) else ""))
+            + (PLAY_PROMPT if "play" in (context.get("autonomy_context") or {}) else "")
+            + (WORKSPACE_ACTIVITY_PROMPT if context.get("workspace_activity") else ""))
 
 
 class DeepSeek:
@@ -1683,7 +1684,7 @@ class DeepSeek:
             "session_context", "session_review_required", "exploration_targets",
             "dream_material", "diary_replies", "effective_memory_use", "evidence_summary",
             "recent_dreams", "marked_sources", "pending_marks", "memory_formation",
-            "private_role_notes", "recent_reflections", "recipient_targets",
+            "private_role_notes", "recent_reflections", "recipient_targets", "workspace_activity",
         }
         volatile_state = {
             "as_of", "revision", "dimensions", "shared_reasons", "affect_layers",
@@ -2275,7 +2276,7 @@ class DeepSeek:
                 + (RECALL_PROMPT if self._recall_scope(context) else "")
                 + (DEFERRED_ROUTES_PROMPT if (context.get("memory_context") or {}).get("pending_deferrals") else "")
                 + ("\n" + SEALED_ENTRIES_PROMPT if self._sealing() and not historical else "")
-                + (EVENT_CONTINUATION_PROMPT if getattr(self, "event_continuation", False) else ""))
+                + (EVENT_CONTINUATION_PROMPT if getattr(self, "event_continuation", False) and not context.get("operational_only") else ""))
 
     def request_profile(self, context):
         """Digests of what frames an appraisal request besides its context: the input manifest keeps
@@ -3494,6 +3495,22 @@ class Appraisals:
                     play = play_context(self.mind) if "idle-review" in set(data.get("stimuli") or [data.get("stimulus")]) else None
                     if play:
                         model_context["autonomy_context"]["play"] = play
+                    ws_act = getattr(self.mind, "workspace_activity", None)
+                    if ("idle-review" in set(data.get("stimuli") or [data.get("stimulus")])
+                            and isinstance(ws_act, dict)
+                            and (ws_act.get("recent_files") or ws_act.get("recent_commits"))):
+                        model_context["workspace_activity"] = {
+                            "window_hours": ws_act.get("window_hours", 48),
+                            "roots": list(ws_act.get("roots") or [])[:8],
+                            "recent_files": [
+                                {k: f.get(k) for k in ("root", "rel", "path", "mtime") if f.get(k) is not None}
+                                for f in (ws_act.get("recent_files") or [])[:12] if isinstance(f, dict)
+                            ],
+                            "recent_commits": [
+                                {k: c.get(k) for k in ("repo", "hash", "subject", "at") if c.get(k) is not None}
+                                for c in (ws_act.get("recent_commits") or [])[:8] if isinstance(c, dict)
+                            ],
+                        }
                 if settings["usage_reinforcement"] and memory_context:
                     from .reinforcement import strengths
                     identifiers = [n["id"] for k in ("works", "shares", "graph_candidates") for n in memory_context.get(k, [])]

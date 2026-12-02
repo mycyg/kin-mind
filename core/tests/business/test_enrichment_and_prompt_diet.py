@@ -548,3 +548,81 @@ def test_secondary_contact_dialogue_and_recipient_targets_deduplication(tmp_path
     assert b_wish_ids[0] == "wb_active" and len(b_wish_ids) == 4
     assert set(b_wish_ids[1:]) == {"wb_done_2", "wb_done_3", "wb_done_4"}
     assert any("baking bread" in turn["text"] for turn in rt[person_b]["recent_dialogue"])
+
+
+def test_operational_omits_event_continuation_and_workspace_activity_preserves_cache_and_receipts(tmp_path):
+    from kin_mind import dsh_executor, appraisal
+    from kin_mind.appraisal import EVENT_CONTINUATION_PROMPT, WORKSPACE_ACTIVITY_PROMPT
+
+    ds = DeepSeek("https://api.deepseek.com", "deepseek-chat")
+    ds.event_continuation = True
+    # Operational reviews leave memory empty, so EVENT_CONTINUATION_PROMPT is omitted there,
+    # while historical enrichment still receives it.
+    op_sys = ds._system({"stimulus": "idle-review", "operational_only": True, "workspace_activity": {"roots": ["/w"], "recent_files": [{"rel": "a.md"}]}}, None)
+    enr_sys = ds._system({"stimulus": "memory-enrichment", "operational_only": False}, None)
+    assert EVENT_CONTINUATION_PROMPT not in op_sys
+    assert WORKSPACE_ACTIVITY_PROMPT in op_sys
+    assert EVENT_CONTINUATION_PROMPT in enr_sys
+
+    # workspace_activity is placed in volatile block[1] so block[0] stays byte-identical across file changes.
+    base = {
+        "context_projection": "affect-decision-v4",
+        "state": {"scope": {"world": "w"}},
+        "workspace_activity": {"roots": ["/w"], "recent_files": [{"rel": "a.md", "mtime": "2026-12-02T01:00:00Z"}]},
+    }
+    mutated = {
+        **base,
+        "workspace_activity": {"roots": ["/w"], "recent_files": [{"rel": "b.md", "mtime": "2026-12-02T02:00:00Z"}]},
+    }
+    b1 = DeepSeek._appraisal_user_blocks(dumps(base))
+    b2 = DeepSeek._appraisal_user_blocks(dumps(mutated))
+    assert b1[0] == b2[0]
+    assert "workspace_activity" not in json.loads(b1[0]["text"])
+    assert "workspace_activity" in json.loads(b1[1]["text"])
+
+    # exploration_capabilities enables read-only computer mode only when workspace_roots are configured.
+    caps_off = dsh_executor.exploration_capabilities({"agent_version": "v1"})
+    caps_on = dsh_executor.exploration_capabilities({"agent_version": "v1"}, workspace_roots=[str(tmp_path)])
+    assert caps_off["computer"] is False and caps_off["capabilities"]["computer"]["available"] is False
+    assert caps_on["computer"] is True and caps_on["capabilities"]["computer"]["mode"] == "workspace-read-only"
+
+    # run_exploration verifies real computer file:// receipts and rejects fabricated paths.
+    read_file = tmp_path / "draft.md"
+    read_file.write_text("# Draft notes\n", encoding="utf-8")
+    locator = f"file://{read_file}"
+    exp_dir = tmp_path / "explore_local_1"
+
+    def fake_exchange(req, on_started=None):
+        if on_started:
+            on_started()
+        ctx = req["context"]
+        receipt = dsh_executor._file_receipt(
+            {"call": "c1", "path": str(read_file), "text": "# Draft notes\n", "at": "2026-12-02T08:00:00+00:00"},
+            ctx,
+        )
+        (exp_dir / "computer-observations.json").write_text(dumps({receipt["evidence_id"]: receipt}))
+        return {
+            "state": "complete",
+            "result": {
+                "summary": "Peeked at draft.md and spotted a neat idea.",
+                "findings": ["Draft has a clear outline."],
+                "sources": [{"url": locator, "title": "draft.md"}],
+                "open_questions": [],
+                "suggested_share": "你的草稿挺有意思，不过标题可以再狠一点。",
+                "perspective": "mixed",
+                "topic_tags": ["workspace"],
+            },
+            "receipt": {"native_session_id": "s1", "native_turn_id": "t1", "model": dsh_executor.MODEL},
+        }
+
+    report = dsh_executor.run_exploration(
+        {"topic": "peek draft", "mode": "computer", "watch_roots": [str(tmp_path)]},
+        exp_dir,
+        exchange=fake_exchange,
+        workspace_roots=[str(tmp_path)],
+    )
+    assert report["state"] == "complete", report
+    assert report["capabilities"]["computer"] is True
+    assert len(report.get("computer_observations") or []) == 1
+    assert report["result"]["sources"][0]["url"] == str(read_file)
+    assert report["result"]["sources"][0]["receipt"]["adapter"] == "kin-computer-reader-v1"

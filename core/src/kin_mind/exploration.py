@@ -302,6 +302,7 @@ class Explorations:
     def run(
         self, executable, directory, agent_version, *, canceled=lambda: False,
         model=None, runner, brief=None, budget_seconds=1200, desire_id=None, web=None,
+        workspace_roots=(), workspace_activity=None,
     ):
         from . import workdirs
         from .actions import ActionEvents
@@ -324,8 +325,9 @@ class Explorations:
         from .companions import person_a
         desire_person = desire.get("recipient_person_id", person_a)
         target = desire.get("exploration_target", "knowledge")
-        if target == "computer":
-            # A DSH helper has no computer reader (dsh_executor.exploration_capabilities).
+        roots = [str(r) for r in (workspace_roots or ()) if str(r).strip()]
+        if target == "computer" and not roots:
+            # Local computer exploration requires owner-whitelisted read-only workspace roots.
             return {"state": "waiting", "reason": "computer-exploration-disabled"}
         if desire_id and desire_id != desire["id"]:
             return {"state": "waiting", "reason": "exploration-intent-changed"}
@@ -402,6 +404,8 @@ class Explorations:
                 options["on_started"] = execution_started
             if web:
                 options["web"] = web
+            if roots and target == "computer":
+                options["workspace_roots"] = roots
             if getattr(runner, "wants_continuation", False):
                 # Explicit checkpoint continuation: a new attempt reads the previous
                 # one's recorded sources, gaps and partial findings. There is no
@@ -413,8 +417,13 @@ class Explorations:
             from .decision_context import execution_brief, sources_named
             shown.extend(sources_named(options.get("continuation")))
             reviewed_brief = execution_brief(self.mind, question=desire["content"], evidence_ids=data["evidence_ids"], shown=shown, since=mark)
+            mode_extra = {"mode": "play"} if target == "play" else (
+                {"mode": "computer", "watch_roots": roots,
+                 **({"workspace_activity": workspace_activity} if isinstance(workspace_activity, dict) else {})}
+                if target == "computer" else {}
+            )
             output = runner(executable, {**reviewed_brief, "topic": desire["topic"],
-                "source_ids": data["evidence_ids"], **({"mode": "play"} if target == "play" else {})}, Path(directory)/eid,
+                "source_ids": data["evidence_ids"], **mode_extra}, Path(directory)/eid,
                 budget_seconds=budget_seconds, canceled=self._stop_when(canceled, desire["id"]), model=model, **options)
             output = normalize_execution_report(output)
             data.update(output)
@@ -427,11 +436,25 @@ class Explorations:
         # A result without a definitive answer still supports reflection and sharing.
         # Only final reports and execution receipts enter memory, never tool traces.
         observation_ids = []
-        from .source_ledger import valid_web_receipt, web_delivery
+        from .source_ledger import valid_computer_receipt, valid_web_receipt, web_delivery
         web_observations = [receipt for receipt in data.get("web_observations", [])
                             if valid_web_receipt(receipt, execution_id=eid,
                                                  attempt=data.get("attempt", 1))]
         data["web_observations"] = web_observations
+        computer_observations = [receipt for receipt in data.get("computer_observations", [])
+                                 if valid_computer_receipt(receipt, execution_id=eid,
+                                                           attempt=data.get("attempt", 1))]
+        if computer_observations:
+            data["computer_observations"] = computer_observations
+        for receipt in computer_observations:
+            observed = self.engine.receive(SourceInput(namespace="kin-computer-observation", key=receipt["evidence_id"],
+                scope=self.mind.scope, authority="document", kind="observation", session=eid,
+                text=dumps({k: v for k, v in receipt.items() if k in {"locator", "title", "version", "excerpt", "tool", "adapter"}}),
+                occurred_at=receipt.get("observed_at") or self.mind.clock(), extract=False,
+                metadata={"host_event": "computer-observation", "executor": "dsh-helper", "speaker_person_id": "agent:kin",
+                          "actor": "agent:kin", "knowledge_basis": "external_source",
+                          "locator": receipt["locator"], "resource_version": receipt["version"], "stored_content": "excerpt"}))
+            observation_ids.append(observed["id"])
         for receipt in web_observations:
             # Observed pages are this run's evidence; a search_result or a failed
             # read is operational record, never content for memory.

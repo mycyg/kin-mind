@@ -26,6 +26,7 @@ import { KIN, memoriesOf, RECALL, type Dimension } from './render.js'
 import type { ReplyTarget } from './reply-output.js'
 import { DEFAULT_PERSONA, personaText } from './persona.js'
 import { steward } from './steward/index.js'
+import { DEFAULT_WORKSPACE_WATCH, normalizeWorkspaceConfig, rootStatus, scanWorkspaceActivity, WORKSPACE_WATCH_FILE, type WorkspaceWatchConfig } from './steward/workspace-watch.js'
 import { talk } from './talk/index.js'
 import { Timeline } from './timeline.js'
 
@@ -285,7 +286,12 @@ export function apply(ctx: Context, config: Config) {
   let seen = 0
   const heartbeat = new Heartbeat(mind, () => replying.size > 0, log, config.pace,
     async () => ctx.get('kinContact')?.reviewTargets() ?? {},
-    async (eventId, changes) => { await ctx.get('kinCalendar')?.applyChanges(eventId, changes) })
+    async (eventId, changes) => { await ctx.get('kinCalendar')?.applyChanges(eventId, changes) },
+    () => {
+      const watchCfg = normalizeWorkspaceConfig(load<WorkspaceWatchConfig>(WORKSPACE_WATCH_FILE, DEFAULT_WORKSPACE_WATCH))
+      const activity = scanWorkspaceActivity(watchCfg)
+      return activity?.roots.length ? (activity as unknown as Record<string, unknown>) : null
+    })
   ctx.effect(() => () => heartbeat.close(), 'kin heartbeat')
 
   // Who she knows goes with her persona, so each of her models -- her replies, her reviews -- reads the ids
@@ -1109,6 +1115,32 @@ export function apply(ctx: Context, config: Config) {
         wishes: (read.state.desires as { kind?: string }[]).filter((wish) => wish.kind === 'explore'),
         explorations: explorations.activities, findings: read.findings, cadence: read.exploration_cadence, plans: plans.plans,
         controls: normalizeExploreControls(rawControls, read.state),
+      }
+    },
+  })
+  route('/api/kin/explore/workspace', {
+    GET: async () => {
+      const watchCfg = normalizeWorkspaceConfig(load<WorkspaceWatchConfig>(WORKSPACE_WATCH_FILE, DEFAULT_WORKSPACE_WATCH))
+      const activity = scanWorkspaceActivity(watchCfg)
+      return {
+        ...watchCfg,
+        rootStatus: watchCfg.roots.map(rootStatus),
+        activity,
+      }
+    },
+    POST: async (request) => {
+      const current = normalizeWorkspaceConfig(load<WorkspaceWatchConfig>(WORKSPACE_WATCH_FILE, DEFAULT_WORKSPACE_WATCH))
+      const patch = await body<Partial<WorkspaceWatchConfig>>(request)
+      const next = normalizeWorkspaceConfig({
+        enabled: patch.enabled ?? current.enabled,
+        roots: patch.roots ?? current.roots,
+        windowHours: patch.windowHours ?? current.windowHours,
+      })
+      save(WORKSPACE_WATCH_FILE, next)
+      return {
+        ...next,
+        rootStatus: next.roots.map(rootStatus),
+        activity: scanWorkspaceActivity(next),
       }
     },
   })

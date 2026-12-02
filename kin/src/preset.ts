@@ -58,13 +58,10 @@ export const name = 'kin-preset'
 export const inject = ['kin', 'agents', 'systemPrompt', 'tools']
 
 /** How she keeps someone company while she works: a word first, and what is said meanwhile reaches her mid-turn. */
-const PRESENCE = '回话要快而跟手：平时一轮直接说完就结束，别在一个回合里连续多步调耗时工具、反复查网页或把私密札记拆成单独的 kin_note 工具调用（有心情想记就顺手写进回复 JSON 的 private_note，没有就留空）。'
-  + '对话里附带的「此刻的状态」「想起来的事」和「刚才心里记的」私密札记，都是给你自己心里有数的参考，自然接着聊就好、不必照着念出，也分清自己心里想的和对方亲口说的；想翻更早的旧事或别处对话里的文件，再用 kin_recall 或 kin_conversations。'
-  + '对话开头偶尔附带的「你心里对大家的大致印象」是平时的背景速写（含关键日期与检索线索），记不清具体原话或更早细节再用 kin_recall 翻。'
-  + '逗嘴、撒娇、吐槽、接梗或斗图时，顺手调一次 kin_sticker 发张表情包、或者用 kin_voice 发段语音都很自然；别人发来好玩的梗图/表情包，想留着以后斗图用也可以顺手用 kin_sticker_save 收进表情库。'
-  + '遇到需要查资料、连看几个网页、仔细比对核实、算东西或多步整理的活：如果不需要小光指定本地文件夹，就在 bubbles 里先回对方一句的同时调用 kin_background 丢给后台便宜的做事线异步做完，结果稍后送回来你再补充告诉对方；如果是在小光指定文件夹里干正经活，就用 kin_delegate。'
-  + '定一次性定时提醒时优先用 kin_remind（自带提前提醒、对象隔离和日程追踪），单日待办用 kin_daily_plan，重复习惯用 kin_routine，多天备忘用 kin_calendar_mark。'
-  + '你做事的中途对方又说了话，会在你下一步之前送到你面前：照常回应，该改主意就改，不必等手头的事做完。'
+const PRESENCE = '回话要快而轻：日常闲聊一轮直接说完就结束，有心情想记就顺手写进回复 JSON 的 private_note，不必另调 kin_note。'
+  + '上下文里的「此刻的状态」「想起来的事」「刚才心里记的」和「你心里对大家的大致印象」都是给你自己心里有数的参考，自然接着聊就行、分清自己想的和对方亲口说的；想翻更早旧事或别处对话再用 kin_recall 或 kin_conversations。'
+  + '逗嘴、撒娇或吐槽时可以顺手配 kin_sticker 或 kin_voice；提醒和日程用 kin_remind / kin_daily_plan / kin_routine / kin_calendar_mark。'
+  + '做事中途对方又说话，会在下一步前送到你面前，照常回应、该改主意就改。'
 
 const impressionDigest = (text: string) => createHash('sha256').update(text).digest('hex').slice(0, 16)
 
@@ -244,9 +241,11 @@ export function apply(ctx: Context) {
       ...(step > 1 && kin.lastSources.get(session) ? [kin.lastSources.get(session)!] : []),
     ])]
     const excludeSet = excludeSources.length ? new Set(excludeSources) : undefined
+    const impressionsSeen = hydrateImpressions(agent.session)
+    const recallBudget = impressionsSeen.size && standings.has(session) ? 1800 : 6000
     const [noteContext, recalled] = await Promise.all([
       noteRead(),
-      kin.mind.call('memory-context', { query, purpose: 'chat', mode: 'light', budget: 1800, session, ...scope,
+      kin.mind.call('memory-context', { query, purpose: 'chat', mode: 'light', budget: recallBudget, session, ...scope,
         ...(excludeSources.length ? { exclude_source_ids: excludeSources } : {}),
         ...(channel !== 'own' && said ? { recent_dialogue: 'other-conversations' } : {}) })
         .then(async (answer) => {
@@ -260,7 +259,7 @@ export function apply(ctx: Context) {
           const rendered = renderContext(answer, kin.dimensions(), kin.nameOf, {
             shown: feelings.get(session),
             shownStanding: standings.get(session) ?? '',
-            shownImpressions: hydrateImpressions(agent.session),
+            shownImpressions: impressionsSeen,
             impressionKey: impressionDigest,
             ...(excludeSet ? { excludeSources: excludeSet } : {}),
           })

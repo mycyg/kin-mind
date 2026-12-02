@@ -445,8 +445,9 @@ class Contexts:
         items = [redact(i) for i in items if i["id"] not in stale_ids]
         source = {i["id"]: i for i in items}
         raw = "\n".join(self._line(i) for i in items)
-        if tokens(raw) <= budget:
-            return {"text": raw, "tokens": tokens(raw), "state": "original", "covered_ids": list(source), "omitted_ids": stale_ids, "needs_review_ids": stale_ids, "items": items, "cache_hit": False, "model_requests": 0}
+        budget_raw = "\n".join(self._budget_line(i) for i in items)
+        if tokens(budget_raw) <= budget:
+            return {"text": raw, "budget_text": budget_raw, "tokens": tokens(budget_raw), "state": "original", "covered_ids": list(source), "omitted_ids": stale_ids, "needs_review_ids": stale_ids, "items": items, "cache_hit": False, "model_requests": 0}
         if allow_model and budget >= 128 and items:
             try:
                 provider = provider or self._provider()
@@ -603,13 +604,15 @@ class Contexts:
                     source = {i["id"]: i for i in items}
         else:
             failure = refused or ("deferred" if not allow_model else "budget")
-        lines, covered = [], []
+        lines, budget_lines, covered = [], [], []
         for item in items:
             line = self._line(item)
-            if tokens("\n".join([*lines, line])) <= budget:
-                lines.append(line); covered.append(item["id"])
+            bline = self._budget_line(item)
+            if tokens("\n".join([*budget_lines, bline])) <= budget:
+                lines.append(line); budget_lines.append(bline); covered.append(item["id"])
         text = "\n".join(lines)
-        return {"text": text, "tokens": tokens(text), "state": "needs-compression", "covered_ids": covered,
+        btext = "\n".join(budget_lines)
+        return {"text": text, "budget_text": btext, "tokens": tokens(btext), "state": "needs-compression", "covered_ids": covered,
                 "omitted_ids": stale_ids + [i for i in source if i not in covered], "items": [source[i] for i in covered], "cache_hit": False, "reason": failure, "model_requests": model_requests}
 
     @staticmethod
@@ -637,6 +640,51 @@ class Contexts:
     def _line(item):
         return dumps({"id": item["id"], "revision": item.get("revision", 1), "basis": item.get("basis", "inferred"),
                       "text": item["text"], **({"facts": item["facts"]} if item.get("facts") else {})})
+
+    @classmethod
+    def _budget_line(cls, item):
+        """Measure model-visible token cost for standing items without penalizing host-only
+        metadata (erasure-tracking ID lists, trait fact counters, concern timestamps) that
+        the chat renderer strips before showing text to the model."""
+        item_id = item.get("id")
+        if item_id in {IMPRESSIONS_ITEM, "self-traits", "trait-corrections", "affect"} and isinstance(item.get("text"), str):
+            try:
+                payload = json.loads(item["text"])
+                if not isinstance(payload, dict):
+                    return cls._line(item)
+                if item_id == IMPRESSIONS_ITEM and isinstance(payload.get("people"), list):
+                    stripped = [
+                        {"person_id": p.get("person_id"), "rendered": p.get("rendered")}
+                        if isinstance(p, dict) else p
+                        for p in payload["people"]
+                    ]
+                    return dumps({"id": item_id, "people": stripped})
+                if item_id == "self-traits":
+                    stripped = {
+                        side: [t.get("text") for t in payload.get(side, []) if isinstance(t, dict) and t.get("text")]
+                        for side in ("established", "candidate")
+                        if payload.get(side)
+                    }
+                    return dumps({"id": item_id, **stripped})
+                if item_id == "trait-corrections" and isinstance(payload.get("items"), list):
+                    stripped = [
+                        {k: c.get(k) for k in ("text", "quote", "reason") if c.get(k)}
+                        for c in payload["items"] if isinstance(c, dict)
+                    ]
+                    return dumps({"id": item_id, "items": stripped})
+                if item_id == "affect":
+                    stripped = {
+                        k: v for k, v in {
+                            "affect_layers": payload.get("affect_layers"),
+                            "understanding": payload.get("understanding"),
+                            "expression": payload.get("expression"),
+                            "concerns": [c.get("content") for c in (payload.get("concerns") or []) if isinstance(c, dict) and c.get("content")],
+                        }.items() if v
+                    }
+                    return dumps({"id": item_id, **stripped})
+            except ValueError:
+                pass
+        return cls._line(item)
 
     def activity_items(self, *, activity_focus=None, query="", detail="summary", limit=3, activity_query=None, activity_query_at=None):
         """Read only a few original activities; no body is copied into a ledger."""
@@ -1038,10 +1086,19 @@ class Contexts:
             items.append({"id": "self-traits", "revision": rev or 1, "text": dumps(payload),
                           "basis": "self_knowledge"})
         if ledger.get("corrections"):
-            payload = {"ledger": "owner-corrections", "items": ledger["corrections"]}
+            compact_corrections = [
+                {k: c.get(k) for k in ("trait_id", "category", "text", "quote", "reason", "revision") if c.get(k) not in (None, "")}
+                for c in ledger["corrections"]
+            ]
+            corr_sources = sorted({
+                sid for c in ledger["corrections"]
+                for sid in (c.get("source_ids") or ())
+                if isinstance(sid, str) and sid
+            })
+            payload = {"ledger": "owner-corrections", "items": compact_corrections}
             rev = sum((i + 1) * int(c.get("revision") or 1) for i, c in enumerate(ledger["corrections"])) * 100 + len(ledger["corrections"])
             items.append({"id": "trait-corrections", "revision": rev or 1, "text": dumps(payload),
-                          "basis": "self_knowledge"})
+                          "basis": "self_knowledge", **({"source_ids": corr_sources} if corr_sources else {})})
         return items
 
     @staticmethod
@@ -1478,11 +1535,14 @@ class Contexts:
                            persist=record)
         if explicit:
             self._compact_receipt(packed)
+        btext = packed.pop("budget_text", None)
         if not explicit:
             rendered = envelope + "\n" + (now_block + "\n" if now_block else "") + packed["text"] + ("\n相关记录尚未完整覆盖，可继续查询。" if packed["omitted_ids"] else "") + more
-            if tokens(rendered) > budget:
+            budget_rendered = envelope + "\n" + (now_block + "\n" if now_block else "") + (btext if btext is not None else packed["text"]) + ("\n相关记录尚未完整覆盖，可继续查询。" if packed["omitted_ids"] else "") + more
+            if tokens(budget_rendered) > budget:
                 rendered = ""
-            packed.update(moment=now_block, rendered_text=rendered, tokens=tokens(rendered) + min(host_overhead, budget), content_tokens=packed["tokens"], host_overhead=host_overhead)
+                budget_rendered = ""
+            packed.update(moment=now_block, rendered_text=rendered, tokens=tokens(budget_rendered) + min(host_overhead, budget), content_tokens=packed["tokens"], host_overhead=host_overhead)
         packed.pop("items", None)
         packed.update(budget=budget, cursor=start + page_size if len(items) > start + page_size else None,
                       index=[{"id": i["id"], "revision": i["revision"], "depth": "summary" if (packed["state"] == "compressed" or i.get("cached_summary")) and i["id"] in packed["covered_ids"] else i.get("read_depth", "original") if i["id"] in packed["covered_ids"] else "index",

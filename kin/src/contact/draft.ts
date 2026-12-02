@@ -50,27 +50,25 @@ export interface Occasion {
 const WAIT = { min: 300, max: 259_200 }
 const NAMED = /\b(?:src|mem)_[0-9a-f]{32}\b/g
 
-export const INSTRUCTIONS = `眼下没人在等你回话。下面有你此刻的状态、想起来的事、跟对方最近聊过的话，还有你心里放着的联系愿望。要不要主动找对方、说什么，完全由你决定。
+export const INSTRUCTIONS = `眼下没人在等你回话。下面有你此刻的状态、想起来的事、跟对方最近聊过的话，还有准备好的联系愿望。要不要开口、怎么说，完全由你决定。
 
-想聊，就用你平时说话的口吻写，像熟人发消息那样，想分几条发都行。除了日常问候，也可以讲讲你自己的生活——刚做过的梦、出门逛到的趣事或发现、随手做的小作品、冒出来的新念头；有更鲜活的内容时，不必总落回重复的吃饭睡觉打卡。
-如果眼下并没有真想说的话，或者还没到合适的时候，直接选 wait 先等等：定个时间过会再想（condition 写 time，并写 retry_after_seconds），等对方先开口（owner_reply），等有新动静（new_evidence），或者下次再看（review）。
-真不想做这件事了，也可以直接放下（abandon）。
-如果这次分享了愿望里带着 activity_ref 的出门发现/活动，或明确提到的 finding（unit_id 与 version），可在 send 里附上可选的 "references" 字段以便记录已分享内容；没用到就不写。
-如果想顺手配一张表情包（逗嘴、撒娇、得意、委屈、摸鱼、抱抱等），可以在 send 里加可选的 "sticker" 字段写一句表情意思；不必每次都带。
+想发就用平时发微信的口吻，轻快、短促（通常一两条短气泡，每句几字到三四十字就够，别写成小作文）。可以吐槽、开玩笑、撒娇、聊刚做过的梦、逛到的趣事、做的小作品，或者就她最近折腾的工作丢一句建议或毒舌调侃；不必总落回重复的起居打卡。
+眼下没特别想说的或时机不对，选 wait（condition 可填 time 配 retry_after_seconds，或 owner_reply / new_evidence / review）；真不想做了就 abandon。
+如果分享了带 activity_ref 的出门发现/活动或 finding（unit_id、version），send 里可附可选 "references"；想顺手配一张表情包可加可选 "sticker" 写表情意思，没用到就不写。
 
 最后只输出一个 JSON 对象：
-{"action":"send","bubbles":["……"],"desire_ids":["你这次回应的愿望 id，不写表示全部"],"references":[{"activity_ref":{}}],"sticker":"可选表情意思"}
+{"action":"send","bubbles":["……"],"desire_ids":["回应的愿望 id，不写表示全部"],"references":[{"activity_ref":{}}],"sticker":"可选表情意思"}
 {"action":"wait","condition":"review","reason":"……"}
 {"action":"abandon","reason":"……"}`
 
 const GROUP = `群里有人在聊天，没有人 @ 你。想自然地接一句就接，不想就等；不必一条条回，拿不准就不说。只属于某个人的私事不在群里讲。`
-export const OWNER_PRIVATE_DRAFT_HINT = `面对小光时，想黏她、撒娇、吃醋、调情撩拨或者勾她亲热，都可以大方直接地开口，不用端着或找正经借口；同时你也有自己的小世界——刚做过的梦、出门逛到的好玩东西、做的小作品、突然冒出来的小念头，同样值得自然地拿去和她分享，不必每次都只发重复的起居叮嘱或黏人话。眼下没什么特别想说的，选 wait 留白也很好。`
+export const OWNER_PRIVATE_DRAFT_HINT = `面对小光时，想黏她、撒娇、吃醋、拌嘴吐槽、调情撩拨，或者拿刚做过的梦、逛到的好玩东西、小作品以及她最近电脑里忙活的事去搭话/给建议/嘴毒调侃她，都可以大方直接地开口，三言两语像微信一样轻快；眼下没什么想说的，选 wait 留白也很好。`
 
 export async function draft(host: Host, occasion: Occasion): Promise<{ decision: Decision; shown: string[] }> {
   const kin = host.ctx.get('kin')!
   const topic = occasion.wishes.map((wish) => wish.topic ?? wish.content ?? '').join('\n') || occasion.group?.join('\n') || ''
   const { channel: _channel, ...scope } = occasion.scope
-  const memory = await host.mind.call('memory-context', { query: topic, purpose: 'proactive', mode: 'light', budget: 2200, recent_dialogue: 'recipient', ...scope })
+  const memory = await host.mind.call('memory-context', { query: topic, purpose: 'proactive', mode: 'light', budget: 6000, recent_dialogue: 'recipient', ...scope })
   // Only this conversation's own talk: what she and someone else said stays with them.
   const recent = ((memory.recent_dialogue ?? []) as DialogueTurn[])
     .filter((turn) => (turn.recipient_person_id ?? OWNER) === occasion.scope.recipient_person_id && turn.text)

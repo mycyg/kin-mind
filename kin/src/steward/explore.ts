@@ -9,6 +9,7 @@ import { existsSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Host } from '../index.js'
 import type { Helpers } from './helpers.js'
+import { DEFAULT_WORKSPACE_WATCH, normalizeWorkspaceConfig, scanWorkspaceActivity, WORKSPACE_WATCH_FILE, type WorkspaceWatchConfig } from './workspace-watch.js'
 
 /** One exploration's budget, the old host's (selection included). */
 const BUDGET_SECONDS = 1200
@@ -49,9 +50,22 @@ export function exploring(host: Host, run: Helpers): Outing {
   let current: ReturnType<Outing['current']> = null
   let last: ReturnType<Outing['last']> = null
 
+  const readWatchConfig = () => normalizeWorkspaceConfig(
+    typeof host.load === 'function' ? host.load<WorkspaceWatchConfig>(WORKSPACE_WATCH_FILE, DEFAULT_WORKSPACE_WATCH) : DEFAULT_WORKSPACE_WATCH,
+  )
+
   host.ctx.effect(() => host.bridge.serve('/v1/kin/helper', async (body, signal) => {
-    const helper = await run({ label: '出门：' + body.label, prompt: body.prompt, cwd: body.cwd, timeoutMs: body.timeout_ms, signal })
-    return { state: helper.state, reason: helper.state === 'complete' ? undefined : helper.state, text: helper.text, session: helper.session, reads: helper.reads }
+    const watchCfg = readWatchConfig()
+    const isComputer = body.mode === 'computer' && watchCfg.enabled && watchCfg.roots.length > 0
+    const helper = await run({
+      label: '出门：' + body.label, prompt: body.prompt, cwd: body.cwd, timeoutMs: body.timeout_ms, signal,
+      ...(isComputer ? { readOnlyRoots: watchCfg.roots } : {}),
+    })
+    return {
+      state: helper.state, reason: helper.state === 'complete' ? undefined : helper.state,
+      text: helper.text, session: helper.session, reads: helper.reads,
+      ...(helper.fileReads.length ? { file_reads: helper.fileReads } : {}),
+    }
   }), 'kin helper route')
 
   host.heartbeat.every('exploration', async () => {
@@ -72,8 +86,11 @@ export function exploring(host: Host, run: Helpers): Outing {
         last = { title: current.title, state: 'interrupted', at: new Date().toISOString() }
         return { state: 'interrupted', reason: 'budget-elapsed' }
       }
+      const watchCfg = readWatchConfig()
+      const workspaceActivity = watchCfg.enabled && watchCfg.roots.length ? scanWorkspaceActivity(watchCfg) : null
       const result = await host.mind.run('explore', {
         brief: context.brief, desire_id: context.desire.id, budget_seconds: budgetSeconds,
+        ...(workspaceActivity?.roots.length ? { workspace_roots: workspaceActivity.roots, workspace_activity: workspaceActivity } : {}),
       })
       last = { title: current.title, state: result.state, at: new Date().toISOString(), summary: result.result?.summary }
       // What she found is hers to think over now.

@@ -27,10 +27,8 @@
             config:
               fetch: true
               searchTimeoutMs: 60000
-          # Reminders. No job tools: KIN has no shell. No todo: what she has going is kin_work's (and her
-          # plans are Core's), and her workers and subagents keep their own lists in the standard preset.
-          - id: tool-schedule
-            name: '@deepseek-ai/dsh-tool-schedule'
+          # Reminders & routines live in Kin's own unified calendar tools (kin_remind, kin_routine, kin_daily_plan).
+          # No shell/job/todo tools: her workers and subagents keep their own in the standard preset.
           - id: compaction
             name: cordis:group
             group: true

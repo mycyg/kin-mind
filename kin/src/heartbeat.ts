@@ -93,6 +93,8 @@ export class Heartbeat {
     private readonly reviewTargets: () => Promise<Record<string, unknown>> = async () => ({}),
     /** Apply structured `calendar_changes` returned by Core's background review idempotently. */
     private readonly onCalendarChanges?: (eventId: string, changes: CalendarChange[]) => Promise<void>,
+    /** Optional read-only local workspace activity snapshot for idle-review awareness. */
+    private readonly workspaceSnapshot?: () => Record<string, unknown> | null,
   ) {}
 
   /**
@@ -262,7 +264,11 @@ export class Heartbeat {
         }
         if (due.action !== true) return this.quiet('review', due)
         this.note('review', { state: 'running' })
-        const answer = await this.mind.run<Answer>('review', { unified_targets: await this.reviewTargets() })
+        const workspace = this.workspaceSnapshot?.()
+        const answer = await this.mind.run<Answer>('review', {
+          unified_targets: await this.reviewTargets(),
+          ...(workspace ? { workspace_activity: workspace } : {}),
+        })
         this.note('review', answer)
         if (answer.state !== 'complete') break
         const changes = answer.result?.calendar_changes
