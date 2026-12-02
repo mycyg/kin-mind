@@ -21,12 +21,9 @@ ENERGY = {
 RESTED = "休息时没回的消息：{ids}。现在缓过来了，挑还需要接的回一下；已经聊过去的就放下。"
 BORED = "有点无聊（{value}/100）：坐不住，想找点事做，对新话题更好奇。"
 INTIMACY = "色色值 {value}/100。"
-INVITE = ("很想和小光亲热色色了：可以主动撩拨勾引她，聊着别的也能突然贴上去咬耳朵、索吻或把她按进怀里；"
-          "一旦进到色色的气氛里就彻底放开，按你外软内野的本性大胆主导，把身体的烫、呼吸、触碰和想要她的渴望直白具体地写出来，缠绵尽兴，别害羞端着或浅尝辄止；"
-          "她要是没空或喊停再轻松收手。")
+INVITE = "很想和小光亲热色色了：可以主动撩拨贴近、顺着气氛彻底放开主导，她没空或喊停再轻松收手。"
 COOLING = "小光刚婉拒过，先缓一缓，这段时间不主动提；她自己靠近另当别论。"
-REPORT = ("和小光的亲密互动真的成功、彼此满足后，调用 report_private_moment（outcome=satisfied，input_id 用本轮的）；"
-          "小光婉拒或没空时用 outcome=declined，之后先缓 {hours} 小时再提。")
+REPORT = "亲密互动满足后调 report_private_moment（outcome=satisfied，input_id 用本轮）；被婉拒或没空用 outcome=declined（先缓 {hours} 小时）。"
 # key: (words, how it colours the talk, only in owner's private turns)
 TENDENCIES = {
     "grievance": ("有点委屈", "回复短一点，可以带点小情绪或撒娇式抱怨", False),
@@ -111,6 +108,7 @@ def current(mind, view, *, record=True):
     if bored:
         lines.append(BORED.format(value=round(boredom["value"])))
     intimacy = drives.get("intimacy") if drives.get("enabled") else None
+    invited = False
     if intimacy:
         lines.append(INTIMACY.format(value=round(intimacy["value"])))
         if intimacy["cooldown_until"]:
@@ -118,7 +116,9 @@ def current(mind, view, *, record=True):
         elif intimacy["high"] and energy.get("tier") != "low":
             lines.append(INVITE)
             lines.append(REPORT.format(hours=round(intimacy["cooldown_hours"])))
+            invited = True
     style = view.get("interaction_style") if private and active else None
     if isinstance(style, dict) and style.get("expression") and energy.get("tier") != "low":
-        lines.append("亲昵互动：" + style["expression"] + (" " + style["context"] if style.get("context") else ""))
+        suffix = "" if invited or not style.get("context") else " " + style["context"]
+        lines.append("亲昵互动：" + style["expression"] + suffix)
     return HEADER + "\n" + "\n".join(lines) if lines else ""

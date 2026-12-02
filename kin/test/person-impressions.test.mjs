@@ -316,13 +316,9 @@ describe('preset.ts: KV-cache-safe system prompt, cold-restart dedup, compaction
     // Cold restart (Process 2 on the SAME persisted session log): fresh empty in-memory maps!
     const proc2 = mountPreset({ session, getAnswer: () => currentAnswer })
 
-    // Turn 3 after cold restart: hydrates from Turn 1 source.impressions -> ZERO duplicate impression injection!
+    // Turn 3 after cold restart: hydrates header/mood/traits/impressions -> ZERO duplicate context!
     const ctx3 = await proc2.runTurn('重启后接着聊')
-    assert.ok(ctx3, 'turn 3 may still emit live header/mood, but never duplicate impressions')
-    assert.ok(!ctx3.content[0].text.includes('你心里对大家的大致印象'), 'cold restart must hydrate source.impressions and emit 0 duplicate impressions')
-    assert.ok(!ctx3.content[0].text.includes('喜欢手冲咖啡'))
-    assert.ok(!ctx3.content[0].text.includes('喜欢胶片摄影'))
-    assert.equal(ctx3.source.impressions, undefined)
+    assert.equal(ctx3, undefined, 'cold restart with unchanged header/mood/traits/impressions must emit 0 duplicate context')
 
     // Turn 4: ONLY person:person_b changes -> injects ONLY person:person_b and records only person:person_b digest!
     currentAnswer = makeAnswer({

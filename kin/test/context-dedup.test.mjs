@@ -1,0 +1,326 @@
+import assert from 'node:assert/strict'
+import { after, before, describe, it } from 'node:test'
+import { build } from 'esbuild'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { Session, SessionId } from '@deepseek-ai/dsh-session'
+
+const kinRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const tempRoot = mkdtempSync(join(kinRoot, '.test-context-dedup-'))
+const outDir = join(tempRoot, 'dist')
+
+let renderMod
+let presetMod
+
+before(async () => {
+  await build({
+    entryPoints: [
+      join(kinRoot, 'src/render.ts'),
+      join(kinRoot, 'src/preset.ts'),
+    ],
+    outdir: outDir,
+    format: 'esm',
+    platform: 'node',
+    bundle: true,
+    splitting: true,
+    packages: 'external',
+  })
+  renderMod = await import(pathToFileURL(join(outDir, 'render.js')).href)
+  presetMod = await import(pathToFileURL(join(outDir, 'preset.js')).href)
+})
+
+after(() => {
+  rmSync(tempRoot, { recursive: true, force: true })
+})
+
+const nameOf = (id) => ({
+  'person:person_a': '小光',
+  'person:person_b': '小美',
+  'agent:kin': 'Kin',
+}[id] ?? id)
+
+describe('render.ts: line-level delta deduplication for moment & standing', () => {
+  it('diffMoment suppresses <10 numeric drifts, anchors cumulative drift, and emits only changed lines', () => {
+    const turn1 = [
+      '此刻的状态：',
+      '精力 67/100。',
+      '情绪：玩心正旺：多接梗、多逗一逗；挺开心：语气轻快，愿意分享开心的事。',
+      '色色值 90/100。',
+      '很想和小光亲热色色了：可以主动撩拨贴近、顺着气氛彻底放开主导，她没空或喊停再轻松收手。',
+      '亲昵互动：大胆直球地撩拨与主导贴近。',
+    ].join('\n')
+
+    const d1 = renderMod.diffMoment(turn1, '')
+    assert.equal(d1.emitted, turn1)
+    assert.equal(d1.state, turn1)
+
+    // Turn 2: energy drops 67 -> 66 (<10), intimacy 90 -> 94 (<10), everything else identical -> 0 chars!
+    const turn2 = turn1.replace('精力 67/100。', '精力 66/100。').replace('色色值 90/100。', '色色值 94/100。')
+    const d2 = renderMod.diffMoment(turn2, d1.state)
+    assert.equal(d2.emitted, '')
+    assert.ok(d2.state.includes('精力 67/100。'), 'must preserve anchor 67 so gradual drift accumulates')
+    assert.ok(d2.state.includes('色色值 90/100。'), 'must preserve intimacy anchor 90')
+
+    // Turn 3: mood changes while energy is 65 -> emits ONLY the changed 情绪 line!
+    const turn3 = turn2
+      .replace('精力 66/100。', '精力 65/100。')
+      .replace(
+        '情绪：玩心正旺：多接梗、多逗一逗；挺开心：语气轻快，愿意分享开心的事。',
+        '情绪：有点委屈：回复短一点，可以带点小情绪或撒娇式抱怨。',
+      )
+    const d3 = renderMod.diffMoment(turn3, d2.state)
+    assert.equal(d3.emitted, '此刻的状态：\n情绪：有点委屈：回复短一点，可以带点小情绪或撒娇式抱怨。')
+    assert.ok(!d3.emitted.includes('精力'))
+    assert.ok(!d3.emitted.includes('色色值'))
+    assert.ok(!d3.emitted.includes('亲昵互动'))
+    assert.ok(d3.state.includes('精力 67/100。'))
+
+    // Turn 4: cumulative energy drift reaches 57 (|57 - 67| = 10 >= 10) -> emits ONLY energy line and updates anchor!
+    const turn4 = turn3.replace('精力 65/100。', '精力 57/100。')
+    const d4 = renderMod.diffMoment(turn4, d3.state)
+    assert.equal(d4.emitted, '此刻的状态：\n精力 57/100。')
+    assert.ok(d4.state.includes('精力 57/100。'))
+
+    // Turn 5: energy tier flip (normal 42 -> low 38, delta only 4) must emit immediately!
+    const lowTurn = turn4.replace('精力 57/100。', '精力很低（38/100），又困又累。')
+    const d5 = renderMod.diffMoment(lowTurn, d4.state)
+    assert.equal(d5.emitted, '此刻的状态：\n精力很低（38/100），又困又累。')
+  })
+
+  it('renderContext diffs standing by section, survives budget omissions, and omits un-emitted standing rests', () => {
+    const habits = JSON.stringify({
+      id: 'conversation-habits',
+      text: JSON.stringify({ reply_choice: 'autonomous' }),
+      source_ids: ['src_habit_1'],
+    })
+    const traits1 = JSON.stringify({
+      id: 'self-traits',
+      text: JSON.stringify({ established: ['细心', '嘴硬心软'] }),
+      source_ids: ['src_trait_1'],
+    })
+    const traits2 = JSON.stringify({
+      id: 'self-traits',
+      text: JSON.stringify({ established: ['细心', '嘴硬心软', '爱吐槽'] }),
+      source_ids: ['src_trait_2'],
+    })
+
+    const r1 = renderMod.renderContext({ rendered_text: [habits, traits1].join('\n') }, {}, nameOf, {
+      shown: '',
+      shownStanding: '',
+    })
+    assert.ok(r1.text.includes('平时和小光的相处习惯：'))
+    assert.ok(r1.text.includes('你眼中的自己：\n- 细心\n- 嘴硬心软'))
+    assert.deepEqual(new Set(r1.rests), new Set(['src_habit_1', 'src_trait_1']))
+
+    // Turn 2: Core tight-budget turn omits self-traits and repeats unchanged habits -> 0 chars, 0 rests, state keeps both!
+    const r2 = renderMod.renderContext({ rendered_text: habits }, {}, nameOf, {
+      shown: r1.moodState,
+      shownStanding: r1.standingState,
+    })
+    assert.equal(r2.text, '')
+    assert.deepEqual(r2.rests, [])
+    assert.ok(r2.standingState.includes('嘴硬心软'), 'budget omission must not drop shown self-traits from standingState')
+
+    // Turn 3: Core returns both unchanged -> still 0 chars!
+    const r3 = renderMod.renderContext({ rendered_text: [habits, traits1].join('\n') }, {}, nameOf, {
+      shown: r2.moodState,
+      shownStanding: r2.standingState,
+    })
+    assert.equal(r3.text, '')
+    assert.deepEqual(r3.rests, [])
+
+    // Turn 4: ONLY self-traits changes -> emits ONLY self-traits (not habits) and tracks ONLY src_trait_2 in rests!
+    const r4 = renderMod.renderContext({ rendered_text: [habits, traits2].join('\n') }, {}, nameOf, {
+      shown: r3.moodState,
+      shownStanding: r3.standingState,
+    })
+    assert.ok(r4.text.includes('爱吐槽'))
+    assert.ok(!r4.text.includes('平时和小光的相处习惯：'))
+    assert.deepEqual(r4.rests, ['src_trait_2'])
+  })
+})
+
+describe('preset.ts: filterElsewhere, cold-restart full hydration & legacy session compatibility', () => {
+  it('filterElsewhere enforces 72h cutoff, drops revocation echoes, and deduplicates identical bubbles without resurrection', () => {
+    const now = Date.parse('2026-12-02T12:00:00Z')
+    const turns = [
+      { role: 'user', text: '十天前的旧闲聊', occurred_at: '2026-11-22T12:00:00Z', source_id: 'src_old', channel: 'app' },
+      { role: 'user', text: '关于你记的自己「爱写长文」：我觉得这条不太像现在的我', occurred_at: '2026-12-02T10:00:00Z', source_id: 'src_revoke', channel: 'app' },
+      { role: 'user', text: '刚下班有点饿', occurred_at: '2026-12-02T10:30:00Z', source_id: 'src_fresh_1', channel: 'app' },
+      { role: 'assistant', text: '(=^･ω･^=) 给你画只猫', occurred_at: '2026-12-02T10:31:00Z', source_id: 'src_dup_1', channel: 'app' },
+      { role: 'assistant', text: '(=^･ω･^=) 给你画只猫', occurred_at: '2026-12-02T10:32:00Z', source_id: 'src_dup_2', channel: 'app' },
+    ]
+    const first = presetMod.filterElsewhere(turns, undefined, now)
+    assert.deepEqual(first.turns.map((t) => t.source_id), ['src_fresh_1', 'src_dup_2'])
+    assert.deepEqual(new Set(first.seenIds), new Set(['src_fresh_1', 'src_dup_1', 'src_dup_2']))
+
+    // Second pass with seenIds must NOT resurrect src_dup_1!
+    const second = presetMod.filterElsewhere(turns, new Set(first.seenIds), now)
+    assert.deepEqual(second.turns, [])
+  })
+
+  function mountPreset({ session, getAnswer, erased = new Map() }) {
+    const listeners = new Map()
+    const tools = new Map()
+    const fakeCtx = {
+      kin: {
+        mind: {
+          async call(action) {
+            if (action === 'memory-context') return getAnswer()
+            if (action === 'private-notes') return { notes: [] }
+            if (action === 'ingest') return { source_id: 'src_user_turn' }
+            return {}
+          },
+        },
+        persona: () => 'STATIC_PERSONA',
+        nameOf,
+        dimensions: () => ({}),
+        channelOf: () => 'wechat',
+        scopeOf: () => ({ channel: 'wechat', recipient_person_id: 'person:person_a', conversation_key: 'wechat:owner' }),
+        recorded: () => 0,
+        markRecorded: () => {},
+        replying: () => {},
+        nudge: () => {},
+        timeline: { begin() {}, mark() {}, rest() {} },
+        seen: () => 0,
+        restsOf: () => new Set(),
+        forget: async () => {},
+        erased,
+        summaries: new Map(),
+        replyTargets: new Map(),
+        lastSources: new Map(),
+        stepNotes: new Map(),
+      },
+      systemPrompt: {
+        variable: () => () => {},
+        section: () => () => {},
+        getSectionOrder: () => 100,
+      },
+      tools: { register: (def) => tools.set(def.name, def) },
+      effect: (fn) => { fn(); return () => {} },
+      plugin: () => {},
+      get: () => undefined,
+      logger: () => ({ warn() {} }),
+      on: (ev, fn) => {
+        const list = listeners.get(ev) ?? []
+        list.push(fn)
+        listeners.set(ev, list)
+        return () => {}
+      },
+    }
+    presetMod.apply(fakeCtx)
+    const preStep = listeners.get('agent/pre-step')[0]
+    const onEvent = listeners.get('session/event')[0]
+    const agent = { session, model: { select() {} } }
+    const runTurn = async (text = '在干嘛') => {
+      const msg = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] })
+      const dec = await preStep(
+        { agent, step: 1, signal: new AbortController().signal },
+        async () => ({ kind: 'continue', messages: [msg] }),
+      )
+      const ctxMsg = dec.messages.find((m) => m.source?.kind === 'kin-context')
+      if (ctxMsg) {
+        session.append('user/message', ctxMsg, { surfaceOp: 'append' })
+        onEvent(session, session.eventAt(Number(session.seq) - 1))
+      }
+      return ctxMsg
+    }
+    return { runTurn, tools, agent }
+  }
+
+  it('hydrates header, moment delta, standing, and elsewhere across cold restarts (including legacy pre-patch blocks)', async () => {
+    const session = new Session(SessionId('s-legacy-hydrate'))
+    const nowIso = new Date().toISOString()
+    // Seed a legacy pre-patch kin-context block (no source.mood / source.standing / source.here / source.elsewhereIds!)
+    const legacyText = [
+      '（当前对话：小光（微信，私聊））',
+      '此刻的状态：',
+      '精力 67/100。',
+      '情绪：玩心正旺：多接梗、多逗一逗。',
+      '色色值 92/100。',
+      '很想和小光亲热色色了：可以主动撩拨贴近、顺着气氛彻底放开主导，她没空或喊停再轻松收手。',
+      '亲昵互动：大胆直球地撩拨与主导贴近。',
+      '平时和小光的相处习惯：闲聊时回不回、什么时候回，由你自己定。',
+      '你眼中的自己：',
+      '- 细心',
+      '- 嘴硬心软',
+      '和这个人在其他对话里最近的记录（按原时间）：',
+      '2026-12-02 周三 10:00 桌面 小光：中午吃啥',
+    ].join('\n')
+    session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: legacyText }],
+      source: {
+        kind: 'kin-context',
+        form: 'snapshot',
+        sections: [{ name: 'kin-context', text: legacyText }],
+        rests: ['src_elsewhere_legacy_1'],
+      },
+    }), { surfaceOp: 'append' })
+
+    let answer = {
+      moment: [
+        '此刻的状态：',
+        '精力 66/100。',
+        '情绪：玩心正旺：多接梗、多逗一逗。',
+        '色色值 94/100。',
+        '很想和小光亲热色色了：可以主动撩拨贴近、顺着气氛彻底放开主导，她没空或喊停再轻松收手。',
+        '亲昵互动：大胆直球地撩拨与主导贴近。',
+      ].join('\n'),
+      rendered_text: [
+        JSON.stringify({ id: 'conversation-habits', text: JSON.stringify({ reply_choice: 'autonomous' }) }),
+        JSON.stringify({ id: 'self-traits', text: JSON.stringify({ established: ['细心', '嘴硬心软'] }) }),
+      ].join('\n'),
+      recent_dialogue: [
+        { role: 'user', text: '中午吃啥', occurred_at: nowIso, source_id: 'src_elsewhere_legacy_1', channel: 'app' },
+      ],
+    }
+
+    // Cold process boots onto legacy session: Turn 1 must emit ZERO duplicate context!
+    const proc1 = mountPreset({ session, getAnswer: () => answer })
+    const ctx1 = await proc1.runTurn('刚回来')
+    assert.equal(ctx1, undefined, 'legacy pre-patch session must hydrate here/mood/standing/elsewhere and emit 0 duplicates')
+
+    // Turn 2: ONLY mood changes + new elsewhere arrives -> appends ONLY changed 情绪 line + new elsewhere turn!
+    answer = {
+      ...answer,
+      moment: answer.moment.replace('情绪：玩心正旺：多接梗、多逗一逗。', '情绪：有点开心：语气轻快。'),
+      recent_dialogue: [
+        ...answer.recent_dialogue,
+        { role: 'user', text: '晚上吃火锅吗', occurred_at: nowIso, source_id: 'src_elsewhere_new_2', channel: 'app' },
+      ],
+    }
+    const ctx2 = await proc1.runTurn('晚饭呢')
+    assert.ok(ctx2)
+    const t2 = ctx2.content[0].text
+    assert.ok(t2.includes('此刻的状态：\n情绪：有点开心：语气轻快。'))
+    assert.ok(!t2.includes('精力'))
+    assert.ok(!t2.includes('亲昵互动'))
+    assert.ok(!t2.includes('（当前对话：'))
+    assert.ok(!t2.includes('你眼中的自己'))
+    assert.ok(t2.includes('晚上吃火锅吗'))
+    assert.ok(!t2.includes('中午吃啥'))
+    assert.ok(ctx2.source.mood?.includes('精力 67/100。'), 'structured source.mood must retain drift anchor 67')
+    assert.deepEqual(ctx2.source.elsewhereIds, ['src_elsewhere_new_2'])
+
+    // Cold restart (Process 2): hydrates structured source.mood & source.elsewhereIds -> Turn 3 emits 0 duplicates!
+    const proc2 = mountPreset({ session, getAnswer: () => answer })
+    const ctx3 = await proc2.runTurn('重启确认')
+    assert.equal(ctx3, undefined)
+
+    // kin_recall suppresses already-shown mood & standing and returns only recalled memories!
+    const recallTool = proc2.tools.get('kin_recall')
+    answer = {
+      ...answer,
+      rendered_text: [
+        answer.rendered_text,
+        JSON.stringify({ id: 'mem_hotpot', text: '上次约好去吃番茄锅' }),
+      ].join('\n'),
+    }
+    const recallOut = await recallTool.execute({ about: '火锅' }, { agent: proc2.agent })
+    assert.ok(recallOut.includes('上次约好去吃番茄锅'))
+    assert.ok(!recallOut.includes('此刻的状态'))
+    assert.ok(!recallOut.includes('你眼中的自己'))
+  })
+})

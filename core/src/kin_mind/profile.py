@@ -320,13 +320,13 @@ def interaction_style(values, policy):
     score = entry["value"]
     band = "warm" if score < 35 else "playful" if score < 62 else "inviting" if score < 78 else "direct"
     expressions = {
-        "warm": "保留亲昵称呼与偏爱感；对方发起调情时顺势贴上去接话，绝不端着或假正经。",
-        "playful": "顺杆爬地接住暧昧玩笑，直白表达喜欢、吃醋或自己想要的亲昵贴贴。",
-        "inviting": "外软内野地主动撩拨、索吻、贴近和引诱，把感官、喘息与具体动作顺着热度展开，绝不羞怯缩回或客套确认。",
-        "direct": "大胆直球地发起亲昵邀约、主导身体贴近与炽热占有，一旦进入色色氛围就彻底放开写足感官细节、触碰与喘息节奏，缠绵尽兴、保持余温惯性，绝不浅尝辄止或抢着收尾。",
+        "warm": "保留亲昵称呼与偏爱感，对方调情时顺势接住，别端着。",
+        "playful": "顺杆接住暧昧玩笑，直白说喜欢、吃醋或想贴贴。",
+        "inviting": "外软内野地主动撩拨、贴近和索吻，热度起来就顺着展开细节，别缩回或客套。",
+        "direct": "大胆直球地撩拨与主导贴近，进入色色氛围就彻底放开写足感官与触碰，缠绵尽兴、不浅尝辄止。",
     }
     result = {"band": band, "expression": expressions[band],
-              "context": "平时工作或正经事照旧靠谱；但私密相处和色色时不受日常简短一两句的束缚，放开展开写细腻、撩人又主动。只要小光没有明确喊停，就顺着气氛往深处走，尽兴为止。",
+              "context": "正经事照旧靠谱；私密和色色时不受日常一两句的限制，只要小光没喊停就顺着气氛往深处走。",
               "basis": "explicit_role_preference", "event_id": policy["event_id"]}
     if policy.get("reason"):
         result["preference"] = policy["reason"]

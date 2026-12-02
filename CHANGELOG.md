@@ -1,3 +1,15 @@
+## 2026-12-02 — Line-level mood/standing delta deduplication, full cold-restart hydration, and compact intimacy moment
+
+- **Compact, non-repetitive `此刻的状态` intimacy guidance** (`core/src/kin_mind/{moment,profile}.py`):
+  - Tighten `INVITE`, `REPORT`, and `interaction_style` wording so high-intimacy turns stay crisp (~56% shorter) and omit duplicated `style["context"]` when `INVITE` is already present, while preserving strict owner-private audience isolation.
+- **Line-level incremental delta deduplication & cleaner live chat standing render** (`kin/src/render.ts`):
+  - Add `diffMoment()` and section-level `diffStanding()` so minor numeric drifts (`< 10` points within the same energy/intimacy/boredom tier) emit zero duplicate text while preserving the last-emitted numeric anchor for cumulative drift, and real changes append only the changed line(s) or standing section to the tail.
+  - Preserve already-shown standing blocks across tight-budget turns and exclude un-emitted standing items' `source_ids` from unrelated turns' `rests`.
+  - Stop echoing revoked self-trait labels (`quote: null`, `不太像现在的我`) back into live chat `trait-corrections` standing text while keeping explicit owner reminders (`quote`) and full DB/appraisal revocation memory intact.
+- **Full cold-restart session hydration & 72h cross-conversation dedup** (`kin/src/preset.ts`):
+  - Persist structured dedup metadata (`mood`, `standing`, `here`, `elsewhereIds`) on `kin-context` blocks and upgrade cold-restart hydration (`hydrateSessionHints`) to restore header, mood, standing, impressions, and cross-conversation turn IDs across both new structured blocks and legacy pre-patch `kin-context` blocks (still skipping erased/redacted blocks), and reuse hydrated hints in `kin_recall`.
+  - Add `filterElsewhere()` to restrict cross-conversation context to the last 72 hours, drop host trait-revocation echo lines, and deduplicate identical repeated bubbles without resurrecting collapsed duplicates on subsequent turns.
+
 ## 2026-12-02 — Prompt slimming & lively banter tone, standing-context budget fix, unified calendar cleanup, and read-only workspace exploration
 
 - **Prompt slimming, deduplication & everyday WeChat brevity** (`kin/src/{preset,reply-output,calendar-tools}.ts`, `kin/src/steward/preset.ts`, `kin/src/contact/draft.ts`, `core/src/kin_mind/{appraisal,play}.py`):

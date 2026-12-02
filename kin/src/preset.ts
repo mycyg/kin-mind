@@ -23,7 +23,7 @@ import { MindError } from './mind.js'
 import { replyNoteContext } from './reply-context.js'
 import { REPLY_INSTRUCTION } from './reply-output.js'
 import { PROVIDER } from './models.js'
-import { RECALL, renderContext, stamp, when } from './render.js'
+import { RECALL, extractLegacyContextHints, mergeMomentState, mergeStandingState, renderContext, stamp, when } from './render.js'
 import * as steward from './steward/preset.js'
 import * as talk from './talk/preset.js'
 import { attachmentPathsOf, heard, spoken, textOf, typed } from './turn.js'
@@ -50,6 +50,14 @@ declare module '@deepseek-ai/dsh-llm' {
       readonly noteIds?: readonly string[]
       /** Per-person digest of rendered impressions injected in this block, for cold-restart deduplication. */
       readonly impressions?: Readonly<Record<string, string>>
+      /** Canonical tracked mood state after this block, for cold-restart delta deduplication. */
+      readonly mood?: string
+      /** Canonical tracked standing state after this block, for cold-restart delta deduplication. */
+      readonly standing?: string
+      /** True when this block introduced the conversation header (`（当前对话：…）`). */
+      readonly here?: boolean
+      /** Source ids of other-conversation turns shown or deduplicated in this block, for cold-restart deduplication. */
+      readonly elsewhereIds?: readonly string[]
     }
   }
 }
@@ -64,6 +72,41 @@ const PRESENCE = '回话要快而轻：日常闲聊一轮直接说完就结束�
   + '做事中途对方又说话，会在下一步前送到你面前，照常回应、该改主意就改。'
 
 const impressionDigest = (text: string) => createHash('sha256').update(text).digest('hex').slice(0, 16)
+
+const ELSEWHERE_MAX_AGE_MS = 72 * 3600_000
+const REVOCATION_ECHO_RE = /^关于你记的自己「/
+
+/** Filter cross-conversation turns to recent (<= 72h), unseen, non-echo, deduplicated bubbles (up to 8). */
+export function filterElsewhere(
+  turns: readonly DialogueTurn[],
+  seen?: ReadonlySet<string>,
+  now = Date.now(),
+): { turns: DialogueTurn[]; seenIds: string[] } {
+  const candidates: { turn: DialogueTurn; contentKey: string }[] = []
+  for (const turn of turns) {
+    if (turn.source_id && seen?.has(turn.source_id)) continue
+    const ts = Date.parse(turn.occurred_at)
+    if (Number.isFinite(ts) && now - ts > ELSEWHERE_MAX_AGE_MS) continue
+    const cleanText = (turn.text ?? '').trim()
+    if (!cleanText || REVOCATION_ECHO_RE.test(cleanText)) continue
+    const contentKey = `${turn.role}:${cleanText.replace(/\s+/g, ' ').slice(0, 120)}`
+    candidates.push({ turn, contentKey })
+  }
+  const kept: DialogueTurn[] = []
+  const keptKeys = new Set<string>()
+  for (let i = candidates.length - 1; i >= 0; i--) {
+    const entry = candidates[i]!
+    if (keptKeys.has(entry.contentKey)) continue
+    keptKeys.add(entry.contentKey)
+    kept.push(entry.turn)
+    if (kept.length >= 8) break
+  }
+  kept.reverse()
+  const seenIds = [...new Set(
+    candidates.filter((entry) => keptKeys.has(entry.contentKey)).map((entry) => entry.turn.source_id).filter(Boolean),
+  )]
+  return { turns: kept, seenIds }
+}
 
 const PHATIC_RE = /^(?:哈哈+|嘿嘿+|嘻嘻+|呵呵+|嗯+[啊呀呢]?|哦+[啊呀]?|好[的呀啊啦嘛哒]|行[的呀吧]?|收到|明白|了解|知道了|谢谢[你啦]?|晚安+|早安+|早啊?|拜拜+|在吗[？?]?|ok|okay|yes|yeah|yep|thx|thanks|haha+)[！!。.~～…，,\s？?]*$/i
 const FOLLOWUP_RE = /(?:^|[，,\s])(?:那|这|它|他|她|那个|这个|刚才|之前|后来|为什么|怎么[了啦回]|然后呢|所以呢|接着呢|还有吗|是吗|真的吗)/
@@ -125,6 +168,7 @@ export function apply(ctx: Context) {
   const shownImpressions = new Map<string, Map<string, string>>()
   const shownHere = new Set<string>()
   const shownElsewhere = new Map<string, Set<string>>()
+  const hydratedSessions = new Set<string>()
   const showing = new Map<string, {
     message: string
     feeling?: string
@@ -139,35 +183,64 @@ export function apply(ctx: Context) {
     shownImpressions.delete(id)
     shownHere.delete(id)
     shownElsewhere.delete(id)
+    hydratedSessions.delete(id)
   }
 
-  // Hydrate per-person impression digests from the current compaction window on cold restart so warm sessions
-  // never re-inject unchanged impression cards after an app restart.
-  const hydrateImpressions = (session: Session): Map<string, string> => {
-    const existing = shownImpressions.get(session.id)
-    if (existing) return existing
-    const hydrated = new Map<string, string>()
-    const end = Number(session.seq)
-    let startSeq = 0
-    for (let seq = end - 1; seq >= 0; seq--) {
-      const event = session.eventAt(SessionSeq(seq))
-      if (event?.type === 'compaction/end' && !event.data.error) {
-        startSeq = seq + 1
-        break
+  // Hydrate all standing/session dedup hints from the current compaction window on cold restart so warm sessions
+  // never re-inject unchanged header, mood, traits, impressions, or other-conversation turns after an app restart.
+  const hydrateSessionHints = (session: Session) => {
+    if (!hydratedSessions.has(session.id)) {
+      const impressions = new Map<string, string>()
+      const elsewhereIds = new Set<string>()
+      let mood = ''
+      let standing = ''
+      let here = false
+      const end = Number(session.seq)
+      let startSeq = 0
+      for (let seq = end - 1; seq >= 0; seq--) {
+        const event = session.eventAt(SessionSeq(seq))
+        if (event?.type === 'compaction/end' && !event.data.error) {
+          startSeq = seq + 1
+          break
+        }
       }
-    }
-    for (let seq = startSeq; seq < end; seq++) {
-      const event = session.eventAt(SessionSeq(seq))
-      if (event?.type !== 'user/message' || event.data.source.kind !== 'kin-context') continue
-      const source = event.data.source
-      if (source.rests?.some((id) => kin.erased?.has(id))) continue
-      if (!source.impressions) continue
-      for (const [personId, digest] of Object.entries(source.impressions)) {
-        if (typeof digest === 'string' && digest) hydrated.set(personId, digest)
+      for (let seq = startSeq; seq < end; seq++) {
+        const event = session.eventAt(SessionSeq(seq))
+        if (event?.type !== 'user/message' || event.data.source.kind !== 'kin-context') continue
+        const source = event.data.source
+        if (source.rests?.some((id) => kin.erased?.has(id))) continue
+        if (source.impressions) {
+          for (const [personId, digest] of Object.entries(source.impressions)) {
+            if (typeof digest === 'string' && digest) impressions.set(personId, digest)
+          }
+        }
+        const needLegacy = source.mood === undefined || source.standing === undefined
+          || source.here === undefined || source.elsewhereIds === undefined
+        const legacy = needLegacy ? extractLegacyContextHints(textOf(event.data)) : undefined
+        if (source.here || legacy?.here) here = true
+        if (typeof source.mood === 'string' && source.mood) mood = source.mood
+        else if (legacy?.mood) mood = mergeMomentState(mood, legacy.mood)
+        if (typeof source.standing === 'string' && source.standing) standing = mergeStandingState(standing, source.standing)
+        else if (legacy?.standing) standing = mergeStandingState(standing, legacy.standing)
+        if (Array.isArray(source.elsewhereIds)) {
+          for (const id of source.elsewhereIds) if (typeof id === 'string' && id) elsewhereIds.add(id)
+        } else if (legacy?.hasElsewhere && Array.isArray(source.rests)) {
+          for (const id of source.rests) if (typeof id === 'string' && id) elsewhereIds.add(id)
+        }
       }
+      shownImpressions.set(session.id, impressions)
+      if (mood) feelings.set(session.id, mood)
+      if (standing) standings.set(session.id, standing)
+      if (here) shownHere.add(session.id)
+      if (elsewhereIds.size) shownElsewhere.set(session.id, elsewhereIds)
+      hydratedSessions.add(session.id)
     }
-    shownImpressions.set(session.id, hydrated)
-    return hydrated
+    return {
+      feeling: feelings.get(session.id) ?? '',
+      standing: standings.get(session.id) ?? '',
+      impressions: shownImpressions.get(session.id) ?? new Map<string, string>(),
+      elsewhere: shownElsewhere.get(session.id),
+    }
   }
 
   // Compaction ids whose session hints were already reset on the live `session/event`, so replaying
@@ -232,16 +305,20 @@ export function apply(ctx: Context) {
     let receipt: { id: string; epoch: string; marker: string } | undefined
     let rests: string[] = []
     let feeling: string | undefined
+    let moodEmitted = false
     let standingText: string | undefined
+    let standingEmitted = false
     let emittedImpressions: Record<string, string> | undefined
     let elsewhere: DialogueTurn[] = []
-    const seenElsewhere = shownElsewhere.get(session)
+    let elsewhereSeenIds: string[] = []
     const excludeSources = [...new Set([
       ...decision.messages.flatMap((message) => (message.source.kind === 'kin-channel' && message.source.source ? [message.source.source] : [])),
       ...(step > 1 && kin.lastSources.get(session) ? [kin.lastSources.get(session)!] : []),
     ])]
     const excludeSet = excludeSources.length ? new Set(excludeSources) : undefined
-    const impressionsSeen = hydrateImpressions(agent.session)
+    const hints = hydrateSessionHints(agent.session)
+    const impressionsSeen = hints.impressions
+    const seenElsewhere = hints.elsewhere
     const recallBudget = impressionsSeen.size && standings.has(session) ? 1800 : 6000
     const [noteContext, recalled] = await Promise.all([
       noteRead(),
@@ -249,7 +326,9 @@ export function apply(ctx: Context) {
         ...(excludeSources.length ? { exclude_source_ids: excludeSources } : {}),
         ...(channel !== 'own' && said ? { recent_dialogue: 'other-conversations' } : {}) })
         .then(async (answer) => {
-          elsewhere = (answer.recent_dialogue ?? []).slice(-8).filter((t: DialogueTurn) => !seenElsewhere?.has(t.source_id))
+          const filtered = filterElsewhere(answer.recent_dialogue ?? [], seenElsewhere)
+          elsewhere = filtered.turns
+          elsewhereSeenIds = filtered.seenIds
           if (answer.injection?.state === 'prepared') {
             const { id, epoch, marker } = answer.injection
             const begun = await kin.mind.call('context-delivery-begin', { session, epoch, id })
@@ -257,14 +336,16 @@ export function apply(ctx: Context) {
             receipt = { id, epoch, marker }
           }
           const rendered = renderContext(answer, kin.dimensions(), kin.nameOf, {
-            shown: feelings.get(session),
-            shownStanding: standings.get(session) ?? '',
+            shown: hints.feeling,
+            shownStanding: hints.standing,
             shownImpressions: impressionsSeen,
             impressionKey: impressionDigest,
             ...(excludeSet ? { excludeSources: excludeSet } : {}),
           })
-          feeling = rendered.moodLine
-          standingText = rendered.standingText
+          feeling = rendered.moodState
+          moodEmitted = Boolean(rendered.moodEmitted)
+          standingText = rendered.standingState
+          standingEmitted = Boolean(rendered.standingEmitted)
           if (rendered.emittedImpressions.size) {
             emittedImpressions = Object.fromEntries(
               [...rendered.emittedImpressions.entries()].map(([personId, text]) => [personId, impressionDigest(text)]),
@@ -302,7 +383,13 @@ export function apply(ctx: Context) {
     const continuity = elsewhere.length ? '和这个人在其他对话里最近的记录（按原时间）：\n'
       + elsewhere.map(turn => dialogueLine({ ...turn, text: turn.text.slice(0, 500) }, kin.nameOf(scope.recipient_person_id))).join('\n') : ''
     const text = [here, days, away, asked, recalled, continuity, work].filter(Boolean).join('\n')
-    if (!text) return { ...decision, messages: withNotes(decision.messages) }
+    if (!text) {
+      if (feeling !== undefined && feeling !== hints.feeling) {
+        if (feeling) feelings.set(session, feeling)
+        else feelings.delete(session)
+      }
+      return { ...decision, messages: withNotes(decision.messages) }
+    }
     const block = createUserMessage({
       content: [{ type: 'text', text }],
       source: {
@@ -310,15 +397,19 @@ export function apply(ctx: Context) {
         ...(recalled && receipt ? { receipt } : {}),
         ...((rests.length || elsewhere.length) ? { rests: [...rests, ...elsewhere.map(turn => turn.source_id)] } : {}),
         ...(recalled && emittedImpressions ? { impressions: emittedImpressions } : {}),
+        ...(recalled && moodEmitted && feeling ? { mood: feeling } : {}),
+        ...(recalled && standingEmitted && standingText ? { standing: standingText } : {}),
+        ...(needHere ? { here: true } : {}),
+        ...(elsewhereSeenIds.length ? { elsewhereIds: elsewhereSeenIds } : {}),
       },
     })
     showing.set(session, {
       message: block.id,
-      ...(recalled && feeling ? { feeling } : {}),
-      ...(recalled && standingText !== undefined ? { standing: standingText } : {}),
+      ...(feeling !== undefined ? { feeling } : {}),
+      ...(standingText !== undefined ? { standing: standingText } : {}),
       ...(recalled && emittedImpressions ? { impressions: emittedImpressions } : {}),
       ...(needHere ? { here: true } : {}),
-      ...(elsewhere.length ? { elsewhereIds: elsewhere.map(t => t.source_id) } : {}),
+      ...(elsewhereSeenIds.length ? { elsewhereIds: elsewhereSeenIds } : {}),
     })
     return { ...decision, messages: withNotes([...decision.messages, block]) }
   }, { prepend: true })
@@ -339,8 +430,11 @@ export function apply(ctx: Context) {
     if (event.type !== 'user/message' || event.data.source.kind !== 'kin-context') return
     const shown = showing.get(session.id)
     if (shown && shown.message === event.data.id) {
-      if (shown.feeling) feelings.set(session.id, shown.feeling)
-      if (shown.standing !== undefined) standings.set(session.id, shown.standing)
+      if (shown.feeling !== undefined) {
+        if (shown.feeling) feelings.set(session.id, shown.feeling)
+        else feelings.delete(session.id)
+      }
+      if (shown.standing) standings.set(session.id, shown.standing)
       if (shown.impressions) {
         let seen = shownImpressions.get(session.id)
         if (!seen) shownImpressions.set(session.id, seen = new Map())
@@ -492,10 +586,15 @@ export function apply(ctx: Context) {
         kin.mind.call<{ notes: { at: string; text: string }[] }>('private-notes', { query: args.about, limit: 3, ...scope }),
       ])
       const mine = notes.map((note) => `- ${stamp(note.at)}：${note.text}`)
-      const recallShown = exec.agent?.session ? hydrateImpressions(exec.agent.session) : undefined
+      const hints = exec.agent?.session ? hydrateSessionHints(exec.agent.session) : undefined
       return [renderContext(answer, kin.dimensions(), kin.nameOf, {
         ids: true,
-        ...(recallShown ? { shownImpressions: recallShown, impressionKey: impressionDigest } : {}),
+        ...(hints ? {
+          shown: hints.feeling,
+          shownStanding: hints.standing,
+          shownImpressions: hints.impressions,
+          impressionKey: impressionDigest,
+        } : {}),
       }).text, mine.length ? '你当时心里记下的（只有你自己知道）：\n' + mine.join('\n') : '']
         .filter(Boolean).join('\n') || '没想起什么相关的。'
     },

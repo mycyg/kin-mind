@@ -626,3 +626,36 @@ def test_operational_omits_event_continuation_and_workspace_activity_preserves_c
     assert len(report.get("computer_observations") or []) == 1
     assert report["result"]["sources"][0]["url"] == str(read_file)
     assert report["result"]["sources"][0]["receipt"]["adapter"] == "kin-computer-reader-v1"
+
+
+def test_moment_intimacy_block_stays_compact_and_non_repetitive(tmp_path):
+    from kin_mind import drives, energy, moment
+    from kin_mind.companion_view import CompanionView, companion_scope
+
+    engine, mind, _, _ = _setup(tmp_path)
+    energy.configure(mind, {"enabled": True, "initial": 80, "night_penalty": 0})
+    drives.configure(mind, {"enabled": True, "intimacy_initial": 92})
+    src = engine.receive(SourceInput(namespace="chat", key="style-1", scope=SCOPE, text="私密相处时直接点", authority="explicit", occurred_at=mind.clock()))["id"]
+    mind.configure_behavior({
+        "command_id": "style-1",
+        "agent_version": "synthetic-v1",
+        "expected_revision": mind.read()["revision"],
+        "style": "affectionate-direct",
+        "evidence_ids": [src],
+        "reason": "owner private preference",
+    })
+    view = mind.read()
+    with companion_scope(CompanionView(mind.engine, mind.scope, "person:person_a", "owner-chat")):
+        owner_block = moment.current(mind, view, record=False)
+    # Compact non-overlapping intimacy block: omits style["context"] when INVITE is already emitted.
+    assert "色色值 92/100。" in owner_block
+    assert moment.INVITE in owner_block
+    assert "亲昵互动：" in owner_block
+    assert "不受日常一两句的限制" not in owner_block
+    assert len(owner_block) < 260
+    # When intimacy is calm (not invited), style context is included once.
+    drives.configure(mind, {"intimacy_threshold": 98})
+    with companion_scope(CompanionView(mind.engine, mind.scope, "person:person_a", "owner-chat")):
+        calm_block = moment.current(mind, mind.read(), record=False)
+    assert moment.INVITE not in calm_block
+    assert "亲昵互动：" in calm_block and "不受日常一两句的限制" in calm_block

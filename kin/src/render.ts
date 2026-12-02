@@ -150,12 +150,215 @@ function strings(value: unknown, any = false): string[] {
 /** The words of a value whose shape is not one read here, so nothing Core gave is dropped unseen: its texts, else every string in it. */
 const wordsIn = (value: unknown) => (strings(value).length ? strings(value) : strings(value, true)).join('；')
 
-/** Her standing state besides her mood, a line each: the owner's habits with her, her traits, what the owner set right. 你 is Kin. */
-function standing(items: ContextItem[], affect: Affect | undefined): string[] {
+interface StandingBlock {
+  key: string
+  text: string
+  item: ContextItem
+}
+
+const MOMENT_HEADER = '此刻的状态：'
+const MOMENT_DRIFT_THRESHOLD = 10
+
+interface MomentSlot {
+  slot: string
+  tier?: string
+  value?: number
+  line: string
+}
+
+function parseMomentLine(line: string): MomentSlot {
+  const energy = /^精力([^0-9（(]*)[（(]?(\d+)\/100[）)]?/.exec(line)
+  if (energy) return { slot: 'energy', tier: energy[1]!.trim(), value: Number(energy[2]), line }
+  const intimacy = /^色色值\s*(\d+)\/100/.exec(line)
+  if (intimacy) return { slot: 'intimacy', value: Number(intimacy[1]), line }
+  const bored = /^有点无聊[（(](\d+)\/100[）)]/.exec(line)
+  if (bored) return { slot: 'boredom', value: Number(bored[1]), line }
+  if (line.startsWith('情绪：')) return { slot: 'emotion', line }
+  if (line.startsWith('休息时没回的消息：')) return { slot: 'rested', line }
+  if (line.startsWith('很想和') && line.includes('亲热色色')) return { slot: 'invite', line }
+  if (line.includes('刚婉拒过，先缓一缓')) return { slot: 'cooling', line }
+  if (line.includes('report_private_moment')) return { slot: 'report', line }
+  if (line.startsWith('亲昵互动：')) return { slot: 'style', line }
+  return { slot: `line:${line}`, line }
+}
+
+function isMomentBodyLine(line: string): boolean {
+  return /^(?:精力|情绪：|休息时没回的消息：|有点无聊|色色值|很想和|亲昵互动：)/.test(line)
+    || line.includes('刚婉拒过，先缓一缓')
+    || line.includes('report_private_moment')
+}
+
+/**
+ * Line-level delta for `此刻的状态：`: skips unchanged lines and minor numeric drifts (< 10 points within the
+ * same tier) while preserving the last-emitted numeric anchor in `state` so cumulative drift still surfaces.
+ */
+export function diffMoment(next: string, prev: string): { emitted: string; state: string } {
+  if (!next) return { emitted: '', state: prev }
+  if (!prev) return { emitted: next, state: next }
+  if (next === prev) return { emitted: '', state: prev }
+  const nextPrefix = `${MOMENT_HEADER}\n`
+  if (!next.startsWith(nextPrefix) || !prev.startsWith(nextPrefix)) {
+    return { emitted: next, state: next }
+  }
+  const prevSlots = new Map<string, MomentSlot>()
+  for (const line of prev.slice(nextPrefix.length).split('\n').filter(Boolean)) {
+    const parsed = parseMomentLine(line)
+    prevSlots.set(parsed.slot, parsed)
+  }
+  const changedLines: string[] = []
+  const stateLines: string[] = []
+  for (const line of next.slice(nextPrefix.length).split('\n').filter(Boolean)) {
+    const cur = parseMomentLine(line)
+    const old = prevSlots.get(cur.slot)
+    if (old) {
+      if (old.line === cur.line) {
+        stateLines.push(old.line)
+        continue
+      }
+      if (cur.value !== undefined && old.value !== undefined && cur.tier === old.tier
+        && Math.abs(cur.value - old.value) < MOMENT_DRIFT_THRESHOLD) {
+        stateLines.push(old.line)
+        continue
+      }
+    }
+    changedLines.push(cur.line)
+    stateLines.push(cur.line)
+  }
+  return {
+    emitted: changedLines.length ? `${nextPrefix}${changedLines.join('\n')}` : '',
+    state: stateLines.length ? `${nextPrefix}${stateLines.join('\n')}` : '',
+  }
+}
+
+/** Merge a subsequent moment block or delta onto a hydrated previous moment state. */
+export function mergeMomentState(prev: string, incoming: string): string {
+  if (!incoming) return prev
+  const prefix = `${MOMENT_HEADER}\n`
+  if (!prev || !prev.startsWith(prefix) || !incoming.startsWith(prefix)) return incoming
+  const slots = new Map<string, string>()
+  for (const line of prev.slice(prefix.length).split('\n').filter(Boolean)) {
+    slots.set(parseMomentLine(line).slot, line)
+  }
+  for (const line of incoming.slice(prefix.length).split('\n').filter(Boolean)) {
+    slots.set(parseMomentLine(line).slot, line)
+  }
+  return slots.size ? `${prefix}${[...slots.values()].join('\n')}` : ''
+}
+
+function standingKey(block: string): string {
+  const first = block.split('\n', 1)[0] ?? ''
+  if (/^平时和.+的相处习惯：/.test(first)) return 'conversation-habits'
+  if (first.startsWith('你眼中的自己：')) return 'self-traits:established'
+  if (first.startsWith('最近刚冒头的小倾向：')) return 'self-traits:candidate'
+  if (first.startsWith('小光提醒过你的：')) return 'trait-corrections'
+  if (first.startsWith('你想这样在场：')) return 'expression'
+  const colon = first.indexOf('：')
+  return colon > 0 && colon <= 24 ? first.slice(0, colon) : first
+}
+
+function parseStandingBlocks(text: string): Map<string, string> {
+  const blocks: string[] = []
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue
+    if (line.startsWith('- ') && blocks.length) blocks[blocks.length - 1] += `\n${line}`
+    else blocks.push(line)
+  }
+  const map = new Map<string, string>()
+  for (const block of blocks) map.set(standingKey(block), block)
+  return map
+}
+
+/** Merge newly emitted standing blocks onto previously shown standing state so budget omissions never cause re-injection. */
+export function mergeStandingState(prev: string, incoming: string): string {
+  if (!incoming) return prev
+  if (!prev) return incoming
+  const merged = parseStandingBlocks(prev)
+  for (const [key, block] of parseStandingBlocks(incoming)) merged.set(key, block)
+  return [...merged.values()].join('\n')
+}
+
+function diffStanding(blocks: readonly StandingBlock[], prev: string) {
+  const prevMap = parseStandingBlocks(prev)
+  const merged = new Map(prevMap)
+  const changed: string[] = []
+  const emittedItems = new Set<ContextItem>()
+  for (const block of blocks) {
+    if (prevMap.get(block.key) === block.text) continue
+    changed.push(block.text)
+    merged.set(block.key, block.text)
+    emittedItems.add(block.item)
+  }
+  return {
+    emitted: changed.join('\n'),
+    state: [...merged.values()].join('\n'),
+    emittedItems,
+  }
+}
+
+/** Extract dedup hints from legacy `kin-context` text blocks written before structured metadata was recorded. */
+export function extractLegacyContextHints(blockText: string): {
+  here: boolean
+  mood: string
+  standing: string
+  hasElsewhere: boolean
+} {
+  let here = false
+  let hasElsewhere = false
+  let mood = ''
+  const momentLines: string[] = []
+  const standingBlocks: string[] = []
+  let mode: 'none' | 'moment' | 'bullets' = 'none'
+  const flushMoment = () => {
+    if (mode === 'moment' && momentLines.length > 1) mood = momentLines.join('\n')
+  }
+  for (const line of blockText.split('\n')) {
+    if (!line) {
+      flushMoment()
+      mode = 'none'
+      continue
+    }
+    if (mode === 'moment' && isMomentBodyLine(line)) {
+      momentLines.push(line)
+      continue
+    }
+    flushMoment()
+    if (line.startsWith('（当前对话：')) {
+      here = true
+      mode = 'none'
+    } else if (line === MOMENT_HEADER) {
+      momentLines.length = 0
+      momentLines.push(line)
+      mode = 'moment'
+    } else if (line.startsWith(MOMENT_HEADER) || line.startsWith('你此刻的感受：')) {
+      mood = line
+      mode = 'none'
+    } else if (line.startsWith('你眼中的自己：') || line.startsWith('最近刚冒头的小倾向：')) {
+      standingBlocks.push(line)
+      mode = 'bullets'
+    } else if (/^平时和.+的相处习惯：/.test(line) || line.startsWith('小光提醒过你的：') || line.startsWith('你想这样在场：')) {
+      standingBlocks.push(line)
+      mode = 'none'
+    } else if (line.startsWith('和这个人在其他对话里最近的记录')) {
+      hasElsewhere = true
+      mode = 'none'
+    } else if (mode === 'bullets' && line.startsWith('- ') && standingBlocks.length) {
+      standingBlocks[standingBlocks.length - 1] += `\n${line}`
+    } else {
+      mode = 'none'
+    }
+  }
+  flushMoment()
+  return { here, mood, standing: standingBlocks.join('\n'), hasElsewhere }
+}
+
+/** Her standing state besides her mood, one logical block each: the owner's habits with her, her traits, what the owner set right. 你 is Kin. */
+function standingBlocks(items: ContextItem[], affect: Affect | undefined): StandingBlock[] {
+  const push = (item: ContextItem, lines: string[]): StandingBlock[] =>
+    lines.filter(Boolean).map((text) => ({ key: standingKey(text), text, item }))
   return items.flatMap((item) => {
     if (!item.text || item.id === 'affect' || item.id === 'person-impressions' || !STANDING.has(item.id ?? '')) return []
     let value: any
-    try { value = JSON.parse(item.text) } catch { return [item.text] }
+    try { value = JSON.parse(item.text) } catch { return push(item, [item.text]) }
     const texts = (list: unknown) => strings(list).join('；')
     switch (item.id) {
       case 'conversation-habits': {
@@ -169,36 +372,34 @@ function standing(items: ContextItem[], affect: Affect | undefined): string[] {
           exploration_min_interval_minutes ? `两次出门至少隔 ${exploration_min_interval_minutes} 分钟` : '',
           ...Object.entries(rest).map(([key, entry]) => `${key}：${typeof entry === 'string' ? clean(entry) : JSON.stringify(entry)}`),
         ].filter(Boolean)
-        return habits.length ? [`平时和小光的相处习惯：${habits.join('；')}。`] : []
+        return push(item, habits.length ? [`平时和小光的相处习惯：${habits.join('；')}。`] : [])
       }
       case 'self-traits': {
         const bullets = (list: unknown) => strings(list).map((line) => `- ${line}`).join('\n')
-        return [
+        return push(item, [
           value?.established?.length ? `你眼中的自己：\n${bullets(value.established)}` : '',
           value?.candidate?.length ? `最近刚冒头的小倾向：\n${bullets(value.candidate)}` : '',
-        ].filter(Boolean)
+        ])
       }
       case 'trait-corrections': {
         const list = Array.isArray(value?.items) ? value.items : []
-        const removed: string[] = []
         const noted: string[] = []
         for (const entry of list) {
           const text = typeof entry?.text === 'string' ? entry.text.trim() : ''
           const quote = typeof entry?.quote === 'string' ? entry.quote.trim() : ''
           const reason = typeof entry?.reason === 'string' ? entry.reason.trim() : ''
           if (!text && !quote) continue
-          if (!quote && reason.includes('不太像现在的我')) removed.push(text)
-          else noted.push(quote || text)
+          // Revoked old self-labels stay in Core's DB/appraisal so Kin does not re-learn them,
+          // without echoing a wall of revoked labels back into live chat context.
+          if (!quote && reason.includes('不太像现在的我')) continue
+          noted.push(quote || text)
         }
-        return [
-          noted.length ? `小光提醒过你的：${noted.join('；')}。` : '',
-          removed.length ? `小光划掉过、觉得不太像现在你的旧标签（不必照着演）：${removed.join('；')}。` : '',
-        ].filter(Boolean)
+        return push(item, noted.length ? [`小光提醒过你的：${noted.join('；')}。`] : [])
       }
       case 'expression':
-        return !affect?.expression?.length && texts(value) ? [`你想这样在场：${texts(value)}。`] : []
+        return push(item, !affect?.expression?.length && texts(value) ? [`你想这样在场：${texts(value)}。`] : [])
       default:
-        return wordsIn(value) ? [wordsIn(value)] : []
+        return push(item, wordsIn(value) ? [wordsIn(value)] : [])
     }
   })
 }
@@ -321,17 +522,37 @@ export function renderContext(answer: Answer, dimensions: Record<string, Dimensi
   const mood = affect?.text ? JSON.parse(affect.text) as Affect : undefined
   const moodLine = answer.moment?.replaceAll('用户甲', name('person:person_a')).replaceAll('小光', name('person:person_a'))
     || (mood ? renderAffect(mood, dimensions) : '')
-  const standingText = standing(items, mood).filter(Boolean).join('\n')
+  const currentStanding = standingBlocks(items, mood)
+  const standingText = currentStanding.map((entry) => entry.text).join('\n')
   const feeling = [moodLine, standingText].filter(Boolean).join('\n')
   const { impressionText, personImpressions, emittedImpressions, emittedRestsByItem } = extractPersonImpressions(
     items, name, shownImpressions, impressionKey,
   )
-  const sections: string[] = shownStanding === undefined
-    ? (feeling && feeling !== shown ? [feeling] : [])
-    : [
-        ...(moodLine && moodLine !== shown ? [moodLine] : []),
-        ...(standingText && standingText !== shownStanding ? [standingText] : []),
-      ]
+  let moodEmitted = moodLine
+  let moodState = moodLine
+  let standingEmitted = standingText
+  let standingState = standingText
+  let emittedStandingItems = new Set<ContextItem>(currentStanding.map((entry) => entry.item))
+  const sections: string[] = []
+  if (shownStanding === undefined) {
+    if (feeling && feeling !== shown) {
+      sections.push(feeling)
+    } else {
+      moodEmitted = ''
+      standingEmitted = ''
+      emittedStandingItems = new Set()
+    }
+  } else {
+    const moodDelta = diffMoment(moodLine, shown ?? '')
+    moodEmitted = moodDelta.emitted
+    moodState = moodDelta.state
+    const standingDelta = diffStanding(currentStanding, shownStanding)
+    standingEmitted = standingDelta.emitted
+    standingState = standingDelta.state
+    emittedStandingItems = standingDelta.emittedItems
+    if (moodEmitted) sections.push(moodEmitted)
+    if (standingEmitted) sections.push(standingEmitted)
+  }
   if (impressionText) sections.push(impressionText)
   const memories = memoriesOf(answer, name, excludeSources)
   if (memories.length) {
@@ -346,13 +567,17 @@ export function renderContext(answer: Answer, dimensions: Record<string, Dimensi
   const text = sections.join('\n')
   const rests = [...new Set(items.filter((item) => item.id !== 'affect').flatMap((item) => {
     if (item.id === 'person-impressions') return emittedRestsByItem.get(item) ?? []
+    if (STANDING.has(item.id ?? '') && !emittedStandingItems.has(item)) return []
     return [
       STANDING.has(item.id ?? '') ? '' : (item.id ?? ''),
       ...(item.source_ids ?? []), ...(item.record_ids ?? []),
       ...[item.facts, ...(item.evidence ?? [])].flatMap((facts) => (facts?.sources ?? []).flatMap((source) => source.source_id ?? [])),
     ]
   }).filter((id) => Boolean(id) && !STANDING.has(id)))]
-  return { text, feeling, moodLine, standingText, impressionText, personImpressions, emittedImpressions, rests }
+  return {
+    text, feeling, moodLine, moodState, moodEmitted, standingText, standingState, standingEmitted,
+    impressionText, personImpressions, emittedImpressions, rests,
+  }
 }
 
 /**

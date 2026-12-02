@@ -749,7 +749,7 @@ describe('channels/stickers.ts, render.ts & draft.ts sticker', () => {
     assert.ok(index.items[first.sticker.id].lastUsedAt > 0)
   })
 
-  it('renders humanized conversation-habits without double periods and separates revoked self-labels in trait-corrections', () => {
+  it('renders humanized conversation-habits without double periods and omits revoked self-labels from chat trait-corrections', () => {
     const rendered = renderMod.renderContext({
       rendered_text: [
         JSON.stringify({
@@ -774,7 +774,8 @@ describe('channels/stickers.ts, render.ts & draft.ts sticker', () => {
     assert.doesNotMatch(rendered.standingText, /。。/)
     assert.match(rendered.standingText, /平时和小光的相处习惯：/)
     assert.match(rendered.standingText, /小光提醒过你的：别太板正啦。/)
-    assert.match(rendered.standingText, /小光划掉过、觉得不太像现在你的旧标签（不必照着演）：爱写长条条。/)
+    assert.doesNotMatch(rendered.standingText, /爱写长条条/)
+    assert.doesNotMatch(rendered.standingText, /小光划掉过/)
   })
 
   it('decide() preserves optional sticker meaning on send decisions', () => {
