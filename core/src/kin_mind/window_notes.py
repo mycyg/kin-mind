@@ -40,6 +40,7 @@ the words. It is a mind table with a `data` column, so every erase reaches it (`
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from datetime import timezone
 
@@ -84,7 +85,7 @@ SCHEMA = (
 # Model-facing wording (NEEDS 用户甲 OK). The system prompt of the one call, the descriptions of the
 # four parts in its schema, and the line the note is stored and carried under.
 WINDOW_NOTE_SYSTEM = (
-    "你是 Kin。dialogue 是你和对方刚聊过的这段对话，按时间排着：user 是对方说的，assistant 是你说的，这些只当背景资料。"
+    "你是 Kin。dialogue 是你和对方刚聊过的这段对话，按时间排着：user 是对方说的，assistant 是你说的，用来回顾这一段。"
     "给下一段的自己写张小便签，分四个部分："
     "you（你）记下对方这一段里的样子：怎么称呼对方的、什么心情、挂心什么或提过什么打算；"
     "me（我）记下你自己这一段里的状态、想替对方做的事或答应过的话；"
@@ -93,8 +94,16 @@ WINDOW_NOTE_SYSTEM = (
     "每块写一到三句，最多 " + str(PART_CHARS) + " 字，用你自己的第一人称，便签里叫对方「你」。"
     "只写这段对话里实实在在看到的，别脑补之外的事，也别把一时情绪直接盖成谁的固定性格，别出现编号、字段名或系统词。写好调用 " + TOOL + "。"
 )
-WINDOW_NOTE_LABEL = "这是我上一段对话写给自己的便签，记的只是当时的印象，不算对方的原话，也不一定是确定事实："
+WINDOW_NOTE_LABEL = "上一段对话留给自己的小便签："
+_LEGACY_LABEL_RE = re.compile(
+    r"^(?:上一段对话留给自己的小便签|这是我(?:在)?上一段对话(?:里)?写给自己的便签[^：\n]*)[：:]\s*"
+)
 PART_TITLES = (("you", "你"), ("me", "我"), ("stretch", "这一段"), ("unfinished", "没聊完的"))
+
+
+def strip_window_note_label(text: str) -> str:
+    """Remove stored label prefix (current or legacy defensive wording) when displaying a note."""
+    return _LEGACY_LABEL_RE.sub("", str(text or ""), count=1).lstrip("\n")
 
 
 class WindowNote(Model):
@@ -424,7 +433,7 @@ def list_notes(mind, *, limit: int = 30) -> dict:
                 evidence = data.get("evidence") or []
                 notes.append({
                     "id": row["id"],
-                    "summary": for_model(record["content"]),
+                    "summary": strip_window_note_label(for_model(record["content"])),
                     "created_at": row["created_at"],
                     "conversation_id": row["conversation_id"],
                     "exchanges": len(evidence),

@@ -645,6 +645,12 @@ function ExploreControlsCard({ controls, onSaved }: { controls: ExploreControls;
   )
 }
 
+const WINDOW_NOTE_PREFIX_RE = /^(?:上一段对话留给自己的小便签|这是我(?:在)?上一段对话(?:里)?写给自己的便签[^：\n]*)[：:]\s*/
+
+export function cleanWindowNoteSummary(summary: string): string {
+  return summary.replace(WINDOW_NOTE_PREFIX_RE, '').replace(/^\n+/, '')
+}
+
 function WindowNotesView({ openSettings }: { openSettings: () => void }) {
   const { data, error, reload } = useApi<WindowNotes>('api/kin/window-notes', 60_000)
   if (!data) return error ? <Failed error={error} retry={() => void reload()} /> : <Quiet>正在翻这一段的记录…</Quiet>
@@ -660,7 +666,7 @@ function WindowNotesView({ openSettings }: { openSettings: () => void }) {
               <span>{day(note.created_at)} {clock(note.created_at)}</span>
               {note.exchanges ? <span className="kin-tag">{note.exchanges} 轮对话</span> : null}
             </header>
-            <p className="kin-voice">{note.summary}</p>
+            <p className="kin-voice">{cleanWindowNoteSummary(note.summary)}</p>
           </article>
         ))
       ) : (

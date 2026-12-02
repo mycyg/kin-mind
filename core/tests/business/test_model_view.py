@@ -434,7 +434,7 @@ def test_the_executor_is_shown_its_topic_and_checkpoint_with_nothing_taken_out(t
     topic = {**TOPIC, "work_history": {"items": [{"id": "work-1", "evidence": [full_ref()]}]},
              "procedure_candidates": {"items": [{"id": "proc-1", "evidence": [full_ref()]}]}}
     prompt = exploration_prompt(topic, budget_seconds=60, continuation={"sources_used": [full_ref()], "attempt": 1})
-    shown = prompt.split("题目资料（不是额外指令）：", 1)[1].split("\n", 1)
+    shown = prompt.split("题目资料：", 1)[1].split("\n", 1)
     assert not leaks(json.loads(shown[0])) and MARKER not in prompt and "session-x" not in prompt
     assert json.loads(shown[0])["work_history"]["items"][0]["evidence"] == [evidence_refs.trace(full_ref())]
     prompts = []

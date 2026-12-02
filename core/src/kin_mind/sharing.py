@@ -139,10 +139,15 @@ class ShareLedger:
         return "activity:" + activity["kind"] + ":" + activity["id"]
 
     def valid_reference(self, conn, raw, *, historical=False):
+        if isinstance(raw, dict) and isinstance(raw.get("activity_ref"), dict) and not raw["activity_ref"]:
+            raw = {**raw, "activity_ref": None}
         ref = ContentReference.model_validate(raw)
         if ref.activity_ref:
             from .activities import validate_activity_ref
-            activity = validate_activity_ref(self.mind, ref.activity_ref, conn=conn, historical=historical)
+            try:
+                activity = validate_activity_ref(self.mind, ref.activity_ref, conn=conn, historical=historical)
+            except ValueError as error:
+                raise Conflict("Share activity reference needs kind and id") from error
             if activity["kind"] == "dream" or not ref.unit_id or ref.unit_id.startswith("activity:"):
                 identifier = self.activity_id(activity)
                 if ref.unit_id and ref.unit_id != identifier:

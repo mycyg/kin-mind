@@ -591,7 +591,16 @@ describe('Wave 4 UI: World summary, Memes, Calendar routines/edit, WindowNotes, 
         return { ok: true, status: 200, json: async () => ({ ok: true }) }
       }
       if (url === 'api/kin/window-notes') {
-        return { ok: true, status: 200, json: async () => ({ enabled: true, notes: [{ id: 'wn1', summary: '这一段聊了好多关于海边的话题', created_at: '2026-01-02T12:00:00Z', exchanges: 14 }] }) }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            enabled: true,
+            notes: [
+              { id: 'wn1', summary: '这是我在上一段对话里写给自己的便签，是我自己的想法，不是对方的原话，也不是已经确认的事实：\n这一段聊了好多关于海边的话题', created_at: '2026-01-02T12:00:00Z', exchanges: 14 },
+            ],
+          }),
+        }
       }
       if (url === 'api/kin/memories/topics') {
         return { ok: true, status: 200, json: async () => ({ topics: [{ id: 't1', title: '音乐', count: 6 }] }) }
@@ -618,6 +627,7 @@ describe('Wave 4 UI: World summary, Memes, Calendar routines/edit, WindowNotes, 
     }))
     await wnApp.flush()
     assert.ok(textOf(wnApp.tree).includes('这一段聊了好多关于海边的话题'))
+    assert.ok(!textOf(wnApp.tree).includes('不是对方的原话'))
     assert.ok(textOf(wnApp.tree).includes('14 轮对话'))
     wnApp.unmount()
 

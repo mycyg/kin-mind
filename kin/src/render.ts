@@ -290,7 +290,7 @@ function extractPersonImpressions(
     }
   }
   const impressionText = emittedBlocks.length
-    ? '你心里对大家的大致印象（背景参考，具体原话或更早的旧事记不清就用 kin_recall 查）：\n' + emittedBlocks.join('\n')
+    ? '你心里对大家的大致印象（具体细节记不清就用 kin_recall 查）：\n' + emittedBlocks.join('\n')
     : ''
   return { impressionText, personImpressions, emittedImpressions, emittedRestsByItem }
 }

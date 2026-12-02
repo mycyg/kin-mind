@@ -76,7 +76,7 @@ await check('cumulative checkpoint and untouched tail survive replacement and se
     assert.equal(request.tools, undefined); assert.equal(request.toolHistory, undefined)
     assert.equal(request.messages[0].role, 'system')
     assert.match(request.messages[0].content[0].text, /对话归档员/)
-    assert.match(request.messages[0].content[0].text, /私密心情札记.*主观感受和猜想，不是对方说的话或已核实事实/)
+    assert.match(request.messages[0].content[0].text, /私密心情札记.*自己的心绪和想法.*和对方原话区分开/)
     assert.match(request.messages[0].content[0].text, /保留说话人与主观不确定性/)
     assert.ok(request.messages.slice(1).every(message => message.role === 'user'))
     const source = JSON.stringify(request.messages)

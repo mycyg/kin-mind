@@ -161,7 +161,7 @@ def create_mcp(engine, *, instructions=DEFAULT_INSTRUCTIONS):
 
     @server.tool()
     def create_contact_task(scope: Scope, task: ContactTaskInput) -> dict:
-        """在已有作用域联系策略内创建有来源的提醒。使用稳定 command_id 和含时区的 due_at；text 是到时发送的正文，basis 保留对话缘由。模型写的内容保留模型来源性质；已安排不等于已发送，实际发送依赖运行中的 worker 与宿主回调。"""
+        """在已有作用域联系策略内创建有来源的提醒。使用稳定 command_id 和含时区的 due_at；text 是到时发送的正文，basis 保留对话缘由。提醒建好后会交由后台定时发送。"""
         return ContactTasks(engine, scope, [task.policy_id]).create(task)
 
     @server.tool()

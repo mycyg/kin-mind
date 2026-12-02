@@ -50,7 +50,15 @@ TITLE = "Kin 的梦"
 
 # --- Model-facing wording (NEEDS 用户甲 OK) ----------------------------------------------------------
 # The prefix every stored dream starts with: whatever shows its raw text says what it is.
-DREAM_PREFIX = "Kin 的梦（想象出来的，不是发生过的事）：\n"
+DREAM_PREFIX = "Kin 做过的梦：\n"
+LEGACY_DREAM_PREFIXES = (DREAM_PREFIX, "Kin 的梦（想象出来的，不是发生过的事）：\n")
+
+
+def strip_dream_prefix(text: str) -> str:
+    for prefix in LEGACY_DREAM_PREFIXES:
+        if text.startswith(prefix):
+            return text[len(prefix):]
+    return text
 # The section's paragraph, appended only to a request that offers it.
 DREAM_PROMPT = ("dream 在休息或慢下来的空闲、节奏评估里可选：今晚做不做梦、梦到什么随你心意，不强求每晚都有。"
                 "想写梦时，从 dream_material（最近 48 小时的经历、记忆和日记片段）里取材，写进 text：80 到 220 字，用第一人称现在时，"
@@ -237,7 +245,7 @@ def _entry(engine, row):
         return None
     from .activities import _ref
     from .dialogue import historical_time_context
-    return {"source_id": row["id"], "at": row["occurred_at"], "text": text.removeprefix(DREAM_PREFIX),
+    return {"source_id": row["id"], "at": row["occurred_at"], "text": strip_dream_prefix(text),
             "activity_ref": _ref("dream", row), "basis": "imagined", "evidence": False,
             "use_as_current_fact": False, **historical_time_context(row["occurred_at"])}
 

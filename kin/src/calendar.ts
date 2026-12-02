@@ -723,7 +723,7 @@ export function calendar(host: Host) {
       : `（${entry.day} ${entry.time}）`
     const whoNote = recipient === 'own'
       ? '这是你自己的对话，不是谁发来的消息；在这里说的话不会发给任何人，想告诉谁用 kin_tell。'
-      : `这件事的对象是「${labelOf(recipient, true)}」（${recipient}）。这是你自己的对话，在这里直接说话不会发给任何人；需要联系或提醒对方时，请核对对象后用 kin_tell（to 填 "${recipient}"），切勿发给其他人。`
+      : `这件事的对象是「${labelOf(recipient, true)}」（${recipient}）。这是你自己的对话，在这里直接说话不会发给任何人；需要联系或提醒对方时，请核对对象后用 kin_tell（to 填 "${recipient}"），别发错人。`
     const prompt = `你日程上的今日打算快到时间了${leadNote}：「${entry.text}」（编号 ${entry.id}）。${whoNote}做完后可以用 kin_daily_plan 把它勾选完成（action: "done", id: "${entry.id}"）。`
     const task = await schedule.create({
       title: entry.text.slice(0, 120),
@@ -843,7 +843,7 @@ export function calendar(host: Host) {
       const own = await host.conversation('own', { channel: 'own', title: 'KIN 自己的事：出门和创作' })
       sessionId = own.sessionId
       const who = labelOf(recipient, true)
-      prompt = `你定下的一条给「${who}」（${recipient}）的提醒到时候了${leadNote}：「${text}」。这是你自己的对话，在这里直接说话不会发给任何人；请核对对象是「${who}」（${recipient}），用 kin_tell（to 填 "${recipient}"）提醒对方，切勿发给其他人。`
+      prompt = `你定下的一条给「${who}」（${recipient}）的提醒到时候了${leadNote}：「${text}」。这是你自己的对话，在这里直接说话不会发给任何人；请核对对象是「${who}」（${recipient}），用 kin_tell（to 填 "${recipient}"）提醒对方，别发错人。`
     }
 
     const task = await scheduler().create({
@@ -891,7 +891,7 @@ export function calendar(host: Host) {
     }
     const who = labelOf(recipient, true)
     return `一项给「${who}」（${recipient}）的例行提醒到时候了（${when}）：「${clean}」。这是你自己的对话，在这里直接说话不会发给任何人；`
-      + `需要提醒对方时请核对对象后用 kin_tell（to 填 "${recipient}"），切勿发给其他人。`
+      + `需要提醒对方时请核对对象后用 kin_tell（to 填 "${recipient}"），别发错人。`
   }
 
   function routineTimeOf(task: ScheduleCatalogEntry): string {

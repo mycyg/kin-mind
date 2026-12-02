@@ -1094,7 +1094,7 @@ class MemoryContinuity:
             namespace="kin-reflection", key=result["event_id"],
             scope=self.scope, occurred_at=event["occurred_at"], authority="model",
             kind="episode", title="Kin 自己的想法：日记与感想",
-            text="Kin 自己的想法（日记与感想，不是对方的原话或已确认事实）：\n" + understanding["meaning"],
+            text="Kin 自己的想法（日记与感想）：\n" + understanding["meaning"],
             metadata={"role": "assistant", "basis": "internal_thought", "internal": True,
                       "host_event": "diary", "topic": understanding.get("topic"), "appraisal_event_id": result["event_id"],
                       "evidence_ids": understanding.get("evidence_ids", []),

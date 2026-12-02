@@ -18,7 +18,7 @@ TIMEZONE = "Asia/Singapore"
 RECENT_EXCHANGES = 4
 # What a model sees of a turn's identity. Platform routes (conversation_key, chat_id) stay with the host.
 DIALOGUE_IDENTITY_FIELDS = ("speaker_person_id", "recipient_person_id", "conversation_kind", "actor", "audience_person_ids")
-STATE_TIME_GUIDANCE = "结合当前时间、原消息/记录时间、经过时长和后续更新判断活动状态。过去说正在做的事，不等于现在仍在做；也不因时间过去就断言已经结束。用户新明确陈述优先。区分已确认事实与此刻推测；缺少更新时可保持未知，用自然、带余地的话回应，不必每句追问确认。推测不冒充用户确认的事实，保留其推断身份，不能成为后续确认的来源。历史日期按本轮时区理解。"
+STATE_TIME_GUIDANCE = "结合当前时间、记录时间和后续更新判断近况：以前说正在做的事现在可能已经变了，也别只因过了些时间就断定结束了，以对方最新明确说法为准；缺更新时留有余地、自然回应即可，推测标明推测。历史日期按本轮时区理解。"
 
 
 def is_public_dialogue(event, prefixes=HOST_PREFIXES):

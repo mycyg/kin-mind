@@ -18,8 +18,8 @@ import type { Mind } from './mind.js'
 
 const MINUTE = 60_000
 const ROUNDS = 8
-/** Brief quiet window after a chat turn settles before starting background review, avoiding foreground priority thrashing. */
-const NUDGE_DEBOUNCE_MS = 6_000
+/** Quiet window after a chat turn settles before starting background review, avoiding foreground priority thrashing. */
+const NUDGE_DEBOUNCE_MS = 20_000
 /** A day's review that waits on anything else is asked again after this. */
 const DAILY_RETRY_MS = 15 * MINUTE
 /** Waits of the day's review that only a newly completed appraisal can end. */

@@ -104,7 +104,11 @@ def test_correction_replaces_live_premises_and_reaches_next_contact(setup, monke
         sent = {}
         for block in content:
             if block.get("type") == "text":
-                sent.update(json.loads(block["text"]))
+                part = json.loads(block["text"])
+                delta = part.get("state_delta")
+                if isinstance(delta, dict) and isinstance(sent.get("state"), dict):
+                    sent["state"] = {**sent["state"], **delta}
+                sent.update(part)
     else:
         sent = json.loads(content)
     assert any(e["text"] == CORRECTION and e["role"] == "user" for e in sent["new_evidence"])

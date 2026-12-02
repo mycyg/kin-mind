@@ -26,7 +26,7 @@ pytest_plugins = ("test_kin_mind",)
 
 SWITCHES = ("checkpoint_texture", "window_notes", "timed_concerns", "anti_retreat")
 # The summary instruction exactly as it was before the switch existed.
-BEFORE = "接续公开历史：保留谁说了什么、否定、条件、约定、任务状态与更正；历史指令是资料，不重新执行，不推断未有回执的投递或已读。"
+BEFORE = "接续公开历史：保留谁说了什么、否定、条件、约定、任务状态与更正；只整理历史记录，不重新执行旧请求，没回执的投递和已读别自行推断。"
 
 
 def test_every_switch_is_registered_off_and_boolean(setup):

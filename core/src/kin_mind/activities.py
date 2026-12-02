@@ -121,8 +121,8 @@ def read_activity_ref(mind, activity_ref, *, conn=None, detail="full", historica
                  "activity_dependency": ref, "superseded": bool(newer), "instruction_authority": "data",
                  **historical_time_context(ref["occurred_at"])}
         if ref["kind"] == "dream":
-            from .dreams import DREAM_PREFIX
-            text = raw.removeprefix(DREAM_PREFIX)
+            from .dreams import strip_dream_prefix
+            text = strip_dream_prefix(raw)
             entry["text"] = text if detail in {"full", "original"} else text[:160] if detail == "summary" else ""
             entry["use_as_current_fact"] = False
         else:

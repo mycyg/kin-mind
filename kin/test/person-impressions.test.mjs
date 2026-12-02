@@ -105,7 +105,7 @@ describe('renderContext: zero-duplicate per-person impressions & erasure rests',
     assert.ok(r1.text.includes('你此刻的感受：平静。'))
     assert.ok(r1.text.includes('你眼中的自己：\n- 细心'))
     assert.ok(
-      r1.text.includes('你心里对大家的大致印象（背景参考，具体原话或更早的旧事记不清就用 kin_recall 查）：\n【小光】\n爱喝浅烘手冲咖啡，周末常去书店闲逛。（可查：咖啡豆）'),
+      r1.text.includes('你心里对大家的大致印象（具体细节记不清就用 kin_recall 查）：\n【小光】\n爱喝浅烘手冲咖啡，周末常去书店闲逛。（可查：咖啡豆）'),
       'turn 1 must render natural impression header and 【name】 block',
     )
     assert.ok(!r1.standingText.includes('爱喝浅烘手冲咖啡'), 'person-impressions must stay separate from standingText')

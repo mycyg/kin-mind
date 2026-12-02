@@ -20,7 +20,7 @@ try {
     const block = await replyNoteContext(session, async id => { calls.push(id); return { notes: [note(id)] } })
     assert.deepEqual(calls, ['note:synthetic-notes:1000:1'])
     assert.equal(block.source.kind, 'kin-context'); assert.deepEqual(block.source.rests, ['src_synthetic'])
-    assert.match(block.content[0].text, /刚才心里记的/); assert.match(block.content[0].text, /仅自己主观感受，非对方原话/)
+    assert.match(block.content[0].text, /刚才心里记的/); assert.match(block.content[0].text, /自己的心绪/)
     assert.ok(!block.content[0].text.includes('role_note'))
     assert.equal(block.content[0].text.split(note('').text).length - 1, 1)
     assert.ok(!block.content[0].text.includes('reply_text')); assert.ok(!block.content[0].text.includes('provider'))

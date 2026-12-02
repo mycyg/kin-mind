@@ -52,7 +52,7 @@ export async function replyNoteContext(
   const notes = (await Promise.all(missing.map(read))).flatMap(answer => answer.notes)
   if (!notes.length) return undefined
   const rests = new Set(notes.flatMap(note => note.evidence_ids ?? []))
-  const text = '刚才心里记的（仅自己主观感受，非对方原话）：\n'
+  const text = '刚才心里记的（自己的心绪）：\n'
     + notes.map(note => `[${note.at}] ${note.text}`).join('\n')
   return createUserMessage({ content: [{ type: 'text', text }], source: {
     kind: 'kin-context', form: 'snapshot', sections: [], noteIds: notes.map(note => note.id),
