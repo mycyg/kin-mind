@@ -140,6 +140,33 @@ describe('render.ts: line-level delta deduplication for moment & standing', () =
     assert.ok(!r4.text.includes('平时和小光的相处习惯：'))
     assert.deepEqual(r4.rests, ['src_trait_2'])
   })
+
+  it('stamps concern creation dates in both renderAffect and recalled concern memories', () => {
+    const rendered = renderMod.renderContext({
+      rendered_text: [
+        JSON.stringify({
+          id: 'affect',
+          text: JSON.stringify({
+            affect_layers: { feeling: '轻松' },
+            concerns: [
+              { id: 'c1', content: '提醒出门带伞', created_local_time: '2026-12-01 08:30' },
+            ],
+          }),
+        }),
+        JSON.stringify({
+          id: 'mem_c1',
+          text: JSON.stringify({
+            topic: '今天可能下雨',
+            content: '记得看天气预报',
+            created_local_time: '2026-12-01 08:30',
+          }),
+          facts: { kind: 'concerns', valid_from: '2026-12-02T09:00:00Z' },
+        }),
+      ].join('\n'),
+    }, {}, nameOf)
+    assert.ok(rendered.moodLine.includes('（2026-12-01 记下）提醒出门带伞'))
+    assert.ok(rendered.text.includes('（2026-12-01 记下）今天可能下雨：记得看天气预报'))
+  })
 })
 
 describe('preset.ts: filterElsewhere, cold-restart full hydration & legacy session compatibility', () => {

@@ -52,7 +52,7 @@ const NAMED = /\b(?:src|mem)_[0-9a-f]{32}\b/g
 
 export const INSTRUCTIONS = `眼下没人在等你回话。下面有你此刻的状态、想起来的事、跟对方最近聊过的话，还有准备好的联系愿望。要不要开口、怎么说，完全由你决定。
 
-想发就用平时发微信的口吻，轻快、短促（通常一两条短气泡，每句几字到三四十字就够，别写成小作文）。可以吐槽、开玩笑、撒娇、聊刚做过的梦、逛到的趣事、做的小作品，或者就她最近折腾的工作丢一句建议或毒舌调侃；不必总落回重复的起居打卡。
+想发就用平时发微信的口吻，轻快、短促（通常一两条短气泡，每句几字到三四十字就够，别写成小作文）。可以吐槽、开玩笑、撒娇、聊刚做过的梦、逛到的趣事、做的小作品，或者就她最近折腾的工作丢一句建议或毒舌调侃；不必总落回重复的起居打卡。日常小不适或随口关心问过一两次、或隔了一两天对方已照常聊别的，就自然翻篇别反复追问；提往事时留意原时间，别把前天的事说成今天早上。
 眼下没特别想说的或时机不对，选 wait（condition 可填 time 配 retry_after_seconds，或 owner_reply / new_evidence / review）；真不想做了就 abandon。
 如果分享了带 activity_ref 的出门发现/活动或 finding（unit_id、version），send 里可附可选 "references"；想顺手配一张表情包可加可选 "sticker" 写表情意思，没用到就不写。
 
@@ -82,6 +82,7 @@ export async function draft(host: Host, occasion: Occasion): Promise<{ decision:
       id: wish.id,
       ...(wish.topic ? { topic: wish.topic } : {}),
       ...(wish.content ? { content: wish.content } : {}),
+      ...(wish.created_at ? { created_at: stamp(String(wish.created_at)) } : {}),
       ...(wish.recipient_person_id ? { recipient_person_id: wish.recipient_person_id } : {}),
       ...(wish.activity_ref ? { activity_ref: wish.activity_ref } : {}),
     }))) : '',

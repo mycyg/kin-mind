@@ -659,3 +659,42 @@ def test_moment_intimacy_block_stays_compact_and_non_repetitive(tmp_path):
         calm_block = moment.current(mind, mind.read(), record=False)
     assert moment.INVITE not in calm_block
     assert "亲昵互动：" in calm_block and "不受日常一两句的限制" in calm_block
+
+
+def test_appraisal_concern_projection_keeps_creation_timestamps_and_prompts_prevent_stale_followups():
+    from kin_mind.appraisal import SYSTEM
+
+    ctx = {
+        "stimulus": "idle-review",
+        "state": {
+            "scope": {"tenant": "t"},
+            "revision": 3,
+            "dimensions": {},
+            "desires": [],
+            "concerns": [
+                {
+                    "id": "concern_1",
+                    "kind": "care",
+                    "topic": "今天天气转凉",
+                    "content": "记得提醒多穿一件",
+                    "status": "active",
+                    "intensity": 40,
+                    "revision": 2,
+                    "needs_review": False,
+                    "created_at": "2026-12-01T00:54:00+00:00",
+                    "updated_at": "2026-12-02T09:05:00+00:00",
+                    "created_local_time": "2026-12-01 08:54",
+                    "updated_local_time": "2026-12-02 17:05",
+                }
+            ],
+        },
+    }
+    projected = _appraisal_context(ctx)
+    c = projected["state"]["concerns"][0]
+    assert c["created_at"] == "2026-12-01T00:54:00+00:00"
+    assert c["updated_at"] == "2026-12-02T09:05:00+00:00"
+    assert c["created_local_time"] == "2026-12-01 08:54"
+    assert c["updated_local_time"] == "2026-12-02 17:05"
+    assert "created_local_time" in SYSTEM and "自然翻篇" in SYSTEM
+    assert "悬案 finding" in HISTORY_SYSTEM
+    assert "一次性的小不适" in person_impressions.IMPRESSION_SYSTEM

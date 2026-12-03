@@ -430,9 +430,14 @@ function wordsOf(item: ContextItem): string {
     const digest = JSON.parse(item.text) as Record<string, { text?: string }[] | undefined>
     const kind = (item.facts as { kind?: string } | undefined)?.kind
     if (kind === 'concerns' || kind === 'desires') {
-      const rec = digest as unknown as { topic?: string; content?: string }
+      const rec = digest as unknown as { topic?: string; content?: string; created_at?: string; created_local_time?: string }
       const formatted = [rec.topic, rec.content].filter(Boolean).join('：')
-      if (formatted) return formatted
+      if (formatted) {
+        const created = typeof rec.created_local_time === 'string' && rec.created_local_time
+          ? rec.created_local_time.slice(0, 10)
+          : typeof rec.created_at === 'string' && rec.created_at ? stamp(rec.created_at).slice(0, 10) : ''
+        return created ? `（${created} 记下）${formatted}` : formatted
+      }
     }
     const parts = DIGEST.flatMap(([part, mark]) => (Array.isArray(digest[part]) ? digest[part]! : []).flatMap((entry) => (entry.text ? [mark + entry.text] : [])))
     // Not a digest at all: its own words, rather than nothing. (A digest with nothing in it yet says nothing.)
@@ -606,7 +611,15 @@ function renderAffect(affect: Affect, dimensions: Record<string, Dimension>): st
 }
 
 function concernText(concern: unknown): string {
-  if (concern && typeof concern === 'object' && 'content' in concern) return String(concern.content ?? '')
+  if (concern && typeof concern === 'object' && 'content' in concern) {
+    const entry = concern as { content?: unknown; created_local_time?: unknown; created_at?: unknown }
+    const text = String(entry.content ?? '')
+    if (!text) return ''
+    const created = typeof entry.created_local_time === 'string' && entry.created_local_time
+      ? entry.created_local_time.slice(0, 10)
+      : typeof entry.created_at === 'string' && entry.created_at ? stamp(entry.created_at).slice(0, 10) : ''
+    return created ? `（${created} 记下）${text}` : text
+  }
   return textOf(concern)
 }
 

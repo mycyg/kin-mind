@@ -1,3 +1,12 @@
+## 2026-12-03 — Concern creation timestamps & preventing stale casual-followup loops
+
+- **Preserve concern creation/update timestamps across appraisal & live rendering** (`core/src/kin_mind/appraisal.py`, `kin/src/render.ts`, `kin/src/contact/draft.ts`):
+  - Retain `created_at`, `updated_at`, `created_local_time`, and `updated_local_time` on `state["concerns"]` in `_appraisal_context`, stamp concern creation dates in `render.ts` (`renderAffect` concerns and recalled `concerns`/`desires` records), and include `created_at` on proactive `draft.ts` wishes so multi-day reviews never misread yesterday's relative `"今天/早上"` as today.
+- **Stop pedantic open-case loops on casual check-ins** (`core/src/kin_mind/{appraisal,person_impressions}.py`, `kin/src/contact/draft.ts`):
+  - Clarify in `HISTORY_SYSTEM` not to create open-case `finding` nodes solely because a casual check-in went unanswered or moved on to other topics.
+  - Clarify in `SYSTEM` and `draft.ts` `INSTRUCTIONS` to naturally let go and `resolve` minor casual concerns after a couple of check-ins or a day or two of normal conversation rather than waiting indefinitely for explicit verbal confirmation.
+  - Narrow `person_impressions` `IMPRESSION_SYSTEM` `recent` bucket guidance to multi-day ongoing context rather than one-off minor discomforts or chat date slip-ups.
+
 ## 2026-12-02 — Line-level mood/standing delta deduplication, full cold-restart hydration, and compact intimacy moment
 
 - **Compact, non-repetitive `此刻的状态` intimacy guidance** (`core/src/kin_mind/{moment,profile}.py`):
