@@ -13,12 +13,16 @@ const outDir = join(tempRoot, 'dist')
 
 let renderMod
 let presetMod
+let talkPresetMod
+let talkIndexMod
 
 before(async () => {
   await build({
     entryPoints: [
       join(kinRoot, 'src/render.ts'),
       join(kinRoot, 'src/preset.ts'),
+      join(kinRoot, 'src/talk/preset.ts'),
+      join(kinRoot, 'src/talk/index.ts'),
     ],
     outdir: outDir,
     format: 'esm',
@@ -29,6 +33,8 @@ before(async () => {
   })
   renderMod = await import(pathToFileURL(join(outDir, 'render.js')).href)
   presetMod = await import(pathToFileURL(join(outDir, 'preset.js')).href)
+  talkPresetMod = await import(pathToFileURL(join(outDir, 'talk/preset.js')).href)
+  talkIndexMod = await import(pathToFileURL(join(outDir, 'talk/index.js')).href)
 })
 
 after(() => {
@@ -349,5 +355,136 @@ describe('preset.ts: filterElsewhere, cold-restart full hydration & legacy sessi
     assert.ok(recallOut.includes('上次约好去吃番茄锅'))
     assert.ok(!recallOut.includes('此刻的状态'))
     assert.ok(!recallOut.includes('你眼中的自己'))
+  })
+})
+
+describe('talk/preset.ts & talk/index.ts: silent reply-choice recording & scoped deferred replies', () => {
+  it('records Core reply-choice(silent + merged) on completed silent turns and skips when a sticker or kin_reply was used', async () => {
+    const statusListeners = []
+    const mindCalls = []
+    const lastSilentNote = new Map()
+    const fakeCtx = {
+      kin: {
+        mind: {
+          async call(action, args) {
+            mindCalls.push({ action, args })
+            return { state: 'decided' }
+          },
+        },
+        scopeOf: () => ({ channel: 'wechat', recipient_person_id: 'person:person_a', conversation_key: 'wechat:owner' }),
+        lastSources: new Map(),
+        replyTargets: new Map(),
+        lastSilentNote,
+      },
+      kinTalk: {
+        tools: Promise.resolve([]),
+        hold() {},
+        readPersona: () => '',
+        savePersona: async () => {},
+      },
+      tools: { register() {} },
+      get: () => undefined,
+      logger: () => ({ warn() {} }),
+      on: (ev, fn) => {
+        if (ev === 'agent/status') statusListeners.push(fn)
+        return () => {}
+      },
+    }
+    await talkPresetMod.apply(fakeCtx)
+    const onStatus = statusListeners[0]
+
+    // Case 1: Completed silent turn on a 2-bubble burst -> records silent on last input + merged on earlier input.
+    const s1 = new Session(SessionId('s-silent-1'))
+    s1.append('turn/start', { turn: 1 })
+    s1.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: '嗯\n先去忙了' }],
+      source: { kind: 'kin-channel', channel: 'wechat', speaker: 'person:person_a', inputs: ['wechat:1', 'wechat:2'], source: 'src_2' },
+    }), { surfaceOp: 'append' })
+    s1.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    lastSilentNote.set(s1.id, '她去忙了，先不打扰')
+    onStatus({ agent: { session: s1 }, status: 'idle' })
+    await new Promise((r) => setTimeout(r, 20))
+    const silentCalls = mindCalls.filter((c) => c.action === 'reply-choice')
+    assert.equal(silentCalls.length, 2)
+    assert.equal(silentCalls[0].args.input_id, 'wechat:2')
+    assert.equal(silentCalls[0].args.action, 'silent')
+    assert.equal(silentCalls[0].args.reason, '她去忙了，先不打扰')
+    assert.equal(silentCalls[1].args.input_id, 'wechat:1')
+    assert.equal(silentCalls[1].args.action, 'merged')
+    assert.equal(silentCalls[1].args.merged_into, 'wechat:2')
+
+    // Case 2: Turn sent a sticker with no extra text -> must NOT record reply-choice(silent)!
+    mindCalls.length = 0
+    const s2 = new Session(SessionId('s-silent-sticker'))
+    s2.append('turn/start', { turn: 1 })
+    s2.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: '哈哈' }],
+      source: { kind: 'kin-channel', channel: 'wechat', speaker: 'person:person_a', inputs: ['wechat:3'], source: 'src_3' },
+    }), { surfaceOp: 'append' })
+    s2.append('assistant/message', {
+      turn: 1, step: 1,
+      message: { role: 'assistant', content: [{ type: 'tool-call', id: 'tc_1', name: 'kin_sticker', arguments: '{"meaning":"笑"}' }] },
+    }, { surfaceOp: 'append' })
+    s2.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    onStatus({ agent: { session: s2 }, status: 'idle' })
+    await new Promise((r) => setTimeout(r, 20))
+    assert.equal(mindCalls.filter((c) => c.action === 'reply-choice').length, 0)
+  })
+
+  it('passes recipient scope when waking and settling a secondary-contact deferred reply', async () => {
+    const readCalls = []
+    const toolCalls = []
+    const followups = []
+    let repliesTick
+    const heldReply = {
+      inputId: 'feishu:m1',
+      sessionId: 'sess-friend-1',
+      text: '周末一起吃饭吗',
+      sourceId: 'src_f1',
+      desireId: 'desire_friend_1',
+      reason: '过会儿再回',
+      at: '2026-12-03T00:00:00Z',
+      due: '2026-12-03T00:05:00Z',
+    }
+    const fakeHost = {
+      ctx: {
+        provide() {},
+        get: (name) => {
+          if (name === 'kin') return { scopeOf: () => ({ channel: 'feishu', recipient_person_id: 'person:friend_b', conversation_key: 'feishu:friend_b' }) }
+          if (name === 'sessionController') return { resolveAgent: async () => ({ agent: { session: {}, followup: (m) => followups.push(m) } }) }
+          if (name === 'sessions') return { flush: async () => {} }
+          return undefined
+        },
+      },
+      mind: {
+        async call(action, args) {
+          if (action === 'read') {
+            readCalls.push(args)
+            return { state: { agent_version: 'v1', revision: 7, desires: [{ id: 'desire_friend_1', status: 'waiting' }] } }
+          }
+          if (action === 'chat-tool') {
+            toolCalls.push(args)
+            return { isError: false, content: [{ type: 'text', text: 'ok' }] }
+          }
+          return {}
+        },
+      },
+      heartbeat: { every: (name, fn) => { if (name === 'replies') repliesTick = fn } },
+      load: () => [heldReply],
+      save() {},
+      ms: (n) => n,
+      route() {},
+      log() {},
+      persona: () => '',
+      savePersona: async () => {},
+    }
+    talkIndexMod.talk(fakeHost)
+    const outcome = await repliesTick()
+    assert.equal(outcome?.state, 'complete')
+    assert.equal(followups.length, 1)
+    assert.equal(readCalls[0]?.recipient_person_id, 'person:friend_b')
+    assert.equal(readCalls[0]?.conversation_key, 'feishu:friend_b')
+    assert.equal(toolCalls[0]?.recipient_person_id, 'person:friend_b')
+    assert.equal(toolCalls[0]?.conversation_key, 'feishu:friend_b')
   })
 })

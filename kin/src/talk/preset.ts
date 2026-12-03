@@ -127,8 +127,8 @@ export async function apply(ctx: Context) {
   // whether the owner has left it to her. A reply held back ends her turn without words.
   ctx.tools.register(defineTool({
     name: 'kin_reply',
-    description: '这次不想马上回时用，想回就直接回、不用它。silent：不回；later：晚点再回，到时候会叫你接着回；'
-      + 'merge：先不回，等对方下一句一起回。用它之前别先说话。',
+    description: '想晚点再回、等下一句一起回，或明确记下这次不回时用（想直接已读不回也可以不调它，直接交 action:"silent"）。'
+      + 'silent：不回；later：晚点再回，到时候会叫你接着回；merge：先不回，等对方下一句一起回。用它之前别先说话。',
     parameters: {
       choice: { type: 'string', enum: ['silent', 'later', 'merge'], required: true },
       reason: { type: 'string', required: true, description: '一句话，为什么' },
@@ -139,10 +139,14 @@ export async function apply(ctx: Context) {
       const session = exec.agent!.session
       const inputs = heard(exec.agent!)
       const input = inputs.at(-1)
-      if (!input || choice === 'merge') {
+      if (!input) {
+        exec.concludeTurn()
+        return '好。'
+      }
+      if (choice === 'merge') {
         merging.set(session.id, [...(merging.get(session.id) ?? []), ...inputs.map(({ id }) => ({ id, reason }))])
         exec.concludeTurn()
-        return input ? '好，等下一句。' : '好。'
+        return '好，等下一句。'
       }
       const action = choice === 'later' ? 'defer' : 'silent'
       const view = viewOf(session.id)
@@ -210,13 +214,40 @@ export async function apply(ctx: Context) {
   }))
 
   // After each turn: a reply she gave costs her a little (Core decides how much, and only with energy on);
-  // messages she held for the next one go with it.
+  // a completed silent turn records Core `reply-choice(silent)` best-effort so background review knows she
+  // intentionally left it on read; messages she held for the next one go with it.
   ctx.on('agent/status', ({ agent, status }) => {
     if (status !== 'idle') return
     const turn = lastTurn(agent)
     const reply = turn.findLast((event) => event.type === 'assistant/message' && textOf(event.data.message))
     if (reply?.type === 'assistant/message') {
+      kin.lastSilentNote?.delete(agent.session.id)
       kin.mind.call('energy-activity', { kind: 'reply', activity_id: reply.data.message.id }).catch(warn('energy not counted'))
+    } else {
+      const endEvent = turn.findLast((event) => event.type === 'turn/end')
+      const completed = endEvent?.type === 'turn/end' && endEvent.data.reason.kind === 'completed'
+      const toolCalls = turn.flatMap((event) => event.type === 'assistant/message'
+        ? event.data.message.content.filter((b) => b.type === 'tool-call').map((b) => b.name)
+        : [])
+      const alreadyHandled = toolCalls.some((name) =>
+        name === 'kin_reply' || name === 'kin_sticker' || name === 'kin_voice' || name === 'kin_send_file' || name === 'kin_tell',
+      )
+      const silentNote = kin.lastSilentNote?.get(agent.session.id)
+      kin.lastSilentNote?.delete(agent.session.id)
+      const inputs = heard(agent, ctx.get('attachments'))
+      const lastInput = inputs.at(-1)
+      if (completed && !alreadyHandled && lastInput) {
+        const reason = silentNote || '这次先安静不回'
+        const view = viewOf(agent.session.id)
+        void kin.mind.call('reply-choice', { input_id: lastInput.id, action: 'silent', reason, ...view })
+          .then(async () => {
+            for (const { id } of inputs.slice(0, -1)) {
+              await kin.mind.call('reply-choice', { input_id: id, action: 'merged', merged_into: lastInput.id, reason, ...view })
+                .catch(() => {})
+            }
+          })
+          .catch(() => {})
+      }
     }
     const next = heard(agent).at(-1)
     const waiting = merging.get(agent.session.id)

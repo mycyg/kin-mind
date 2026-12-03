@@ -1,3 +1,12 @@
+## 2026-12-03 — Natural read-and-leave (`silent`) support & reply-pipeline bug fixes
+
+- **Fix reply-pipeline bugs for low-energy deferral, secondary-contact held replies & silent recording** (`core/src/kin_mind/{moment,host}.py`, `kin/src/{reply-output,models,index}.ts`, `kin/src/talk/{preset,index}.ts`):
+  - Fix `moment.ENERGY["low"]` referencing nonexistent `choose_reply` / `defer` tool names instead of `kin_reply` (`later` / `silent`).
+  - Add `"read"` to `RECIPIENT_ACTIONS` in `host.py` and pass conversation recipient scope (`recipient_person_id`, `conversation_key`) when `talk/index.ts` checks and settles deferred `kin_reply(choice="later")` desires, fixing silent drops of secondary-contact deferred replies.
+  - Record Core `reply-choice(action="silent")` (and `merged` for earlier burst bubbles) best-effort when a chat turn completes cleanly via JSON `action: "silent"` without sending visible text or media tools, using the saved `private_note` as reason so background appraisal recognizes intentional read-and-leave turns.
+- **Natural casual read-and-leave guidance** (`kin/src/{preset,reply-output}.ts`, `kin/src/talk/preset.ts`):
+  - Clarify in `PRESENCE`, `REPLY_INSTRUCTION`, and `kin_reply` that casual closing bubbles, random stickers, low energy, or playful sulking can naturally end with `action: "silent"` (or `kin_reply(choice="later")`) without forcing a reply every turn.
+
 ## 2026-12-03 — 20-second inbound message burst merge window
 
 - **Restore 20-second quiet window for merging consecutive direct-chat bubbles** (`kin/src/contact/conversations.ts`):

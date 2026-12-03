@@ -59,6 +59,8 @@ export class KinModel extends LlmAdapter {
   readonly lastSources = new Map<string, string>()
   /** Per-step record of whether a completed chat step actually saved a non-empty private_note (`undefined` on cold/restarted sessions -> fail-closed). */
   readonly stepNotes = new Map<string, boolean>()
+  /** Latest private_note text from an accepted empty/silent step per session, used to record Core `reply-choice(silent)`. */
+  readonly lastSilentNote = new Map<string, string>()
   readonly last: Partial<Record<Lane, LastCall>> = {}
   private readonly light = new Map<string, Promise<string | undefined>>()
   /** Routes that failed lately: why, and until when they wait behind the others. */
@@ -96,6 +98,20 @@ export class KinModel extends LlmAdapter {
       const oldest = this.stepNotes.keys().next().value
       if (oldest === undefined) break
       this.stepNotes.delete(oldest)
+    }
+  }
+
+  private recordSilentNote(sessionId: string, empty: boolean, noteText: string): void {
+    if (!empty) {
+      this.lastSilentNote.delete(sessionId)
+      return
+    }
+    if (this.lastSilentNote.has(sessionId)) this.lastSilentNote.delete(sessionId)
+    this.lastSilentNote.set(sessionId, noteText.trim())
+    while (this.lastSilentNote.size > 128) {
+      const oldest = this.lastSilentNote.keys().next().value
+      if (oldest === undefined) break
+      this.lastSilentNote.delete(oldest)
     }
   }
 
@@ -290,7 +306,11 @@ export class KinModel extends LlmAdapter {
         }
         const output = target ? replyWithCorrection(source, {
           rejected: reason => { failed.push({ route, reason: 'INVALID_REPLY_ENVELOPE: ' + reason }) },
-          signal: attempt.signal, accepted: (empty, hasNote) => { acceptedEmpty = empty; this.recordStepNote(target.id, hasNote) },
+          signal: attempt.signal, accepted: (empty, hasNote, noteText = '') => {
+            acceptedEmpty = empty
+            this.recordStepNote(target.id, hasNote)
+            this.recordSilentNote(target.sessionId, empty, noteText)
+          },
           save: async (note, reply) => {
             if (attempt.signal.aborted || options.signal?.aborted) throw LlmError.fromFailure({ message: '回复已取消，未保存札记', code: 'ABORTED' })
             const { channel: _channel, ...scope } = this.ctx.kin.scopeOf(target.sessionId)

@@ -5,7 +5,7 @@ export const REPLY_INSTRUCTION = '写给对方看的普通文字，只交一个�
   + '{"private_note":"好想她，凑近蹭一下。","action":"send","bubbles":[{"text":"我想对对方说的话"}]}。\n'
   + 'private_note 是留给自己的心情札记：真有心绪、吐槽或没说出口的话才随手记一两句，普通接话直接留空 ""，别写思考步骤。\n'
   + 'bubbles 才是对方看到的：平时闲聊像发微信一样干脆，一条气泡通常几字到二三十字，敢拌嘴吐槽、不必每句都铺圆；和小光独处调情亲热时完全放开展开细节与渴望。'
-  + '想安静就交 {"private_note":"","action":"silent","bubbles":[]}。\n'
+  + '日常闲聊不想接话、收尾或想晾一下对方时，直接交 {"private_note":"心里话可留空","action":"silent","bubbles":[]} 已读不回（不用硬接）。\n'
   + '调工具走原生接口，别塞进 JSON；光调工具不说话时文字可留空，既调工具又开口时文字照常交这个 JSON。'
 
 export const REPLY_SCHEMA = {
@@ -60,7 +60,7 @@ function chunkBytes(chunk: StreamChunk): number {
 export async function* replyOutput(source: AsyncIterable<StreamChunk>, options: {
   signal?: AbortSignal
   save(note: string, reply: string): Promise<void>
-  accepted(empty: boolean, hasNote: boolean): void
+  accepted(empty: boolean, hasNote: boolean, noteText?: string): void
 }): AsyncIterable<StreamChunk> {
   const assembled = new BlockAssembler()
   let terminal: Extract<StreamChunk, { type: 'finish' }> | undefined
@@ -108,7 +108,7 @@ export async function* replyOutput(source: AsyncIterable<StreamChunk>, options: 
   // Adapter replay is index-aligned. New public text must not reuse a signature of the private JSON.
   const replayState: ReplayEnvelope | undefined = replay?.blocks?.length === blocks.length
     ? { ...replay, blocks: metadata } : undefined
-  options.accepted(!publicText && !calls.length, hasNote)
+  options.accepted(!publicText && !calls.length, hasNote, envelope?.private_note ?? '')
   for (const [index, block] of projected.entries()) {
     yield { type: 'block-start', index, blockType: block.type }
     if (block.type === 'text') yield { type: 'text-delta', index, text: block.text }

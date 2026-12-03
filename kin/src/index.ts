@@ -76,6 +76,8 @@ export interface Kin {
   readonly lastSources: Map<string, string>
   /** Whether a completed chat step saved a non-empty private_note (`undefined` on cold/restarted sessions -> fail-closed). */
   readonly stepNotes?: ReadonlyMap<string, boolean>
+  /** Latest private_note text from an accepted silent step per session, cleared after the turn settles. */
+  readonly lastSilentNote?: Map<string, string>
 }
 
 /**
@@ -484,6 +486,7 @@ export function apply(ctx: Context, config: Config) {
     replyTargets: model.replyTargets,
     lastSources: model.lastSources,
     stepNotes: model.stepNotes,
+    lastSilentNote: model.lastSilentNote,
   } satisfies Kin)
 
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), {

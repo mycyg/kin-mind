@@ -134,8 +134,11 @@ export function talk(host: Host) {
     let lastError: string | undefined
     for (const reply of due) {
       try {
-        // Re-read projected state per item so settling item N does not cause a revision conflict on item N+1.
-        const { state } = await mind.call('read', { projection: 'page' })
+        const kinSvc = ctx.get('kin')
+        const { channel: _ch, ...scope } = kinSvc ? kinSvc.scopeOf(reply.sessionId) : {}
+        // Re-read projected state per item in this conversation's recipient scope so secondary-contact
+        // deferred replies (e.g. a friend on Feishu) are found and settled instead of silently dropped.
+        const { state } = await mind.call('read', { projection: 'page', ...scope })
         const wish = (state.desires as { id: string; status: string }[]).find((desire) => desire.id === reply.desireId)
         if (wish && ['wanted', 'waiting'].includes(wish.status)) {
           const agent = await agentOf(reply.sessionId)
@@ -153,7 +156,7 @@ export function talk(host: Host) {
           const done = await mind.call('chat-tool', { name: 'manage_desire', arguments: { request: {
             command_id: 'reply-later:' + reply.inputId, agent_version: state.agent_version, expected_revision: state.revision,
             action: 'complete', desire_id: reply.desireId, evidence_ids: [reply.sourceId], reason: '回到原来的对话里接着回',
-          } } })
+          } }, ...scope })
           if (done.isError) throw new Error(done.content[0].text)
         }
         const idx = held.indexOf(reply)

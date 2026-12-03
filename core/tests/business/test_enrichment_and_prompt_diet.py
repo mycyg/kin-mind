@@ -698,3 +698,39 @@ def test_appraisal_concern_projection_keeps_creation_timestamps_and_prompts_prev
     assert "created_local_time" in SYSTEM and "自然翻篇" in SYSTEM
     assert "悬案 finding" in HISTORY_SYSTEM
     assert "一次性的小不适" in person_impressions.IMPRESSION_SYSTEM
+
+
+def test_moment_low_energy_names_kin_reply_and_host_read_supports_recipient_scope(tmp_path):
+    from kin_mind import host, moment
+
+    assert "kin_reply" in moment.ENERGY["low"]
+    assert "choose_reply" not in moment.ENERGY["low"]
+    assert "read" in host.RECIPIENT_ACTIONS
+
+    # Deferred reply desire created for a secondary contact is visible when `read` passes recipient_person_id.
+    engine, mind, memory, _ = _setup(tmp_path)
+    config = {"root": str(engine.db.root), "scope": SCOPE.model_dump(), "session_id": "owner-chat", "agent_version": "synthetic-v1"}
+    owner_src = engine.receive(SourceInput(
+        namespace="chat", key="pref-auto", scope=SCOPE, text="闲聊时回不回由你自己定", authority="explicit",
+        occurred_at=mind.clock(), metadata={"role": "user", "host_event": "message", "speaker_person_id": "person:person_a"},
+    ))["id"]
+    memory.habits.update({
+        "command_id": "auto-1", "expected_revision": 0, "evidence_ids": [owner_src],
+        "preferences": {"reply_choice": "autonomous"}, "reason": "owner enabled autonomous reply choice",
+    })
+    friend_msg = host.dispatch(config, "ingest", {
+        "id": "feishu:friend-1", "text": "周末一起喝咖啡吗", "at": mind.clock(),
+        "speaker_person_id": "person:friend_b", "recipient_person_id": "person:friend_b",
+        "conversation_key": "feishu:friend_b", "channel": "feishu",
+    })
+    assert friend_msg["source_id"]
+    deferred = host.dispatch(config, "reply-choice", {
+        "input_id": "feishu:friend-1", "action": "defer", "reason": "待会儿看日程再回",
+        "retry_after_seconds": 600, "recipient_person_id": "person:friend_b", "conversation_key": "feishu:friend_b",
+    })
+    owner_page = host.dispatch(config, "read", {"projection": "page"})
+    friend_page = host.dispatch(config, "read", {
+        "projection": "page", "recipient_person_id": "person:friend_b", "conversation_key": "feishu:friend_b",
+    })
+    assert all(d["id"] != deferred["desire_id"] for d in owner_page["state"]["desires"])
+    assert any(d["id"] == deferred["desire_id"] for d in friend_page["state"]["desires"])

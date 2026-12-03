@@ -85,7 +85,7 @@ MODEL_FACING = frozenset({"memory-context", "read", "ingest", "state-overview", 
 # (`recipient_person_id`) and the conversation (`conversation_key`), and the action runs in that
 # recipient's view of the one store, as `companion-host-call` runs them. A runtime event keeps both
 # names, which its delivery record carries; the others are given the view instead.
-RECIPIENT_ACTIONS = frozenset({"ingest", "observe", "memory-context", "runtime-event", "review-due", "review",
+RECIPIENT_ACTIONS = frozenset({"ingest", "observe", "memory-context", "read", "runtime-event", "review-due", "review",
                                "candidate", "contact-gate", "reconsider", "claim", "check", "settle", "sharing-preflight",
                                "private-notes", "private-note-save", "chat-tool", "reply-choice"})
 
