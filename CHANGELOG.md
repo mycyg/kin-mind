@@ -1,3 +1,8 @@
+## 2026-12-03 — 20-second inbound message burst merge window
+
+- **Restore 20-second quiet window for merging consecutive direct-chat bubbles** (`kin/src/contact/conversations.ts`):
+  - Raise `BURST_MS` from `3_000` to `20_000` so rapid back-to-back WeChat/Feishu messages within 20 seconds combine into a single turn instead of triggering fragmented replies (group `@`-mentions keep `MENTION_MS = 1_000`).
+
 ## 2026-12-03 — Concern creation timestamps & preventing stale casual-followup loops
 
 - **Preserve concern creation/update timestamps across appraisal & live rendering** (`core/src/kin_mind/appraisal.py`, `kin/src/render.ts`, `kin/src/contact/draft.ts`):
