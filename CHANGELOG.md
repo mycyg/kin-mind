@@ -1,3 +1,11 @@
+## 2026-12-07 — Opt-in writable background workspace exploration & Settings permission controls
+
+- **Opt-in read/edit/create mode for background `computer` exploration** (`kin/src/steward/{workspace-watch,helpers,explore}.ts`, `kin/src/index.ts`, `core/src/kin_mind/{host,appraisal,exploration,dsh_executor}.py`, `kin/test/workspace-watch.test.mjs`, `core/tests/business/test_workspace_writable.py`):
+  - Add opt-in `allowWrite` flag (default `false`) to `WorkspaceWatchConfig` (`explore-workspace.json` and `/api/kin/explore/workspace`), raise default scan depth/caps slightly (`maxFiles: 16`, `maxDepth: 5`, `maxEntriesPerRoot: 2500`), and upgrade `isSafeReadablePath()` to safely resolve nested non-existent parent directories for newly created files while still blocking symlink escapes, sensitive config/credential files (`mcp-bridges.json`, `channels.json`, `models.json`, `credentials.env`, keys, DBs), and Kin's own runtime `dataDir` (except the helper's own `cwd`).
+  - When `allowWrite` is enabled, allow `write` and `edit` alongside `read`, `read_image`, `glob`, and `grep` in `helpers.ts` `tools/pre-execute` (keeping `bash`, `pwsh`, and delete-capable `apply_patch` blocked), record successful `write`/`edit` calls in `computer-observations.json` receipts, advertise `workspace-read-write` / `local_write: true` in Core `exploration_capabilities`, and update `idle-review` / helper prompts (`WORKSPACE_ACTIVITY_WRITABLE_HINT`, `WORKSPACE_WRITABLE_GUIDE`).
+- **Settings UI card for background workspace permissions** (`kin/src/client/{Settings,api}.tsx|ts`):
+  - Add a 「后台桌面与文件权限」 card under Settings → 模型与权限 displaying each whitelisted root's readability status with switches for enabling background workspace awareness and toggling read/edit/create permissions.
+
 ## 2026-12-07 — External scoped Streamable HTTP MCP bridges & background external status awareness
 
 - **External scoped Streamable HTTP MCP bridges** (`kin/src/mcp-bridges/{index,preset}.ts`, `kin/src/{index,preset}.ts`, `kin/test/mcp-bridges.test.mjs`):

@@ -1,10 +1,11 @@
 /**
- * Read-only local workspace awareness for KIN's autonomous exploration.
+ * Local workspace awareness & path containment guard for KIN's autonomous exploration.
  *
  * Scans owner-configured whitelisted folders for recently changed work files and git commits,
- * and supplies the single path-containment guard used by read-only local exploration helpers.
- * Strictly read-only: skips sensitive files, credential patterns, database internals, and
- * symlinks escaping configured roots, and tolerates macOS TCC / permission errors gracefully.
+ * and supplies the single path-containment guard used by local computer exploration helpers
+ * (strict read-only by default, or read/edit/create when `allowWrite` is explicitly enabled;
+ * always blocks sensitive files, credentials, database internals, deletions, and symlink escapes,
+ * and tolerates macOS TCC / permission errors gracefully).
  */
 import { execFileSync } from 'node:child_process'
 import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from 'node:fs'
@@ -15,6 +16,8 @@ export interface WorkspaceWatchConfig {
   enabled: boolean
   roots: string[]
   windowHours: number
+  /** Allow background computer exploration helpers to edit or create files inside whitelisted roots (never delete/shell). */
+  allowWrite?: boolean
 }
 
 export interface RecentWorkspaceFile {
@@ -36,6 +39,7 @@ export interface WorkspaceActivity {
   roots: string[]
   scanned_at: string
   window_hours: number
+  writable?: boolean
   recent_files: RecentWorkspaceFile[]
   recent_commits: RecentWorkspaceCommit[]
   unreadable_roots?: string[]
@@ -45,6 +49,7 @@ export const DEFAULT_WORKSPACE_WATCH: WorkspaceWatchConfig = {
   enabled: false,
   roots: [],
   windowHours: 48,
+  allowWrite: false,
 }
 
 export const WORKSPACE_WATCH_FILE = 'explore-workspace.json'
@@ -58,7 +63,7 @@ const SKIP_DIRS = new Set([
 
 const SENSITIVE_SEGMENTS = new Set(['db_storage', '.ssh', '.gnupg', '.aws', '.kube', 'Keychains'])
 
-const SENSITIVE_FILE_RE = /^(?:\.env(?:\..+)?|\.DS_Store|id_(?:rsa|ed25519|ecdsa|dsa).*|kin-bridge\.env|mind-config\.json|.*\.pem|.*\.key|.*\.p12|.*\.pfx|.*\.kdbx|.*\.db(?:-wal|-shm)?|.*\.sqlite3?(?:-wal|-shm)?|.*\.dat|.*(?:secret|token|credential|password|passwd|private[_-]?key).*)$/i
+const SENSITIVE_FILE_RE = /^(?:\.env(?:\..+)?|\.DS_Store|id_(?:rsa|ed25519|ecdsa|dsa).*|kin-bridge\.env|mind-config\.json|mcp-bridges\.json|channels\.json|models\.json|credentials\.env|.*\.pem|.*\.key|.*\.p12|.*\.pfx|.*\.kdbx|.*\.db(?:-wal|-shm)?|.*\.sqlite3?(?:-wal|-shm)?|.*\.dat|.*(?:secret|token|credential|password|passwd|private[_-]?key).*)$/i
 
 const WORK_EXTENSIONS = new Set([
   '.md', '.txt', '.rst', '.org', '.adoc', '.tex',
@@ -85,7 +90,8 @@ export function normalizeWorkspaceConfig(raw: Partial<WorkspaceWatchConfig> | nu
   const hours = typeof raw?.windowHours === 'number' && Number.isFinite(raw.windowHours)
     ? Math.max(1, Math.min(336, Math.round(raw.windowHours)))
     : DEFAULT_WORKSPACE_WATCH.windowHours
-  return { enabled, roots, windowHours: hours }
+  const allowWrite = raw?.allowWrite === true
+  return { enabled, roots, windowHours: hours, allowWrite }
 }
 
 export function isSensitiveFilename(name: string): boolean {
@@ -96,13 +102,42 @@ function insideRoot(candidate: string, root: string): boolean {
   return candidate === root || candidate.startsWith(root + sep)
 }
 
+/** Resolve an existing path or walk up to its nearest existing ancestor so new files/subdirs stay symlink-safe. */
+function resolveNearestRealpath(expanded: string): string | null {
+  try {
+    return realpathSync(expanded)
+  } catch {
+    const suffix: string[] = []
+    let cursor = expanded
+    while (true) {
+      const parent = dirname(cursor)
+      if (parent === cursor) return null
+      suffix.unshift(basename(cursor))
+      cursor = parent
+      try {
+        return join(realpathSync(cursor), ...suffix)
+      } catch {
+        // Keep walking up until we find an existing ancestor
+      }
+    }
+  }
+}
+
+export interface SafePathOptions {
+  /** Directories explicitly off-limits even if nested under an allowed root (e.g. Kin's own dataDir). */
+  blockedDirs?: readonly string[]
+  /** Subdirectories exempted from `blockedDirs` (e.g. the helper's own temporary exploration cwd). */
+  exemptDirs?: readonly string[]
+}
+
 /**
- * Verify that `targetPath` resolves cleanly inside one of `allowedRoots` (following symlinks)
- * and does not point at a sensitive credential/database file or excluded system directory.
+ * Verify that `targetPath` resolves cleanly inside one of `allowedRoots` (following symlinks
+ * on existing ancestors) and does not point at a sensitive credential/database file or blocked directory.
  */
 export function isSafeReadablePath(
   targetPath: string,
   allowedRoots: readonly string[],
+  options: SafePathOptions = {},
 ): { ok: boolean; realPath?: string; reason?: string } {
   if (typeof targetPath !== 'string' || !targetPath.trim()) {
     return { ok: false, reason: 'empty-path' }
@@ -121,20 +156,26 @@ export function isSafeReadablePath(
   if (!realRoots.length) {
     return { ok: false, reason: 'no-readable-roots' }
   }
-  let realTarget: string
-  try {
-    realTarget = realpathSync(expanded)
-  } catch {
-    // Allow glob/search roots where parent exists cleanly.
-    try {
-      realTarget = join(realpathSync(dirname(expanded)), basename(expanded))
-    } catch {
-      return { ok: false, reason: 'path-unresolvable' }
-    }
+  const realTarget = resolveNearestRealpath(expanded)
+  if (!realTarget) {
+    return { ok: false, reason: 'path-unresolvable' }
   }
   const matchedRoot = realRoots.find((root) => insideRoot(realTarget, root))
   if (!matchedRoot) {
     return { ok: false, reason: 'outside-whitelisted-roots' }
+  }
+  const realExempts: string[] = []
+  for (const d of options.exemptDirs ?? []) {
+    const resolved = resolveNearestRealpath(expandRootPath(d))
+    if (resolved) realExempts.push(resolved)
+  }
+  if (!realExempts.some((ex) => insideRoot(realTarget, ex))) {
+    for (const d of options.blockedDirs ?? []) {
+      const resolved = resolveNearestRealpath(expandRootPath(d))
+      if (resolved && insideRoot(realTarget, resolved)) {
+        return { ok: false, reason: 'protected-runtime-directory-blocked' }
+      }
+    }
   }
   const rel = relative(matchedRoot, realTarget)
   if (rel) {
@@ -185,10 +226,10 @@ export function scanWorkspaceActivity(
   if (!config.enabled || !config.roots.length) return null
   const nowMs = options.nowMs ?? Date.now()
   const cutoffMs = nowMs - config.windowHours * 3_600_000
-  const maxFiles = options.maxFiles ?? 12
+  const maxFiles = options.maxFiles ?? 16
   const maxCommits = options.maxCommits ?? 8
-  const maxEntriesPerRoot = options.maxEntriesPerRoot ?? 1500
-  const maxDepth = options.maxDepth ?? 4
+  const maxEntriesPerRoot = options.maxEntriesPerRoot ?? 2500
+  const maxDepth = options.maxDepth ?? 5
 
   const readableRoots: string[] = []
   const unreadableRoots: string[] = []
@@ -275,6 +316,7 @@ export function scanWorkspaceActivity(
     roots: readableRoots,
     scanned_at: new Date(nowMs).toISOString(),
     window_hours: config.windowHours,
+    ...(config.allowWrite ? { writable: true } : {}),
     recent_files: files.slice(0, maxFiles).map(({ mtimeMs: _m, ...rest }) => rest),
     recent_commits: commits.slice(0, maxCommits),
     ...(unreadableRoots.length ? { unreadable_roots: unreadableRoots } : {}),

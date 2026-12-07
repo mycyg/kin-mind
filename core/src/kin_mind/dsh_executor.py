@@ -51,6 +51,7 @@ MODEL = "kin/task"
 EXCERPT_CHARS = 2000
 # Concise DSH helper footer appended after exploration_prompt when dispatched to the helper lane.
 GUIDE = "\n工作目录里写的文件不算探索结果，最后只交回一个符合上面结构的 JSON 对象。"
+WRITABLE_WORKSPACE_GUIDE_FOOTER = "\n无论是否读写、编辑或新建过白名单文件，最终都必须交回单个符合上面结构的 JSON 对象作为探索结果。"
 
 
 WORKSPACE_GUIDE = (
@@ -60,27 +61,37 @@ WORKSPACE_GUIDE = (
     "如果有顺口想跟小光聊或调侃她的一两句短话，放进 suggested_share。\n"
 )
 
+WORKSPACE_WRITABLE_GUIDE = (
+    "这一趟是小光授权你在她白名单目录（如桌面、下载等）里自由翻找、阅读，并且允许编辑已有文件或新建文件（绝不删除文件，也不触碰敏感凭证、数据库或系统目录）。"
+    "可以用 glob / grep 跨子目录翻找任意想看的文件，用 read / read_image 细看内容；如果觉得值得顺手整理摘要、补笔记、改草稿或在桌面留一张小纸条/新文件，可以直接用 edit 或 write（必须填白名单内的完整绝对路径）。"
+    "真正读过、编辑或新建过的文件把完整绝对路径记进 sources 的 url（没操作过的别编），并在 summary / findings 里说清看了什么、改动或新建了哪个文件。"
+    "summary 和 findings 用你自己的鲜活口吻写：发现真问题、好点子可以大方提实在建议；看到熬夜折腾或好玩的地方也完全可以嘴毒吐槽、拿她开涮（护短但敢怼）。"
+    "如果有顺口想跟小光聊、调侃她或提醒她看新留文件的一两句短话，放进 suggested_share。\n"
+)
 
-def exploration_capabilities(config, *, workspace_roots=()):
+
+def exploration_capabilities(config, *, workspace_roots=(), workspace_writable=False):
     """The versioned capability structure every exploration stage reads the same way: topic
     selection, claiming, execution and completion review. The helper has DSH's web tools unless
-    `exploration_web.enabled` is false; when whitelisted read-only `workspace_roots` are present,
-    `computer` exploration is enabled in strict read-only workspace mode."""
+    `exploration_web.enabled` is false; when whitelisted `workspace_roots` are present,
+    `computer` exploration is enabled in read-only mode by default or read-write (no delete/shell)
+    when `workspace_writable` is explicitly enabled."""
     web = (config.get("exploration_web") or {}).get("enabled", True)
     web_reason = None if web else "exploration-web-disabled"
     roots = [str(r) for r in (workspace_roots or config.get("exploration_workspace_roots") or ()) if str(r).strip()]
     has_workspace = bool(roots)
+    writable = bool(has_workspace and (workspace_writable or config.get("exploration_workspace_writable")))
     off = "computer-exploration-disabled"
     capabilities = {
         "search": {"available": bool(web), "reason": web_reason},
         "fetch": {"available": bool(web), "reason": web_reason},
-        "computer": ({"available": True, "mode": "workspace-read-only", "roots": roots}
+        "computer": ({"available": True, "mode": "workspace-read-write" if writable else "workspace-read-only", "roots": roots}
                      if has_workspace else {"available": False, "reason": off}),
         "browser": {"available": False, "reason": off},
         "computer_interaction": {"available": False, "categories": [], "reason": off},
         "ui_permissions": {
-            "read": has_workspace, "navigation": False, "local_reversible": False,
-            "local_write": False, "external_effects": False,
+            "read": has_workspace, "navigation": False, "local_reversible": writable,
+            "local_write": writable, "external_effects": False,
         },
         "write_experiment": {"available": False, "reason": "ui-local-write-scope-unavailable"},
     }
@@ -147,7 +158,8 @@ def exploration_prompt(topic, *, budget_seconds, continuation=None, web=False):
         from .play import PLAY_GUIDE
         prompt += PLAY_GUIDE
     elif topic.get("mode") == "computer":
-        prompt += WORKSPACE_GUIDE
+        writable = bool(topic.get("workspace_writable") or (topic.get("capabilities") or {}).get("workspace_writable"))
+        prompt += WORKSPACE_WRITABLE_GUIDE if writable else WORKSPACE_GUIDE
     if web:
         prompt += "手头联网工具是 web_search（搜线索）和 web_fetch（读网页正文）：拿到网页响应只证明传输成功，内容是否相关、是否支持结论仍需自己判断。\n"
     prompt += "最终只返回符合以下结构的单个 JSON 对象，不添加前后说明：" + dumps(findings_schema()) + "\n"
@@ -211,7 +223,7 @@ def _elapsed_ms(since):
 
 
 def run_exploration(topic, directory, *, exchange, budget_seconds=1200, canceled=lambda: False,
-                    model=MODEL, continuation=None, web=None, workspace_roots=(), repair=None, on_started=None, provider="kin-dsh"):
+                    model=MODEL, continuation=None, web=None, workspace_roots=(), workspace_writable=False, repair=None, on_started=None, provider="kin-dsh"):
     """One bounded attempt, its work done by `exchange(request, on_started=...)`. Returns the
     ExecutionReport-shaped receipt.
 
@@ -230,9 +242,13 @@ def run_exploration(topic, directory, *, exchange, budget_seconds=1200, canceled
     web = bool(web and web.get("enabled", True))
     roots = [str(r) for r in (workspace_roots or topic.get("watch_roots") or ()) if str(r).strip()]
     computer_ok = bool(roots) and topic.get("mode") == "computer"
+    writable_ok = computer_ok and bool(workspace_writable or topic.get("workspace_writable"))
     web_ledger = directory / "web-observations.json"
     computer_ledger = directory / "computer-observations.json"
-    capabilities = {"computer": computer_ok, "search": web, "fetch": web, **({"watch_roots": roots} if computer_ok else {})}
+    capabilities = {
+        "computer": computer_ok, "search": web, "fetch": web,
+        **({"watch_roots": roots, **({"workspace_writable": True} if writable_ok else {})} if computer_ok else {}),
+    }
     topic = {**topic, "capabilities": capabilities}
     continuation_dropped = []
     if continuation:
@@ -496,8 +512,9 @@ def prepare_dsh_exploration(config, engine, *, repair=None):
 
 def _exchange(relay, request, topic, directory, canceled, on_started):
     url = urlparse(relay["endpoint"] + "/kin/helper")
+    footer = WRITABLE_WORKSPACE_GUIDE_FOOTER if (topic.get("mode") == "computer" and topic.get("workspace_writable")) else GUIDE
     body = dumps({"kind": "exploration", "label": str(topic.get("topic") or "探索")[:60],
-                  "prompt": request["system"] + GUIDE, "cwd": str(Path(directory).absolute()),
+                  "prompt": request["system"] + footer, "cwd": str(Path(directory).absolute()),
                   "timeout_ms": request["timeout_ms"],
                   **({"mode": topic.get("mode")} if topic.get("mode") else {})}).encode()
     connection = http.client.HTTPConnection(url.hostname, url.port, timeout=request["timeout_ms"] / 1000 + 60)

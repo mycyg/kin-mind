@@ -1140,6 +1140,7 @@ export function apply(ctx: Context, config: Config) {
         enabled: patch.enabled ?? current.enabled,
         roots: patch.roots ?? current.roots,
         windowHours: patch.windowHours ?? current.windowHours,
+        allowWrite: patch.allowWrite ?? current.allowWrite,
       })
       save(WORKSPACE_WATCH_FILE, next)
       return {

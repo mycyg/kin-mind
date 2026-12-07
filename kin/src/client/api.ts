@@ -354,6 +354,14 @@ export interface McpBridgeStatus {
   backgroundEnabled: boolean
 }
 
+export interface WorkspaceWatchStatus {
+  enabled: boolean
+  roots: string[]
+  windowHours: number
+  allowWrite?: boolean
+  rootStatus?: { path: string; exists: boolean; readable: boolean }[]
+}
+
 /** Concerns and wishes that are still with her. */
 export const openConcern = (concern: Concern) => !['resolved', 'archived'].includes(concern.status ?? '')
 export const activeWish = (wish: Wish) => ['wanted', 'waiting', 'in_progress'].includes(wish.status) && !wish.expired

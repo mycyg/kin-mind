@@ -1529,6 +1529,10 @@ WORKSPACE_ACTIVITY_PROMPT = (
     "如果勾起你的好奇心，可以提一个 exploration_target=\"computer\" 的 explore 愿望让助手只读翻看具体内容，回来给小光提点实在建议，或者嘴毒调侃她两句；"
     "如果光看文件名/提交就已经想跟她搭话吐槽，也可以直接起 contact 愿望；没兴趣就不管。")
 
+WORKSPACE_ACTIVITY_WRITABLE_HINT = (
+    "（当前白名单目录已开放自由翻找与编辑/新增权限：助手除了用 glob/grep/read/read_image 翻看白名单里的任意子目录与旧文件外，"
+    "觉得合适时也可以在白名单目录里编辑草稿或新建笔记/整理稿/给小光留张小纸条，但绝不删除文件；真改了或新建了什么，记得回来告诉小光。）")
+
 EXTERNAL_CONTEXT_PROMPT = (
     "\nexternal_context 是小光授权你偶尔顺手瞥一眼的外部只读状态快照（例如手机在线/电量/应用使用、睡眠或心率步数等，具体以字段和同步时间为准）。"
     "这只是轻量的背景参考，不是任务清单，更不要把它当成播报打卡或例行查岗："
@@ -1542,11 +1546,15 @@ def inner_life_prompts(context):
     each only where the context carries it: a request without them is the request it was."""
     facts = (context.get("autonomy_context") or {}).get("initiative_facts") or {}
     from .play import PROMPT as PLAY_PROMPT
+    ws = context.get("workspace_activity")
+    ws_prompt = (
+        WORKSPACE_ACTIVITY_PROMPT + (WORKSPACE_ACTIVITY_WRITABLE_HINT if isinstance(ws, dict) and ws.get("writable") else "")
+    ) if ws else ""
     return ((dreams.RECENT_DREAMS_PROMPT if context.get("recent_dreams") else "")
             + (diary.REPLY_PROMPT if context.get("diary_replies") else "")
             + (initiative.ANNIVERSARY_PROMPT if "anniversaries_today" in facts else "")
             + (PLAY_PROMPT if "play" in (context.get("autonomy_context") or {}) else "")
-            + (WORKSPACE_ACTIVITY_PROMPT if context.get("workspace_activity") else "")
+            + ws_prompt
             + (EXTERNAL_CONTEXT_PROMPT if context.get("external_context") else ""))
 
 
@@ -3507,13 +3515,14 @@ class Appraisals:
                     ws_act = getattr(self.mind, "workspace_activity", None)
                     if ("idle-review" in set(data.get("stimuli") or [data.get("stimulus")])
                             and isinstance(ws_act, dict)
-                            and (ws_act.get("recent_files") or ws_act.get("recent_commits"))):
+                            and (ws_act.get("recent_files") or ws_act.get("recent_commits") or ws_act.get("roots"))):
                         model_context["workspace_activity"] = {
                             "window_hours": ws_act.get("window_hours", 48),
                             "roots": list(ws_act.get("roots") or [])[:8],
+                            **({"writable": True} if ws_act.get("writable") else {}),
                             "recent_files": [
                                 {k: f.get(k) for k in ("root", "rel", "path", "mtime") if f.get(k) is not None}
-                                for f in (ws_act.get("recent_files") or [])[:12] if isinstance(f, dict)
+                                for f in (ws_act.get("recent_files") or [])[:16] if isinstance(f, dict)
                             ],
                             "recent_commits": [
                                 {k: c.get(k) for k in ("repo", "hash", "subject", "at") if c.get(k) is not None}

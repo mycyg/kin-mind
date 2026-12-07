@@ -302,7 +302,7 @@ class Explorations:
     def run(
         self, executable, directory, agent_version, *, canceled=lambda: False,
         model=None, runner, brief=None, budget_seconds=1200, desire_id=None, web=None,
-        workspace_roots=(), workspace_activity=None,
+        workspace_roots=(), workspace_activity=None, workspace_writable=False,
     ):
         from . import workdirs
         from .actions import ActionEvents
@@ -406,6 +406,8 @@ class Explorations:
                 options["web"] = web
             if roots and target == "computer":
                 options["workspace_roots"] = roots
+                if workspace_writable:
+                    options["workspace_writable"] = True
             if getattr(runner, "wants_continuation", False):
                 # Explicit checkpoint continuation: a new attempt reads the previous
                 # one's recorded sources, gaps and partial findings. There is no
@@ -419,6 +421,7 @@ class Explorations:
             reviewed_brief = execution_brief(self.mind, question=desire["content"], evidence_ids=data["evidence_ids"], shown=shown, since=mark)
             mode_extra = {"mode": "play"} if target == "play" else (
                 {"mode": "computer", "watch_roots": roots,
+                 **({"workspace_writable": True} if workspace_writable else {}),
                  **({"workspace_activity": workspace_activity} if isinstance(workspace_activity, dict) else {})}
                 if target == "computer" else {}
             )

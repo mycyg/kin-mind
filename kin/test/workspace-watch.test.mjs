@@ -11,10 +11,14 @@ const tempRoot = mkdtempSync(join(kinRoot, '.test-workspace-watch-'))
 const outDir = join(tempRoot, 'dist')
 
 let watchMod
+let helpersMod
 
 before(async () => {
   await build({
-    entryPoints: [join(kinRoot, 'src/steward/workspace-watch.ts')],
+    entryPoints: [
+      join(kinRoot, 'src/steward/workspace-watch.ts'),
+      join(kinRoot, 'src/steward/helpers.ts'),
+    ],
     outdir: outDir,
     format: 'esm',
     platform: 'node',
@@ -22,6 +26,7 @@ before(async () => {
     packages: 'external',
   })
   watchMod = await import(pathToFileURL(join(outDir, 'workspace-watch.js')).href)
+  helpersMod = await import(pathToFileURL(join(outDir, 'helpers.js')).href)
 })
 
 after(() => {
@@ -84,5 +89,116 @@ describe('workspace-watch read-only scanner & path guard', () => {
   it('disables redundant dsh-tool-schedule plugin in preset-kin so Kin uses its own unified calendar tools', () => {
     const patch = readFileSync(join(kinRoot, 'cordis.patch.yml'), 'utf8')
     assert.ok(!patch.includes('@deepseek-ai/dsh-tool-schedule'), 'preset-kin should rely on Kin calendar tools instead of dsh-tool-schedule')
+  })
+
+  it('supports allowWrite nested paths, blocks symlink-dir escapes and runtime dataDir, and gates helper tools cleanly', async () => {
+    const root = join(tempRoot, 'rw-root')
+    const dataDir = join(root, 'runtime-data')
+    const helperCwd = join(dataDir, 'explorations', 'explore_1')
+    const outsideDir = join(tempRoot, 'rw-outside')
+    mkdirSync(helperCwd, { recursive: true })
+    mkdirSync(outsideDir, { recursive: true })
+    symlinkSync(outsideDir, join(root, 'escape-dir'))
+
+    const cfgDefault = watchMod.normalizeWorkspaceConfig({ enabled: true, roots: [root] })
+    assert.equal(cfgDefault.allowWrite, false)
+    const cfgWritable = watchMod.normalizeWorkspaceConfig({ enabled: true, roots: [root], allowWrite: true })
+    assert.equal(cfgWritable.allowWrite, true)
+
+    const act = watchMod.scanWorkspaceActivity(cfgWritable)
+    assert.equal(act.writable, true)
+
+    // Nested non-existent subdirectory inside allowed root is allowed for creating new files
+    assert.equal(
+      watchMod.isSafeReadablePath(join(root, 'notes', 'nested', 'memo.md'), [root], { blockedDirs: [dataDir], exemptDirs: [helperCwd] }).ok,
+      true,
+    )
+    // Symlinked directory escape is still blocked even for non-existent children
+    assert.equal(
+      watchMod.isSafeReadablePath(join(root, 'escape-dir', 'sub', 'evil.md'), [root]).ok,
+      false,
+    )
+    // Sensitive Kin config files are blocked
+    assert.equal(watchMod.isSafeReadablePath(join(root, 'mcp-bridges.json'), [root]).ok, false)
+    assert.equal(watchMod.isSafeReadablePath(join(root, 'channels.json'), [root]).ok, false)
+    assert.equal(watchMod.isSafeReadablePath(join(root, 'models.json'), [root]).ok, false)
+    // Runtime dataDir is blocked even when nested under root, except the helper's own cwd
+    assert.equal(
+      watchMod.isSafeReadablePath(join(dataDir, 'persona.md'), [root, helperCwd], { blockedDirs: [dataDir], exemptDirs: [helperCwd] }).ok,
+      false,
+    )
+    assert.equal(
+      watchMod.isSafeReadablePath(join(helperCwd, 'scratch.txt'), [root, helperCwd], { blockedDirs: [dataDir], exemptDirs: [helperCwd] }).ok,
+      true,
+    )
+
+    // Exercise helpers() tools/pre-execute & tools/result hooks for read-only vs read-write scopes
+    let preExecHook
+    let resultHook
+    let childSessionId = 'child-1'
+    let onRunActive
+    const fakeHost = {
+      config: { dataDir },
+      conversation: async () => ({ sessionId: 'own-sess' }),
+      ctx: {
+        on(event, fn) {
+          if (event === 'tools/pre-execute') preExecHook = fn
+          if (event === 'tools/result') resultHook = fn
+        },
+        get(key) {
+          if (key === 'sessionController') {
+            return { resolveAgent: async () => ({ agent: { session: { id: 'own-sess', header: {} } } }) }
+          }
+          if (key === 'subagents') {
+            return {
+              startActivation: async () => ({
+                childId: childSessionId,
+                dispose: async () => {},
+                result: new Promise((resolveRun) => { onRunActive = resolveRun }),
+              }),
+            }
+          }
+          if (key === 'agents') return new Map()
+          return undefined
+        },
+      },
+    }
+    const runHelper = helpersMod.helpers(fakeHost, () => {})
+
+    // 1) Read-only mode denies write/edit/bash/apply_patch
+    const roPromise = runHelper({
+      label: 'ro', prompt: 'test', cwd: helperCwd, timeoutMs: 5000,
+      signal: new AbortController().signal, readOnlyRoots: [root], workspaceWritable: false,
+    })
+    await new Promise((r) => setImmediate(r))
+    const roAgent = { session: { id: childSessionId, header: { parentSession: 'own-sess' } } }
+    assert.equal((await preExecHook({ name: 'write', arguments: { file_path: join(root, 'a.md') }, agent: roAgent }, async () => ({ kind: 'allow' }))).kind, 'deny')
+    assert.equal((await preExecHook({ name: 'edit', arguments: { file_path: join(root, 'a.md') }, agent: roAgent }, async () => ({ kind: 'allow' }))).kind, 'deny')
+    assert.equal((await preExecHook({ name: 'read', arguments: { file_path: join(root, 'a.md') }, agent: roAgent }, async () => ({ kind: 'allow' }))).kind, 'allow')
+    onRunActive({ stopReason: 'completed', output: [] })
+    await roPromise
+
+    // 2) Writable mode allows write/edit inside whitelisted root (including nested new subdirs) & records receipt, while still denying bash/apply_patch/dataDir/outside
+    childSessionId = 'child-2'
+    const rwPromise = runHelper({
+      label: 'rw', prompt: 'test', cwd: helperCwd, timeoutMs: 5000,
+      signal: new AbortController().signal, readOnlyRoots: [root], workspaceWritable: true,
+    })
+    await new Promise((r) => setImmediate(r))
+    const rwAgent = { session: { id: childSessionId, header: { parentSession: 'own-sess' } } }
+    const targetFile = join(root, 'kin-notes', 'note.md')
+    assert.equal((await preExecHook({ name: 'write', arguments: { file_path: targetFile }, agent: rwAgent }, async () => ({ kind: 'allow' }))).kind, 'allow')
+    assert.equal((await preExecHook({ name: 'edit', arguments: { file_path: targetFile }, agent: rwAgent }, async () => ({ kind: 'allow' }))).kind, 'allow')
+    assert.equal((await preExecHook({ name: 'bash', arguments: { command: 'rm -rf .' }, agent: rwAgent }, async () => ({ kind: 'allow' }))).kind, 'deny')
+    assert.equal((await preExecHook({ name: 'apply_patch', arguments: { input: '*** Delete File: a.md' }, agent: rwAgent }, async () => ({ kind: 'allow' }))).kind, 'deny')
+    assert.equal((await preExecHook({ name: 'write', arguments: { file_path: join(outsideDir, 'bad.md') }, agent: rwAgent }, async () => ({ kind: 'allow' }))).kind, 'deny')
+    assert.equal((await preExecHook({ name: 'write', arguments: { file_path: join(dataDir, 'models.json') }, agent: rwAgent }, async () => ({ kind: 'allow' }))).kind, 'deny')
+
+    resultHook({ callId: 'c-write-1', name: 'write', arguments: { file_path: targetFile }, agent: rwAgent }, { isError: false, content: [{ type: 'text', text: 'created note.md' }] })
+    onRunActive({ stopReason: 'completed', output: [] })
+    const rwRun = await rwPromise
+    assert.equal(rwRun.fileReads.length, 1)
+    assert.equal(rwRun.fileReads[0].tool, 'write')
+    assert.ok(rwRun.fileReads[0].path.endsWith(join('kin-notes', 'note.md')))
   })
 })

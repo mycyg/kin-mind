@@ -59,7 +59,7 @@ export function exploring(host: Host, run: Helpers): Outing {
     const isComputer = body.mode === 'computer' && watchCfg.enabled && watchCfg.roots.length > 0
     const helper = await run({
       label: '出门：' + body.label, prompt: body.prompt, cwd: body.cwd, timeoutMs: body.timeout_ms, signal,
-      ...(isComputer ? { readOnlyRoots: watchCfg.roots } : {}),
+      ...(isComputer ? { readOnlyRoots: watchCfg.roots, workspaceWritable: watchCfg.allowWrite === true } : {}),
     })
     return {
       state: helper.state, reason: helper.state === 'complete' ? undefined : helper.state,
@@ -90,7 +90,11 @@ export function exploring(host: Host, run: Helpers): Outing {
       const workspaceActivity = watchCfg.enabled && watchCfg.roots.length ? scanWorkspaceActivity(watchCfg) : null
       const result = await host.mind.run('explore', {
         brief: context.brief, desire_id: context.desire.id, budget_seconds: budgetSeconds,
-        ...(workspaceActivity?.roots.length ? { workspace_roots: workspaceActivity.roots, workspace_activity: workspaceActivity } : {}),
+        ...(workspaceActivity?.roots.length ? {
+          workspace_roots: workspaceActivity.roots,
+          workspace_activity: workspaceActivity,
+          workspace_writable: watchCfg.allowWrite === true,
+        } : {}),
       })
       last = { title: current.title, state: result.state, at: new Date().toISOString(), summary: result.result?.summary }
       // What she found is hers to think over now.

@@ -1,6 +1,6 @@
 /** KIN's settings, on her own page: who she is, which models she speaks and works with, which inner-life parts are on. */
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
-import { api, invalidateApi, useApi, type Feature, type McpBridgeStatus, type Route, type Settings as Data, type TraitItem } from './api.js'
+import { api, invalidateApi, useApi, type Feature, type McpBridgeStatus, type Route, type Settings as Data, type TraitItem, type WorkspaceWatchStatus } from './api.js'
 import { Channels } from './Channels.js'
 import { Health } from './Health.js'
 import { Bell, Close, Grip } from './icons.js'
@@ -140,6 +140,7 @@ export function Settings({ tabRequest }: { tabRequest?: { tab: SettingsTab; id: 
             ))}
           </section>
           <Permission />
+          <WorkspaceAccess />
         </div>
       ) : null}
       {tab === 'connect' ? (
@@ -368,6 +369,61 @@ function ExternalBridges() {
           </div>
         )
       })}
+      {problem ? <p className="kin-error">{problem}</p> : null}
+    </section>
+  )
+}
+
+function WorkspaceAccess() {
+  const { data, error, reload } = useApi<WorkspaceWatchStatus>('api/kin/explore/workspace', 30_000)
+  const [saving, setSaving] = useState(false)
+  const [problem, setProblem] = useState<string>()
+  const roots = data?.rootStatus ?? (data?.roots ?? []).map((path) => ({ path, exists: true, readable: true }))
+  if (!roots.length && !error) return null
+  const update = (patch: Partial<Pick<WorkspaceWatchStatus, 'enabled' | 'allowWrite'>>) => {
+    if (saving) return
+    setSaving(true)
+    setProblem(undefined)
+    void api('api/kin/explore/workspace', patch)
+      .then(() => { invalidateApi('api/kin/explore/workspace'); return reload() })
+      .catch((reason: Error) => setProblem(reason.message))
+      .finally(() => setSaving(false))
+  }
+  return (
+    <section className="kin-card">
+      <h3 className="kin-card-title">后台桌面与文件权限</h3>
+      <p className="kin-hint">控制她在后台自主反思与本地探索时能看到和操作的白名单目录（始终拦截敏感凭证、数据库、越界软链、删除与终端命令）。</p>
+      {error ? <StaleBanner error={error} retry={reload} label="目录权限暂时没刷新出来" /> : null}
+      {data ? (
+        <>
+          <div className="kin-switch-row">
+            <div>
+              <p>启用后台白名单目录感知</p>
+              <span className="kin-dim">允许她在静息反思里瞥见近期变动，并按需自由翻找（glob / grep / read / read_image）</span>
+            </div>
+            <button type="button" role="switch" aria-checked={Boolean(data.enabled)} aria-label="启用后台白名单目录感知"
+              className="kin-switch" disabled={saving} onClick={() => update({ enabled: !data.enabled })} />
+          </div>
+          <div className="kin-switch-row">
+            <div>
+              <p>允许后台编辑与新增文件</p>
+              <span className="kin-dim">开启后她可在白名单目录里用 edit / write 编辑草稿、整理笔记或留小纸条（不删除文件）</span>
+            </div>
+            <button type="button" role="switch" aria-checked={Boolean(data.allowWrite)} aria-label="允许后台编辑与新增文件"
+              className="kin-switch" disabled={saving || !data.enabled} onClick={() => update({ allowWrite: !data.allowWrite })} />
+          </div>
+          {roots.map((item) => (
+            <div key={item.path} className="kin-switch-row">
+              <div>
+                <p>{item.path}</p>
+                <span className={item.readable ? 'kin-dim' : 'kin-error'}>
+                  {item.readable ? '可读 · 已纳入白名单' : item.exists ? '暂无系统访问权限（可在系统设置 → 隐私与安全性 → 完全磁盘访问权限授权）' : '目录不存在'}
+                </span>
+              </div>
+            </div>
+          ))}
+        </>
+      ) : null}
       {problem ? <p className="kin-error">{problem}</p> : null}
     </section>
   )

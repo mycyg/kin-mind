@@ -143,6 +143,11 @@ def _dispatch(config, action, request):
         or config.get("exploration_workspace_roots")
         or ()
     )
+    workspace_writable = bool(
+        request.get("workspace_writable")
+        or (mind.workspace_activity or {}).get("writable")
+        or config.get("exploration_workspace_writable")
+    )
     def review_provider():
         if config.get("main_session_review") or config.get("companion", {}).get("shared_session"):
             from .appraisal import NativeReview
@@ -289,7 +294,9 @@ def _dispatch(config, action, request):
     if observation_file and Path(observation_file).exists():
         session_context = json.loads(Path(observation_file).read_text())
     from .dsh_executor import exploration_capabilities
-    jobs = Appraisals(mind, exploration_capabilities=exploration_capabilities(config, workspace_roots=workspace_roots),
+    jobs = Appraisals(mind, exploration_capabilities=exploration_capabilities(
+        config, workspace_roots=workspace_roots, workspace_writable=workspace_writable,
+    ),
                       session_context=session_context)
     explorer = Explorations(mind)
     cadence = ExplorationCadence(mind)
@@ -1177,6 +1184,7 @@ def _dispatch(config, action, request):
             web=web,
             workspace_roots=workspace_roots,
             workspace_activity=mind.workspace_activity,
+            workspace_writable=workspace_writable,
         )
     if action == "contact-gate":
         return mind.observe_contact_gate(request)

@@ -17,6 +17,8 @@ import { isSafeReadablePath } from './workspace-watch.js'
 export const WORKER_PRESET = 'standard'
 
 const READ_ONLY_WORKSPACE_TOOLS = new Set(['read', 'read_image', 'glob', 'grep', 'web_search', 'web_fetch'])
+const READ_WRITE_WORKSPACE_TOOLS = new Set([...READ_ONLY_WORKSPACE_TOOLS, 'write', 'edit'])
+const EXPLICIT_PATH_TOOLS = new Set(['read', 'read_image', 'write', 'edit'])
 const PATH_ARG_KEYS = ['path', 'file_path', 'filePath', 'dir', 'directory', 'root'] as const
 
 /** A page a helper fetched, as its tool returned it. */
@@ -47,8 +49,10 @@ export interface HelperTask {
   timeoutMs: number
   signal: AbortSignal
   outputSchema?: ObjectJsonSchema
-  /** Read-only local workspace exploration mode with host-enforced path whitelist. */
+  /** Whitelisted local workspace exploration roots with host-enforced path containment. */
   readOnlyRoots?: readonly string[]
+  /** When true alongside `readOnlyRoots`, also permits `write` and `edit` inside whitelisted roots (never delete or shell). */
+  workspaceWritable?: boolean
   /** The helper exists and has its task. */
   onStarted?: (session: string) => void
 }
@@ -71,7 +75,7 @@ export function helpers(host: Host, permit: Permit): Helpers {
   const reads = new Map<string, Read[]>()
   const fileReads = new Map<string, FileRead[]>()
   const activeHelpers = new Set<string>()
-  const readOnlyScopes = new Map<string, readonly string[]>()
+  const workspaceScopes = new Map<string, { roots: readonly string[]; cwd: string; allowWrite: boolean }>()
   let own: string | undefined
 
   /** Resolve a helper session or any descendant subagent session back to the top-level helper under `own`. */
@@ -91,33 +95,36 @@ export function helpers(host: Host, permit: Permit): Helpers {
     return undefined
   }
 
-  // Enforce strict read-only tool & path whitelist for local workspace exploration helpers.
+  // Enforce tool & path whitelist for local workspace exploration helpers (read-only or read/edit/create).
   ctx.on('tools/pre-execute', async (exec, next) => {
     const helperId = helperRootOf(exec.agent?.session)
-    const allowedRoots = helperId ? readOnlyScopes.get(helperId) : undefined
-    if (!allowedRoots) return next()
-    if (!READ_ONLY_WORKSPACE_TOOLS.has(exec.name)) {
-      return { kind: 'deny', reason: `Read-only workspace exploration allows only read/read_image/glob/grep/web tools (blocked ${exec.name}).` }
+    const scope = helperId ? workspaceScopes.get(helperId) : undefined
+    if (!scope) return next()
+    const allowedTools = scope.allowWrite ? READ_WRITE_WORKSPACE_TOOLS : READ_ONLY_WORKSPACE_TOOLS
+    if (!allowedTools.has(exec.name)) {
+      const allowedList = scope.allowWrite ? 'read/read_image/glob/grep/write/edit/web' : 'read/read_image/glob/grep/web'
+      return { kind: 'deny', reason: `Workspace exploration allows only ${allowedList} tools (blocked ${exec.name}).` }
     }
     if (exec.name === 'web_search' || exec.name === 'web_fetch') return next()
     const args = (exec.arguments && typeof exec.arguments === 'object') ? exec.arguments as Record<string, unknown> : {}
+    const pathOptions = { blockedDirs: [host.config.dataDir], exemptDirs: [scope.cwd] }
     let sawPath = false
     for (const key of PATH_ARG_KEYS) {
       const value = args[key]
       if (typeof value !== 'string' || !value.trim()) continue
       sawPath = true
-      const check = isSafeReadablePath(value, allowedRoots)
+      const check = isSafeReadablePath(value, scope.roots, pathOptions)
       if (!check.ok) {
-        return { kind: 'deny', reason: `Path is outside whitelisted read-only roots or blocked (${check.reason}).` }
+        return { kind: 'deny', reason: `Path is outside whitelisted workspace roots or blocked (${check.reason}).` }
       }
     }
-    if ((exec.name === 'read' || exec.name === 'read_image') && !sawPath) {
-      return { kind: 'deny', reason: 'Explicit whitelisted path is required in read-only workspace exploration.' }
+    if (EXPLICIT_PATH_TOOLS.has(exec.name) && !sawPath) {
+      return { kind: 'deny', reason: 'Explicit whitelisted path is required in workspace exploration.' }
     }
     return next()
   }, { prepend: true })
 
-  // What her helpers (including descendant subagents) fetch or read, for an exploration's source ledger (core dsh_executor.py).
+  // What her helpers (including descendant subagents) fetch, read, or write/edit, for an exploration's source ledger (core dsh_executor.py).
   ctx.on('tools/result', (exec, result) => {
     const helperId = helperRootOf(exec.agent?.session)
     if (!helperId) return
@@ -131,31 +138,30 @@ export function helpers(host: Host, permit: Permit): Helpers {
       reads.set(helperId, list)
       return
     }
-    const allowedRoots = readOnlyScopes.get(helperId)
-    if (allowedRoots && !result.isError && (exec.name === 'read' || exec.name === 'read_image')) {
+    const scope = workspaceScopes.get(helperId)
+    if (scope && !result.isError && EXPLICIT_PATH_TOOLS.has(exec.name)) {
       const args = (exec.arguments && typeof exec.arguments === 'object') ? exec.arguments as Record<string, unknown> : {}
       const rawPath = PATH_ARG_KEYS.map((k) => args[k]).find((v): v is string => typeof v === 'string' && Boolean(v.trim()))
       if (!rawPath) return
-      const check = isSafeReadablePath(rawPath, allowedRoots)
+      const check = isSafeReadablePath(rawPath, scope.roots, { blockedDirs: [host.config.dataDir], exemptDirs: [scope.cwd] })
       if (!check.ok || !check.realPath) return
-      const content = textOf(result.content)
-      if (!content.trim()) return
+      const content = textOf(result.content) || `${exec.name}: ${check.realPath}`
       const list = fileReads.get(helperId) ?? []
       list.push({ call: exec.callId, path: check.realPath, tool: exec.name, text: content, at: new Date().toISOString() })
       fileReads.set(helperId, list)
     }
   })
 
-  return async ({ label, prompt, cwd, timeoutMs, signal, outputSchema, readOnlyRoots, onStarted }) => {
+  return async ({ label, prompt, cwd, timeoutMs, signal, outputSchema, readOnlyRoots, workspaceWritable, onStarted }) => {
     const conversation = await host.conversation('own-helper', { channel: 'own', title: 'KIN 自己的事：出门和创作' })
     own = conversation.sessionId
     const resolved = await ctx.get('sessionController')!.resolveAgent(own as SessionId)
     if (!('agent' in resolved)) throw new Error('her own conversation is not available: ' + resolved.error.code)
     const parent = resolved.agent
-    const isReadOnlyLocal = Array.isArray(readOnlyRoots) && readOnlyRoots.length > 0
-    // Regular web outings stay inside her own workspace; read-only local workspace outings bypass
-    // approval prompts while `tools/pre-execute` above enforces strict read-only + root containment.
-    permit(parent.session, isReadOnlyLocal ? 'danger-full-access' : 'workspace-write')
+    const isLocalWorkspace = Array.isArray(readOnlyRoots) && readOnlyRoots.length > 0
+    // Regular web outings stay inside her own workspace; whitelisted local workspace outings bypass
+    // approval prompts while `tools/pre-execute` above enforces strict tool & root containment.
+    permit(parent.session, isLocalWorkspace ? 'danger-full-access' : 'workspace-write')
     const activation = await ctx.get('subagents')!.startActivation({
       provider: 'spawn', label, signal, delivery: 'caller',
       prompt: [{ type: 'text', text: prompt }], parent, cwd, agentPreset: WORKER_PRESET,
@@ -163,7 +169,7 @@ export function helpers(host: Host, permit: Permit): Helpers {
     })
     const session = activation.childId as string
     activeHelpers.add(session)
-    if (isReadOnlyLocal) readOnlyScopes.set(session, [...readOnlyRoots!, cwd])
+    if (isLocalWorkspace) workspaceScopes.set(session, { roots: [...readOnlyRoots!, cwd], cwd, allowWrite: workspaceWritable === true })
     onStarted?.(session)
     let late = false
     const stop = () => void activation.dispose().catch(() => {})
@@ -182,7 +188,7 @@ export function helpers(host: Host, permit: Permit): Helpers {
       clearTimeout(timer)
       signal.removeEventListener('abort', stop)
       activeHelpers.delete(session)
-      readOnlyScopes.delete(session)
+      workspaceScopes.delete(session)
       reads.delete(session)
       fileReads.delete(session)
     }
