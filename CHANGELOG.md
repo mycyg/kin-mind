@@ -1,3 +1,15 @@
+## 2026-12-07 — External scoped Streamable HTTP MCP bridges & background external status awareness
+
+- **External scoped Streamable HTTP MCP bridges** (`kin/src/mcp-bridges/{index,preset}.ts`, `kin/src/{index,preset}.ts`, `kin/test/mcp-bridges.test.mjs`):
+  - Add generic external Streamable HTTP MCP bridge support configured via `<dataDir>/mcp-bridges.json` (JSON & SSE responses, optional bearer/custom headers, `allowTools`/`denyTools` filtering, and strict leaf-certificate SHA-256 TLS pinning checked before transmitting HTTP headers or body).
+  - Enforce dual-layer audience gating for `scope: "owner-private"` vs `scope: "all"` bridges via step-time `when` predicates on `ctx.tools` plus fail-closed `execute()` verification, and add `/api/kin/mcp-bridges` + `/api/kin/mcp-bridges/refresh` (which also hot-reloads `mcp-bridges.json`).
+  - Add concise, KV-stable foreground guidance in `PRESENCE` for on-demand `ext_*` status queries with explicit timestamp/date verification.
+- **KV-cache-safe background `external_context` in `idle-review` & proactive drafts** (`kin/src/mcp-bridges/index.ts`, `kin/src/{heartbeat,index,contact/draft}.ts`, `core/src/kin_mind/{host,appraisal}.py`, `core/tests/business/test_external_context.py`):
+  - Add TTL-cached, soft-timeout background snapshot polling (`backgroundSnapshot()` / `backgroundSummary()`) restricted strictly to `scope: "all"` bridges (normalization strips any `background` section on `owner-private` bridges), with local `dateWindow` expansion, JSON compaction (`compactExternalText`), stale-cache fallback on transient errors, and explicit no-record notes to avoid hallucinating unsynced dates.
+  - Pass bounded `external_context` into Core `idle-review` inside `volatile_top` (`block[1]`) so `block[0]` KV prefix caching stays byte-identical, add lightweight tendency-only `EXTERNAL_CONTEXT_PROMPT`, and include the cached summary in proactive `contact/draft.ts` context.
+- **Health watch, chat action labels & Settings status card** (`kin/src/health/checks.ts`, `kin/src/client/{Chat,Settings,api}.tsx|ts`, `kin/test/ui-wave2.test.mjs`):
+  - Surface failing enabled bridges as `warn` findings in `health/checks.ts`, map `ext_*` tool calls to friendly Chinese labels in `Chat.tsx` (`actOf`), and add a read-only 「外部桥接」 status & hot-refresh card in Settings without ever echoing credentials.
+
 ## 2026-12-03 — Natural read-and-leave (`silent`) support & reply-pipeline bug fixes
 
 - **Fix reply-pipeline bugs for low-energy deferral, secondary-contact held replies & silent recording** (`core/src/kin_mind/{moment,host}.py`, `kin/src/{reply-output,models,index}.ts`, `kin/src/talk/{preset,index}.ts`):

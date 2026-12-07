@@ -1,6 +1,6 @@
 /** KIN's settings, on her own page: who she is, which models she speaks and works with, which inner-life parts are on. */
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
-import { api, invalidateApi, useApi, type Feature, type Route, type Settings as Data, type TraitItem } from './api.js'
+import { api, invalidateApi, useApi, type Feature, type McpBridgeStatus, type Route, type Settings as Data, type TraitItem } from './api.js'
 import { Channels } from './Channels.js'
 import { Health } from './Health.js'
 import { Bell, Close, Grip } from './icons.js'
@@ -146,6 +146,7 @@ export function Settings({ tabRequest }: { tabRequest?: { tab: SettingsTab; id: 
         <div role="tabpanel" id="kin-settings-panel-connect" aria-labelledby="kin-settings-tab-connect" className="kin-tabpanel">
           <DesktopNotifyCard />
           <Channels />
+          <ExternalBridges />
           <People />
           <ContactRules />
         </div>
@@ -315,6 +316,59 @@ function DesktopNotifyCard() {
           <button type="button" className="kin-btn" data-primary="" onClick={() => void ask()}>允许通知</button>
         ) : null}
       </div>
+    </section>
+  )
+}
+
+function ExternalBridges() {
+  const { data, error, reload } = useApi<{ bridges: McpBridgeStatus[] }>('api/kin/mcp-bridges', 30_000)
+  const [refreshing, setRefreshing] = useState(false)
+  const [problem, setProblem] = useState<string>()
+  const bridges = data?.bridges ?? []
+  if (!bridges.length && !error) return null
+  const refresh = () => {
+    if (refreshing) return
+    setRefreshing(true)
+    setProblem(undefined)
+    void api('api/kin/mcp-bridges/refresh', {})
+      .then(() => { invalidateApi('api/kin/mcp-bridges'); return reload() })
+      .catch((reason: Error) => setProblem(reason.message))
+      .finally(() => setRefreshing(false))
+  }
+  return (
+    <section className="kin-card">
+      <div className="kin-card-bar">
+        <h3 className="kin-card-title">外部桥接</h3>
+        <button type="button" className="kin-btn" disabled={refreshing} onClick={refresh}>
+          {refreshing ? '刷新中…' : '刷新连接'}
+        </button>
+      </div>
+      <p className="kin-hint">在数据目录的 mcp-bridges.json 里配置；点「刷新连接」会重新读取配置并重连，密钥与令牌不会在页面里回显。</p>
+      {error ? <StaleBanner error={error} retry={reload} label="桥接状态暂时没刷新出来" /> : null}
+      {bridges.map((bridge) => {
+        const stateText = !bridge.enabled
+          ? '已停用'
+          : bridge.connected
+            ? `已连接 · ${bridge.toolCount} 个工具`
+            : bridge.lastError
+              ? '连接异常'
+              : '等待首次发现'
+        const meta = [
+          bridge.scope === 'owner-private' ? '仅与小光私聊' : '全部对话可用',
+          bridge.backgroundEnabled ? '后台状态感知已开' : '',
+          bridge.pinnedTls ? '证书固定' : '',
+        ].filter(Boolean).join(' · ')
+        return (
+          <div key={bridge.id} className="kin-switch-row">
+            <div>
+              <p>{bridge.id} <span className="kin-dim">· {stateText}</span></p>
+              <span className="kin-dim">{meta}</span>
+              {bridge.enabled && bridge.lastError ? <p className="kin-error">{bridge.lastError}</p> : null}
+            </div>
+          </div>
+        )
+      })}
+      {problem ? <p className="kin-error">{problem}</p> : null}
     </section>
   )
 }

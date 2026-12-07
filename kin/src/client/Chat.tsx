@@ -1415,6 +1415,17 @@ export function actOf(name: string, raw: string): string {
   }
   // Core's managing tools carry what they do in their request.
   const action = () => (args.request as { action?: string } | undefined)?.action
+  if (name.startsWith('ext_')) {
+    const lower = name.toLowerCase()
+    if (lower.includes('usage')) return '看了看应用使用时长'
+    if (lower.includes('sleep')) return '看了看睡眠记录'
+    if (lower.includes('heart_rate') || lower.includes('heartrate')) return '看了看心率记录'
+    if (lower.includes('steps')) return '看了看步数记录'
+    if (lower.includes('spo2') || lower.includes('oxygen')) return '看了看血氧记录'
+    if (lower.includes('stress')) return '看了看压力记录'
+    if (lower.includes('status')) return '看了看设备在线状态'
+    return '查了一下外部状态'
+  }
   switch (name) {
     case 'subagent': return '叫了个小帮手' + said('description', 'prompt')
     case 'send_message': return '给小帮手捎了句话' + said('message', 'text')

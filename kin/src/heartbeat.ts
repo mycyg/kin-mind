@@ -95,6 +95,8 @@ export class Heartbeat {
     private readonly onCalendarChanges?: (eventId: string, changes: CalendarChange[]) => Promise<void>,
     /** Optional read-only local workspace activity snapshot for idle-review awareness. */
     private readonly workspaceSnapshot?: () => Record<string, unknown> | null,
+    /** Optional cached read-only external bridge snapshot for idle-review awareness. */
+    private readonly externalSnapshot?: () => Promise<Record<string, unknown> | null>,
   ) {}
 
   /**
@@ -265,9 +267,12 @@ export class Heartbeat {
         if (due.action !== true) return this.quiet('review', due)
         this.note('review', { state: 'running' })
         const workspace = this.workspaceSnapshot?.()
+        const external = await this.externalSnapshot?.()
+          .catch((error: Error) => (this.log(`heartbeat external_context: ${error.message}`), null)) ?? null
         const answer = await this.mind.run<Answer>('review', {
           unified_targets: await this.reviewTargets(),
           ...(workspace ? { workspace_activity: workspace } : {}),
+          ...(external ? { external_context: external } : {}),
         })
         this.note('review', answer)
         if (answer.state !== 'complete') break

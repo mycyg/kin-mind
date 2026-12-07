@@ -136,6 +136,7 @@ def _dispatch(config, action, request):
     mind = Mind(engine, Scope.model_validate(config["scope"]))
     mind.unified_targets = request.get("unified_targets") or {}
     mind.workspace_activity = request.get("workspace_activity") if isinstance(request.get("workspace_activity"), dict) else None
+    mind.external_context = request.get("external_context") if isinstance(request.get("external_context"), dict) else None
     workspace_roots = list(
         (mind.workspace_activity or {}).get("roots")
         or request.get("workspace_roots")

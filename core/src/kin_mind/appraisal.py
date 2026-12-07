@@ -1529,6 +1529,13 @@ WORKSPACE_ACTIVITY_PROMPT = (
     "如果勾起你的好奇心，可以提一个 exploration_target=\"computer\" 的 explore 愿望让助手只读翻看具体内容，回来给小光提点实在建议，或者嘴毒调侃她两句；"
     "如果光看文件名/提交就已经想跟她搭话吐槽，也可以直接起 contact 愿望；没兴趣就不管。")
 
+EXTERNAL_CONTEXT_PROMPT = (
+    "\nexternal_context 是小光授权你偶尔顺手瞥一眼的外部只读状态快照（例如手机在线/电量/应用使用、睡眠或心率步数等，具体以字段和同步时间为准）。"
+    "这只是轻量的背景参考，不是任务清单，更不要把它当成播报打卡或例行查岗："
+    "看一眼如果真觉得有意思、心疼或想吐槽（比如大晚还在刷手机、刚醒或忙了一整天），可以自然地起一个 contact 愿望搭句话；"
+    "如果对方开着勿扰/息屏睡觉，或者本来就没什么值得提的，就安安静静留白。"
+    "务必核对每条快照里的日期和同步时间——若写着暂无同步记录或还是昨天的旧数据，切勿当成此刻刚发生的事，也不要凭空脑补缺失的数值。")
+
 
 def inner_life_prompts(context):
     """What a request that carries a dream, a reply to the diary or an anniversary is told about it,
@@ -1539,7 +1546,8 @@ def inner_life_prompts(context):
             + (diary.REPLY_PROMPT if context.get("diary_replies") else "")
             + (initiative.ANNIVERSARY_PROMPT if "anniversaries_today" in facts else "")
             + (PLAY_PROMPT if "play" in (context.get("autonomy_context") or {}) else "")
-            + (WORKSPACE_ACTIVITY_PROMPT if context.get("workspace_activity") else ""))
+            + (WORKSPACE_ACTIVITY_PROMPT if context.get("workspace_activity") else "")
+            + (EXTERNAL_CONTEXT_PROMPT if context.get("external_context") else ""))
 
 
 class DeepSeek:
@@ -1685,6 +1693,7 @@ class DeepSeek:
             "dream_material", "diary_replies", "effective_memory_use", "evidence_summary",
             "recent_dreams", "marked_sources", "pending_marks", "memory_formation",
             "private_role_notes", "recent_reflections", "recipient_targets", "workspace_activity",
+            "external_context",
         }
         volatile_state = {
             "as_of", "revision", "dimensions", "shared_reasons", "affect_layers",
@@ -3511,6 +3520,29 @@ class Appraisals:
                                 for c in (ws_act.get("recent_commits") or [])[:8] if isinstance(c, dict)
                             ],
                         }
+                    ext_ctx = getattr(self.mind, "external_context", None)
+                    if ("idle-review" in set(data.get("stimuli") or [data.get("stimulus")])
+                            and isinstance(ext_ctx, dict)
+                            and isinstance(ext_ctx.get("items"), list)
+                            and ext_ctx.get("items")):
+                        items = []
+                        for item in ext_ctx["items"][:8]:
+                            if not isinstance(item, dict):
+                                continue
+                            text = str(item.get("text") or "").strip()
+                            if not text:
+                                continue
+                            items.append({
+                                "bridge": str(item.get("bridge") or "")[:40],
+                                "label": str(item.get("label") or "")[:40],
+                                "text": text[:400],
+                                **({"fetched_at": str(item["fetched_at"])[:40]} if item.get("fetched_at") else {}),
+                            })
+                        if items:
+                            model_context["external_context"] = {
+                                **({"captured_at": str(ext_ctx["captured_at"])[:40]} if ext_ctx.get("captured_at") else {}),
+                                "items": items,
+                            }
                 if settings["usage_reinforcement"] and memory_context:
                     from .reinforcement import strengths
                     identifiers = [n["id"] for k in ("works", "shares", "graph_candidates") for n in memory_context.get(k, [])]

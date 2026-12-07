@@ -19,6 +19,7 @@ import { callOf, EMPTY, nameOf as personNameOf, OWNER, rosterOf, type People } f
 import { health } from './health/index.js'
 import { Heartbeat } from './heartbeat.js'
 import { createRotatingLog } from './log.js'
+import { mcpBridges } from './mcp-bridges/index.js'
 import { Mind, MindError } from './mind.js'
 import { CONTEXT_WINDOW, IDLE_COMPACT_TOKENS, PRESSURE_RATIO, HEADROOM_TOKENS, OUTPUT_BUDGET } from './model-budget.js'
 import { KinModel, LANES, PROVIDER, type Lane, type Route } from './models.js'
@@ -144,7 +145,7 @@ export interface Scope {
 type Handler = (request: Request) => Promise<unknown>
 
 /** Her feature modules, each applied once with the host. */
-const MODULES: ((host: Host) => void)[] = [channels, health, talk, steward, contact, calendar]
+const MODULES: ((host: Host) => void)[] = [channels, health, talk, steward, contact, calendar, mcpBridges]
 
 export interface Config {
   dataDir: string
@@ -293,7 +294,8 @@ export function apply(ctx: Context, config: Config) {
       const watchCfg = normalizeWorkspaceConfig(load<WorkspaceWatchConfig>(WORKSPACE_WATCH_FILE, DEFAULT_WORKSPACE_WATCH))
       const activity = scanWorkspaceActivity(watchCfg)
       return activity?.roots.length ? (activity as unknown as Record<string, unknown>) : null
-    })
+    },
+    async () => ((await ctx.get('kinMcpBridges')?.backgroundSnapshot()) ?? null) as unknown as Record<string, unknown> | null)
   ctx.effect(() => () => heartbeat.close(), 'kin heartbeat')
 
   // Who she knows goes with her persona, so each of her models -- her replies, her reviews -- reads the ids

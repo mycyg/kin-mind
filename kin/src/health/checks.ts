@@ -71,6 +71,14 @@ export async function watch(host: Host): Promise<Finding[]> {
     detail: unsettled.map(({ id, reason }) => `${id}: ${reason}`).join('；'),
     todo: '会继续记账，不会重发已确认送出的消息，也不挡住其他联系；看 DSH 日志里的会话错误',
   })
+  const failedBridges = (ctx.get('kinMcpBridges')?.statuses() ?? []).filter((b) => b.enabled && b.lastError)
+  if (failedBridges.length) found.push({
+    key: 'mcp-bridges',
+    level: 'warn',
+    title: `${failedBridges.length} 个外部桥接暂时连不上`,
+    detail: failedBridges.map((b) => `${b.id}: ${b.lastError}`).join('；'),
+    todo: '检查对应外部服务或网络，然后在设置页「消息与人 → 外部桥接」点一下「刷新连接」',
+  })
   return found
 }
 

@@ -340,6 +340,20 @@ export interface Settings {
 }
 export type Feature = 'dreams' | 'diary_replies' | 'sealed_entries' | 'anniversaries' | 'window_notes' | 'recall_admission' | 'person_impressions'
 
+export interface McpBridgeStatus {
+  id: string
+  url: string
+  scope: 'all' | 'owner-private'
+  enabled: boolean
+  connected: boolean
+  toolCount: number
+  toolNames: string[]
+  lastError?: string
+  hasHeaders: boolean
+  pinnedTls: boolean
+  backgroundEnabled: boolean
+}
+
 /** Concerns and wishes that are still with her. */
 export const openConcern = (concern: Concern) => !['resolved', 'archived'].includes(concern.status ?? '')
 export const activeWish = (wish: Wish) => ['wanted', 'waiting', 'in_progress'].includes(wish.status) && !wish.expired

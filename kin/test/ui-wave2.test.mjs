@@ -722,6 +722,12 @@ describe('Wave 2 UI: forms, SWR races, RichText, Chat labels/a11y, and CSS polis
     assert.equal(chatMod.actOf('kin_background', JSON.stringify({ title: '整理资料' })), '交给后台去办了：整理资料')
     assert.equal(chatMod.actOf('report_private_moment', '{}'), '记下了此刻的心动')
     assert.equal(chatMod.actOf('kin_remind', JSON.stringify({ text: '喝水' })), '定了个提醒：喝水')
+    assert.equal(chatMod.actOf('ext_device_status', '{}'), '看了看设备在线状态')
+    assert.equal(chatMod.actOf('ext_device_usage', '{}'), '看了看应用使用时长')
+    assert.equal(chatMod.actOf('ext_health_get_sleep', '{}'), '看了看睡眠记录')
+    assert.equal(chatMod.actOf('ext_health_get_heart_rate_daily', '{}'), '看了看心率记录')
+    assert.equal(chatMod.actOf('ext_health_get_steps', '{}'), '看了看步数记录')
+    assert.equal(chatMod.actOf('ext_other_tool', '{}'), '查了一下外部状态')
 
     // 2. Single-active VoiceBubble playback & keyboard seek.
     const audios = []

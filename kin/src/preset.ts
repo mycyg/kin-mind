@@ -19,6 +19,7 @@ import { OWNER } from './contact/people.js'
 import { PLATFORMS } from './contact/conversations.js'
 import { dialogueLine, type DialogueTurn } from './contact/draft.js'
 import * as contact from './contact/preset.js'
+import * as mcpBridgesPreset from './mcp-bridges/preset.js'
 import { MindError } from './mind.js'
 import { replyNoteContext } from './reply-context.js'
 import { REPLY_INSTRUCTION } from './reply-output.js'
@@ -70,6 +71,7 @@ const PRESENCE = '回话要快而轻：日常闲聊一轮直接说完就结束�
   + '闲聊不必有来必答：对方明显收话（嗯、好、哈哈、晚安、去忙了）、随手丢表情包、你犯懒不想接，或者闹小别扭想晾对方一会儿时，直接交 action:"silent" 已读不回（心里话照样可写进 private_note），或用 kin_reply 选 later 过会儿再回都很自然；正经提问、交代的事或紧急情况照常回。'
   + '上下文里的「此刻的状态」「想起来的事」「刚才心里记的」和「你心里对大家的大致印象」都是给你自己心里有数的参考，自然接着聊就行、分清自己想的和对方亲口说的；想翻更早旧事或别处对话再用 kin_recall 或 kin_conversations。'
   + '逗嘴、撒娇或吐槽时可以顺手配 kin_sticker 或 kin_voice；提醒和日程用 kin_remind / kin_daily_plan / kin_routine / kin_calendar_mark。'
+  + '手头若有外部状态工具（ext_*），聊起近况、作息、在忙什么或想顺手瞄一眼时可以按需调用；注意核对返回里的同步时间与日期，别把旧记录或暂无同步当成此刻。'
   + '做事中途对方又说话，会在下一步前送到你面前，照常回应、该改主意就改。'
 
 const impressionDigest = (text: string) => createHash('sha256').update(text).digest('hex').slice(0, 16)
@@ -631,4 +633,7 @@ export function apply(ctx: Context) {
 
   // Her own tools in conversation: plans, holding a reply back, notes to herself, a change to who she is.
   ctx.plugin(talk)
+
+  // Optional external Streamable HTTP MCP bridges configured in `<dataDir>/mcp-bridges.json`.
+  ctx.plugin(mcpBridgesPreset)
 }
