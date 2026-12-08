@@ -1,3 +1,13 @@
+## 2026-12-08 — Tiered volatile KV-cache ordering, delivery guidance & safe proposal normalization
+
+- **Tiered stability ordering for appraisal volatile block (`b1`) and `submit_event_digest`** (`core/src/kin_mind/appraisal.py`, `core/src/kin_mind/lifecycle.py`, `core/tests/business/test_kv_cache_and_prompt_diet.py`):
+  - Serialize `blocks[1]` (`volatile_part`) in stability-tiered order so slow-changing context (`plans`, `play`, `memory_delta` candidates, `recent_dreams`, `recent_reflections`, `private_role_notes`, `recent_dialogue`, `workspace_activity`, `recipient_targets`, and `state_delta` `concerns`/`desires`/`decisions`) sits ahead of per-minute/per-turn ticking fields (`dimensions`, `rhythm`, `as_of`, `memory_cursor`, `initiative_facts`, `recipient_timings`, `new_evidence`, `context_projection`, `stimulus`, `clock`, `turn_guidance`).
+  - Peel `context_projection` out of `blocks[0]` into the `blocks[1]` tail, and peel per-minute `interaction_timing` out of `recipient_targets` into `recipient_timings` and `initiative_facts` out of `autonomy_delta` so quiet-window appraisals preserve KV-cache hits across slow context.
+  - Preserve key order (`preserve_order=True`) on `submit_event_digest` so immutable `records` precede the mutating `event` summary.
+- **Reduce unnecessary `repair_appraisal` retries** (`core/src/kin_mind/appraisal.py`):
+  - Add lossless wire normalization (`_normalize_raw_proposal`) for common LLM tool-call quirks (`rhythm: {}`, nullable objects serialized as `"null"`/`""`/JSON object strings, and whole-number float/string/null `next_review_minutes`) while keeping structural mismatches strict.
+  - Append dynamic `DELIVERY_GUIDANCE` on `stimulus == "delivery"` (outside `static_system`) instructing the model to keep `concerns: []` and `rhythm: null` on receipt settlement.
+
 ## 2026-12-08 — Enrichment prompt diet & balanced companion outreach guidance
 
 - **Slim `memory-enrichment` payloads & stabilize enrichment system prefix** (`core/src/kin_mind/appraisal.py`, `core/tests/business/test_kv_cache_and_prompt_diet.py`):

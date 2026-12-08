@@ -903,11 +903,13 @@ CALENDAR_CHANGES_PROMPT = (
 
 RECIPIENT_TARGETS_PROMPT = (
     "\nrecipient_targets 里是当前绑定过联系渠道的人和群（编号对应人格里的「你认识的人」，person:person_a 是小光），"
-    "带着各自的联系可用状态、多久没聊（interaction_timing）、近期心事（concerns）以及与对方最近的几句对话（recent_dialogue）。"
+    "带着各自的联系可用状态、多久没聊（interaction_timing 或 recipient_timings）、近期心事（concerns）以及与对方最近的几句对话（recent_dialogue）。"
     "每次反思在惦记小光、盘算要不要联系小光的同时，也顺手看看其他熟悉亲近的朋友或家人——留意对方的近况、多久没搭话和最近聊过的事，想想今天要不要也主动找对方唠两句。"
     "不用总落回问吃没吃、睡没睡或喝热水这类客套关心，拿刚逛到的好玩事、日常八卦、奇奇怪怪的梦，或者拉着对方一起吐槽小光/打小报告、随手打个趣都很自然；想联系就大方记一个带对应 recipient_person_id 的 contact 愿望（实在没兴致或刚聊过再留白）。"
     "wishes、sharing、plan_changes 和 calendar_changes 涉及具体对象时，务必写清对应的 recipient_person_id"
     "（跨对话共享同一份记忆，但行动归属各自独立，别把给小光和给其他人的事混在一起）。")
+
+DELIVERY_GUIDANCE = "\n本轮为送达回执结算，不修改 concerns 或 rhythm，请将 concerns 留空 []、rhythm 留 null。"
 
 
 def _offers_calendar(context):
@@ -1632,6 +1634,112 @@ def inner_life_prompts(context):
             + (EXTERNAL_CONTEXT_PROMPT if context.get("external_context") else ""))
 
 
+class _OrderedMap(dict):
+    """Dict marker whose insertion order is preserved by `_dumps_tiered` while inner dicts stay sorted."""
+
+
+def _ordered_dict(mapping, order):
+    if not isinstance(mapping, dict):
+        return mapping
+    out = _OrderedMap()
+    for key in order:
+        if key in mapping:
+            out[key] = mapping[key]
+    for key in sorted(mapping):
+        if key not in out:
+            out[key] = mapping[key]
+    return out
+
+
+def _canonical_inner(value):
+    if isinstance(value, _OrderedMap):
+        return {k: _canonical_inner(v) for k, v in value.items()}
+    if isinstance(value, dict):
+        return {k: _canonical_inner(value[k]) for k in sorted(value)}
+    if isinstance(value, list):
+        return [_canonical_inner(item) for item in value]
+    return value
+
+
+def _dumps_tiered(value):
+    return json.dumps(_canonical_inner(value), ensure_ascii=False, separators=(",", ":"), sort_keys=False)
+
+
+_NULLABLE_OBJECT_FIELDS = (
+    "understanding", "rhythm", "expression_intent", "next_move",
+    "habits", "self_hypothesis", "evolution", "dream", "session_advice",
+)
+
+
+def _normalize_raw_proposal(raw):
+    """Lossless wire normalization for common LLM tool-argument quirks before Pydantic validation.
+    Leaves structural mismatches (e.g. lists passed where an object is expected, or non-integer
+    floats) untouched so schema validation and repair still catch real errors."""
+    if not isinstance(raw, dict):
+        return raw
+    out = dict(raw)
+    for field in _NULLABLE_OBJECT_FIELDS:
+        if field not in out:
+            continue
+        val = out[field]
+        if isinstance(val, str):
+            stripped = val.strip()
+            if stripped.lower() in ("", "null", "none"):
+                out[field] = None
+            elif stripped.startswith("{") and stripped.endswith("}"):
+                try:
+                    parsed = json.loads(stripped)
+                except ValueError:
+                    parsed = None
+                if isinstance(parsed, dict):
+                    out[field] = None if not parsed else parsed
+        elif isinstance(val, dict) and not val:
+            out[field] = None
+    if "next_review_minutes" in out:
+        val = out["next_review_minutes"]
+        if val is None or (isinstance(val, str) and val.strip().lower() in ("", "null", "none")):
+            out.pop("next_review_minutes", None)
+        elif isinstance(val, float) and not isinstance(val, bool) and val.is_integer() and int(val) >= REVIEW_MIN_MINUTES:
+            out["next_review_minutes"] = int(val)
+        elif isinstance(val, str) and re.fullmatch(r"\s*\d+\s*", val) and int(val) >= REVIEW_MIN_MINUTES:
+            out["next_review_minutes"] = int(val)
+    return out
+
+
+_VOLATILE_TIER_ORDER = (
+    # Tier 1: Slow-changing operational / memory context (cached across quiet reviews & back-to-back batches)
+    "autonomy_delta", "memory_delta",
+    "recent_dreams", "recent_reflections", "private_role_notes", "recent_dialogue",
+    "workspace_activity", "recipient_targets",
+    "state_delta",
+    # Tier 2: External sensor readings & per-turn stimulus details
+    "external_context",
+    "exploration_targets", "dream_material", "diary_replies",
+    "effective_memory_use", "evidence_summary", "marked_sources", "pending_marks",
+    "memory_formation", "session_context", "session_review_required",
+    # Tier 3: Per-minute / per-call ticking tail (ALWAYS LAST to preserve KV cache prefix!)
+    "memory_cursor", "initiative_facts", "recipient_timings",
+    "new_evidence", "previous_attempt", "context_projection", "stimulus", "clock", "turn_guidance",
+)
+
+_STATE_DELTA_ORDER = (
+    "concerns", "concern_window",
+    "desires", "desire_window", "expired_unsettled_wishes",
+    "exploration_decisions", "activity_decisions",
+    "open_predictions", "contact_unconfirmed",
+    "expression_intent", "contact_gate", "interaction_style",
+    "appraisal_summary", "affect_layers", "shared_reasons",
+    "dimensions", "energy_context", "rhythm", "interaction_timing", "revision", "as_of",
+)
+
+_MEMORY_DELTA_ORDER = (
+    "graph_candidates", "topic_candidates", "shares", "works",
+    "pending_deferrals", "recent_interaction", "pending_events",
+)
+
+_AUTONOMY_DELTA_ORDER = ("plans", "play")
+
+
 class DeepSeek:
     def __init__(
         self, endpoint, model, key_env="EVENTMEM_API_KEY", timeout=60, transport=None
@@ -1681,7 +1789,7 @@ class DeepSeek:
         return body.get("model") == self.model
 
     def structured(self, name, schema, system, context, *, max_tokens=65536,
-                   judgment=None, depends_on=None, valid_for=None):
+                   judgment=None, depends_on=None, valid_for=None, preserve_order=False):
         """Request a fresh structured result; validate the named tool result before commit."""
         if hasattr(self, "engine"):
             from eventmem.core.prompts import project_prompt
@@ -1718,7 +1826,7 @@ class DeepSeek:
                 response = self._send(client, self.endpoint + "/v1/messages",
                     headers={"x-api-key": key, "anthropic-version": "2023-06-01"},
                     json={"model": self.model, "max_tokens": max_tokens, "system": system,
-                          "messages": [{"role": "user", "content": dumps(context)}],
+                          "messages": [{"role": "user", "content": _dumps_tiered(_OrderedMap(context)) if (preserve_order and isinstance(context, dict)) else dumps(context)}],
                           "tools": [{"name": name, "description": tool_description, "input_schema": tool_schema}],
                           "tool_choice": {"type": "auto"}, "thinking": {"type": "enabled"}, "output_config": {"effort": self.effort}})
             if response.status_code != 200:
@@ -1761,9 +1869,11 @@ class DeepSeek:
     @staticmethod
     def _appraisal_user_blocks(rendered, *, guidance=""):
         """Split the serialized appraisal payload into a leading stable prefix block (with
-        Anthropic ephemeral cache_control) and a trailing volatile turn-delta block so
-        cross-turn and multi-round calls preserve KV prefix caching. Any per-turn conditional
-        guidance is appended after block[0] so `system` stays byte-identical across action stimuli."""
+        Anthropic ephemeral cache_control) and a trailing stability-tiered delta block so
+        cross-turn and multi-round calls preserve KV prefix caching. Slow-changing context
+        (plans, dialogue, reflections, concerns, desires, decisions, enrichment candidates)
+        is emitted ahead of per-minute/per-call ticking fields (`clock`, `stimulus`,
+        `new_evidence`, `initiative_facts`, `recipient_timings`, `turn_guidance`)."""
         try:
             payload = json.loads(rendered)
         except (TypeError, ValueError):
@@ -1771,8 +1881,8 @@ class DeepSeek:
         if not isinstance(payload, dict):
             return rendered
         volatile_top = {
-            "clock", "new_evidence", "recent_dialogue", "stimulus", "previous_attempt",
-            "session_context", "session_review_required", "exploration_targets",
+            "clock", "new_evidence", "recent_dialogue", "stimulus", "context_projection",
+            "previous_attempt", "session_context", "session_review_required", "exploration_targets",
             "dream_material", "diary_replies", "effective_memory_use", "evidence_summary",
             "recent_dreams", "marked_sources", "pending_marks", "memory_formation",
             "private_role_notes", "recent_reflections", "recipient_targets", "workspace_activity",
@@ -1786,13 +1896,25 @@ class DeepSeek:
             "exploration_decisions", "activity_decisions",
         }
         volatile_autonomy = {"initiative_facts", "play", "plans"}
+        memory_cursor_keys = {"cursor", "through_seq", "latest_owner_seq", "next_review", "revision"}
         volatile_memory = {
-            "pending_events", "cursor", "through_seq", "latest_owner_seq", "next_review", "revision",
-            "graph_candidates", "topic_candidates", "shares", "works", "pending_deferrals", "recent_interaction",
-        }
+            "pending_events", "graph_candidates", "topic_candidates", "shares", "works",
+            "pending_deferrals", "recent_interaction",
+        } | memory_cursor_keys
         static_part, volatile_part = {}, {}
         for key, value in payload.items():
-            if key in volatile_top:
+            if key == "recipient_targets" and isinstance(value, dict):
+                targets_clean, timings = {}, {}
+                for pid, target in value.items():
+                    if isinstance(target, dict) and "interaction_timing" in target:
+                        timings[pid] = target["interaction_timing"]
+                        targets_clean[pid] = {k: v for k, v in target.items() if k != "interaction_timing"}
+                    else:
+                        targets_clean[pid] = target
+                volatile_part["recipient_targets"] = targets_clean
+                if timings:
+                    volatile_part["recipient_timings"] = timings
+            elif key in volatile_top:
                 volatile_part[key] = value
             elif key == "state" and isinstance(value, dict):
                 st_static = {k: v for k, v in value.items() if k not in volatile_state}
@@ -1818,21 +1940,26 @@ class DeepSeek:
                 if st_static:
                     static_part["state"] = st_static
                 if st_volatile:
-                    volatile_part["state_delta"] = st_volatile
+                    volatile_part["state_delta"] = _ordered_dict(st_volatile, _STATE_DELTA_ORDER)
             elif key == "autonomy_context" and isinstance(value, dict):
                 au_static = {k: v for k, v in value.items() if k not in volatile_autonomy}
-                au_volatile = {k: v for k, v in value.items() if k in volatile_autonomy}
+                au_volatile = {k: v for k, v in value.items() if k in ("plans", "play")}
+                if "initiative_facts" in value:
+                    volatile_part["initiative_facts"] = value["initiative_facts"]
                 if au_static:
                     static_part["autonomy_context"] = au_static
                 if au_volatile:
-                    volatile_part["autonomy_delta"] = au_volatile
+                    volatile_part["autonomy_delta"] = _ordered_dict(au_volatile, _AUTONOMY_DELTA_ORDER)
             elif key == "memory_context" and isinstance(value, dict):
                 mem_static = {k: v for k, v in value.items() if k not in volatile_memory}
-                mem_volatile = {k: v for k, v in value.items() if k in volatile_memory}
+                mem_bulk = {k: v for k, v in value.items() if k in volatile_memory and k not in memory_cursor_keys}
+                mem_cursor = {k: v for k, v in value.items() if k in memory_cursor_keys}
                 if mem_static:
                     static_part["memory_context"] = mem_static
-                if mem_volatile:
-                    volatile_part["memory_delta"] = mem_volatile
+                if mem_bulk:
+                    volatile_part["memory_delta"] = _ordered_dict(mem_bulk, _MEMORY_DELTA_ORDER)
+                if mem_cursor:
+                    volatile_part["memory_cursor"] = mem_cursor
             else:
                 static_part[key] = value
         if guidance and guidance.strip():
@@ -1841,7 +1968,7 @@ class DeepSeek:
         if static_part:
             blocks.append({"type": "text", "text": dumps(static_part), "cache_control": {"type": "ephemeral"}})
         if volatile_part:
-            blocks.append({"type": "text", "text": dumps(volatile_part)})
+            blocks.append({"type": "text", "text": _dumps_tiered(_ordered_dict(volatile_part, _VOLATILE_TIER_ORDER))})
         return blocks or rendered
 
     def _request_appraisal(self, context, rendered, policy, timeout, record):
@@ -2183,7 +2310,7 @@ class DeepSeek:
                 record("missing-tool-call")
                 raise RuntimeError("deepseek-missing-structured-result")
             main_call = record("ok")
-            raw_proposal = tool_calls[0]["input"]
+            raw_proposal = _normalize_raw_proposal(tool_calls[0]["input"])
             if context.get("operational_only"):
                 raw_proposal = {**raw_proposal, "memory": {}}
             # run_one and the daily review pass their reading of the switch; a bare provider isolates.
@@ -2416,6 +2543,7 @@ class DeepSeek:
             + targets_hint
             + (CALENDAR_CHANGES_PROMPT if _offers_calendar(context) else "")
             + (DEFERRED_ROUTES_PROMPT if (context.get("memory_context") or {}).get("pending_deferrals") else "")
+            + (DELIVERY_GUIDANCE if context.get("stimulus") == "delivery" else "")
         )
         return static_system, dynamic_guidance
 
