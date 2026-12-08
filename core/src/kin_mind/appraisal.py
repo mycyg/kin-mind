@@ -903,8 +903,9 @@ CALENDAR_CHANGES_PROMPT = (
 
 RECIPIENT_TARGETS_PROMPT = (
     "\nrecipient_targets 里是当前绑定过联系渠道的人和群（编号对应人格里的「你认识的人」，person:person_a 是小光），"
-    "带着各自的联系可用状态、多久没聊（interaction_timing）以及与对方最近的几句对话（recent_dialogue）。"
-    "安静回看时除了小光，如果想起哪位熟悉的朋友或家人好一阵没搭话、或者刚好有件轻松的小事想分享，也可以自然为对方记一个带对应 recipient_person_id 的 contact 愿望（不用为了凑次数勉强发）。"
+    "带着各自的联系可用状态、多久没聊（interaction_timing）、近期心事（concerns）以及与对方最近的几句对话（recent_dialogue）。"
+    "每次反思在惦记小光、盘算要不要联系小光的同时，也顺手看看其他熟悉亲近的朋友或家人——留意对方的近况、多久没搭话和最近聊过的事，想想今天要不要也主动找对方唠两句。"
+    "不用总落回问吃没吃、睡没睡或喝热水这类客套关心，拿刚逛到的好玩事、日常八卦、奇奇怪怪的梦，或者拉着对方一起吐槽小光/打小报告、随手打个趣都很自然；想联系就大方记一个带对应 recipient_person_id 的 contact 愿望（实在没兴致或刚聊过再留白）。"
     "wishes、sharing、plan_changes 和 calendar_changes 涉及具体对象时，务必写清对应的 recipient_person_id"
     "（跨对话共享同一份记忆，但行动归属各自独立，别把给小光和给其他人的事混在一起）。")
 
@@ -1101,22 +1102,53 @@ def _appraisal_context(context):
             autonomy["procedures"] = {**procs, "procedures": [appraisal_procedure(p) for p in procs["procedures"]]}
         result["autonomy_context"] = autonomy
     if isinstance(context.get("memory_context"), dict):
+        historical_ctx = context.get("stimulus") in {"memory-backfill", "memory-enrichment"}
         memory_context = dict(context["memory_context"])
-        shares = []
-        for original_share in memory_context.get("shares", []):
-            share = dict(original_share)
-            receipt = share.pop("assessment_receipt", None)
-            if receipt:
-                # Per-request token accounting is durable audit data. Repeating
-                # it for every share adds no evidence about what was delivered.
-                share["assessment_provenance"] = {k: receipt[k] for k in
-                    ("provider", "model", "verified_at", "agent_version") if k in receipt}
-            shares.append(share)
-        memory_context["shares"] = shares
-        memory_context["graph_candidates"] = [{k:n[k] for k in ("id", "kind", "title", "text", "revision", "content_version", "owner_id", "source_ids", "record_ids", "identity_evidence", "basis", "occurred_at", "created_by", "needs_review", "share_coverage") if k in n} for n in memory_context.get("graph_candidates", [])]
+        if historical_ctx:
+            # HistoryAssessment only organizes memory/graph/events; works & shares are action-lane data.
+            memory_context["works"] = []
+            memory_context["shares"] = []
+        else:
+            shares = []
+            for original_share in memory_context.get("shares", []):
+                share = dict(original_share)
+                receipt = share.pop("assessment_receipt", None)
+                if receipt:
+                    # Per-request token accounting is durable audit data. Repeating
+                    # it for every share adds no evidence about what was delivered.
+                    share["assessment_provenance"] = {k: receipt[k] for k in
+                        ("provider", "model", "verified_at", "agent_version") if k in receipt}
+                shares.append(share)
+            memory_context["shares"] = shares
+        raw_graph = memory_context.get("graph_candidates", [])
+        if historical_ctx and len(raw_graph) > 12:
+            deferred_ids = {
+                entry.get("event_id")
+                for entry in (memory_context.get("pending_deferrals") or [])
+                if isinstance(entry, dict) and entry.get("event_id")
+            }
+            kept_graph, extra_graph = [], []
+            for n in raw_graph:
+                if not isinstance(n, dict):
+                    continue
+                if n.get("kind") == "event" or n.get("id") in deferred_ids:
+                    kept_graph.append(n)
+                elif len(extra_graph) < 12:
+                    extra_graph.append(n)
+            raw_graph = kept_graph + extra_graph
+        gc_keys = (
+            ("id", "kind", "title", "text", "revision", "content_version", "owner_id", "source_ids", "record_ids", "identity_evidence", "basis", "occurred_at", "created_by", "needs_review")
+            if historical_ctx else
+            ("id", "kind", "title", "text", "revision", "content_version", "owner_id", "source_ids", "record_ids", "identity_evidence", "basis", "occurred_at", "created_by", "needs_review", "share_coverage")
+        )
+        memory_context["graph_candidates"] = [{k: n[k] for k in gc_keys if k in n} for n in raw_graph]
         for node in memory_context["graph_candidates"]:
             if node.get("title") == node.get("text"):
                 node.pop("title", None)
+            if historical_ctx:
+                for id_key in ("source_ids", "record_ids"):
+                    if isinstance(node.get(id_key), list) and len(node[id_key]) > 3:
+                        node[id_key] = node[id_key][-3:]
             if node.get("share_coverage"):
                 coverage=node["share_coverage"]
                 node["share_coverage"]={k:coverage[k] for k in ("state","version","last_shared_at","shared","total","visibility","coverage_scope","absence_means","unsolicited_share_eligible","unsolicited_share_default") if k in coverage}
@@ -1129,6 +1161,15 @@ def _appraisal_context(context):
             # The fresh public window has its own protected space. Frozen
             # batch evidence remains stable across heavy preparation retries.
             memory_context["recent_interaction"] = []
+        elif historical_ctx and isinstance(memory_context.get("recent_interaction"), list):
+            memory_context["recent_interaction"] = [
+                {
+                    **{k: item[k] for k in ("id", "kind", "speaker_person_id", "recipient_person_id", "occurred_at") if k in item},
+                    **({"text": str(item["text"])[:240]} if item.get("text") else {}),
+                }
+                for item in memory_context["recent_interaction"][-6:]
+                if isinstance(item, dict)
+            ]
     if not isinstance(context.get("state"), dict):
         return result
     original = context["state"]
@@ -2340,13 +2381,15 @@ class DeepSeek:
                 + persona_prompt(policy)
                 + ("\n本轮仅提交当前情绪、感想与日记（understanding）、愿望、心事、习惯和行动判断。memory留空，图谱与长材料整理由独立队列继续；历史积压不是等待联系的理由。参考最新互动处理旧证据，已完成事项保持历史。" if context.get("operational_only") else "")
                 + "".join("\n" + self._section_prompt(name) for name in self._sections(context))
-                + inner_life_prompts(context)
-                + (CALENDAR_CHANGES_PROMPT if _offers_calendar(context) else "")
                 + "\nclock 是本轮宿主当前时间，历史 occurred_at 是事件时间，received_at 是收到或记录时间。recent_dialogue 保留最近多轮公开问答；旧话不能当成刚收到的新消息。exploration_targets 指定本次应结算的探索结果，其他探索仅作背景。"
                 + (RECALL_PROMPT if self._recall_scope(context) else "")
+            )
+            hist_dyn = (
+                inner_life_prompts(context)
+                + (CALENDAR_CHANGES_PROMPT if _offers_calendar(context) else "")
                 + (DEFERRED_ROUTES_PROMPT if (context.get("memory_context") or {}).get("pending_deferrals") else "")
             )
-            return hist_sys, ""
+            return hist_sys, hist_dyn
         sections = self._sections(context)
         static_sections = tuple(name for name in sections if name != "dream")
         static_system = (

@@ -63,6 +63,7 @@ export const INSTRUCTIONS = `眼下没人在等你回话。下面有你此刻的
 
 const GROUP = `群里有人在聊天，没有人 @ 你。想自然地接一句就接，不想就等；不必一条条回，拿不准就不说。只属于某个人的私事不在群里讲。`
 export const OWNER_PRIVATE_DRAFT_HINT = `面对小光时，想黏她、撒娇、吃醋、拌嘴吐槽、调情撩拨，或者拿刚做过的梦、逛到的好玩东西、小作品以及她最近电脑里忙活的事去搭话/给建议/嘴毒调侃她，都可以大方直接地开口，三言两语像微信一样轻快；眼下没什么想说的，选 wait 留白也很好。`
+export const COMPANION_PRIVATE_DRAFT_HINT = `面对其他熟悉亲近的朋友或家人时，不用端着客套，也别老是只顾着问吃没吃、睡没睡或叮嘱喝热水；像一家人或铁哥们一样随手分享日常八卦、刚逛到的好玩事、奇奇怪怪的梦，或者拉着对方一起吐槽小光/打小报告、发张梗图打招呼，一两条短气泡轻快自然地搭话；眼下实在没兴致或刚聊过，选 wait 留白也很好。`
 
 export async function draft(host: Host, occasion: Occasion): Promise<{ decision: Decision; shown: string[] }> {
   const kin = host.ctx.get('kin')!
@@ -92,8 +93,10 @@ export async function draft(host: Host, occasion: Occasion): Promise<{ decision:
     occasion.unknown?.length ? '结果还没确认的消息（可能已经送到，会按原来的编号核对，不要换个说法再发一遍）：' + JSON.stringify(occasion.unknown) : '',
     occasion.group?.length ? '群里的新消息：\n' + occasion.group.join('\n') : '',
   ].filter(Boolean).join('\n\n')
-  const ownerHint = occasion.scope.recipient_person_id === OWNER ? OWNER_PRIVATE_DRAFT_HINT + '\n\n' : ''
-  const system = kin.persona() + '\n\n' + (occasion.group ? GROUP + '\n\n' : '') + ownerHint + INSTRUCTIONS
+  const relationHint = occasion.group
+    ? ''
+    : (occasion.scope.recipient_person_id === OWNER ? OWNER_PRIVATE_DRAFT_HINT : COMPANION_PRIVATE_DRAFT_HINT) + '\n\n'
+  const system = kin.persona() + '\n\n' + (occasion.group ? GROUP + '\n\n' : '') + relationHint + INSTRUCTIONS
   const messages: RequestMessage[] = [{ role: 'user', content: [{ type: 'text', text: facts }] } as RequestMessage]
   const next = host.load<Record<Lane, Route[]>>('models.json', { chat: [], task: [] }).chat[1]
   let decision: Decision | undefined

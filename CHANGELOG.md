@@ -1,3 +1,12 @@
+## 2026-12-08 — Enrichment prompt diet & balanced companion outreach guidance
+
+- **Slim `memory-enrichment` payloads & stabilize enrichment system prefix** (`core/src/kin_mind/appraisal.py`, `core/tests/business/test_kv_cache_and_prompt_diet.py`):
+  - Omit action-only `works`, `shares`, and per-node `share_coverage` from `memory-history-v1` projections, retain all `event` and deferred-route `graph_candidates` while capping extra non-event candidates to 12 and per-node `source_ids`/`record_ids` to the last 3, and compact `recent_interaction` to the last 6 concise turns.
+  - Move `DEFERRED_ROUTES_PROMPT` into `dynamic_guidance` for historical enrichment calls so `system` stays byte-identical across enrichment batches with or without `pending_deferrals`.
+- **Warmer, natural companion outreach prompts** (`core/src/kin_mind/appraisal.py`, `kin/src/contact/draft.ts`):
+  - Update `RECIPIENT_TARGETS_PROMPT` so reflective reviews consider close bound contacts alongside 小光 (noticing their recent state and silence hours, sharing fun finds, gossip, dreams, or lighthearted teasing rather than defaulting to repetitive routine check-ins).
+  - Add `COMPANION_PRIVATE_DRAFT_HINT` in `draft.ts` for non-owner private chats while keeping adult intimacy strictly scoped to `OWNER_PRIVATE_DRAFT_HINT`.
+
 ## 2026-12-08 — Unified action-lane KV cache prefix & volatile appraisal payload diet
 
 - **Eliminate cross-stimulus KV-cache misses across action-lane appraisals** (`core/src/kin_mind/appraisal.py`, `core/tests/business/test_kv_cache_and_prompt_diet.py`):

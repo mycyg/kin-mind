@@ -120,3 +120,53 @@ def test_operational_appraisal_context_slims_concerns_decisions_and_rhythm():
     assert len(st["exploration_decisions"]) == 6
     assert len(st["activity_decisions"]) == 6
     assert len(st["rhythm"]["interactions"]["recent_windows"]) == 4
+
+
+def test_memory_enrichment_slims_candidates_and_keeps_system_cache_stable():
+    ds = DeepSeek("https://api.deepseek.com", "deepseek-chat")
+    policy = {"instructions": "Synthetic persona instructions."}
+    base_enr = {
+        "stimulus": "memory-enrichment",
+        "operational_only": False,
+        "state": {"scope": {"world": "w"}, "revision": 2},
+        "memory_context": {
+            "works": [{"id": "w1", "title": "unused in history"}],
+            "shares": [{"id": "s1", "text": "unused in history"}],
+            "graph_candidates": [
+                {"id": "ev_1", "kind": "event", "title": "Ongoing event", "text": "e1", "revision": 1, "source_ids": ["s1", "s2", "s3", "s4", "s5"]},
+                {"id": "def_1", "kind": "finding", "title": "Deferred item", "text": "d1", "revision": 1, "share_coverage": {"state": "unshared"}},
+                *[
+                    {"id": f"f_{i}", "kind": "finding", "title": f"Finding {i}", "text": f"text {i}", "revision": 1, "share_coverage": {"state": "unshared"}}
+                    for i in range(20)
+                ],
+            ],
+            "pending_deferrals": [{"event_id": "def_1"}],
+            "recent_interaction": [
+                {"id": f"r_{i}", "kind": "owner-message", "speaker_person_id": "person:person_a", "occurred_at": f"2026-12-07T00:{i:02d}:00Z", "text": "x" * 300, "extra_meta": "drop"}
+                for i in range(15)
+            ],
+        },
+    }
+    plain_enr = {**base_enr, "memory_context": {**base_enr["memory_context"], "pending_deferrals": []}}
+
+    # Static system for memory-enrichment stays byte-identical regardless of pending_deferrals.
+    sys_plain, dyn_plain = ds._system_parts(plain_enr, policy)
+    sys_def, dyn_def = ds._system_parts(base_enr, policy)
+    assert sys_plain == sys_def
+    assert A.DEFERRED_ROUTES_PROMPT not in sys_def
+    assert A.DEFERRED_ROUTES_PROMPT in dyn_def
+    assert A.DEFERRED_ROUTES_PROMPT in ds._system(base_enr, policy)
+
+    # _appraisal_context strips works/shares/share_coverage, keeps events + deferred, caps extras & recent_interaction.
+    proj = A._appraisal_context(base_enr)
+    mc = proj["memory_context"]
+    assert mc["works"] == [] and mc["shares"] == []
+    ids = [n["id"] for n in mc["graph_candidates"]]
+    assert "ev_1" in ids and "def_1" in ids
+    assert len(ids) == 14  # 1 event + 1 deferred + 12 extra non-event candidates
+    assert all("share_coverage" not in n for n in mc["graph_candidates"])
+    ev_node = next(n for n in mc["graph_candidates"] if n["id"] == "ev_1")
+    assert ev_node["source_ids"] == ["s3", "s4", "s5"]
+    assert len(mc["recent_interaction"]) == 6
+    assert all(len(item["text"]) <= 240 and "extra_meta" not in item for item in mc["recent_interaction"])
+    assert "recipient_targets" in A.RECIPIENT_TARGETS_PROMPT and "八卦" in A.RECIPIENT_TARGETS_PROMPT

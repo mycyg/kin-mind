@@ -573,6 +573,12 @@ describe('contact/draft.ts — balanced outreach guidance & references parsing',
     assert.match(draftMod.INSTRUCTIONS, /activity_ref/)
   })
 
+  it('guides non-owner companion private drafts toward playful sharing without owner-only intimacy', () => {
+    assert.match(draftMod.COMPANION_PRIVATE_DRAFT_HINT, /八卦|吐槽|好玩|梦/)
+    assert.match(draftMod.COMPANION_PRIVATE_DRAFT_HINT, /wait/)
+    assert.doesNotMatch(draftMod.COMPANION_PRIVATE_DRAFT_HINT, /调情|撩拨/)
+  })
+
   it('decide() preserves valid references and drops malformed or empty placeholder references', () => {
     const valid = draftMod.decide(JSON.stringify({
       action: 'send',
