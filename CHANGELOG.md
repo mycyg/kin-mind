@@ -1,3 +1,11 @@
+## 2026-12-08 — Unified action-lane KV cache prefix & volatile appraisal payload diet
+
+- **Eliminate cross-stimulus KV-cache misses across action-lane appraisals** (`core/src/kin_mind/appraisal.py`, `core/tests/business/test_kv_cache_and_prompt_diet.py`):
+  - Add `DeepSeek._wire_schema()` so `submit_appraisal` keeps a byte-identical JSON schema across `idle-review`, `interaction-batch`, `delivery`, `exploration-result`, `plan-review`, and other operational action appraisals (avoiding the char-3,058 schema divergence caused by toggling `next_move` between optional and `required`, while preserving `next_move` requirement enforcement via trailing turn guidance and keeping `DeepSeek._schema()` / `NativeReview` unchanged).
+  - Add `DeepSeek._system_parts()` to keep the API `system` prompt byte-identical across operational action stimuli and move per-turn conditional guidance (`inner_life_prompts`, `recipient_targets`, `calendar_changes`, `pending_deferrals`, `dream`, `session_advice`) into a trailing text block after cached `block[0]`.
+- **Trim volatile `block[1]` bloat on operational action appraisals** (`core/src/kin_mind/appraisal.py`):
+  - Apply the 12-concern decision window to `operational_only=True` reviews (previously defaulting to 32 when `memory_context` was empty), cap per-concern `evidence_ids` to the 4 most recent refs, cap `exploration_decisions` / `activity_decisions` to the 6 most recent active entries, and cap `rhythm.interactions.recent_windows` to the last 4 windows (~50% reduction in uncached `idle-review` `state_delta` tokens while preserving all concern timestamps and DB history).
+
 ## 2026-12-07 — Opt-in writable background workspace exploration & Settings permission controls
 
 - **Opt-in read/edit/create mode for background `computer` exploration** (`kin/src/steward/{workspace-watch,helpers,explore}.ts`, `kin/src/index.ts`, `core/src/kin_mind/{host,appraisal,exploration,dsh_executor}.py`, `kin/test/workspace-watch.test.mjs`, `core/tests/business/test_workspace_writable.py`):

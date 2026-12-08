@@ -1150,9 +1150,40 @@ def _appraisal_context(context):
     for dec_key in ("exploration_decisions", "activity_decisions"):
         dec_val = state.get(dec_key)
         if isinstance(dec_val, dict):
-            state[dec_key] = {k: appraisal_decision(v) for k, v in dec_val.items()}
+            items = list(dec_val.items())
+            if context.get("operational_only") and len(items) > 6:
+                items = sorted(
+                    items,
+                    key=lambda kv: (
+                        (kv[1].get("decision") != "skip") if isinstance(kv[1], dict) else False,
+                        (kv[1].get("updated_at") or "") if isinstance(kv[1], dict) else "",
+                        str(kv[0]),
+                    ),
+                    reverse=True,
+                )[:6]
+            state[dec_key] = {k: appraisal_decision(v) for k, v in items}
         elif isinstance(dec_val, list):
-            state[dec_key] = [appraisal_decision(v) for v in dec_val]
+            items = list(dec_val)
+            if context.get("operational_only") and len(items) > 6:
+                items = sorted(
+                    items,
+                    key=lambda d: (
+                        (d.get("decision") != "skip") if isinstance(d, dict) else False,
+                        (d.get("updated_at") or "") if isinstance(d, dict) else "",
+                        str((d.get("id") or d.get("exploration_id") or "") if isinstance(d, dict) else ""),
+                    ),
+                    reverse=True,
+                )[:6]
+            state[dec_key] = [appraisal_decision(v) for v in items]
+    if context.get("operational_only") and isinstance(state.get("rhythm"), dict):
+        interactions = state["rhythm"].get("interactions")
+        if isinstance(interactions, dict) and isinstance(interactions.get("recent_windows"), list) and len(interactions["recent_windows"]) > 4:
+            state["rhythm"] = {
+                **state["rhythm"],
+                "interactions": {**interactions, "recent_windows": interactions["recent_windows"][-4:]},
+            }
+        elif isinstance(interactions, list) and len(interactions) > 4:
+            state["rhythm"] = {**state["rhythm"], "interactions": interactions[-4:]}
     if isinstance(state.get("contact_unconfirmed"), list):
         state["contact_unconfirmed"] = [unlisted(u) for u in state["contact_unconfirmed"]]
     state["dimensions"] = {}
@@ -1219,8 +1250,10 @@ def _appraisal_context(context):
     chosen = sorted(concerns, key=lambda c: (
         c["id"] in relevant, c["id"] in linked,
         c["status"] in {"active", "easing"}, c.get("updated_at", ""), c["id"],
-    ), reverse=True)[:12 if context.get("memory_context") else 32]
-    state["concerns"] = [{**{k: c.get(k) for k in ("id", "key", "kind", "content", "topic", "target", "intensity", "status", "basis", "confidence", "revision", "evidence_ids", "needs_review", "owner_request")},
+    ), reverse=True)[:12 if (context.get("memory_context") or context.get("operational_only")) else 32]
+    compact_op = bool(context.get("operational_only"))
+    state["concerns"] = [{**{k: (c.get(k)[-4:] if (compact_op and k == "evidence_ids" and isinstance(c.get(k), list) and len(c.get(k)) > 4) else c.get(k))
+                             for k in ("id", "key", "kind", "content", "topic", "target", "intensity", "status", "basis", "confidence", "revision", "evidence_ids", "needs_review", "owner_request")},
                           # Preserve creation/update times so multi-day reviews never misread yesterday's "今天/早上" as today.
                           **{k: c[k] for k in ("created_at", "updated_at", "created_local_time", "updated_local_time", *TIMED_FIELDS) if c.get(k) is not None}} for c in chosen]
     state["concern_window"] = {"included": len(chosen), "total": len(concerns)}
@@ -1685,10 +1718,11 @@ class DeepSeek:
             raise RuntimeError("deepseek-network-error") from None
 
     @staticmethod
-    def _appraisal_user_blocks(rendered):
+    def _appraisal_user_blocks(rendered, *, guidance=""):
         """Split the serialized appraisal payload into a leading stable prefix block (with
         Anthropic ephemeral cache_control) and a trailing volatile turn-delta block so
-        cross-turn and multi-round calls preserve KV prefix caching."""
+        cross-turn and multi-round calls preserve KV prefix caching. Any per-turn conditional
+        guidance is appended after block[0] so `system` stays byte-identical across action stimuli."""
         try:
             payload = json.loads(rendered)
         except (TypeError, ValueError):
@@ -1760,6 +1794,8 @@ class DeepSeek:
                     volatile_part["memory_delta"] = mem_volatile
             else:
                 static_part[key] = value
+        if guidance and guidance.strip():
+            volatile_part["turn_guidance"] = guidance.strip()
         blocks = []
         if static_part:
             blocks.append({"type": "text", "text": dumps(static_part), "cache_control": {"type": "ephemeral"}})
@@ -1779,10 +1815,16 @@ class DeepSeek:
         `recall_receipt` for the receipt, named as a fork's tool reads are (CL6E-MM-04). A request of
         the reads that the endpoint refuses outright is asked again as the single call it was before
         them (`_without_reads`)."""
+        wire_schema, peeled_next_move = self._wire_schema(context)
         submit = {"name": "submit_appraisal", "description": "提交有来源的状态提案",
-                  "input_schema": self._schema(context)}
-        system, scope = self._system(context, policy), self._recall_scope(context)
-        user_content = self._appraisal_user_blocks(rendered)
+                  "input_schema": wire_schema}
+        system, dynamic_guidance = self._system_parts(context, policy)
+        if getattr(self, "event_continuation", False) and not context.get("operational_only"):
+            system += EVENT_CONTINUATION_PROMPT
+        if peeled_next_move:
+            dynamic_guidance = (dynamic_guidance + "\n本轮为 idle-review，submit_appraisal 的 next_move 字段必填且不能为 null。").strip()
+        scope = self._recall_scope(context)
+        user_content = self._appraisal_user_blocks(rendered, guidance=dynamic_guidance)
         messages, first, calls, rounds = [{"role": "user", "content": user_content}], time.monotonic(), [], []
         deadline = first + timeout
         post_budget_refusals = 0
@@ -2243,6 +2285,20 @@ class DeepSeek:
             self._sections(context), self._review_max(), self._required(context), self._timed(),
             self._skipped(context), self._sealing())
 
+    def _wire_schema(self, context):
+        """Keep `submit_appraisal` schema byte-identical across operational action stimuli (`idle-review`,
+        `interaction-batch`, `delivery`, `exploration-result`, `plan-review`, etc.) so KV prefix caching
+        is not invalidated by toggling `next_move` between nullable and required."""
+        required = self._required(context)
+        if (context.get("operational_only")
+                and context.get("stimulus") not in {"session-maintenance", "memory-backfill", "memory-enrichment", FOLLOW_UP}
+                and "next_move" in required):
+            wire_required = tuple(r for r in required if r != "next_move")
+            return (appraisal_schema(True, False, self._sections(context), self._review_max(),
+                                     wire_required, self._timed(), self._skipped(context), self._sealing()),
+                    True)
+        return self._schema(context), False
+
     def _required(self, context):
         """The offered sections this request must answer. The host names them for the attempt: one
         that includes an idle review states its contact decision in `next_move`."""
@@ -2269,30 +2325,61 @@ class DeepSeek:
         it was. A main-session fork never does: its transcript would keep the words."""
         return getattr(self, "sealing", False) is True and not getattr(type(self), "native_review", False)
 
-    def _system(self, context, policy):
+    def _system_parts(self, context, policy):
+        """Split system instructions into a cache-stable static prefix (`static_system`) and
+        per-turn conditional guidance (`dynamic_guidance`). `_request_appraisal` sends only
+        `static_system` in the API `system` field and appends `dynamic_guidance` after `block[0]`,
+        preserving KV prefix caching across `idle-review`, `interaction-batch`, `delivery`, etc."""
         if context.get("stimulus") == "session-maintenance":
-            return "根据本轮会话状态给出维护建议与原因。" + SESSION_ADVICE_PROMPT
+            return "根据本轮会话状态给出维护建议与原因。" + SESSION_ADVICE_PROMPT, ""
         historical = context.get("stimulus") in {"memory-backfill", "memory-enrichment"}
-        session_hint = SESSION_ADVICE_PROMPT if context.get("session_context") else ""
-        system = HISTORY_SYSTEM if historical else SYSTEM + (OWNER_INTIMACY_APPRAISAL_PROMPT if recipient.current() == recipient.person_a else "") + session_hint
-        # The memory instructions' own lines while their switches are on; nothing otherwise.
-        system += memory_formation.prompt(self._memory_rules(), operational=context.get("operational_only"))
-        targets_hint = ""
-        if not historical and context.get("recipient_targets") and not getattr(type(self), "native_review", False):
-            targets_hint = RECIPIENT_TARGETS_PROMPT
-            if recipient.current() != recipient.person_a:
-                targets_hint += f" 本轮默认对象是 {recipient.current()}，如果是给小光（person:person_a）或别人的，必须显式填写 recipient_person_id。"
-        return (system + persona_prompt(policy)
+        if historical:
+            hist_sys = (
+                HISTORY_SYSTEM
+                + memory_formation.prompt(self._memory_rules(), operational=context.get("operational_only"))
+                + persona_prompt(policy)
                 + ("\n本轮仅提交当前情绪、感想与日记（understanding）、愿望、心事、习惯和行动判断。memory留空，图谱与长材料整理由独立队列继续；历史积压不是等待联系的理由。参考最新互动处理旧证据，已完成事项保持历史。" if context.get("operational_only") else "")
-                + (TIMED_CONCERNS_PROMPT if self._timed() and not historical else "")
                 + "".join("\n" + self._section_prompt(name) for name in self._sections(context))
                 + inner_life_prompts(context)
-                + targets_hint
                 + (CALENDAR_CHANGES_PROMPT if _offers_calendar(context) else "")
                 + "\nclock 是本轮宿主当前时间，历史 occurred_at 是事件时间，received_at 是收到或记录时间。recent_dialogue 保留最近多轮公开问答；旧话不能当成刚收到的新消息。exploration_targets 指定本次应结算的探索结果，其他探索仅作背景。"
                 + (RECALL_PROMPT if self._recall_scope(context) else "")
                 + (DEFERRED_ROUTES_PROMPT if (context.get("memory_context") or {}).get("pending_deferrals") else "")
-                + ("\n" + SEALED_ENTRIES_PROMPT if self._sealing() and not historical else "")
+            )
+            return hist_sys, ""
+        sections = self._sections(context)
+        static_sections = tuple(name for name in sections if name != "dream")
+        static_system = (
+            SYSTEM
+            + (OWNER_INTIMACY_APPRAISAL_PROMPT if recipient.current() == recipient.person_a else "")
+            + memory_formation.prompt(self._memory_rules(), operational=context.get("operational_only"))
+            + persona_prompt(policy)
+            + ("\n本轮仅提交当前情绪、感想与日记（understanding）、愿望、心事、习惯和行动判断。memory留空，图谱与长材料整理由独立队列继续；历史积压不是等待联系的理由。参考最新互动处理旧证据，已完成事项保持历史。" if context.get("operational_only") else "")
+            + (TIMED_CONCERNS_PROMPT if self._timed() else "")
+            + "".join("\n" + self._section_prompt(name) for name in static_sections)
+            + "\nclock 是本轮宿主当前时间，历史 occurred_at 是事件时间，received_at 是收到或记录时间。recent_dialogue 保留最近多轮公开问答；旧话不能当成刚收到的新消息。exploration_targets 指定本次应结算的探索结果，其他探索仅作背景。"
+            + (RECALL_PROMPT if self._recall_scope(context) else "")
+            + ("\n" + SEALED_ENTRIES_PROMPT if self._sealing() else "")
+        )
+        targets_hint = ""
+        if context.get("recipient_targets") and not getattr(type(self), "native_review", False):
+            targets_hint = RECIPIENT_TARGETS_PROMPT
+            if recipient.current() != recipient.person_a:
+                targets_hint += f" 本轮默认对象是 {recipient.current()}，如果是给小光（person:person_a）或别人的，必须显式填写 recipient_person_id。"
+        dynamic_guidance = (
+            (SESSION_ADVICE_PROMPT if context.get("session_context") else "")
+            + ("\n" + self._section_prompt("dream") if "dream" in sections else "")
+            + inner_life_prompts(context)
+            + targets_hint
+            + (CALENDAR_CHANGES_PROMPT if _offers_calendar(context) else "")
+            + (DEFERRED_ROUTES_PROMPT if (context.get("memory_context") or {}).get("pending_deferrals") else "")
+        )
+        return static_system, dynamic_guidance
+
+    def _system(self, context, policy):
+        static_system, dynamic_guidance = self._system_parts(context, policy)
+        return (static_system
+                + dynamic_guidance
                 + (EVENT_CONTINUATION_PROMPT if getattr(self, "event_continuation", False) and not context.get("operational_only") else ""))
 
     def request_profile(self, context):
