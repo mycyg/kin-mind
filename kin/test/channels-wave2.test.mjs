@@ -335,6 +335,102 @@ describe('Wave 2 Security: kin_send_file sensitive path & destination target.id 
     assert.match(ok, /发过去了/)
     assert.equal(sentParts.at(-1).part.named, true)
   })
+
+  it('does not self-deadlock when a busy session hits a synchronous relay failure, and allows asked=true Feishu files to non-owner contacts', async () => {
+    const dir = mkdtempSync(join(tempRoot, 'send-deadlock-'))
+    const doc = join(dir, 'survey.docx')
+    writeFileSync(doc, 'synthetic docx bytes')
+    const sentParts = []
+    const appended = []
+    let releaseBusyTurn
+    const busyTurn = new Promise((resolve) => { releaseBusyTurn = resolve })
+    const fakeAgent = (sid) => {
+      const list = [{ type: 'system/message', data: {}, seq: 0, time: Date.now() }]
+      return {
+        session: {
+          id: sid,
+          surface: { nodes: [0] },
+          get seq() { return list.length },
+          eventAt: (i) => list[i],
+          append: (type, data) => {
+            const ev = { type, data, seq: list.length, time: Date.now() }
+            list.push(ev)
+            appended.push({ sid, msg: data })
+            return ev
+          },
+        },
+        // While the caller session is inside `kin_send_file`, `whenIdle()` CANNOT resolve until the tool returns!
+        whenIdle: () => (sid === 'sess-fs-owner' ? busyTurn : Promise.resolve()),
+        runMaintenance: async (fn) => fn(),
+      }
+    }
+    const fakeFeishu = {
+      id: 'feishu',
+      start: async () => {},
+      close: async () => {},
+      status: () => ({ state: 'connected' }),
+      send: async (to, part) => {
+        sentParts.push({ chat: to.chat, part })
+        if ('file' in part && part.kind === 'file' && !part.named) return { state: 'failed', reason: '飞书上只发对方点名要的文件' }
+        return { state: 'accepted', platformId: 'om-ok-1' }
+      },
+    }
+    const { host, provided } = makeHost({
+      dataDir: dir,
+      conversations: {
+        'feishu:fs-owner': { sessionId: 'sess-fs-owner', channel: 'feishu', recipient: 'person:person_a', address: { chat: 'fs-owner', kind: 'direct' }, title: '小光飞书' },
+        'feishu:fs-ming': { sessionId: 'sess-fs-ming', channel: 'feishu', recipient: 'person:ming', address: { chat: 'fs-ming', kind: 'direct' }, title: '小明飞书' },
+      },
+      files: {
+        'people.json': {
+          people: [
+            { id: 'person:person_a', name: '小光', proactive: true, accounts: { feishu: 'fs-owner' } },
+            { id: 'person:ming', name: '小明', proactive: true, accounts: { feishu: 'fs-ming' } },
+          ],
+          groups: [],
+        },
+        'contact.json': { enabled: true, quietStart: 0, quietEnd: 0, waitForReply: false, minGapMinutes: 0, maxPerDay: 10 },
+      },
+      services: {
+        sessionController: { resolveAgent: async (sid) => ({ agent: fakeAgent(sid) }) },
+        sessions: { flush: async () => {} },
+        kinTransports: {
+          get: (id) => (id === 'feishu' ? fakeFeishu : undefined),
+          onInbound: () => () => {},
+          speak: async () => '',
+          stickers: () => [],
+          usedSticker: () => {},
+        },
+        kin: {
+          scopeOf: () => ({ channel: 'feishu', recipient_person_id: 'person:person_a', conversation_key: 'feishu:fs-owner' }),
+        },
+      },
+    })
+    contactIndexMod.contact(host)
+    const svc = provided.get('kinContact')
+
+    // 1. Busy session fails synchronously (asked=false on Feishu): MUST reject promptly without waiting on busyTurn!
+    await assert.rejects(
+      () => Promise.race([
+        svc.send('sess-fs-owner', 'c-fail', doc, false, '小明', '飞书'),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('DEADLOCKED_ON_SELF_IDLE')), 500)),
+      ]),
+      /飞书上只发对方点名要的文件/,
+    )
+
+    // 2. Queue is NOT poisoned: asked=true Feishu file to non-owner sets named=true and succeeds immediately!
+    const ok = await Promise.race([
+      svc.send('sess-fs-owner', 'c-ok', doc, true, '小明', '飞书'),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('QUEUE_BLOCKED_AFTER_FAILURE')), 500)),
+    ])
+    assert.match(ok, /发过去了/)
+    assert.equal(sentParts.at(-1).part.named, true)
+
+    // 3. Once the caller turn finishes and goes idle, the deferred failure notice appends cleanly.
+    releaseBusyTurn()
+    await new Promise((r) => setTimeout(r, 30))
+    assert.ok(appended.some((entry) => entry.sid === 'sess-fs-owner' && entry.msg?.source?.id === 'failed:file:sess-fs-owner:c-fail'))
+  })
 })
 
 describe('Wave 2 Feishu: encodeURIComponent, 1h uuid dedup, protobuf headers, catchUp isolation & stickers', () => {

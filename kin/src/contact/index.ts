@@ -285,6 +285,15 @@ export function contact(host: Host) {
   host.ctx.effect(() => () => conversations.close(), 'kin conversations')
 
   const pendingDesktop = new Set<Promise<void>>()
+  // Session-note appends (`conversations.say` awaits `agent.whenIdle()`) must never block inside
+  // `conversations.queue` or synchronous tool calls, or a running session self-deadlocks waiting on itself.
+  const deferSay = (work: () => Promise<unknown>, label: string) => {
+    let pending!: Promise<void>
+    pending = work().then(() => {}, (error: Error) => {
+      host.log(`${label}: ${error.message}`)
+    }).finally(() => { pendingDesktop.delete(pending) })
+    pendingDesktop.add(pending)
+  }
 
   // The platforms come and go with the channels module; what arrives on any of them is hers to place.
   host.ctx.inject(['kinTransports'], (ctx) => {
@@ -370,7 +379,12 @@ export function contact(host: Host) {
         // A conversation not opened in this home yet (a delivery carried over from an old one) has no session to tell.
         const session = host.conversations()[delivery.key]?.sessionId
         if (delivery.transport !== 'app' && session) {
-          await conversations.say(session, 'told:' + delivery.id, words, delivery.kind === 'relay' ? '你转告给对方的话，已送达' : delivery.kind === 'chime' ? '你在群里说的话，已送达' : '你主动发给对方的消息，已送达')
+          const note = delivery.kind === 'relay' ? '你转告给对方的话，已送达' : delivery.kind === 'chime' ? '你在群里说的话，已送达' : '你主动发给对方的消息，已送达'
+          if (delivery.kind === 'relay') {
+            deferSay(() => conversations.say(session, 'told:' + delivery.id, words, note), `contact: relay notice not told for ${delivery.id}`)
+          } else {
+            await conversations.say(session, 'told:' + delivery.id, words, note)
+          }
         }
         // After a send her review looks again.
         host.heartbeat.nudge()
@@ -385,12 +399,13 @@ export function contact(host: Host) {
       })
       const targetSession = host.conversations()[delivery.key]?.sessionId
       if (delivery.fromSession && delivery.fromSession !== targetSession) {
-        await conversations.say(
-          delivery.fromSession,
+        const fromSession = delivery.fromSession
+        deferSay(() => conversations.say(
+          fromSession,
           'failed:' + delivery.id,
           failedText,
           `你转给${nameOf(find(delivery.recipient))}（${whereOf(delivery.transport)}）的内容多次重试后未能送达（${delivery.reason ?? '平台拒收'}），如需补发可换对方其他可用渠道或稍后再试`,
-        ).catch((error: Error) => host.log(`contact: relay failure not told: ${error.message}`))
+        ), 'contact: relay failure not told')
       }
     }
     if ((delivery.kind === 'reply' || delivery.kind === 'relay') && delivery.recipient === OWNER && delivery.transport !== 'app') {
@@ -631,7 +646,8 @@ export function contact(host: Host) {
         const converted = await convertHeicToJpg(safeFile, host.file('shared'))
         if (converted) readyFile = converted
       }
-      const part = await fileOf(readyFile, asked && target.id === OWNER)
+      const targetChannel = place ? place.channel : host.conversations()[scope.conversation_key]?.channel
+      const part = await fileOf(readyFile, asked && (target.id === OWNER || targetChannel === 'feishu'))
       if ('file' in part && original) part.original = true
       return here(sessionId, `file:${sessionId}:${callId}`, part, undefined, place && { ...place, recipient: target.id })
     },

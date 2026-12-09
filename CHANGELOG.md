@@ -1,3 +1,10 @@
+## 2026-12-09 — Fix cross-session relay self-deadlock and Feishu requested file relay
+
+- **Break self-deadlock on synchronous cross-session relay settlement** (`kin/src/contact/index.ts`, `kin/test/channels-wave2.test.mjs`):
+  - Defer `conversations.say(...)` (which awaits `agent.whenIdle()`) out of `settled()` for relay failure notices to `fromSession` and relay delivery notices to `targetSession` via `deferSay`, so a running session calling `kin_send_file` / `kin_tell` can never self-deadlock waiting for itself to go idle while holding the recipient's send queue lock.
+- **Allow `asked: true` Feishu file sends to bound non-owner contacts** (`kin/src/contact/index.ts`, `kin/test/channels-wave2.test.mjs`):
+  - Honor `asked: true` as `named: true` on Feishu (matching owner-delegated and direct Feishu file requests) while preserving WeChat's stricter `target.id === OWNER` check and still blocking unrequested (`asked: false`) files on Feishu.
+
 ## 2026-12-09 — Owner-private intimacy signal refresh, appraisal visibility & broader expression guidance
 
 - **Prevent long-session deduplication from starving high-intimacy signals** (`kin/src/render.ts`, `kin/src/preset.ts`, `kin/test/context-dedup.test.mjs`):
