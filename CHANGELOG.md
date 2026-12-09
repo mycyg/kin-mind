@@ -1,3 +1,14 @@
+## 2026-12-09 — Owner-private intimacy signal refresh, appraisal visibility & broader expression guidance
+
+- **Prevent long-session deduplication from starving high-intimacy signals** (`kin/src/render.ts`, `kin/src/preset.ts`, `kin/test/context-dedup.test.mjs`):
+  - Add optional `refreshSlots` support to `diffMoment` / `renderContext` and track turns/elapsed time since the last emitted high-intimacy invite per session (hydrated across cold restarts and reset on compaction).
+  - Re-emit only the `intimacy`, `invite`, and `style` lines at the append-only tail once every 6 spoken turns or 2 hours while intimacy remains high, preserving back-to-back deduplication and keeping the existing KV-cache prefix untouched.
+- **Give owner-private appraisals visibility into `intimacy_context` without disturbing KV-cache prefixes** (`core/src/kin_mind/appraisal.py`, `core/src/kin_mind/drives.py`, `core/tests/business/test_enrichment_and_prompt_diet.py`):
+  - Pass `intimacy_context` into `appraisal` exclusively when `recipient.current() == recipient.person_a` (and strip it in `without_intimacy` and non-owner projections), placing it in `volatile_state` and `_STATE_DELTA_ORDER` right beside `energy_context` so cached `blocks[0]` stays byte-identical.
+  - Update `OWNER_INTIMACY_APPRAISAL_PROMPT` so high-intimacy owner-private reviews can organically initiate playful/teasing outreach rather than waiting passively.
+- **Broaden adult intimacy expression and add peak escalation** (`core/src/kin_mind/moment.py`, `core/src/kin_mind/profile.py`, `kin/src/contact/draft.ts`):
+  - Add peak-level escalation (`INVITE_PEAK`) at `intimacy >= 90`, lower `interaction_style` `direct` band threshold from `78` to `74`, and broaden owner-private intimacy guidance beyond repetitive kiss requests to include playful verbal teasing and direct, un-euphemized anatomical descriptions.
+
 ## 2026-12-08 — Tiered volatile KV-cache ordering, delivery guidance & safe proposal normalization
 
 - **Tiered stability ordering for appraisal volatile block (`b1`) and `submit_event_digest`** (`core/src/kin_mind/appraisal.py`, `core/src/kin_mind/lifecycle.py`, `core/tests/business/test_kv_cache_and_prompt_diet.py`):

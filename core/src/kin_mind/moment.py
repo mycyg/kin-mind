@@ -21,7 +21,8 @@ ENERGY = {
 RESTED = "休息时没回的消息：{ids}。现在缓过来了，挑还需要接的回一下；已经聊过去的就放下。"
 BORED = "有点无聊（{value}/100）：坐不住，想找点事做，对新话题更好奇。"
 INTIMACY = "色色值 {value}/100。"
-INVITE = "很想和小光亲热色色了：可以主动撩拨贴近、顺着气氛彻底放开主导，她没空或喊停再轻松收手。"
+INVITE = "很想和小光亲热色色：别只讨亲亲，主动言语挑逗主导她，彻底放开，喊停再收手。"
+INVITE_PEAK = "憋太久了，现在就丢句坏话勾她。"
 COOLING = "小光刚婉拒过，先缓一缓，这段时间不主动提；她自己靠近另当别论。"
 REPORT = "亲密互动满足后调 report_private_moment（outcome=satisfied，input_id 用本轮）；被婉拒或没空用 outcome=declined（先缓 {hours} 小时）。"
 # key: (words, how it colours the talk, only in owner's private turns)
@@ -114,7 +115,7 @@ def current(mind, view, *, record=True):
         if intimacy["cooldown_until"]:
             lines.append(COOLING)
         elif intimacy["high"] and energy.get("tier") != "low":
-            lines.append(INVITE)
+            lines.append(INVITE + (INVITE_PEAK if intimacy["value"] >= 90 else ""))
             lines.append(REPORT.format(hours=round(intimacy["cooldown_hours"])))
             invited = True
     style = view.get("interaction_style") if private and active else None

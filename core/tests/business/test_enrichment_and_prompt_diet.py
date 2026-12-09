@@ -734,3 +734,57 @@ def test_moment_low_energy_names_kin_reply_and_host_read_supports_recipient_scop
     })
     assert all(d["id"] != deferred["desire_id"] for d in owner_page["state"]["desires"])
     assert any(d["id"] == deferred["desire_id"] for d in friend_page["state"]["desires"])
+
+
+def test_intimacy_context_kv_cache_prefix_stability_and_owner_scope(tmp_path):
+    import json
+    from kin_mind import appraisal, drives, energy, moment, recipient
+    from kin_mind.companion_view import CompanionView, companion_scope
+
+    engine, mind, _, clock = _setup(tmp_path)
+    energy.configure(mind, {"enabled": True, "initial": 80, "night_penalty": 0})
+    drives.configure(mind, {"enabled": True, "intimacy_initial": 82})
+
+    # Mid-high (82): INVITE without INVITE_PEAK; peak (>=90 after advancing clock): INVITE + INVITE_PEAK.
+    with companion_scope(CompanionView(mind.engine, mind.scope, "person:person_a", "owner-chat")):
+        mid_block = moment.current(mind, mind.read(), record=False)
+    assert moment.INVITE in mid_block and moment.INVITE_PEAK not in mid_block
+
+    clock[0] += timedelta(hours=8)
+    with companion_scope(CompanionView(mind.engine, mind.scope, "person:person_a", "owner-chat")):
+        peak_block = moment.current(mind, mind.read(), record=False)
+    assert moment.INVITE in peak_block and moment.INVITE_PEAK in peak_block
+
+    # Appraisal context keeps intimacy_context ONLY for owner and strictly inside volatile state_delta
+    # so the cached static prefix (block 0) stays byte-identical as intimacy changes.
+    base_state = {
+        "scope": {"tenant": "t"},
+        "agent_version": "synthetic-v1",
+        "revision": 4,
+        "dimensions": {},
+        "desires": [],
+        "concerns": [],
+        "energy_context": {"enabled": True, "value": 80, "tier": "normal"},
+        "intimacy_context": {"value": 75, "threshold": 70.0, "high": True, "cooldown_until": None},
+    }
+    with recipient.target_scope(None, recipient.person_a):
+        p1 = _appraisal_context({"stimulus": "idle-review", "state": base_state})
+        p2 = _appraisal_context({
+            "stimulus": "idle-review",
+            "state": {**base_state, "intimacy_context": {**base_state["intimacy_context"], "value": 100}},
+        })
+    assert p1["state"]["intimacy_context"]["value"] == 75
+    assert p2["state"]["intimacy_context"]["value"] == 100
+
+    b1 = appraisal.DeepSeek._appraisal_user_blocks(json.dumps(p1, ensure_ascii=False))
+    b2 = appraisal.DeepSeek._appraisal_user_blocks(json.dumps(p2, ensure_ascii=False))
+    assert b1[0]["text"] == b2[0]["text"], "intimacy_context drift must not invalidate static prefix block[0]"
+    assert "intimacy_context" not in b1[0]["text"]
+    delta_keys = list(json.loads(b1[1]["text"])["state_delta"].keys())
+    assert delta_keys.index("intimacy_context") == delta_keys.index("energy_context") + 1
+
+    with recipient.target_scope(None, "person:friend_b"):
+        other = _appraisal_context({"stimulus": "idle-review", "state": base_state})
+    assert "intimacy_context" not in other["state"]
+    assert "intimacy_context" not in drives.without_intimacy(base_state)
+

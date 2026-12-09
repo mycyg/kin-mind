@@ -45,7 +45,7 @@ def without_intimacy(value):
     """A state read for anyone but 用户甲: no adult-intimacy dimension, its style, or what lingers of it."""
     if not isinstance(value, dict):
         return value
-    value = {k: v for k, v in value.items() if k != "interaction_style"}
+    value = {k: v for k, v in value.items() if k not in {"interaction_style", "intimacy_context"}}
     if isinstance(value.get("dimensions"), dict):
         value["dimensions"] = {k: v for k, v in value["dimensions"].items() if k != "flirtation"}
     layers = value.get("affect_layers")

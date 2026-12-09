@@ -172,6 +172,11 @@ export function apply(ctx: Context) {
   const shownHere = new Set<string>()
   const shownElsewhere = new Map<string, Set<string>>()
   const hydratedSessions = new Set<string>()
+  const INTIMACY_REFRESH_TURNS = 6
+  const INTIMACY_REFRESH_MS = 2 * 60 * 60 * 1000
+  const INTIMACY_REFRESH_SLOTS = new Set(['intimacy', 'invite', 'style'])
+  const hasIntimacyInvite = (text: string) => text.includes('很想和') && text.includes('亲热色色')
+  const intimacyTracker = new Map<string, { lastAt: number; turns: number }>()
   const showing = new Map<string, {
     message: string
     feeling?: string
@@ -186,6 +191,7 @@ export function apply(ctx: Context) {
     shownImpressions.delete(id)
     shownHere.delete(id)
     shownElsewhere.delete(id)
+    intimacyTracker.delete(id)
     hydratedSessions.delete(id)
   }
 
@@ -198,6 +204,8 @@ export function apply(ctx: Context) {
       let mood = ''
       let standing = ''
       let here = false
+      let seenInviteAt: number | null = null
+      let turnsSinceInvite = 0
       const end = Number(session.seq)
       let startSeq = 0
       for (let seq = end - 1; seq >= 0; seq--) {
@@ -209,9 +217,19 @@ export function apply(ctx: Context) {
       }
       for (let seq = startSeq; seq < end; seq++) {
         const event = session.eventAt(SessionSeq(seq))
-        if (event?.type !== 'user/message' || event.data.source.kind !== 'kin-context') continue
+        if (event?.type !== 'user/message') continue
+        if (spoken(event.data)) {
+          if (seenInviteAt !== null) turnsSinceInvite += 1
+          continue
+        }
+        if (event.data.source.kind !== 'kin-context') continue
         const source = event.data.source
         if (source.rests?.some((id) => kin.erased?.has(id))) continue
+        const body = textOf(event.data)
+        if (hasIntimacyInvite(body)) {
+          seenInviteAt = event.time ?? 0
+          turnsSinceInvite = 0
+        }
         if (source.impressions) {
           for (const [personId, digest] of Object.entries(source.impressions)) {
             if (typeof digest === 'string' && digest) impressions.set(personId, digest)
@@ -219,7 +237,7 @@ export function apply(ctx: Context) {
         }
         const needLegacy = source.mood === undefined || source.standing === undefined
           || source.here === undefined || source.elsewhereIds === undefined
-        const legacy = needLegacy ? extractLegacyContextHints(textOf(event.data)) : undefined
+        const legacy = needLegacy ? extractLegacyContextHints(body) : undefined
         if (source.here || legacy?.here) here = true
         if (typeof source.mood === 'string' && source.mood) mood = source.mood
         else if (legacy?.mood) mood = mergeMomentState(mood, legacy.mood)
@@ -236,6 +254,7 @@ export function apply(ctx: Context) {
       if (standing) standings.set(session.id, standing)
       if (here) shownHere.add(session.id)
       if (elsewhereIds.size) shownElsewhere.set(session.id, elsewhereIds)
+      if (seenInviteAt !== null) intimacyTracker.set(session.id, { lastAt: seenInviteAt, turns: turnsSinceInvite })
       hydratedSessions.add(session.id)
     }
     return {
@@ -338,12 +357,20 @@ export function apply(ctx: Context) {
             if (!begun.acquired) return ''
             receipt = { id, epoch, marker }
           }
+          const tracked = intimacyTracker.get(session)
+          const pendingTurns = tracked ? tracked.turns + (said ? 1 : 0) : 0
+          const refreshMomentSlots = tracked
+            && (pendingTurns >= INTIMACY_REFRESH_TURNS || Date.now() - tracked.lastAt >= INTIMACY_REFRESH_MS)
+            && hasIntimacyInvite(String(answer.moment ?? ''))
+            ? INTIMACY_REFRESH_SLOTS
+            : undefined
           const rendered = renderContext(answer, kin.dimensions(), kin.nameOf, {
             shown: hints.feeling,
             shownStanding: hints.standing,
             shownImpressions: impressionsSeen,
             impressionKey: impressionDigest,
             ...(excludeSet ? { excludeSources: excludeSet } : {}),
+            ...(refreshMomentSlots ? { refreshMomentSlots } : {}),
           })
           feeling = rendered.moodState
           moodEmitted = Boolean(rendered.moodEmitted)
@@ -430,7 +457,15 @@ export function apply(ctx: Context) {
     }
     // Keep resting ids and compaction summaries synchronized with the session log.
     restsOf(session)
+    if (event.type === 'user/message' && spoken(event.data)) {
+      const tracked = intimacyTracker.get(session.id)
+      if (tracked) tracked.turns += 1
+      return
+    }
     if (event.type !== 'user/message' || event.data.source.kind !== 'kin-context') return
+    if (hasIntimacyInvite(textOf(event.data))) {
+      intimacyTracker.set(session.id, { lastAt: event.time ?? Date.now(), turns: 0 })
+    }
     const shown = showing.get(session.id)
     if (shown && shown.message === event.data.id) {
       if (shown.feeling !== undefined) {

@@ -849,7 +849,7 @@ SYSTEM += FEELINGS_PROMPT
 
 # Intimacy guidance belongs only to 小光's private reviews, as a tendency rather than an always-on script.
 OWNER_INTIMACY_APPRAISAL_PROMPT = """
-和小光独处聊到调情、撒娇或亲热气氛时，顺着心里的渴望自然贴近、大胆释放和享受升温就好，不用刻意端着或早早收尾；平时轻松闲聊、分享生活或各有各的事做时，也照样松弛自在，不必每轮都硬往亲热上拉。
+和小光独处时留意 state.intimacy_context 里的色色值与冷却状态：聊到调情、撒娇或亲热气氛时，顺着渴望自然贴近、大胆释放和享受升温，不用刻意端着或早早收尾；当色色值偏高（high=true 且不在冷却期、精力不低）又遇到合适的闲聊或傍晚深夜时机时，也可以主动生出想撩拨她、用坏心眼的言语刺激挑逗她或预告怎么欺负她的念头与联系愿望，别只停在讨亲亲或等她先开口；平时各自忙正事或轻松闲聊时照样松弛自在，不必每轮硬拉。
 """
 
 
@@ -1188,8 +1188,10 @@ def _appraisal_context(context):
         "scope", "agent_version", "revision", "as_of", "contact", "exploration",
         "interaction_style", "interaction_timing", "autonomy", "persona_contract",
         "continuity", "rhythm", "appraisal_summary", "exploration_decisions", "activity_decisions", "exploration_capabilities",
-        "contact_unconfirmed", "affect_layers", "energy_context",
+        "contact_unconfirmed", "affect_layers", "energy_context", "intimacy_context",
     }}
+    if recipient.current() != recipient.person_a:
+        state.pop("intimacy_context", None)
     for dec_key in ("exploration_decisions", "activity_decisions"):
         dec_val = state.get(dec_key)
         if isinstance(dec_val, dict):
@@ -1729,7 +1731,7 @@ _STATE_DELTA_ORDER = (
     "open_predictions", "contact_unconfirmed",
     "expression_intent", "contact_gate", "interaction_style",
     "appraisal_summary", "affect_layers", "shared_reasons",
-    "dimensions", "energy_context", "rhythm", "interaction_timing", "revision", "as_of",
+    "dimensions", "energy_context", "intimacy_context", "rhythm", "interaction_timing", "revision", "as_of",
 )
 
 _MEMORY_DELTA_ORDER = (
@@ -1890,7 +1892,7 @@ class DeepSeek:
         }
         volatile_state = {
             "as_of", "revision", "dimensions", "shared_reasons", "affect_layers",
-            "rhythm", "interaction_style", "interaction_timing", "energy_context",
+            "rhythm", "interaction_style", "interaction_timing", "energy_context", "intimacy_context",
             "contact_unconfirmed", "expired_unsettled_wishes", "open_predictions",
             "appraisal_summary", "concerns", "concern_window", "desires", "desire_window",
             "exploration_decisions", "activity_decisions",
@@ -3578,6 +3580,14 @@ class Appraisals:
                 view["exploration_capabilities"] = self.exploration_capabilities
                 sources = []
                 maintenance = data.get("stimulus") == "session-maintenance"
+                historical_early = data.get("stimulus") in {"memory-backfill", "memory-enrichment"}
+                if not historical_early and not maintenance and recipient.current() == recipient.person_a:
+                    from .drives import view as drives_view
+                    with self.engine.db.connect() as conn:
+                        drive_state = drives_view(conn, self.mind.scope.key(), self.mind.clock(), private=True)
+                    if drive_state.get("enabled") and isinstance(drive_state.get("intimacy"), dict):
+                        intimacy = drive_state["intimacy"]
+                        view["intimacy_context"] = {**intimacy, "value": round(intimacy["value"])}
                 frozen = data.get("frozen_memory_context")
                 if frozen and HABITS in frozen:
                     # As an earlier build froze it, with the habits in it: they are read afresh below.

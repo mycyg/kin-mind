@@ -192,10 +192,14 @@ function isMomentBodyLine(line: string): boolean {
  * Line-level delta for `此刻的状态：`: skips unchanged lines and minor numeric drifts (< 10 points within the
  * same tier) while preserving the last-emitted numeric anchor in `state` so cumulative drift still surfaces.
  */
-export function diffMoment(next: string, prev: string): { emitted: string; state: string } {
+export function diffMoment(
+  next: string,
+  prev: string,
+  refreshSlots?: ReadonlySet<string>,
+): { emitted: string; state: string } {
   if (!next) return { emitted: '', state: prev }
   if (!prev) return { emitted: next, state: next }
-  if (next === prev) return { emitted: '', state: prev }
+  if (next === prev && !refreshSlots?.size) return { emitted: '', state: prev }
   const nextPrefix = `${MOMENT_HEADER}\n`
   if (!next.startsWith(nextPrefix) || !prev.startsWith(nextPrefix)) {
     return { emitted: next, state: next }
@@ -210,7 +214,7 @@ export function diffMoment(next: string, prev: string): { emitted: string; state
   for (const line of next.slice(nextPrefix.length).split('\n').filter(Boolean)) {
     const cur = parseMomentLine(line)
     const old = prevSlots.get(cur.slot)
-    if (old) {
+    if (old && !refreshSlots?.has(cur.slot)) {
       if (old.line === cur.line) {
         stateLines.push(old.line)
         continue
@@ -513,7 +517,7 @@ function extractPersonImpressions(
  * `rests`: the memories and sources the block's words rest on, for taking it down when one of them is deleted.
  */
 export function renderContext(answer: Answer, dimensions: Record<string, Dimension>, name: Names,
-  { now = Date.now(), shown, shownStanding, shownImpressions, impressionKey, ids, excludeSources }: {
+  { now = Date.now(), shown, shownStanding, shownImpressions, impressionKey, ids, excludeSources, refreshMomentSlots }: {
     now?: number
     shown?: string
     shownStanding?: string
@@ -521,6 +525,7 @@ export function renderContext(answer: Answer, dimensions: Record<string, Dimensi
     impressionKey?: (rendered: string) => string
     ids?: boolean
     excludeSources?: ReadonlySet<string>
+    refreshMomentSlots?: ReadonlySet<string>
   } = {}) {
   const items = itemsOf(answer)
   const affect = items.find((item) => item.id === 'affect')
@@ -548,7 +553,7 @@ export function renderContext(answer: Answer, dimensions: Record<string, Dimensi
       emittedStandingItems = new Set()
     }
   } else {
-    const moodDelta = diffMoment(moodLine, shown ?? '')
+    const moodDelta = diffMoment(moodLine, shown ?? '', refreshMomentSlots)
     moodEmitted = moodDelta.emitted
     moodState = moodDelta.state
     const standingDelta = diffStanding(currentStanding, shownStanding)

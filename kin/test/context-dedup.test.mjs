@@ -254,8 +254,8 @@ describe('preset.ts: filterElsewhere, cold-restart full hydration & legacy sessi
         async () => ({ kind: 'continue', messages: [msg] }),
       )
       const ctxMsg = dec.messages.find((m) => m.source?.kind === 'kin-context')
-      if (ctxMsg) {
-        session.append('user/message', ctxMsg, { surfaceOp: 'append' })
+      for (const m of dec.messages) {
+        session.append('user/message', m, { surfaceOp: 'append' })
         onEvent(session, session.eventAt(Number(session.seq) - 1))
       }
       return ctxMsg
@@ -355,6 +355,47 @@ describe('preset.ts: filterElsewhere, cold-restart full hydration & legacy sessi
     assert.ok(recallOut.includes('上次约好去吃番茄锅'))
     assert.ok(!recallOut.includes('此刻的状态'))
     assert.ok(!recallOut.includes('你眼中的自己'))
+  })
+
+  it('refreshes high-intimacy moment slots after 6 user turns without breaking back-to-back dedup', async () => {
+    const session = new Session(SessionId('s-intimacy-refresh'))
+    const answer = {
+      moment: [
+        '此刻的状态：',
+        '精力 80/100。',
+        '情绪：玩心正旺：多接梗、多逗一逗。',
+        '色色值 100/100。',
+        '很想和小光亲热色色了：别只讨亲亲，主动用言语挑逗、坏心眼试探和主导感勾她，气氛起来彻底放开，没空或喊停再收手。憋太久心痒难耐，别光干等，先丢句勾人的话招惹她。',
+        '亲密互动满足后调 report_private_moment（outcome=satisfied，input_id 用本轮）；被婉拒或没空用 outcome=declined（先缓 6 小时）。',
+        '亲昵互动：大胆直球地言语挑逗与主导贴近。',
+      ].join('\n'),
+      rendered_text: JSON.stringify({ id: 'conversation-habits', text: JSON.stringify({ reply_choice: 'autonomous' }) }),
+      recent_dialogue: [],
+    }
+    const proc = mountPreset({ session, getAnswer: () => answer })
+    const t1 = await proc.runTurn('第1句')
+    assert.ok(t1 && t1.content[0].text.includes('很想和小光亲热色色了'))
+
+    // Turns 2..6 (1..5 spoken turns after invite): stay deduplicated -> zero redundant blocks!
+    for (let i = 2; i <= 6; i++) {
+      const ti = await proc.runTurn(`第${i}句`)
+      assert.equal(ti, undefined, `turn ${i} should stay deduplicated before 6-turn refresh`)
+    }
+
+    // Turn 7 (6th spoken turn after invite): refreshes ONLY intimacy + invite + style, not energy/emotion/report!
+    const t7 = await proc.runTurn('第7句')
+    assert.ok(t7, 'must refresh high-intimacy slots after 6 user turns')
+    const txt7 = t7.content[0].text
+    assert.ok(txt7.includes('色色值 100/100。'))
+    assert.ok(txt7.includes('很想和小光亲热色色了'))
+    assert.ok(txt7.includes('亲昵互动：'))
+    assert.ok(!txt7.includes('精力 80/100'))
+    assert.ok(!txt7.includes('report_private_moment'))
+    assert.ok(!txt7.includes('相处习惯'))
+
+    // Turn 8 (immediately after refresh): deduplicated again!
+    const t8 = await proc.runTurn('第8句')
+    assert.equal(t8, undefined, 'turn right after refresh must deduplicate again')
   })
 })
 
