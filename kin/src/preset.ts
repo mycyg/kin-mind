@@ -59,6 +59,8 @@ declare module '@deepseek-ai/dsh-llm' {
       readonly here?: boolean
       /** Source ids of other-conversation turns shown or deduplicated in this block, for cold-restart deduplication. */
       readonly elsewhereIds?: readonly string[]
+      /** Dedup keys of recalled memories emitted in this block, for cold-restart & same-window deduplication. */
+      readonly memoryKeys?: readonly string[]
     }
   }
 }
@@ -165,10 +167,12 @@ export function apply(ctx: Context) {
 
   ctx.on('agent/request-error', async ({ failure }, next) => failure.code === 'REPLY_NOTE_SAVE_FAILED' ? undefined : next(), { prepend: true })
 
-  // Per-session deduplication for repeated mood/standing/impressions/channel/elsewhere context blocks across turns.
+  // Per-session deduplication for repeated mood/standing/impressions/memories/channel/elsewhere context blocks across turns.
   const feelings = new Map<string, string>()
   const standings = new Map<string, string>()
   const shownImpressions = new Map<string, Map<string, string>>()
+  const shownMemories = new Map<string, Set<string>>()
+  const receiptsSeen = new Set<string>()
   const shownHere = new Set<string>()
   const shownElsewhere = new Map<string, Set<string>>()
   const hydratedSessions = new Set<string>()
@@ -182,6 +186,8 @@ export function apply(ctx: Context) {
     feeling?: string
     standing?: string
     impressions?: Record<string, string>
+    memoryKeys?: string[]
+    hasReceipt?: boolean
     here?: boolean
     elsewhereIds?: string[]
   }>()
@@ -189,6 +195,8 @@ export function apply(ctx: Context) {
     feelings.delete(id)
     standings.delete(id)
     shownImpressions.delete(id)
+    shownMemories.delete(id)
+    receiptsSeen.delete(id)
     shownHere.delete(id)
     shownElsewhere.delete(id)
     intimacyTracker.delete(id)
@@ -196,14 +204,16 @@ export function apply(ctx: Context) {
   }
 
   // Hydrate all standing/session dedup hints from the current compaction window on cold restart so warm sessions
-  // never re-inject unchanged header, mood, traits, impressions, or other-conversation turns after an app restart.
+  // never re-inject unchanged header, mood, traits, impressions, recalled memories, or other-conversation turns after an app restart.
   const hydrateSessionHints = (session: Session) => {
     if (!hydratedSessions.has(session.id)) {
       const impressions = new Map<string, string>()
+      const memoryKeys = new Set<string>()
       const elsewhereIds = new Set<string>()
       let mood = ''
       let standing = ''
       let here = false
+      let hasReceipt = false
       let seenInviteAt: number | null = null
       let turnsSinceInvite = 0
       const end = Number(session.seq)
@@ -225,6 +235,7 @@ export function apply(ctx: Context) {
         if (event.data.source.kind !== 'kin-context') continue
         const source = event.data.source
         if (source.rests?.some((id) => kin.erased?.has(id))) continue
+        if (source.receipt) hasReceipt = true
         const body = textOf(event.data)
         if (hasIntimacyInvite(body)) {
           seenInviteAt = event.time ?? 0
@@ -236,7 +247,7 @@ export function apply(ctx: Context) {
           }
         }
         const needLegacy = source.mood === undefined || source.standing === undefined
-          || source.here === undefined || source.elsewhereIds === undefined
+          || source.here === undefined || source.elsewhereIds === undefined || source.memoryKeys === undefined
         const legacy = needLegacy ? extractLegacyContextHints(body) : undefined
         if (source.here || legacy?.here) here = true
         if (typeof source.mood === 'string' && source.mood) mood = source.mood
@@ -248,8 +259,18 @@ export function apply(ctx: Context) {
         } else if (legacy?.hasElsewhere && Array.isArray(source.rests)) {
           for (const id of source.rests) if (typeof id === 'string' && id) elsewhereIds.add(id)
         }
+        if (Array.isArray(source.memoryKeys)) {
+          for (const key of source.memoryKeys) if (typeof key === 'string' && key) memoryKeys.add(key)
+        } else if (legacy?.memoryLines.length) {
+          for (const line of legacy.memoryLines) {
+            const norm = line.trim().replace(/\s+/g, ' ')
+            if (norm) memoryKeys.add(`line:${impressionDigest(norm)}`)
+          }
+        }
       }
       shownImpressions.set(session.id, impressions)
+      if (memoryKeys.size) shownMemories.set(session.id, memoryKeys)
+      if (hasReceipt) receiptsSeen.add(session.id)
       if (mood) feelings.set(session.id, mood)
       if (standing) standings.set(session.id, standing)
       if (here) shownHere.add(session.id)
@@ -261,6 +282,7 @@ export function apply(ctx: Context) {
       feeling: feelings.get(session.id) ?? '',
       standing: standings.get(session.id) ?? '',
       impressions: shownImpressions.get(session.id) ?? new Map<string, string>(),
+      memories: shownMemories.get(session.id),
       elsewhere: shownElsewhere.get(session.id),
     }
   }
@@ -331,6 +353,7 @@ export function apply(ctx: Context) {
     let standingText: string | undefined
     let standingEmitted = false
     let emittedImpressions: Record<string, string> | undefined
+    let emittedMemoryKeys: string[] = []
     let elsewhere: DialogueTurn[] = []
     let elsewhereSeenIds: string[] = []
     const excludeSources = [...new Set([
@@ -341,7 +364,7 @@ export function apply(ctx: Context) {
     const hints = hydrateSessionHints(agent.session)
     const impressionsSeen = hints.impressions
     const seenElsewhere = hints.elsewhere
-    const recallBudget = impressionsSeen.size && standings.has(session) ? 1800 : 6000
+    const recallBudget = impressionsSeen.size && standings.has(session) && receiptsSeen.has(session) ? 3200 : 6000
     const [noteContext, recalled] = await Promise.all([
       noteRead(),
       kin.mind.call('memory-context', { query, purpose: 'chat', mode: 'light', budget: recallBudget, session, ...scope,
@@ -351,12 +374,6 @@ export function apply(ctx: Context) {
           const filtered = filterElsewhere(answer.recent_dialogue ?? [], seenElsewhere)
           elsewhere = filtered.turns
           elsewhereSeenIds = filtered.seenIds
-          if (answer.injection?.state === 'prepared') {
-            const { id, epoch, marker } = answer.injection
-            const begun = await kin.mind.call('context-delivery-begin', { session, epoch, id })
-            if (!begun.acquired) return ''
-            receipt = { id, epoch, marker }
-          }
           const tracked = intimacyTracker.get(session)
           const pendingTurns = tracked ? tracked.turns + (said ? 1 : 0) : 0
           const refreshMomentSlots = tracked
@@ -368,10 +385,18 @@ export function apply(ctx: Context) {
             shown: hints.feeling,
             shownStanding: hints.standing,
             shownImpressions: impressionsSeen,
+            shownMemories: hints.memories,
             impressionKey: impressionDigest,
+            memoryKey: impressionDigest,
             ...(excludeSet ? { excludeSources: excludeSet } : {}),
             ...(refreshMomentSlots ? { refreshMomentSlots } : {}),
           })
+          if (rendered.text && answer.injection?.state === 'prepared') {
+            const { id, epoch, marker } = answer.injection
+            const begun = await kin.mind.call('context-delivery-begin', { session, epoch, id })
+            if (!begun.acquired) return ''
+            receipt = { id, epoch, marker }
+          }
           feeling = rendered.moodState
           moodEmitted = Boolean(rendered.moodEmitted)
           standingText = rendered.standingState
@@ -381,6 +406,7 @@ export function apply(ctx: Context) {
               [...rendered.emittedImpressions.entries()].map(([personId, text]) => [personId, impressionDigest(text)]),
             )
           }
+          emittedMemoryKeys = rendered.emittedMemoryKeys
           rests = rendered.rests
           return rendered.text
         })
@@ -431,6 +457,7 @@ export function apply(ctx: Context) {
         ...(recalled && standingEmitted && standingText ? { standing: standingText } : {}),
         ...(needHere ? { here: true } : {}),
         ...(elsewhereSeenIds.length ? { elsewhereIds: elsewhereSeenIds } : {}),
+        ...(recalled && emittedMemoryKeys.length ? { memoryKeys: emittedMemoryKeys } : {}),
       },
     })
     showing.set(session, {
@@ -438,6 +465,8 @@ export function apply(ctx: Context) {
       ...(feeling !== undefined ? { feeling } : {}),
       ...(standingText !== undefined ? { standing: standingText } : {}),
       ...(recalled && emittedImpressions ? { impressions: emittedImpressions } : {}),
+      ...(recalled && emittedMemoryKeys.length ? { memoryKeys: emittedMemoryKeys } : {}),
+      ...(recalled && receipt ? { hasReceipt: true } : {}),
       ...(needHere ? { here: true } : {}),
       ...(elsewhereSeenIds.length ? { elsewhereIds: elsewhereSeenIds } : {}),
     })
@@ -478,6 +507,12 @@ export function apply(ctx: Context) {
         if (!seen) shownImpressions.set(session.id, seen = new Map())
         for (const [personId, digest] of Object.entries(shown.impressions)) seen.set(personId, digest)
       }
+      if (shown.memoryKeys?.length) {
+        let seen = shownMemories.get(session.id)
+        if (!seen) shownMemories.set(session.id, seen = new Set())
+        for (const key of shown.memoryKeys) seen.add(key)
+      }
+      if (shown.hasReceipt) receiptsSeen.add(session.id)
       if (shown.here) shownHere.add(session.id)
       if (shown.elsewhereIds?.length) {
         let seen = shownElsewhere.get(session.id)

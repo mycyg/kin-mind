@@ -42,7 +42,7 @@ class ContextDelivery:
         conn.execute('INSERT OR REPLACE INTO mind_context_deliveries VALUES(?,?,?,?,?,?,?)',
                      (self.scope, value['session'], value['epoch'], value['id'], value['state'], dumps(value), self.ctx.mind.clock()))
 
-    def prepare(self, session, epoch, event_id, text, items, *, budget=4000, overhead=0, kind='background', manifest_id=None):
+    def prepare(self, session, epoch, event_id, text, items, *, budget=4000, overhead=0, kind='background', manifest_id=None, budget_text=None):
         if not session or not event_id or not text or not 0 <= overhead <= 500:
             raise ValueError('Context preparation needs identity and public text')
         # The text a native item carries is what a model is shown: never a source's metadata, and
@@ -52,12 +52,13 @@ class ContextDelivery:
         identifier = 'context:' + digest([self.scope, session, epoch, event_id, kind])
         marker = 'kin-context:' + identifier
         body = marker + '\n' + text
-        count = tokens(body) + overhead
+        budget_body = (marker + '\n' + for_model(budget_text)) if budget_text is not None else body
+        count = tokens(budget_body) + overhead
         if count > budget:
             return {'state': 'incomplete', 'reason': 'context-envelope-budget', 'tokens': count}
         value = {'id': identifier, 'session': session, 'epoch': epoch, 'event_id': event_id,
                  'state': 'prepared', 'kind': kind, 'marker': marker, 'text': body,
-                 'tokens': count, 'content_tokens': tokens(body), 'overhead': overhead, 'items': items,
+                 'tokens': count, 'content_tokens': tokens(budget_body), 'overhead': overhead, 'items': items,
                  'manifest_id': manifest_id, 'prepared_at': self.ctx.mind.clock()}
         with self.db.connect(write=True) as conn:
             if self.ctx.window(session, conn)['epoch'] != epoch:

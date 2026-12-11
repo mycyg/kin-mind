@@ -1,3 +1,12 @@
+## 2026-12-11 — Fix session recall deduplication receipts, expired/stale concern filtering, and memory dedup
+
+- **Restore Core context delivery receipts and `window.seen` deduplication** (`core/src/kin_mind/context_delivery.py`, `core/src/kin_mind/context.py`, `core/tests/business/test_continuity_cache_and_fixes.py`):
+  - Pass `budget_rendered` (`budget_text`) from `Contexts.build()` into `ContextDelivery.prepare()` so delivery budget checks measure model-visible tokens rather than raw host-only metadata (`source_ids`/`record_ids`), fixing `incomplete: context-envelope-budget` failures that prevented `context-delivery-ack` and left session `window.seen` empty.
+- **Filter expired, deeply decayed, and filler-matched concerns from live chat injection** (`core/src/kin_mind/continuity_manifest.py`, `core/src/kin_mind/concern_archive.py`, `core/src/kin_mind/appraisal.py`):
+  - Rank `ContinuityManifest` concerns by decayed intensity and recency, skip concerns whose `surface_until` passed >24h ago or whose decayed intensity dropped below `1.0` (unless directly active), exclude generic conversational filler terms from concern keyword overlap, expose `created_at` in concern manifest `facts`, archive expired-window concerns when `concern_stale_days` is enabled, and remind appraisals to write concerns in plain spoken phrasing.
+- **Host-side memory deduplication, cached concern date stamps, and omission polish** (`kin/src/render.ts`, `kin/src/preset.ts`, `kin/test/context-dedup.test.mjs`):
+  - Deduplicate recalled memory bullets per session compaction window (with `source.memoryKeys` persistence and legacy-block cold-restart hydration), preserve `（YYYY-MM-DD 记下）` prefixes on plain-text cached concern summaries, hide standing-only `omitted_ids` notices, defer `context-delivery-begin` until rendered text is non-empty, and give warm post-receipt turns a 3200-token headroom budget so revised standing cards do not starve.
+
 ## 2026-12-11 — Adaptive cycle tracker with Bayesian/EWMA calibration and calendar auto-relay
 
 - **Deterministic adaptive cycle engine** (`kin/src/cycle.ts`, `kin/test/cycle-tracker.test.mjs`):

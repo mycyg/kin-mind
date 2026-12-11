@@ -1600,7 +1600,7 @@ class Contexts:
                         for i in selected if i["id"] in packed["covered_ids"] and i["id"] not in packed["omitted_ids"]]
             if packed.get("rendered_text") and packed["covered_ids"]:
                 prepared = ContextDelivery(self).prepare(session, window["epoch"], event_id or "context-read:" + uuid4().hex,
-                    packed["rendered_text"], evidence, budget=budget, overhead=host_overhead)
+                    packed["rendered_text"], evidence, budget=budget, overhead=host_overhead, budget_text=budget_rendered)
                 packed["injection"] = prepared
                 if prepared["state"] != "incomplete":
                     packed["tokens"] = prepared["tokens"]

@@ -8,13 +8,20 @@ releases keep their `mind_continuity_manifests` table: it is no longer written
 or read, and archiving it is an operator step.
 """
 import json
+from datetime import timedelta, timezone
 
 from eventmem.core.db import Missing, dumps
 
+from .continuity import concern_projection, surface_moment
 from .graph import query_terms
 from .state import timestamp
 
-FIELDS = ('content', 'topic', 'target', 'status', 'kind', 'completion', 'reason', 'owner_request', 'concern_ids', 'expires_at', 'activity_ref')
+FIELDS = ('content', 'topic', 'target', 'status', 'kind', 'completion', 'reason', 'owner_request', 'concern_ids', 'expires_at', 'activity_ref', 'created_at', 'updated_at')
+# Generic conversational/temporal words that should not falsely pull an unrelated old concern into live chat.
+CONCERN_FILLER_TERMS = frozenset({
+    '今天', '昨天', '明天', '昨晚', '今晚', '现在', '刚才', '最近', '平时',
+    '什么', '怎么', '干嘛', '一下', '这个', '那个', '没有', '知道', '觉得', '聊天', '聊',
+})
 
 
 class ContinuityManifest:
@@ -42,28 +49,65 @@ class ContinuityManifest:
         items.extend({**item, 'priority': 0 if activity_focus else 2} for item in activity_items)
         with self.mind.engine.db.connect() as conn:
             state = self.mind._load(conn)
+            now_iso = self.mind.clock()
+            now_dt = timestamp(now_iso)
+            if now_dt.tzinfo is None:
+                now_dt = now_dt.replace(tzinfo=timezone.utc)
+            concern_query_terms = {t for t in terms if t not in CONCERN_FILLER_TERMS}
             entry_terms = {}
-            def overlap(entry):
+            def overlap(entry, *, kind='concerns'):
                 # One tokenization per entry per select: the sort key and the priority
                 # test below ask the same question of the same topic+content.
                 if entry['id'] not in entry_terms:
                     entry_terms[entry['id']] = set(query_terms(entry.get('topic', '') + ' ' + entry.get('content', '')))
-                return bool(terms & entry_terms[entry['id']])
+                active_terms = concern_query_terms if kind == 'concerns' else terms
+                return bool(active_terms & entry_terms[entry['id']])
+            def strength_of(entry, kind):
+                if kind == 'concerns' and entry.get('assessed_at') and entry.get('half_life_hours'):
+                    try:
+                        return float(concern_projection(entry, now_iso).get('intensity') or 0.0)
+                    except (TypeError, ValueError):
+                        pass
+                return float(entry.get('intensity', entry.get('strength', 0)) or 0.0)
             for kind in ('concerns', 'desires'):
-                active = [d for d in state.get(kind, {}).values() if d.get('status') in {'active', 'easing', 'wanted', 'in_progress', 'waiting'}]
-                active.sort(key=lambda d: (not overlap(d), -d.get('intensity', d.get('strength', 0)), d['id']))
-                for entry in active[:3 if kind == 'concerns' else 2]:
-                    if gated and entry['id'] not in active_matters and not overlap(entry):
+                active = []
+                for d in state.get(kind, {}).values():
+                    if d.get('status') not in {'active', 'easing', 'wanted', 'in_progress', 'waiting'}:
                         continue
-                    if entry.get('expires_at') and timestamp(entry['expires_at']) <= timestamp(self.mind.clock()):
+                    if d.get('expires_at') and timestamp(d['expires_at']) <= timestamp(now_iso):
+                        continue
+                    if kind == 'concerns' and d['id'] not in active_matters:
+                        until_raw = d.get('surface_until')
+                        if isinstance(until_raw, str) and until_raw:
+                            try:
+                                until_dt = surface_moment(until_raw)
+                                if until_dt is not None and until_dt <= now_dt - timedelta(hours=24):
+                                    continue
+                            except ValueError:
+                                pass
+                        if d.get('assessed_at') and d.get('half_life_hours') and strength_of(d, kind) < 1.0:
+                            continue
+                    active.append(d)
+                active.sort(key=lambda d: (
+                    not overlap(d, kind=kind),
+                    -strength_of(d, kind),
+                    -(timestamp(d['updated_at']).timestamp() if isinstance(d.get('updated_at'), str) else 0.0),
+                    d['id'],
+                ))
+                for entry in active[:3 if kind == 'concerns' else 2]:
+                    matched = overlap(entry, kind=kind)
+                    if gated and entry['id'] not in active_matters and not matched:
                         continue
                     if not self.ctx._references_available(conn, entry.get('evidence', [])):
                         warnings.append(entry['id']); continue
                     value = {k: entry[k] for k in FIELDS if k in entry}
+                    facts = {'kind': kind, 'status': entry['status']}
+                    if isinstance(entry.get('created_at'), str) and entry['created_at']:
+                        facts['created_at'] = entry['created_at']
                     items.append({'id': entry['id'], 'revision': int(entry.get('revision') or 1), 'text': dumps(value),
-                        'basis': entry.get('basis', 'inferred'), 'facts': {'kind': kind, 'status': entry['status']},
+                        'basis': entry.get('basis', 'inferred'), 'facts': facts,
                         'dependencies': [{'id': r['record_id'], 'revision': r['revision']} for r in entry.get('evidence', [])],
-                        'state_dependency': {'kind': kind, 'id': entry['id']}, 'priority': 0 if entry['id'] in active_matters else 1 if overlap(entry) else 3})
+                        'state_dependency': {'kind': kind, 'id': entry['id']}, 'priority': 0 if entry['id'] in active_matters else 1 if matched else 3})
             for task_id in sorted(task_ids):
                 for row in conn.execute("SELECT DISTINCT n.data FROM mind_memory_nodes n, json_each(n.data,'$.task_ids') t WHERE n.scope=? AND n.kind='work' AND t.value=? ORDER BY n.updated_at DESC LIMIT 3", (self.mind.scope.key(), task_id)):
                     node = json.loads(row[0])

@@ -528,4 +528,115 @@ describe('talk/preset.ts & talk/index.ts: silent reply-choice recording & scoped
     assert.equal(toolCalls[0]?.recipient_person_id, 'person:friend_b')
     assert.equal(toolCalls[0]?.conversation_key, 'feishu:friend_b')
   })
+
+  it('deduplicates already-recalled memories across turns and cold restarts, stamps cached concern dates, and hides standing-only omitted_ids', async () => {
+    const cachedConcern = JSON.stringify({
+      id: 'concern_cached_1',
+      revision: 3,
+      text: '之前提过的手冲咖啡豆还没拆封。',
+      facts: { kind: 'concerns', status: 'active', created_at: '2026-11-20T04:00:00Z' },
+    })
+    const memV1 = JSON.stringify({
+      id: 'mem_coffee_1',
+      revision: 1,
+      text: '上次买了浅烘耶加雪菲',
+      source_ids: ['src_coffee_1'],
+    })
+    const memV2 = JSON.stringify({
+      id: 'mem_coffee_1',
+      revision: 2,
+      text: '上次买了浅烘耶加雪菲，已经拆封喝上了',
+      source_ids: ['src_coffee_2'],
+    })
+
+    // 1. renderContext stamps created_at on plain-text cached concern summaries and ignores standing-only omitted_ids
+    const r1 = renderMod.renderContext({
+      rendered_text: [cachedConcern, memV1].join('\n'),
+      omitted_ids: ['self-traits', 'person-impressions'],
+    }, {}, nameOf, { shown: '', shownStanding: '' })
+    assert.ok(r1.text.includes('（2026-11-20 记下）之前提过的手冲咖啡豆还没拆封。'))
+    assert.ok(!r1.text.includes('未展开'), 'standing-only omitted_ids must not emit recall omission hint')
+
+    // 2. Passing shownMemories suppresses identical memory on next turn
+    const seen = new Set(r1.emittedMemoryKeys)
+    const r2 = renderMod.renderContext({ rendered_text: [cachedConcern, memV1].join('\n') }, {}, nameOf, {
+      shown: r1.moodState,
+      shownStanding: r1.standingState,
+      shownMemories: seen,
+    })
+    assert.equal(r2.text, '')
+    assert.deepEqual(r2.rests, [])
+
+    // 3. Updated revision + text IS emitted
+    const r3 = renderMod.renderContext({ rendered_text: memV2 }, {}, nameOf, {
+      shown: r2.moodState,
+      shownStanding: r2.standingState,
+      shownMemories: seen,
+    })
+    assert.ok(r3.text.includes('已经拆封喝上了'))
+    assert.deepEqual(r3.rests, ['mem_coffee_1', 'src_coffee_2'])
+
+    // 4. Cold restart hydration from legacy kin-context block without memoryKeys prevents repeating legacy bullets
+    const legacySession = new Session(SessionId('s-legacy-mem-dedup'))
+    legacySession.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: '（当前对话：小光（微信，私聊））\n想起来的事：\n- 上次买了浅烘耶加雪菲' }],
+      source: { kind: 'kin-context', form: 'snapshot', sections: [{ name: 'kin-context', text: '' }] },
+    }), { surfaceOp: 'append' })
+
+    const calls = []
+    let currentAnswer = { rendered_text: memV1 }
+    const listeners = new Map()
+    const fakeCtx = {
+      kin: {
+        mind: {
+          async call(action, args) {
+            calls.push({ action, args })
+            if (action === 'memory-context') return currentAnswer
+            if (action === 'private-notes') return { notes: [] }
+            if (action === 'ingest') return { source_id: 'src_user_turn' }
+            return {}
+          },
+        },
+        persona: () => 'STATIC_PERSONA',
+        nameOf,
+        dimensions: () => ({}),
+        channelOf: () => 'wechat',
+        scopeOf: () => ({ channel: 'wechat', recipient_person_id: 'person:person_a', conversation_key: 'wechat:owner' }),
+        recorded: () => 0,
+        markRecorded: () => {},
+        replying: () => {},
+        nudge: () => {},
+        timeline: { begin() {}, mark() {}, rest() {} },
+        seen: () => 0,
+        restsOf: () => new Set(),
+        forget: async () => {},
+        erased: new Map(),
+        summaries: new Map(),
+        replyTargets: new Map(),
+        lastSources: new Map(),
+        stepNotes: new Map(),
+      },
+      systemPrompt: { variable: () => () => {}, section: () => () => {}, getSectionOrder: () => 100 },
+      tools: { register() {} },
+      effect: (fn) => { fn(); return () => {} },
+      plugin: () => {},
+      get: () => undefined,
+      logger: () => ({ warn() {} }),
+      on: (ev, fn) => {
+        const list = listeners.get(ev) ?? []
+        list.push(fn)
+        listeners.set(ev, list)
+        return () => {}
+      },
+    }
+    presetMod.apply(fakeCtx)
+    const preStep = listeners.get('agent/pre-step')[0]
+    const msg = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '喝咖啡吗' }] })
+    const dec = await preStep(
+      { agent: { session: legacySession, model: { select() {} } }, step: 1, signal: new AbortController().signal },
+      async () => ({ kind: 'continue', messages: [msg] }),
+    )
+    const ctxMsg = dec.messages.find((m) => m.source?.kind === 'kin-context')
+    assert.equal(ctxMsg, undefined, 'legacy recalled bullet already in session log must not re-inject after restart')
+  })
 })

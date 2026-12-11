@@ -15,6 +15,8 @@ interface Source {
 
 interface Facts {
   basis?: string
+  kind?: string
+  created_at?: string
   valid_from?: string
   occurred_at?: string
   /** `imagined` for a dream: never something that happened. */
@@ -30,6 +32,7 @@ interface Facts {
  */
 interface ContextItem {
   id?: string
+  revision?: string | number
   basis?: string
   text?: string
   facts?: Facts
@@ -44,6 +47,7 @@ interface ContextItem {
 interface Memory {
   /** Core's id for it: a record, an event, a source. */
   id: string | null
+  revision?: string | number | null
   text: string
   at: string | null
   /** "小美私下跟你说", "你在家庭群里说"…: who said it, to whom and where; '' when Core does not know. */
@@ -115,7 +119,7 @@ export function memoriesOf(answer: Answer, name: Names, excludeSources?: Readonl
     const text = rawText && extraPaths.length ? `${rawText}（文件路径：${extraPaths.join('；')}）`
       : rawText || (extraPaths.length ? `文件路径：${extraPaths.join('；')}` : '')
     const basis = facts?.content_class === 'imagined' ? 'imagined' : item.basis ?? item.evidence?.[0]?.basis ?? null
-    return text ? [{ id: item.id ?? null, text, at: atOf(facts), who: whoOf(facts, name), basis }] : []
+    return text ? [{ id: item.id ?? null, revision: item.revision ?? null, text, at: atOf(facts), who: whoOf(facts, name), basis }] : []
   })
 }
 
@@ -305,13 +309,15 @@ export function extractLegacyContextHints(blockText: string): {
   mood: string
   standing: string
   hasElsewhere: boolean
+  memoryLines: string[]
 } {
   let here = false
   let hasElsewhere = false
   let mood = ''
   const momentLines: string[] = []
   const standingBlocks: string[] = []
-  let mode: 'none' | 'moment' | 'bullets' = 'none'
+  const memoryLines: string[] = []
+  let mode: 'none' | 'moment' | 'bullets' | 'memories' = 'none'
   const flushMoment = () => {
     if (mode === 'moment' && momentLines.length > 1) mood = momentLines.join('\n')
   }
@@ -342,17 +348,22 @@ export function extractLegacyContextHints(blockText: string): {
     } else if (/^平时和.+的相处习惯：/.test(line) || line.startsWith('小光提醒过你的：') || line.startsWith('你想这样在场：')) {
       standingBlocks.push(line)
       mode = 'none'
+    } else if (line === '想起来的事：') {
+      mode = 'memories'
     } else if (line.startsWith('和这个人在其他对话里最近的记录')) {
       hasElsewhere = true
       mode = 'none'
     } else if (mode === 'bullets' && line.startsWith('- ') && standingBlocks.length) {
       standingBlocks[standingBlocks.length - 1] += `\n${line}`
+    } else if (mode === 'memories' && line.startsWith('- ')) {
+      const body = line.slice(2).trim()
+      if (body) memoryLines.push(body)
     } else {
       mode = 'none'
     }
   }
   flushMoment()
-  return { here, mood, standing: standingBlocks.join('\n'), hasElsewhere }
+  return { here, mood, standing: standingBlocks.join('\n'), hasElsewhere, memoryLines }
 }
 
 /** Her standing state besides her mood, one logical block each: the owner's habits with her, her traits, what the owner set right. 你 is Kin. */
@@ -425,29 +436,40 @@ function whoOf(facts: Facts | undefined, name: Names): string {
 // An event's digest names what was said and what came of it; a correction or an open question is marked as one.
 const DIGEST: [string, string][] = [['narrative', ''], ['conclusions', ''], ['corrections', '更正：'], ['pending', '还悬着：'], ['unresolved', '还悬着：']]
 
+function stampConcernDate(text: string, created?: string): string {
+  if (!text || !created) return text
+  const day = created.slice(0, 10)
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return text
+  return text.startsWith(`（${day} `) || /^（\d{4}-\d{2}-\d{2} 记下）/.test(text) ? text : `（${day} 记下）${text}`
+}
+
 function wordsOf(item: ContextItem): string {
-  if (item.summary) return item.summary
+  const kind = item.facts?.kind
+  const factsCreated = typeof item.facts?.created_at === 'string' && item.facts.created_at
+    ? stamp(item.facts.created_at) : ''
+  if (item.summary) return kind === 'concerns' || kind === 'desires' ? stampConcernDate(item.summary, factsCreated) : item.summary
   // A graph entity line names who or what, not something that happened.
   if (!item.text || item.id?.startsWith('graph_entity_')) return ''
-  if (!item.text.startsWith('{')) return item.text
+  if (!item.text.startsWith('{')) {
+    return kind === 'concerns' || kind === 'desires' ? stampConcernDate(item.text, factsCreated) : item.text
+  }
   try {
     const digest = JSON.parse(item.text) as Record<string, { text?: string }[] | undefined>
-    const kind = (item.facts as { kind?: string } | undefined)?.kind
     if (kind === 'concerns' || kind === 'desires') {
       const rec = digest as unknown as { topic?: string; content?: string; created_at?: string; created_local_time?: string }
       const formatted = [rec.topic, rec.content].filter(Boolean).join('：')
       if (formatted) {
         const created = typeof rec.created_local_time === 'string' && rec.created_local_time
-          ? rec.created_local_time.slice(0, 10)
-          : typeof rec.created_at === 'string' && rec.created_at ? stamp(rec.created_at).slice(0, 10) : ''
-        return created ? `（${created} 记下）${formatted}` : formatted
+          ? rec.created_local_time
+          : typeof rec.created_at === 'string' && rec.created_at ? stamp(rec.created_at) : factsCreated
+        return stampConcernDate(formatted, created)
       }
     }
     const parts = DIGEST.flatMap(([part, mark]) => (Array.isArray(digest[part]) ? digest[part]! : []).flatMap((entry) => (entry.text ? [mark + entry.text] : [])))
     // Not a digest at all: its own words, rather than nothing. (A digest with nothing in it yet says nothing.)
     return DIGEST.some(([part]) => part in digest) ? parts.join('；') : wordsIn(digest)
   } catch {
-    return item.text
+    return kind === 'concerns' || kind === 'desires' ? stampConcernDate(item.text, factsCreated) : item.text
   }
 }
 
@@ -517,12 +539,14 @@ function extractPersonImpressions(
  * `rests`: the memories and sources the block's words rest on, for taking it down when one of them is deleted.
  */
 export function renderContext(answer: Answer, dimensions: Record<string, Dimension>, name: Names,
-  { now = Date.now(), shown, shownStanding, shownImpressions, impressionKey, ids, excludeSources, refreshMomentSlots }: {
+  { now = Date.now(), shown, shownStanding, shownImpressions, shownMemories, impressionKey, memoryKey, ids, excludeSources, refreshMomentSlots }: {
     now?: number
     shown?: string
     shownStanding?: string
     shownImpressions?: ReadonlyMap<string, string>
+    shownMemories?: ReadonlySet<string>
     impressionKey?: (rendered: string) => string
+    memoryKey?: (text: string) => string
     ids?: boolean
     excludeSources?: ReadonlySet<string>
     refreshMomentSlots?: ReadonlySet<string>
@@ -564,29 +588,52 @@ export function renderContext(answer: Answer, dimensions: Record<string, Dimensi
     if (standingEmitted) sections.push(standingEmitted)
   }
   if (impressionText) sections.push(impressionText)
-  const memories = memoriesOf(answer, name, excludeSources)
-  if (memories.length) {
-    sections.push('想起来的事：\n' + memories.map((memory) => {
-      const from = [when(memory.at, now), memory.who].filter(Boolean).join('，')
-      return `- ${from ? from + '：' : ''}${KNOWING[memory.basis ?? ''] ?? ''}${memory.text}${ids && memory.id ? `（${memory.id}）` : ''}`
-    }).join('\n'))
+  const normMemory = (s: string) => s.trim().replace(/\s+/g, ' ')
+  const hashMem = (s: string) => (memoryKey ? memoryKey(normMemory(s)) : normMemory(s))
+  const rawMemories = memoriesOf(answer, name, excludeSources)
+  const emittedMemories: { memory: Memory; line: string }[] = []
+  const emittedMemoryIds = new Set<string>()
+  const emittedMemoryKeys: string[] = []
+  const turnSeenMemoryKeys = new Set<string>()
+  for (const memory of rawMemories) {
+    const from = [when(memory.at, now), memory.who].filter(Boolean).join('，')
+    const body = `${from ? from + '：' : ''}${KNOWING[memory.basis ?? ''] ?? ''}${memory.text}${ids && memory.id ? `（${memory.id}）` : ''}`
+    const idKey = memory.id ? `id:${memory.id}@${memory.revision ?? 1}` : ''
+    const txtKey = `txt:${hashMem(memory.text)}`
+    const lineKey = `line:${hashMem(body)}`
+    const keys = [idKey, txtKey, lineKey].filter(Boolean)
+    if (keys.some((k) => shownMemories?.has(k) || turnSeenMemoryKeys.has(k))) continue
+    for (const k of keys) turnSeenMemoryKeys.add(k)
+    emittedMemoryKeys.push(...keys)
+    if (memory.id) emittedMemoryIds.add(memory.id)
+    emittedMemories.push({ memory, line: `- ${body}` })
   }
-  if (answer.omitted_ids?.length) {
-    sections.push(`（${sections.length ? '还有' : '有'} ${answer.omitted_ids.length} 条相关记忆未展开，需要细节可用 kin_recall）`)
+  if (emittedMemories.length) {
+    sections.push('想起来的事：\n' + emittedMemories.map((entry) => entry.line).join('\n'))
+  }
+  const omittedRecall = (answer.omitted_ids ?? []).filter((id) => !STANDING.has(id))
+  if (omittedRecall.length) {
+    sections.push(`（${sections.length ? '还有' : '有'} ${omittedRecall.length} 条相关记忆未展开，需要细节可用 kin_recall）`)
   }
   const text = sections.join('\n')
   const rests = [...new Set(items.filter((item) => item.id !== 'affect').flatMap((item) => {
     if (item.id === 'person-impressions') return emittedRestsByItem.get(item) ?? []
-    if (STANDING.has(item.id ?? '') && !emittedStandingItems.has(item)) return []
+    if (STANDING.has(item.id ?? '')) return emittedStandingItems.has(item)
+      ? [
+          ...(item.source_ids ?? []), ...(item.record_ids ?? []),
+          ...[item.facts, ...(item.evidence ?? [])].flatMap((facts) => (facts?.sources ?? []).flatMap((source) => source.source_id ?? [])),
+        ]
+      : []
+    if (item.id && !emittedMemoryIds.has(item.id)) return []
     return [
-      STANDING.has(item.id ?? '') ? '' : (item.id ?? ''),
+      item.id ?? '',
       ...(item.source_ids ?? []), ...(item.record_ids ?? []),
       ...[item.facts, ...(item.evidence ?? [])].flatMap((facts) => (facts?.sources ?? []).flatMap((source) => source.source_id ?? [])),
     ]
   }).filter((id) => Boolean(id) && !STANDING.has(id)))]
   return {
     text, feeling, moodLine, moodState, moodEmitted, standingText, standingState, standingEmitted,
-    impressionText, personImpressions, emittedImpressions, rests,
+    impressionText, personImpressions, emittedImpressions, emittedMemoryKeys, rests,
   }
 }
 

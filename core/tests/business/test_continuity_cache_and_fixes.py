@@ -467,3 +467,132 @@ def test_validate_calendar_change_supports_cycle_add_log_and_remove():
         allowed_recipients=allowed,
     )
     assert removed == {"kind": "cycle", "action": "remove", "id": "cyc12345"}
+
+
+def test_context_delivery_prepare_uses_budget_text_and_deduplicates_across_turns(tmp_path):
+    """ContextDelivery.prepare must measure budget_text (model-visible tokens), not raw metadata JSON,
+    so receipt_mode succeeds and window['seen'] deduplicates recalled items on subsequent turns."""
+    from eventmem.core.retrieval import tokens as count_tokens
+    from kin_mind.context import Contexts
+    from kin_mind.context_delivery import ContextDelivery
+
+    engine, mind, memory, now, _seed = _setup(tmp_path)
+    memory.configure({
+        "context_receipts": True,
+        "native_window_context": True,
+        "person_impressions": True,
+        "manifests": True,
+    })
+    s1 = engine.receive(SourceInput(
+        namespace="chat", key="c-dedup", scope=SCOPE, text="Synthetic ceramic mug plan.",
+        authority="explicit", occurred_at=mind.clock(), extract=False,
+    ))["id"]
+    r1 = _rid(mind, s1)
+    c_res = mind.manage_concern(ConcernChange(
+        command_id="add-dedup-c", agent_version="test-v1", expected_revision=mind.read()["revision"],
+        action="create", key="ceramic-mug", kind="curiosity", topic="陶瓷杯子", content="想看她选的陶瓷杯子配色",
+        intensity=70, basis="explicit", confidence=0.9, evidence_ids=[r1],
+    ))
+    cid = c_res["concern_id"]
+
+    # Insert a person_impressions card backed by many real source_ids so raw JSON exceeds budget (1800)
+    # while model-visible budget_text easily fits.
+    huge_refs = [
+        engine.receive(SourceInput(
+            namespace="chat", key=f"imp-src-{i}", scope=SCOPE, text=f"Synthetic mug note {i}.",
+            authority="explicit", occurred_at=mind.clock(), extract=False,
+        ))["id"]
+        for i in range(120)
+    ]
+    with engine.db.connect(write=True) as conn:
+        person_impressions._ensure(conn)
+        conn.execute(
+            "INSERT OR REPLACE INTO mind_person_impressions(scope,person_id,revision,dirty,last_source_at,refreshed_at,next_at,attempts,data) VALUES(?,?,?,?,?,?,?,?,?)",
+            (SCOPE.key(), "person:person_a", 1, 0, mind.clock(), mind.clock(), 0.0, 0, "{}"),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO mind_person_impression_items(scope,id,person_id,bucket,text,as_of,expires_at,basis,status,revision,updated_at,data) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (SCOPE.key(), "imp_big_1", "person:person_a", "preference", "喜欢手作陶瓷杯子", None, None, "explicit", "active", 1, mind.clock(), dumps({"evidence_ids": huge_refs})),
+        )
+
+    ctxs = Contexts(mind)
+    turn1 = ctxs.build(
+        query="陶瓷杯子", purpose="chat", session="sess-dedup-budget",
+        budget=1800, receipt_mode=True, automatic=True,
+    )
+    inj = turn1.get("injection") or {}
+    assert count_tokens(turn1["rendered_text"]) > 1800, "test setup must make raw rendered_text exceed budget"
+    assert inj.get("state") == "prepared", f"expected prepared delivery, got {inj}"
+    assert "person-impressions" in turn1["covered_ids"]
+    assert cid in turn1["covered_ids"]
+
+    delivery = ContextDelivery(ctxs)
+    begun = delivery.begin("sess-dedup-budget", inj["epoch"], inj["id"])
+    assert begun.get("acquired") is True
+    acked = delivery.acknowledge(
+        "sess-dedup-budget", inj["epoch"], inj["id"],
+        actual_session="sess-dedup-budget", marker=inj["marker"], verified=True,
+        native_at=mind.clock(), native_item_id="1",
+    )
+    assert acked["state"] == "accepted"
+
+    turn2 = ctxs.build(
+        query="陶瓷杯子", purpose="chat", session="sess-dedup-budget",
+        budget=1800, receipt_mode=True, automatic=True,
+    )
+    assert "person-impressions" not in turn2["covered_ids"], "seen standing item must not repeat"
+    assert cid not in turn2["covered_ids"], "seen concern must not repeat on next turn"
+
+
+def test_continuity_manifest_skips_expired_decayed_concerns_and_filler_matches(tmp_path):
+    """Expired-window or deeply decayed concerns must not hijack chat context on filler words like 今天,
+    while fresh relevant concerns include created_at in facts and expired-window concerns archive promptly."""
+    from kin_mind.continuity_manifest import ContinuityManifest
+
+    engine, mind, memory, now, _seed = _setup(tmp_path)
+    memory.configure({"timed_concerns": True})
+    s1 = engine.receive(SourceInput(
+        namespace="chat", key="c-old-filler", scope=SCOPE, text="Synthetic old card note.",
+        authority="explicit", occurred_at=mind.clock(), extract=False,
+    ))["id"]
+    r1 = _rid(mind, s1)
+    old_c = mind.manage_concern(ConcernChange(
+        command_id="add-old-filler", agent_version="test-v1", expected_revision=mind.read()["revision"],
+        action="create", key="old-filler-card", kind="anticipation",
+        topic="旧卡片核验", content="今天窗口到了，旧卡片收着没发",
+        intensity=60, basis="explicit", confidence=0.9, evidence_ids=[r1],
+    ))["concern_id"]
+    with engine.db.connect(write=True) as conn:
+        st = mind._load(conn)
+        st["concerns"][old_c]["surface_until"] = (now[0] + timedelta(days=2)).isoformat()
+        conn.execute("UPDATE mind_state SET data=? WHERE scope=?", (dumps(st), SCOPE.key()))
+
+    # Advance 15 days so old_c has both expired surface_until (>13d past) and decayed intensity (<1.0)
+    now[0] += timedelta(days=15)
+    s2 = engine.receive(SourceInput(
+        namespace="chat", key="c-fresh", scope=SCOPE, text="Synthetic fresh guitar topic.",
+        authority="explicit", occurred_at=mind.clock(), extract=False,
+    ))["id"]
+    r2 = _rid(mind, s2)
+    fresh_c = mind.manage_concern(ConcernChange(
+        command_id="add-fresh-c", agent_version="test-v1", expected_revision=mind.read()["revision"],
+        action="create", key="fresh-guitar", kind="curiosity",
+        topic="新买的电吉他", content="想听她试弹新买的电吉他",
+        intensity=55, basis="explicit", confidence=0.9, evidence_ids=[r2],
+    ))["concern_id"]
+
+    manifest = ContinuityManifest(mind)
+    chitchat = manifest.select("今天聊什么", gated=True)
+    ids_chitchat = [i["id"] for i in chitchat["items"]]
+    assert old_c not in ids_chitchat, "expired/decayed concern must not match filler word 今天"
+
+    matched = manifest.select("电吉他怎么样", gated=True)
+    fresh_item = next((i for i in matched["items"] if i["id"] == fresh_c), None)
+    assert fresh_item is not None
+    assert fresh_item["facts"].get("created_at"), "concern manifest item must expose created_at in facts"
+
+    # Expired timed window archives even when concern_stale_days=30 (> 15 days elapsed)
+    memory.configure({"concern_stale_days": 30})
+    report = concern_archive.archive(mind, apply=True)
+    assert old_c in report["moved"]
+    assert fresh_c not in report["moved"]

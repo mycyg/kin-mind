@@ -161,7 +161,10 @@ def survey(conn, mind, state, at, *, days=DAYS, keep=KEEP, stale_days=None):
                 moving.append(cid)
         elif stale_floor is not None and concern.get("status") in {"active", "easing"}:
             latest = activity(concern)
-            if latest is None or latest >= stale_floor:
+            until = _moment(concern.get("surface_until")) if isinstance(concern.get("surface_until"), str) else None
+            expired_window = until is not None and until < floor
+            aged_out = latest is not None and latest < stale_floor
+            if not (aged_out or expired_window):
                 continue
             if cid in wish_held:
                 holding[cid] = ["wish-open"]
