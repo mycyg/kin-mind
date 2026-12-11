@@ -663,6 +663,40 @@ export function apply(ctx: Context) {
     },
   }))
 
+  // Compact callnames/nicknames tool: lets Kin save newly coined nicknames or context-specific address terms.
+  ctx.tools.register(defineTool({
+    name: 'kin_callnames',
+    description: '记下或更新某个熟人的外号/称号，或者在另一个人/群面前提起他时怎么称呼。仅在刚起出值得长留的新外号或明确约定新称呼时调用，平时别乱改。',
+    parameters: {
+      person: { type: 'string', required: true, description: '目标联系人名字或 person:* 编号' },
+      action: { type: 'string', required: true, description: 'add_nickname | remove_nickname | set_called_as | clear_called_as' },
+      value: { type: 'string', description: '外号/称号或称呼短词（clear_called_as 可不填）' },
+      in_front_of: { type: 'string', description: '仅 set_called_as / clear_called_as 必填：在谁（人名或编号）面前提起时这样叫' },
+    },
+    output: {
+      schema: { type: 'string' },
+      render: (_args, value) => [{ type: 'text', text: value }],
+    },
+    async execute(args) {
+      const contactSvc = ctx.get('kinContact')
+      if (!contactSvc) return '联系人目录暂时不可用。'
+      const action = String(args.action ?? '').trim()
+      if (!['add_nickname', 'remove_nickname', 'set_called_as', 'clear_called_as'].includes(action)) {
+        return 'action 只能填 add_nickname、remove_nickname、set_called_as 或 clear_called_as。'
+      }
+      try {
+        return contactSvc.updateCallnames({
+          person: String(args.person ?? ''),
+          action: action as 'add_nickname' | 'remove_nickname' | 'set_called_as' | 'clear_called_as',
+          ...(args.value !== undefined ? { value: String(args.value) } : {}),
+          ...(args.in_front_of !== undefined ? { in_front_of: String(args.in_front_of) } : {}),
+        })
+      } catch (error) {
+        return (error as Error).message
+      }
+    },
+  }))
+
   // Marking a stretch of days on her calendar, and routines of her own (calendar-tools.ts).
   ctx.plugin(calendarTools)
 

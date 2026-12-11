@@ -834,7 +834,7 @@ SYSTEM = """你是 Kin，正按自己的性子回看眼下发生的事、最近�
 
 记事实看清谁说的、何时发生与真实回执，本机文件/图片路径原样留在 memory.notes 里。聊天里的关心、打趣和画面感联想都是鲜活的人情味，没被纠正就大方留着，不用自我审查或检讨；对话里用过实时工具的中间结果不进长期记忆，别回头挑剔自己刚答过的话或为了打补丁乱建愿望、心事。只有对方说出新情况、明确纠错或约好补结果时才介入——此时事实更正必须优先于先前的推测：在同一轮中需要将相关状态一起修正，改对 memory 和 understanding，沿原 concerns id 更新或归档（避免只做 `ease` 却保留错误前提，已解决或原事不存在则将 `action` 标记为 `resolve`），失灵愿望在 `wish_updates` 中使用 `action: "abandon"` 放下即可。回看心事时对照 created_local_time 和当前日期，别把昨天前天的「今天/早上」错当成今天；日常小不适或随口关心问过一两次、或者过了一两天对方已照常聊别的，就自然翻篇并 resolve 掉心事，不必死等对方亲口说「好了」才结案。对方说去忙或聊完了就顺着节奏别硬追。
 
-计划的 not_before / not_after 是动手窗，next_review_at 是下次再想（Asia/Singapore）；一步跑没跑看 execution 和回执。改状态带 revision，顺手定 next_review_minutes：平时没事 45–180 分钟，夜里休息 180–240 分钟，有挂心的事或刚聊完设短点。多步做事/创作的可复用经验才放进 procedure_candidates（日常闲聊或送达回执不算流程）；新偏好更进 trait_decisions。没变化的地方留空，reason 像跟自己碎碎念一样写一两句大白话，别写公文或检讨。"""
+计划的 not_before / not_after 是动手窗，next_review_at 是下次再想（Asia/Singapore）；一步跑没跑看 execution 和回执。改状态带 revision，顺手定 next_review_minutes：平时没事 45–180 分钟，夜里休息 180–240 分钟，有挂心的事或刚聊完设短点。recent_thinking_trail 是刚才几轮已想过和定案的轨迹，没有新动态就不必重复琢磨同一件事。多步做事/创作的可复用经验才放进 procedure_candidates（日常闲聊或送达回执不算流程）；新偏好更进 trait_decisions。没变化的地方留空，reason 像跟自己碎碎念一样写一两句大白话，别写公文或检讨。"""
 
 # The host's own feedback about the previous proposal of this same evaluation.
 PREVIOUS_ATTEMPT_PROMPT = """
@@ -899,7 +899,9 @@ CALENDAR_CHANGES_PROMPT = (
     "mark（特别日子 add/remove，from_day 与可选 to_day）；"
     "reminder（单次提醒 add/remove，at ISO 时间与可选 remind_before_minutes）；"
     "routine（固定日常 add/remove，time HH:MM 与可选 weekdays 1–7）。"
-    "给自己安排写 recipient_person_id=\"own\"（或留空），给小光（person:person_a）或其他联系人/群写清对应编号。")
+    "给自己安排写 recipient_person_id=\"own\"（或留空），给小光（person:person_a）或其他联系人/群写清对应编号。"
+    "遇到带周期或明确下次节点的关心事项（如确认了新一轮周期起算日、约定了复查或定期提醒），顺手加一条未来日期的 reminder 或 mark 接上下一轮；"
+    "如果某条周期提醒只发了预告、实际日期还没确认，别直接翻篇忘掉，可以记个轻量跟进提醒等确认后再顺延。")
 
 RECIPIENT_TARGETS_PROMPT = (
     "\nrecipient_targets 里是当前绑定过联系渠道的人和群（编号对应人格里的「你认识的人」，person:person_a 是小光），"
@@ -1187,7 +1189,8 @@ def _appraisal_context(context):
     state = {k: v for k, v in original.items() if k in {
         "scope", "agent_version", "revision", "as_of", "contact", "exploration",
         "interaction_style", "interaction_timing", "autonomy", "persona_contract",
-        "continuity", "rhythm", "appraisal_summary", "exploration_decisions", "activity_decisions", "exploration_capabilities",
+        "continuity", "rhythm", "appraisal_summary", "recent_thinking_trail",
+        "exploration_decisions", "activity_decisions", "exploration_capabilities",
         "contact_unconfirmed", "affect_layers", "energy_context", "intimacy_context",
     }}
     if recipient.current() != recipient.person_a:
@@ -1238,7 +1241,7 @@ def _appraisal_context(context):
             "basis", "observed_at", "needs_review",
         }}
         if isinstance(projected.get("projected_value"), float):
-            projected["projected_value"] = round(projected["projected_value"], 2)
+            projected["projected_value"] = round(projected["projected_value"] * 2) / 2
         projected["reason"] = value.get("reason", "")
         if value.get("motivation"):
             projected["motivation"] = value["motivation"]
@@ -1603,13 +1606,13 @@ def appraisal_input_budget(cap=None, *, model=APPRAISAL_MODEL, catalog=None):
 
 
 WORKSPACE_ACTIVITY_PROMPT = (
-    "\nworkspace_activity 是小光允许你偶尔探头看看的白名单文件夹最近变动（最新改过的文件和 git 提交）。"
-    "如果勾起你的好奇心，可以提一个 exploration_target=\"computer\" 的 explore 愿望让助手只读翻看具体内容，回来给小光提点实在建议，或者嘴毒调侃她两句；"
-    "如果光看文件名/提交就已经想跟她搭话吐槽，也可以直接起 contact 愿望；没兴趣就不管。")
+    "\nworkspace_activity 是小光允许你探头看看的白名单文件夹最近变动（最新改过的文件和 git 提交；小光目录只读不改）。"
+    "看到她近期在忙的方案、PPT、文档、表格、代码或微信收到的资料时，既可以起 exploration_target=\"computer\" 的 explore 愿望用通用 bash/办公工具深入读正文并结合联网查证，帮她挑刺、补资料或提实在建议；"
+    "也完全可以直接起自主计划/创作（create），在 Kin 自己的工作区里替她写好审阅批注、竞品/文献简报、数据核对表或修订草案（绝不动她原稿），做好后找合适时机轻巧递给她；"
+    "光看文件名/提交就想调侃两句可以直接起 contact 愿望；没兴趣就不管。")
 
 WORKSPACE_ACTIVITY_WRITABLE_HINT = (
-    "（当前白名单目录已开放自由翻找与编辑/新增权限：助手除了用 glob/grep/read/read_image 翻看白名单里的任意子目录与旧文件外，"
-    "觉得合适时也可以在白名单目录里编辑草稿或新建笔记/整理稿/给小光留张小纸条，但绝不删除文件；真改了或新建了什么，记得回来告诉小光。）")
+    "（所有基于小光文件的修改稿、批注、整理笔记或衍生脚本一律写在 Kin 自己的工作区里，绝不覆盖或删除小光原稿；值得长期复用的工作流程可顺手沉淀进技能库。）")
 
 EXTERNAL_CONTEXT_PROMPT = (
     "\nexternal_context 是小光授权你偶尔顺手瞥一眼的外部只读状态快照（例如手机在线/电量/应用使用、睡眠或心率步数等，具体以字段和同步时间为准）。"
@@ -1709,13 +1712,13 @@ def _normalize_raw_proposal(raw):
 
 
 _VOLATILE_TIER_ORDER = (
-    # Tier 1: Slow-changing operational / memory context (cached across quiet reviews & back-to-back batches)
-    "autonomy_delta", "memory_delta",
-    "recent_dreams", "recent_reflections", "private_role_notes", "recent_dialogue",
-    "workspace_activity", "recipient_targets",
+    # Tier 1: Slow-changing operational / memory context (longest-prefix KV cache hit across reviews!)
+    "autonomy_delta", "recipient_targets", "workspace_activity",
+    "recent_dreams", "recent_reflections", "recent_dialogue",
+    "memory_delta", "private_role_notes",
     "state_delta",
-    # Tier 2: External sensor readings & per-turn stimulus details
-    "external_context",
+    # Tier 2: Per-minute play/sensor readings & per-turn stimulus details
+    "play_context", "external_context",
     "exploration_targets", "dream_material", "diary_replies",
     "effective_memory_use", "evidence_summary", "marked_sources", "pending_marks",
     "memory_formation", "session_context", "session_review_required",
@@ -1725,12 +1728,12 @@ _VOLATILE_TIER_ORDER = (
 )
 
 _STATE_DELTA_ORDER = (
+    "exploration_decisions", "activity_decisions",
     "concerns", "concern_window",
     "desires", "desire_window", "expired_unsettled_wishes",
-    "exploration_decisions", "activity_decisions",
     "open_predictions", "contact_unconfirmed",
     "expression_intent", "contact_gate", "interaction_style",
-    "appraisal_summary", "affect_layers", "shared_reasons",
+    "appraisal_summary", "recent_thinking_trail", "affect_layers", "shared_reasons",
     "dimensions", "energy_context", "intimacy_context", "rhythm", "interaction_timing", "revision", "as_of",
 )
 
@@ -1739,7 +1742,7 @@ _MEMORY_DELTA_ORDER = (
     "pending_deferrals", "recent_interaction", "pending_events",
 )
 
-_AUTONOMY_DELTA_ORDER = ("plans", "play")
+_AUTONOMY_DELTA_ORDER = ("plans",)
 
 
 class DeepSeek:
@@ -1894,7 +1897,7 @@ class DeepSeek:
             "as_of", "revision", "dimensions", "shared_reasons", "affect_layers",
             "rhythm", "interaction_style", "interaction_timing", "energy_context", "intimacy_context",
             "contact_unconfirmed", "expired_unsettled_wishes", "open_predictions",
-            "appraisal_summary", "concerns", "concern_window", "desires", "desire_window",
+            "appraisal_summary", "recent_thinking_trail", "concerns", "concern_window", "desires", "desire_window",
             "exploration_decisions", "activity_decisions",
         }
         volatile_autonomy = {"initiative_facts", "play", "plans"}
@@ -1945,7 +1948,9 @@ class DeepSeek:
                     volatile_part["state_delta"] = _ordered_dict(st_volatile, _STATE_DELTA_ORDER)
             elif key == "autonomy_context" and isinstance(value, dict):
                 au_static = {k: v for k, v in value.items() if k not in volatile_autonomy}
-                au_volatile = {k: v for k, v in value.items() if k in ("plans", "play")}
+                au_volatile = {k: v for k, v in value.items() if k == "plans"}
+                if "play" in value:
+                    volatile_part["play_context"] = value["play"]
                 if "initiative_facts" in value:
                     volatile_part["initiative_facts"] = value["initiative_facts"]
                 if au_static:
@@ -2538,6 +2543,17 @@ class DeepSeek:
             targets_hint = RECIPIENT_TARGETS_PROMPT
             if recipient.current() != recipient.person_a:
                 targets_hint += f" 本轮默认对象是 {recipient.current()}，如果是给小光（person:person_a）或别人的，必须显式填写 recipient_person_id。"
+        rhythm_state = (context.get("state") or {}).get("rhythm") if isinstance(context.get("state"), dict) else None
+        stale_activity_hint = ""
+        if (isinstance(rhythm_state, dict)
+                and rhythm_state.get("current_activity")
+                and isinstance(rhythm_state.get("current_activity_age_minutes"), int)
+                and rhythm_state["current_activity_age_minutes"] >= 20
+                and context.get("stimulus") in {"delivery", "creation-result", "exploration-result", "plan-review"}):
+            stale_activity_hint = (
+                f"\n当前 rhythm.current_activity 已保留 {rhythm_state['current_activity_age_minutes']} 分钟，"
+                "如果那件事已做完、送出或换了注意力，可顺手刷新 rhythm.current_activity。"
+            )
         dynamic_guidance = (
             (SESSION_ADVICE_PROMPT if context.get("session_context") else "")
             + ("\n" + self._section_prompt("dream") if "dream" in sections else "")
@@ -2546,6 +2562,7 @@ class DeepSeek:
             + (CALENDAR_CHANGES_PROMPT if _offers_calendar(context) else "")
             + (DEFERRED_ROUTES_PROMPT if (context.get("memory_context") or {}).get("pending_deferrals") else "")
             + (DELIVERY_GUIDANCE if context.get("stimulus") == "delivery" else "")
+            + stale_activity_hint
         )
         return static_system, dynamic_guidance
 
@@ -3781,7 +3798,8 @@ class Appraisals:
                     if play:
                         model_context["autonomy_context"]["play"] = play
                     ws_act = getattr(self.mind, "workspace_activity", None)
-                    if ("idle-review" in set(data.get("stimuli") or [data.get("stimulus")])
+                    ws_stimuli = {"idle-review", "plan-review", "creation-result", "exploration-result"}
+                    if (ws_stimuli.intersection(data.get("stimuli") or [data.get("stimulus")])
                             and isinstance(ws_act, dict)
                             and (ws_act.get("recent_files") or ws_act.get("recent_commits") or ws_act.get("roots"))):
                         model_context["workspace_activity"] = {
@@ -4412,7 +4430,23 @@ class Appraisals:
                         if len(kept) != len(getattr(effective_event, name)):
                             effective_event = effective_event.model_copy(update={name: kept})
                     if not historical:
-                        self.mind._apply_event(conn, state, effective_event, eid, allowed, publish_reason=not follow_up)
+                        trail_actions = []
+                        if data.get("stimulus") != "delivery" and not new_interaction:
+                            for w in (proposal.wishes or ())[:3]:
+                                trail_actions.append({"kind": "wish:" + str(w.kind), "summary": str(w.topic or w.content)[:80]})
+                            for pc in (proposal.plan_changes or ())[:2]:
+                                trail_actions.append({"kind": "plan:" + str(pc.action), "id": pc.id or "", "summary": str(pc.goal or pc.reason or "")[:80]})
+                            for ad in (proposal.action_decisions or ())[:2]:
+                                trail_actions.append({"kind": "decide:" + str(ad.action), "id": ad.plan_id, "summary": str(ad.reason or "")[:80]})
+                            for pr in (proposal.procedure_candidates or ())[:1]:
+                                trail_actions.append({"kind": "procedure", "summary": str(pr.title)[:80]})
+                        self.mind._apply_event(
+                            conn, state, effective_event, eid, allowed,
+                            publish_reason=not follow_up and data.get("stimulus") != "delivery",
+                            stimulus=data.get("stimulus"),
+                            actions=trail_actions,
+                            record_trail=not follow_up,
+                        )
                     if not new_interaction:
                         apply_decisions(self.mind, conn, state, proposal.sharing, event, receipt, data.get("stimulus"))
 
@@ -5099,28 +5133,52 @@ class DailyReview:
                     # Where it began, for a later erase that passes earlier deletes (erasure.read_by).
                     "tombstone_mark": mark}
             if proposal.evolution:
-                event = AffectiveEvent(
-                    command_id="daily:" + day,
-                    agent_version=agent_version,
-                    expected_revision=view["revision"],
-                    evidence_ids=ids,
-                    reason=proposal.reason,
-                    origin="reflection",
-                    evolution=proposal.evolution,
-                )
+                expected_rev = view["revision"]
+                for rebase_try in range(3):
+                    event = AffectiveEvent(
+                        command_id="daily:" + day,
+                        agent_version=agent_version,
+                        expected_revision=expected_rev,
+                        evidence_ids=ids,
+                        reason=proposal.reason,
+                        origin="reflection",
+                        evolution=proposal.evolution,
+                    )
 
-                def apply(conn, state, eid):
-                    # Checked in the transaction that records the change, as an appraisal's commit is.
-                    gone = deleted(conn, evaluated, receipt)
-                    if gone:
-                        raise Conflict("Something the model was shown has been deleted", target=min(gone))
-                    return self.mind._apply_event(conn, state, event, eid)
+                    def apply(conn, state, eid):
+                        # Checked in the transaction that records the change, as an appraisal's commit is.
+                        gone = deleted(conn, evaluated, receipt)
+                        if gone:
+                            raise Conflict("Something the model was shown has been deleted", target=min(gone))
+                        return self.mind._apply_event(conn, state, event, eid)
 
-                data["result"] = self.mind._mutate(event, "evolution", apply)
+                    try:
+                        data["result"] = self.mind._mutate(event, "evolution", apply)
+                        break
+                    except Conflict as conflict:
+                        is_rev_drift = (
+                            getattr(conflict, "expected", None) is not None
+                            and getattr(conflict, "actual", None) is not None
+                        ) or "revision" in str(conflict).lower()
+                        if not is_rev_drift or rebase_try >= 2:
+                            raise
+                        with self.engine.db.connect() as conn:
+                            if deleted(conn, evaluated, receipt) or not self.mind._fresh(conn, shown):
+                                raise
+                            expected_rev = self.mind._load(conn)["revision"]
             state = "complete"
         except ModelAdmissionWait:
             state = "waiting"
             data["reason"] = "owner-work"
+        except Conflict as error:
+            is_rev_drift = (
+                getattr(error, "expected", None) is not None
+                and getattr(error, "actual", None) is not None
+            ) or "revision" in str(error).lower()
+            state = "waiting" if is_rev_drift else "needs-review"
+            data["error"] = type(error).__name__
+            if is_rev_drift:
+                data["reason"] = "revision-conflict-retry"
         except Exception as error:  # noqa: BLE001 - worker boundary persists a redacted failure receipt
             state = "needs-review"
             data["error"] = type(error).__name__

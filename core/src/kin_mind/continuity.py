@@ -731,7 +731,8 @@ class Continuity:
         return True
 
     def _apply_continuity(
-        self, conn, state, request, event_id, refs, previous, allowed=None, *, publish_reason=True
+        self, conn, state, request, event_id, refs, previous, allowed=None, *, publish_reason=True,
+        stimulus=None, actions=None, record_trail=True,
     ):
         flags = self._continuity_flags(conn, state)
         allowed = allowed or (
@@ -769,12 +770,42 @@ class Continuity:
                 **proposal.model_dump(exclude={"evidence_ids"}),
                 "evidence": evidence,
             }
+            summary["understanding_at"] = self.clock()
             for key in request.values:
                 state["dimensions"][key]["interpretation_unverified"] = low_confidence(
                     summary["understanding"]
                 )
         if flags["interpretation"] and publish_reason:
+            if "understanding" not in summary:
+                prev_assessment = state.get("last_assessment") or {}
+                prev_u = prev_assessment.get("understanding")
+                if isinstance(prev_u, dict) and prev_u.get("evidence"):
+                    u_avail = (
+                        self._subjective_available if prev_u.get("basis") == "internal_thought" else self._fresh
+                    )
+                    if u_avail(conn, prev_u["evidence"]):
+                        summary["understanding"] = deepcopy(prev_u)
+                        summary["understanding_at"] = prev_assessment.get("understanding_at") or prev_assessment.get("at")
             state["last_assessment"] = summary
+        if flags["interpretation"] and record_trail and (request.reason or "").strip():
+            trail = list(state.get("assessment_trail") or ())
+            topic = (summary.get("understanding") or {}).get("topic")
+            compact_actions = [
+                {k: a[k] for k in ("kind", "id", "summary") if k in a and a[k]}
+                for a in (actions or ())[:6]
+                if isinstance(a, dict)
+            ]
+            entry = {
+                "event_id": event_id,
+                "at": self.clock(),
+                "stimulus": stimulus or "affect",
+                "reason": str(request.reason).strip()[:240],
+                **({"topic": str(topic)[:120]} if topic else {}),
+                **({"actions": compact_actions} if compact_actions else {}),
+                "evidence": refs,
+            }
+            trail.append(entry)
+            state["assessment_trail"] = trail[-5:]
         if flags["rhythm"] and request.rhythm:
             proposal = request.rhythm
             evidence = self._subjective_refs(conn, proposal.evidence_ids, allowed)
@@ -782,15 +813,24 @@ class Continuity:
             phase = proposal.phase
             from .energy import phase_changed
             phase_changed(conn, self, phase)
+            new_activity = (proposal.current_activity if proposal.current_activity is not None
+                            else old.get("current_activity"))
+            old_activity = old.get("current_activity")
+            if new_activity is not None and new_activity != old_activity:
+                activity_at = self.clock()
+            elif new_activity is not None:
+                activity_at = old.get("current_activity_at") or old.get("at") or self.clock()
+            else:
+                activity_at = None
             state["rhythm"] = {
                 **proposal.model_dump(exclude={"evidence_ids"}),
                 "phase": proposal.phase,
                 "base_phase": phase,
                 "return_to": (proposal.return_to or phase) if proposal.attention_for else None,
-                "current_activity": (proposal.current_activity if proposal.current_activity is not None
-                                     else old.get("current_activity")),
+                "current_activity": new_activity,
+                **({"current_activity_at": activity_at} if activity_at else {}),
                 "previous": {key: old.get(key) for key in
-                             ("base_phase", "phase", "attention_for", "return_to", "current_activity", "at", "event_id", "note")}
+                             ("base_phase", "phase", "attention_for", "return_to", "current_activity", "current_activity_at", "at", "event_id", "note")}
                             if old else None,
                 "evidence": evidence,
                 "at": self.clock(),
@@ -841,6 +881,18 @@ class Continuity:
                 inner["needs_review"] = low_confidence(inner) or not available(conn, inner["evidence"])
                 inner["evidence_ids"] = [r["record_id"] for r in inner.pop("evidence")]
         result["appraisal_summary"] = assessment
+        trail_view = []
+        if flags["interpretation"]:
+            for raw_item in (state.get("assessment_trail") or ())[-5:]:
+                if not isinstance(raw_item, dict):
+                    continue
+                item = deepcopy(raw_item)
+                t_refs = item.pop("evidence", None) or []
+                item["evidence_ids"] = [r["record_id"] for r in t_refs if isinstance(r, dict) and r.get("record_id")]
+                item["needs_review"] = bool(t_refs) and not self._subjective_available(conn, t_refs)
+                trail_view.append(item)
+        if trail_view:
+            result["recent_thinking_trail"] = trail_view
         topic = query or ((assessment or {}).get("understanding") or {}).get(
             "topic", ""
         )

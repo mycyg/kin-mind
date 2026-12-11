@@ -13,7 +13,14 @@ import { ago } from './time.js'
 export const OWNER = 'person:person_a'
 export const PLATFORMS: Record<string, string> = { wechat: '微信', feishu: '飞书' }
 
-interface Person { id?: string; name: string; proactive: boolean; accounts: Record<string, string> }
+interface Person {
+  id?: string
+  name: string
+  proactive: boolean
+  accounts: Record<string, string>
+  nicknames?: string[]
+  calledAs?: Record<string, string>
+}
 interface Group { id?: string; name: string; chime: boolean; chats: Record<string, string> }
 interface Stranger { transport: string; chat: string; kind: 'direct' | 'group'; sender: string; senderName?: string; at: string }
 interface Directory {
@@ -124,6 +131,31 @@ export function People() {
                   <input className="kin-field" value={entry.accounts[platform] ?? ''} placeholder="账号 id" spellCheck={false}
                     onChange={(event) => person(index, { accounts: { ...entry.accounts, [platform]: event.target.value } })} /></label>
               ))}
+            </div>
+            <div className="kin-accounts">
+              <label><span>外号/称号</span>
+                <input className="kin-field" value={(entry.nicknames ?? []).join('、')} placeholder="顿号或逗号分隔，如：外号1、外号2"
+                  onChange={(event) => {
+                    const list = event.target.value.split(/[、,，\n]+/).map((s) => s.trim()).filter(Boolean).slice(0, 8)
+                    person(index, { nicknames: list.length ? list : undefined })
+                  }} /></label>
+              {draft.people
+                .filter((other) => other.id && other.id !== entry.id)
+                .map((other) => {
+                  const otherId = other.id!
+                  const otherLabel = other.name.trim() || (otherId === OWNER ? '小光' : otherId)
+                  return (
+                    <label key={otherId}><span>在{otherLabel}面前叫</span>
+                      <input className="kin-field" value={entry.calledAs?.[otherId] ?? ''} placeholder={`提起${entry.name || 'TA'}时的称呼`}
+                        onChange={(event) => {
+                          const nextCalled = { ...(entry.calledAs ?? {}) }
+                          const val = event.target.value.trim()
+                          if (val) nextCalled[otherId] = val
+                          else delete nextCalled[otherId]
+                          person(index, { calledAs: Object.keys(nextCalled).length ? nextCalled : undefined })
+                        }} /></label>
+                  )
+                })}
             </div>
             <Toggle label="她可以主动找" checked={entry.proactive} onChange={(proactive) => person(index, { proactive })} />
             {entry.id ? (

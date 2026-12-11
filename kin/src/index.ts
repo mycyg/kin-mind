@@ -15,7 +15,7 @@ import { calendar } from './calendar.js'
 import { channels } from './channels/index.js'
 import type { Address } from './channels/transport.js'
 import { contact } from './contact/index.js'
-import { callOf, EMPTY, nameOf as personNameOf, OWNER, rosterOf, type People } from './contact/people.js'
+import { callOf, EMPTY, nameOf as personNameOf, OWNER, ownerAliasesOf, peopleAliasesOf, rosterOf, type People } from './contact/people.js'
 import { health } from './health/index.js'
 import { Heartbeat } from './heartbeat.js'
 import { createRotatingLog } from './log.js'
@@ -298,10 +298,37 @@ export function apply(ctx: Context, config: Config) {
     async () => ((await ctx.get('kinMcpBridges')?.backgroundSnapshot()) ?? null) as unknown as Record<string, unknown> | null)
   ctx.effect(() => () => heartbeat.close(), 'kin heartbeat')
 
+  const RHYTHM_PRESETS = {
+    active: { interactionSettleSeconds: 60, idleMinMinutes: 30, idleMaxMinutes: 180, idleQuietMinutes: 120, coalesceDelivery: false, enrichmentSettleMinutes: 45, concernStaleDays: 30 },
+    balanced: { interactionSettleSeconds: 180, idleMinMinutes: 60, idleMaxMinutes: 240, idleQuietMinutes: 180, coalesceDelivery: true, enrichmentSettleMinutes: 90, concernStaleDays: 30 },
+    saver: { interactionSettleSeconds: 300, idleMinMinutes: 120, idleMaxMinutes: 360, idleQuietMinutes: 360, coalesceDelivery: true, enrichmentSettleMinutes: 180, concernStaleDays: 30 },
+  } as const
+  type RhythmPreset = keyof typeof RHYTHM_PRESETS
+  interface RhythmFile {
+    preset?: RhythmPreset | 'custom'
+    interactionSettleSeconds?: number
+  }
+  const savedRhythm = load<RhythmFile>('rhythm.json', {})
+  if (typeof savedRhythm.interactionSettleSeconds === 'number' && Number.isFinite(savedRhythm.interactionSettleSeconds)) {
+    heartbeat.setDebounceSeconds(savedRhythm.interactionSettleSeconds)
+  }
+
   // Who she knows goes with her persona, so each of her models -- her replies, her reviews -- reads the ids
   // her memories carry (who said it, in whose conversation) as the people they are.
   let people: People = EMPTY
   const knowing = () => personaText(persona) + '\n\n' + rosterOf(people)
+  let syncedAliasesKey: string | undefined
+  const syncOwnerAliases = async () => {
+    const aliases = ownerAliasesOf(people)
+    const peopleAliases = peopleAliasesOf(people)
+    const key = JSON.stringify({ aliases, peopleAliases })
+    if (syncedAliasesKey === key) return
+    await mind.call('configure-memory', {
+      recall_owner_aliases: aliases,
+      known_people_aliases: peopleAliases,
+    })
+    syncedAliasesKey = key
+  }
 
   // Core's reviews, diary pages and dreams are written in her voice: Core reads the persona from its own store.
   // Serialized and deduplicated by content digest so boot + `introduce()` never race or double-sync.
@@ -1364,6 +1391,68 @@ export function apply(ctx: Context, config: Config) {
       return { saved: true }
     },
   })
+  route('/api/kin/rhythm', {
+    GET: async () => {
+      const cfg = await mind.call<Record<string, unknown>>('memory-config')
+      const stored = load<RhythmFile>('rhythm.json', {})
+      const current = {
+        interactionSettleSeconds: heartbeat.getDebounceSeconds(),
+        idleMinMinutes: typeof cfg.idle_min_minutes === 'number' ? cfg.idle_min_minutes : 45,
+        idleMaxMinutes: typeof cfg.idle_max_minutes === 'number' ? cfg.idle_max_minutes : 240,
+        idleQuietMinutes: typeof cfg.idle_quiet_minutes === 'number' ? cfg.idle_quiet_minutes : 180,
+        coalesceDelivery: cfg.coalesce_delivery === true,
+        enrichmentSettleMinutes: typeof cfg.enrichment_settle_minutes === 'number' ? cfg.enrichment_settle_minutes : 45,
+        concernStaleDays: typeof cfg.concern_stale_days === 'number' ? cfg.concern_stale_days : null,
+      }
+      const matchedPreset = (Object.keys(RHYTHM_PRESETS) as RhythmPreset[]).find((k) => {
+        const p = RHYTHM_PRESETS[k]
+        return p.interactionSettleSeconds === current.interactionSettleSeconds
+          && p.idleMinMinutes === current.idleMinMinutes
+          && p.idleQuietMinutes === current.idleQuietMinutes
+          && p.coalesceDelivery === current.coalesceDelivery
+          && p.enrichmentSettleMinutes === current.enrichmentSettleMinutes
+      })
+      return { preset: matchedPreset ?? stored.preset ?? 'custom', ...current, presets: RHYTHM_PRESETS }
+    },
+    POST: async (request) => {
+      const patch = await body<{
+        preset?: RhythmPreset
+        interactionSettleSeconds?: number
+        idleMinMinutes?: number
+        idleMaxMinutes?: number
+        idleQuietMinutes?: number
+        coalesceDelivery?: boolean
+        enrichmentSettleMinutes?: number
+        concernStaleDays?: number | null
+      }>(request)
+      const base = patch.preset && patch.preset in RHYTHM_PRESETS ? RHYTHM_PRESETS[patch.preset] : undefined
+      const settleSec = patch.interactionSettleSeconds ?? base?.interactionSettleSeconds
+      if (settleSec !== undefined) {
+        if (typeof settleSec !== 'number' || !Number.isFinite(settleSec) || settleSec < 10 || settleSec > 600) {
+          throw new BadRequestError('聊完防抖秒数需在 10 到 600 秒之间')
+        }
+        heartbeat.setDebounceSeconds(settleSec)
+        save('rhythm.json', { preset: patch.preset ?? 'custom', interactionSettleSeconds: heartbeat.getDebounceSeconds() })
+      }
+      const memPatch: Record<string, unknown> = {}
+      const idleMin = patch.idleMinMinutes ?? base?.idleMinMinutes
+      const idleMax = patch.idleMaxMinutes ?? base?.idleMaxMinutes
+      const idleQuiet = patch.idleQuietMinutes ?? base?.idleQuietMinutes
+      const coalesce = patch.coalesceDelivery ?? base?.coalesceDelivery
+      const enrichMin = patch.enrichmentSettleMinutes ?? base?.enrichmentSettleMinutes
+      const staleDays = patch.concernStaleDays !== undefined ? patch.concernStaleDays : base?.concernStaleDays
+      if (idleMin !== undefined) memPatch.idle_min_minutes = Math.round(idleMin)
+      if (idleMax !== undefined) memPatch.idle_max_minutes = Math.round(idleMax)
+      if (idleQuiet !== undefined) memPatch.idle_quiet_minutes = Math.round(idleQuiet)
+      if (coalesce !== undefined) memPatch.coalesce_delivery = Boolean(coalesce)
+      if (enrichMin !== undefined) memPatch.enrichment_settle_minutes = Math.round(enrichMin)
+      if (staleDays !== undefined) memPatch.concern_stale_days = staleDays === null ? null : Math.round(staleDays)
+      if (Object.keys(memPatch).length) {
+        await mind.call('configure-memory', memPatch)
+      }
+      return { saved: true, interactionSettleSeconds: heartbeat.getDebounceSeconds(), ...memPatch }
+    },
+  })
   route('/api/kin/features', {
     POST: async (request) => {
       const changes = await body<Record<string, boolean>>(request)
@@ -1411,7 +1500,9 @@ export function apply(ctx: Context, config: Config) {
     persona: () => personaText(persona), savePersona, route, body, file, load, save, log, ms: (duration) => duration * config.pace,
     introduce(next) {
       people = next
-      void ensureReady().then(syncPersona).catch((error: Error) => log('persona sync failed: ' + error.message))
+      void ensureReady()
+        .then(() => Promise.all([syncPersona(), syncOwnerAliases()]))
+        .catch((error: Error) => log('persona sync failed: ' + error.message))
     },
   }
   for (const module of MODULES) module(host)

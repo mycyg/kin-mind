@@ -117,6 +117,7 @@ export function Settings({ tabRequest }: { tabRequest?: { tab: SettingsTab; id: 
           <Persona text={data.persona} onSaved={() => { invalidateApi('api/kin/settings'); void reload() }} />
           <SelfPortrait />
           <Features features={data.features} onSaved={reload} />
+          <RhythmSettings />
           <TalkSettings />
         </div>
       ) : null}
@@ -392,7 +393,7 @@ function WorkspaceAccess() {
   return (
     <section className="kin-card">
       <h3 className="kin-card-title">后台桌面与文件权限</h3>
-      <p className="kin-hint">控制她在后台自主反思与本地探索时能看到和操作的白名单目录（始终拦截敏感凭证、数据库、越界软链、删除与终端命令）。</p>
+      <p className="kin-hint">控制她在后台反思、本地探索与自主创作时可只读查阅的白名单目录（开放通用 bash 与办公文档解析；所有修改稿与产出只写入 Kin 自己的工作区和技能库，绝不改写原稿，并始终拦截敏感凭证、数据库与破坏性删除）。</p>
       {error ? <StaleBanner error={error} retry={reload} label="目录权限暂时没刷新出来" /> : null}
       {data ? (
         <>
@@ -417,11 +418,114 @@ function WorkspaceAccess() {
               <div>
                 <p>{item.path}</p>
                 <span className={item.readable ? 'kin-dim' : 'kin-error'}>
-                  {item.readable ? '可读 · 已纳入白名单' : item.exists ? '暂无系统访问权限（可在系统设置 → 隐私与安全性 → 完全磁盘访问权限授权）' : '目录不存在'}
+                  {item.readable ? '只读 · 已纳入白名单' : item.exists ? '暂无系统访问权限（可在系统设置 → 隐私与安全性 → 完全磁盘访问权限授权）' : '目录不存在'}
                 </span>
               </div>
             </div>
           ))}
+        </>
+      ) : null}
+      {problem ? <p className="kin-error">{problem}</p> : null}
+    </section>
+  )
+}
+
+interface RhythmStatus {
+  preset: 'active' | 'balanced' | 'saver' | 'custom'
+  interactionSettleSeconds: number
+  idleMinMinutes: number
+  idleMaxMinutes: number
+  idleQuietMinutes: number
+  coalesceDelivery: boolean
+  enrichmentSettleMinutes: number
+  concernStaleDays: number | null
+}
+
+const RHYTHM_PRESET_LABELS: { id: 'active' | 'balanced' | 'saver'; label: string; desc: string }[] = [
+  { id: 'active', label: '积极', desc: '防抖 60s · 空闲 ≥30m · 归档 45m' },
+  { id: 'balanced', label: '均衡', desc: '防抖 180s · 空闲 ≥60m · 合并回执 · 归档 90m' },
+  { id: 'saver', label: '省流', desc: '防抖 300s · 空闲 ≥120m · 合并回执 · 归档 180m' },
+]
+
+function RhythmSettings() {
+  const { data, error, reload } = useApi<RhythmStatus>('api/kin/rhythm')
+  const [saving, setSaving] = useState(false)
+  const [problem, setProblem] = useState<string>()
+  const [savedNotice, setSavedNotice] = useState(false)
+
+  const applyPatch = (patch: Record<string, unknown>) => {
+    if (saving) return
+    setSaving(true)
+    setProblem(undefined)
+    setSavedNotice(false)
+    void api('api/kin/rhythm', patch)
+      .then(() => {
+        invalidateApi('api/kin/rhythm')
+        setSavedNotice(true)
+        return reload()
+      })
+      .catch((reason: Error) => setProblem(reason.message))
+      .finally(() => setSaving(false))
+  }
+
+  return (
+    <section className="kin-card">
+      <div className="kin-card-bar">
+        <h3 className="kin-card-title">后台思考节奏</h3>
+        {savedNotice ? <span className="kin-dim">已保存</span> : null}
+      </div>
+      <p className="kin-hint">控制后台反思、聊完合批和记忆归档的频率，降低无谓唤醒和 token 消耗（不影响前台实时回复）。</p>
+      {error ? <StaleBanner error={error} retry={reload} label="后台节奏没读出来" /> : null}
+      {data ? (
+        <>
+          <div className="kin-row-end" style={{ justifyContent: 'flex-start', flexWrap: 'wrap', gap: 8, marginBottom: 12 }}>
+            {RHYTHM_PRESET_LABELS.map((p) => (
+              <button key={p.id} type="button" className="kin-btn" disabled={saving}
+                data-primary={data.preset === p.id ? '' : undefined}
+                title={p.desc}
+                onClick={() => applyPatch({ preset: p.id })}>
+                {p.label}
+              </button>
+            ))}
+          </div>
+          <div className="kin-accounts">
+            <label><span>聊完合批防抖（秒）</span>
+              <input className="kin-field" type="number" min={10} max={600} defaultValue={data.interactionSettleSeconds}
+                key={`settle-${data.interactionSettleSeconds}`}
+                onBlur={(e) => {
+                  const v = Number(e.target.value)
+                  if (Number.isFinite(v) && v !== data.interactionSettleSeconds) applyPatch({ interactionSettleSeconds: v })
+                }} /></label>
+            <label><span>平时空闲最短（分）</span>
+              <input className="kin-field" type="number" min={15} max={720} defaultValue={data.idleMinMinutes}
+                key={`idle-${data.idleMinMinutes}`}
+                onBlur={(e) => {
+                  const v = Number(e.target.value)
+                  if (Number.isFinite(v) && v !== data.idleMinMinutes) applyPatch({ idleMinMinutes: v })
+                }} /></label>
+            <label><span>夜间空闲最短（分）</span>
+              <input className="kin-field" type="number" min={30} max={720} defaultValue={data.idleQuietMinutes}
+                key={`quiet-${data.idleQuietMinutes}`}
+                onBlur={(e) => {
+                  const v = Number(e.target.value)
+                  if (Number.isFinite(v) && v !== data.idleQuietMinutes) applyPatch({ idleQuietMinutes: v })
+                }} /></label>
+            <label><span>记忆归档间隔（分）</span>
+              <input className="kin-field" type="number" min={0} max={720} defaultValue={data.enrichmentSettleMinutes}
+                key={`enrich-${data.enrichmentSettleMinutes}`}
+                onBlur={(e) => {
+                  const v = Number(e.target.value)
+                  if (Number.isFinite(v) && v !== data.enrichmentSettleMinutes) applyPatch({ enrichmentSettleMinutes: v })
+                }} /></label>
+          </div>
+          <div className="kin-switch-row">
+            <div>
+              <p>合并正常送达回执</p>
+              <span className="kin-dim">正常送达的消息随下次聊天或空闲回顾一起查看，不再单独唤醒一次后台思考（发送失败仍会立即处理）</span>
+            </div>
+            <button type="button" role="switch" aria-checked={data.coalesceDelivery} aria-label="合并正常送达回执"
+              className="kin-switch" disabled={saving} onClick={() => applyPatch({ coalesceDelivery: !data.coalesceDelivery })} />
+          </div>
         </>
       ) : null}
       {problem ? <p className="kin-error">{problem}</p> : null}

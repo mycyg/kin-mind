@@ -17,8 +17,8 @@ export const name = 'kin-steward'
 export const inject = ['kinSteward', 'tools', 'systemPrompt']
 
 const GUIDE = '前台别连续多步查网页或反复起子代理拖慢聊天。'
-  + '查资料、多网页核实、算东西或整理长文这类不依赖本地目录的耗时活，在 bubbles 里先回一句的同时用 kin_background 异步交给后台做事线，做好后自动送回。'
-  + '要在小光指定本地文件夹里改文件或干活，先回一句并用 kin_delegate（需绝对路径，不确定就先问）；subagent 只用于必须立刻拿小段答案的极轻量协助。'
+  + '查资料、多网页核实、读桌面/工作文档出审阅批注或改稿（不动原稿）、算东西或整理长文这类耗时活，在 bubbles 里先回一句的同时用 kin_background 异步交给后台做事线在独立工作区完成，做好后自动送回。'
+  + '要在小光指定本地文件夹里原地改文件或干活，先回一句并用 kin_delegate（需绝对路径，不确定就先问）；subagent 只用于必须立刻拿小段答案的极轻量协助。'
   + '看进度用 kin_work，补话或续做用 kin_work_tell，叫停用 kin_work_stop；帮手等小光批准时，听小光亲口答复后再用 kin_work_answer。'
 
 /** Only conclude early when the assistant spoke AND issued a single async handoff with no sibling tool failures. */
@@ -76,7 +76,7 @@ export function apply(ctx: Context) {
 
   ctx.tools.register(defineTool({
     name: 'kin_background',
-    description: '把不需要小光指定本地文件夹的耗时活（联网查资料、连看几个网页、比对信息、核实细节、起草长文、算东西或多步调研）转交后台帮手在便宜的做事线上异步完成。马上返回，不卡当前回复；做完结果会自动送回这段对话，让你给对方补充回复。调它的同一轮请直接在 bubbles 里先快速回对方一句。',
+    description: '把不需要原地修改小光文件夹的耗时活（联网查资料、连看几个网页、只读查阅小光桌面/文档并产出审阅批注/改稿/分析报告、核实细节、起草长文、算东西或多步调研）转交后台帮手在便宜做事线的独立工作区异步完成。马上返回，不卡当前回复；做完结果和文件会自动送回这段对话。调它的同一轮请直接在 bubbles 里先快速回对方一句。',
     parameters: {
       title: { type: 'string', required: true, description: '这件活的简短名字，几个字' },
       task: { type: 'string', required: true, description: '交代给后台帮手的完整任务（包括背景、对方原话要点和想要什么结果；它看不到对话历史）' },

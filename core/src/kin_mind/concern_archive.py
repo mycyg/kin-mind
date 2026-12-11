@@ -34,6 +34,8 @@ LIVE_WISH = frozenset({"wanted", "waiting", "in_progress"})
 DAYS, KEEP = 7, 10
 DAYS_SETTING, KEEP_SETTING = "concern_retention_days", "concern_retention_keep"
 DAYS_RANGE, KEEP_RANGE = (0, 3650), (0, 1000)
+STALE_DAYS_SETTING = "concern_stale_days"
+STALE_DAYS_RANGE = (1, 3650)
 ACTIVITY = ("updated_at", "assessed_at", "created_at")
 SAMPLE = 200
 DEFERRED, UNCHANGED = "concern-retention-deferred", "concern-retention-unchanged"
@@ -101,27 +103,40 @@ def activity(concern):
     return max(moments) if moments else None
 
 
-def window(conn, scope, days=None, keep=None):
+def window(conn, scope, days=None, keep=None, stale_days=None):
     from .autonomy_schema import settings
     stored = settings(conn, scope)
     days = stored.get(DAYS_SETTING, DAYS) if days is None else days
     keep = stored.get(KEEP_SETTING, KEEP) if keep is None else keep
+    stale = stored.get(STALE_DAYS_SETTING) if stale_days is None else stale_days
     if type(days) is not int or not DAYS_RANGE[0] <= days <= DAYS_RANGE[1]:
         raise ValueError("A concern retention window is a whole number of days")
     if type(keep) is not int or not KEEP_RANGE[0] <= keep <= KEEP_RANGE[1]:
         raise ValueError("A concern retention cap is a whole number of concerns")
-    return days, keep
+    if stale is not None and (type(stale) is not int or not STALE_DAYS_RANGE[0] <= stale <= STALE_DAYS_RANGE[1]):
+        raise ValueError("A stale concern window is a positive whole number of days or null")
+    return days, keep, stale
 
 
-def survey(conn, mind, state, at, *, days=DAYS, keep=KEEP):
-    """Decide which terminal concerns stay and which move to `mind_concern_archive`.
+def _has_future_window(concern, now):
+    for key in ("surface_after", "surface_until"):
+        moment = _moment(concern.get(key))
+        if moment is not None and moment > now:
+            return True
+    return False
 
-    Active/easing concerns and any concern linked by an open wish are never moved.
-    Among remaining terminal (`resolved`/`archived`) concerns, keep up to `keep` newest
-    whose latest activity falls within `days` days.
+
+def survey(conn, mind, state, at, *, days=DAYS, keep=KEEP, stale_days=None):
+    """Decide which concerns stay and which move to `mind_concern_archive`.
+
+    Any concern linked by an open wish or carrying an upcoming timed surface window is held.
+    Among terminal (`resolved`/`archived`) concerns, keep up to `keep` newest whose latest
+    activity falls within `days` days. When `stale_days` is configured, inactive `active`/`easing`
+    concerns untouched for longer than `stale_days` days also age out to `archived`.
     """
     now = _moment(at)
     floor = now - timedelta(days=max(0, days))
+    stale_floor = (now - timedelta(days=stale_days)) if stale_days else None
     concerns = state.get("concerns") or {}
     wish_held = set()
     for desire in (state.get("desires") or {}).values():
@@ -135,17 +150,27 @@ def survey(conn, mind, state, at, *, days=DAYS, keep=KEEP):
         reverse=True,
     )[:max(0, keep)]
     chosen = set(recent)
-    holding, moving = {}, []
+    holding, moving, stale_moving = {}, [], []
     for cid, concern in concerns.items():
-        if concern.get("status") not in TERMINAL:
-            continue
-        if cid in chosen:
-            continue
-        if cid in wish_held:
-            holding[cid] = ["wish-open"]
-        else:
-            moving.append(cid)
-    return {"kept": recent, "holding": holding, "moving": sorted(moving)}
+        if concern.get("status") in TERMINAL:
+            if cid in chosen:
+                continue
+            if cid in wish_held:
+                holding[cid] = ["wish-open"]
+            else:
+                moving.append(cid)
+        elif stale_floor is not None and concern.get("status") in {"active", "easing"}:
+            latest = activity(concern)
+            if latest is None or latest >= stale_floor:
+                continue
+            if cid in wish_held:
+                holding[cid] = ["wish-open"]
+            elif _has_future_window(concern, now):
+                holding[cid] = ["timed-window"]
+            else:
+                moving.append(cid)
+                stale_moving.append(cid)
+    return {"kept": recent, "holding": holding, "moving": sorted(moving), "stale_moving": sorted(stale_moving)}
 
 
 def _store(conn, scope, state, identifier, concern, at):
@@ -158,21 +183,21 @@ def _store(conn, scope, state, identifier, concern, at):
     )
 
 
-def archive(mind, *, apply=False, days=None, keep=None, limit=None, sample=SAMPLE, automatic=False):
-    """Move eligible resolved/archived concerns out of `mind_state` into `mind_concern_archive`."""
+def archive(mind, *, apply=False, days=None, keep=None, stale_days=None, limit=None, sample=SAMPLE, automatic=False):
+    """Move eligible resolved/archived (and optionally aged-out stale) concerns into `mind_concern_archive`."""
     from .desire_archive import _assessing
     scope, at = mind.scope.key(), mind.clock()
     if apply:
         ensure(mind.engine)
     with mind.engine.db.connect() as conn:
-        days, keep = window(conn, scope, days, keep)
+        days, keep, stale = window(conn, scope, days, keep, stale_days)
         state = mind._load(conn)
-        found = survey(conn, mind, state, at, days=days, keep=keep)
+        found = survey(conn, mind, state, at, days=days, keep=keep, stale_days=stale)
         stored = count(conn, scope)
     moving = found["moving"] if limit is None else found["moving"][:max(0, int(limit))]
     base = {
         "scope": scope, "revision": state["revision"], "concerns": len(state.get("concerns") or {}),
-        "days": days, "keep": keep, "archived": stored,
+        "days": days, "keep": keep, **({"stale_days": stale} if stale is not None else {}), "archived": stored,
         "would_archive": moving[:sample], "would_archive_count": len(moving),
         "kept": found["kept"][:sample], "kept_count": len(found["kept"]),
         "holding_count": len(found["holding"]),
@@ -188,7 +213,7 @@ def archive(mind, *, apply=False, days=None, keep=None, limit=None, sample=SAMPL
             if busy:
                 raise Conflict("An assessment that was shown the concerns is still running",
                                kind="runtime", code=DEFERRED, actual=len(busy))
-        again = set(survey(conn, mind, current, mind.clock(), days=days, keep=keep)["moving"])
+        again = set(survey(conn, mind, current, mind.clock(), days=days, keep=keep, stale_days=stale)["moving"])
         chosen = [cid for cid in moving if cid in again]
         if not chosen:
             raise Conflict("Nothing the rule would move is left to move", kind="runtime", code=UNCHANGED)
@@ -196,12 +221,16 @@ def archive(mind, *, apply=False, days=None, keep=None, limit=None, sample=SAMPL
         concerns = current.setdefault("concerns", {})
         for cid in chosen:
             concern = concerns.pop(cid)
+            if concern.get("status") not in TERMINAL:
+                concern["status"] = "archived"
+                concern["archived_at"] = moved_at
+                concern["archive_reason"] = "aged-out-inactive"
             _store(conn, scope, current, cid, concern, moved_at)
         sync_count(conn, scope, current)
         return {"archived": chosen}
 
     payload = {
-        "command_id": KIND + ":" + digest([moving, state["revision"], days, keep])[:32],
+        "command_id": KIND + ":" + digest([moving, state["revision"], days, keep, stale])[:32],
         "agent_version": state["agent_version"],
         "expected_revision": state["revision"],
         "concern_ids": moving,
@@ -216,11 +245,12 @@ def archive(mind, *, apply=False, days=None, keep=None, limit=None, sample=SAMPL
                 **({"reason": DEFERRED} if error.code == DEFERRED else {})}
     with mind.engine.db.connect() as conn:
         current = mind._load(conn)
-        remaining = survey(conn, mind, current, mind.clock(), days=days, keep=keep)
+        remaining = survey(conn, mind, current, mind.clock(), days=days, keep=keep, stale_days=stale)
         moved = result["archived"]
         return {
             "scope": scope, "state": "archived", "revision": current["revision"],
             "concerns": len(current.get("concerns") or {}), "days": days, "keep": keep,
+            **({"stale_days": stale} if stale is not None else {}),
             "archived": count(conn, scope),
             "would_archive": remaining["moving"][:sample], "would_archive_count": len(remaining["moving"]),
             "kept": remaining["kept"][:sample], "kept_count": len(remaining["kept"]),

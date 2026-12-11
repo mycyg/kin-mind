@@ -4,18 +4,32 @@
  * (explore.ts, create.ts, through helpers.ts). Her page shows both and can stop them, and holds how far
  * her helpers may go (permission.ts).
  */
-import type { Host } from '../index.js'
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { extname, join, resolve, sep } from 'node:path'
+import { BadRequestError, type Host } from '../index.js'
 import { creating } from './create.js'
 import { exploring } from './explore.js'
 import { helpers } from './helpers.js'
 import { permission } from './permission.js'
+import { skills } from './skills.js'
 import { work } from './work.js'
+
+const OUTING_FILE_TYPES: Record<string, string> = {
+  '.md': 'text/markdown; charset=utf-8', '.txt': 'text/plain; charset=utf-8', '.json': 'application/json; charset=utf-8',
+  '.csv': 'text/csv; charset=utf-8', '.html': 'text/html; charset=utf-8', '.htm': 'text/html; charset=utf-8',
+  '.svg': 'image/svg+xml; charset=utf-8', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp', '.gif': 'image/gif', '.pdf': 'application/pdf', '.py': 'text/plain; charset=utf-8', '.js': 'text/plain; charset=utf-8',
+}
 
 export function steward(host: Host) {
   const permit = permission(host)
-  work(host, permit)
+  const skillLib = skills(host)
+  work(host, permit, skillLib.dir)
   const run = helpers(host, permit)
-  const outings = { exploration: exploring(host, run), creation: creating(host, run) }
+  const outings = {
+    exploration: exploring(host, run, skillLib.dir),
+    creation: creating(host, run, skillLib.dir),
+  }
 
   // 出门 and 心愿: what she is out exploring or making right now, what came of the last one, and a stop.
   host.route('/api/kin/outing', {
@@ -29,6 +43,43 @@ export function steward(host: Host) {
       if (!kind || !(kind in outings)) throw new Error('不知道要停哪一件')
       outings[kind].stop()
       return { stopping: true }
+    },
+  })
+  host.route('/api/kin/outing/file', {
+    GET: async (request) => {
+      const params = new URL(request.url).searchParams
+      const folderParam = (params.get('folder') ?? '').trim()
+      const rel = (params.get('file') ?? '').trim()
+      if (!rel) throw new BadRequestError('缺少文件路径')
+      const configuredRoot = host.load<{ creation_directory?: string }>('mind-config.json', {}).creation_directory?.trim()
+      const creationsRoot = resolve(configuredRoot || join(host.config.dataDir, 'KIN', 'creations'))
+      const baseFolder = folderParam || outings.creation.last()?.folder || ''
+      if (!baseFolder || !existsSync(baseFolder) || !existsSync(creationsRoot)) {
+        throw new BadRequestError('产物目录不可用')
+      }
+      const rootReal = realpathSync(creationsRoot)
+      const folderReal = realpathSync(baseFolder)
+      if (folderReal !== rootReal && !folderReal.startsWith(rootReal + sep)) {
+        throw new BadRequestError('目录不在创作工作区内')
+      }
+      let target: string
+      try {
+        target = realpathSync(resolve(folderReal, rel))
+      } catch {
+        throw new BadRequestError('找不到产物文件')
+      }
+      if (!target.startsWith(folderReal + sep)) throw new BadRequestError('路径越界')
+      const st = statSync(target)
+      if (!st.isFile() || st.size > 16 * 1024 * 1024) throw new BadRequestError('文件不可预览')
+      const ext = extname(target).toLowerCase()
+      const headers: Record<string, string> = {
+        'content-type': OUTING_FILE_TYPES[ext] ?? 'application/octet-stream',
+        'x-content-type-options': 'nosniff',
+      }
+      if (ext === '.html' || ext === '.htm' || ext === '.svg') {
+        headers['content-security-policy'] = "sandbox allow-scripts; default-src 'self' 'unsafe-inline' data: blob:"
+      }
+      return new Response(readFileSync(target), { headers })
     },
   })
 }

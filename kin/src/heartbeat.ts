@@ -75,6 +75,7 @@ export class Heartbeat {
   private nudgeTimer?: NodeJS.Timeout
   private closed = false
   private paused = false
+  private nudgeDebounceMs = NUDGE_DEBOUNCE_MS
   private tickCount = 0
   private preparationDue = false
   private dailyDue = false
@@ -175,11 +176,23 @@ export class Heartbeat {
     }
   }
 
+  /** Configure post-turn quiet debounce before triggering background review (10..600s). */
+  setDebounceSeconds(seconds: number) {
+    if (!Number.isFinite(seconds)) return
+    const clamped = Math.max(10, Math.min(600, Math.round(seconds)))
+    this.nudgeDebounceMs = clamped * 1000
+  }
+
+  getDebounceSeconds(): number {
+    return Math.round(this.nudgeDebounceMs / 1000)
+  }
+
   /** Something happened (she was spoken to, she answered): look again after a short quiet debounce window. */
-  nudge(delayMs = NUDGE_DEBOUNCE_MS) {
+  nudge(delayMs?: number) {
     if (!this.timer || this.closed || this.paused) return
     clearTimeout(this.nudgeTimer)
-    const wait = Math.max(0, Math.round(delayMs * this.pace))
+    const baseMs = delayMs ?? this.nudgeDebounceMs
+    const wait = Math.max(0, Math.round(baseMs * this.pace))
     if (wait === 0) {
       this.nudgeTimer = undefined
       void this.review()

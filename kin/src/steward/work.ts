@@ -38,6 +38,7 @@ import { PROVIDER } from '../models.js'
 import { attachmentPathsOf } from '../turn.js'
 import { WORKER_PRESET, textOf } from './helpers.js'
 import type { Permit } from './permission.js'
+import { skillsGuide } from './skills.js'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -133,7 +134,7 @@ const OWED_KEEP_MS = 24 * 3_600_000
 const LEAD = '（这件活由你带队：能拆开并行做的部分，用 subagent 或 subagent_fork 叫队友分头做、用任务板分工；等队友都做完、你检查过，再收尾。）\n'
 const MEMBER: Record<Crew['members'][number]['status'], string> = { running: '在做', inactive: '歇着', provisioning: '刚叫来', failed: '没叫来' }
 
-export function work(host: Host, permit: Permit) {
+export function work(host: Host, permit: Permit, skillsDir?: string) {
   const { ctx, mind } = host
   const ledger = host.load<Record<string, Work>>('work.json', {})
   const worksRoot = () => resolve(host.file('works'))
@@ -329,9 +330,11 @@ export function work(host: Host, permit: Permit) {
     }
     const base = item.result || item.label
     const text = files.length ? `${base}\n产出的文件路径：${files.join('；')}` : base
+    const verified = item.state === 'done' && status === 'completed' && Boolean(item.result?.trim() || files.length)
     return mind.call('runtime-event', {
       id: `work:${item.id}:${item.ended}`, kind: 'task-result', at: item.ended, task_id: item.id, session: item.session,
       ...scope, operation_status: status, account_basis: 'model',
+      ...(verified ? { verified: true } : {}),
       label: item.label, folder: item.folder, text,
       ...(files[0] ? { artifact: { path: files[0] } } : {}),
     })
@@ -521,8 +524,12 @@ export function work(host: Host, permit: Permit) {
         item.team = true
         save()
       }
+      const scratchRule = scratch
+        ? '（如任务涉及读取小光桌面/文档原稿，请只读参考、绝不覆盖或删除原文件，所有改稿/报告/脚本和产物都写进当前工作区文件夹以便自动收集。）\n'
+        : ''
+      const skillHint = skillsDir ? skillsGuide(skillsDir) + '\n' : ''
       agent.followup(createUserMessage({
-        content: [{ type: 'text', text: task + '\n\n' + (item.team ? LEAD : '') + '（做完时用几句话说清楚做了什么、结果放在哪。）' }],
+        content: [{ type: 'text', text: task + '\n\n' + (item.team ? LEAD : '') + scratchRule + skillHint + '（做完时用几句话说清楚做了什么、结果放在哪。）' }],
         source: { kind: 'agent-message', form: 'relay', senderSessionId: session as SessionId },
       }))
       return item

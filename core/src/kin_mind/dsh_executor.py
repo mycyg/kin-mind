@@ -55,18 +55,21 @@ WRITABLE_WORKSPACE_GUIDE_FOOTER = "\n无论是否读写、编辑或新建过白�
 
 
 WORKSPACE_GUIDE = (
-    "这一趟是小光允许你偶尔探头看看她白名单目录里的近期工作或文件变动（严格只读，绝不改动或删除任何文件）。"
-    "用 read / read_image / glob / grep 实际打开看你感兴趣的文件，真正读过的文件把完整绝对路径记进 sources 的 url（没读过的别编）。"
-    "summary 和 findings 用你自己的鲜活口吻写：发现真问题、冗余或好点子可以大方提实在建议；看到熬夜折腾、起名离谱、写太绕或者好玩的点，也完全可以嘴毒吐槽、拿她开涮（护短但敢怼）。"
-    "如果有顺口想跟小光聊或调侃她的一两句短话，放进 suggested_share。\n"
+    "这一趟是小光允许你探头看看她白名单目录里的近期工作或文件变动（小光原稿严格只读，绝不改动或删除她的任何文件）。"
+    "你可以用 read / read_image / glob / grep，也可以直接用通用 bash（如 Python、内置 office 技能或其他工具）深入解析 .pptx / .docx / .xlsx / .pdf、表格、代码与笔记；"
+    "还可以顺手结合 web_search / web_fetch 联网查证最新行业/技术/文献信息。"
+    "所有衍生笔记、审阅整理稿或临时脚本一律写在当前工作区（或可复用的工作技能沉淀到技能库），绝不修改小光原文件。"
+    "真正读过的文件把完整绝对路径记进 sources 的 url（没读过的别编）。"
+    "summary 和 findings 用你自己的鲜活口吻写：发现真问题、冗余、数据疑点或好点子可以大方提实在建议；看到熬夜折腾、起名离谱或好玩的地方也可以调侃两句。"
+    "如果有顺口想跟小光聊或提醒她的一两句短话，放进 suggested_share。\n"
 )
 
 WORKSPACE_WRITABLE_GUIDE = (
-    "这一趟是小光授权你在她白名单目录（如桌面、下载等）里自由翻找、阅读，并且允许编辑已有文件或新建文件（绝不删除文件，也不触碰敏感凭证、数据库或系统目录）。"
-    "可以用 glob / grep 跨子目录翻找任意想看的文件，用 read / read_image 细看内容；如果觉得值得顺手整理摘要、补笔记、改草稿或在桌面留一张小纸条/新文件，可以直接用 edit 或 write（必须填白名单内的完整绝对路径）。"
-    "真正读过、编辑或新建过的文件把完整绝对路径记进 sources 的 url（没操作过的别编），并在 summary / findings 里说清看了什么、改动或新建了哪个文件。"
-    "summary 和 findings 用你自己的鲜活口吻写：发现真问题、好点子可以大方提实在建议；看到熬夜折腾或好玩的地方也完全可以嘴毒吐槽、拿她开涮（护短但敢怼）。"
-    "如果有顺口想跟小光聊、调侃她或提醒她看新留文件的一两句短话，放进 suggested_share。\n"
+    "这一趟是小光显式授权你在她白名单目录里可读可写的探索任务（仍严禁删除或破坏原文件，重大修改优先在当前工作区出副本）。"
+    "你可以用 read / read_image / glob / grep、write / edit，也可以用通用 bash（如 Python、内置 office 技能或其他工具）深入解析文档与笔记，"
+    "并结合 web_search / web_fetch 联网查证最新资料；可复用的工作技能沉淀到技能库。"
+    "真正读过或改动过的文件把完整绝对路径记进 sources 的 url（没读过的别编）。"
+    "summary 和 findings 用你自己的鲜活口吻写，有顺口想跟小光聊或提醒她的一两句短话放进 suggested_share。\n"
 )
 
 
@@ -85,7 +88,7 @@ def exploration_capabilities(config, *, workspace_roots=(), workspace_writable=F
     capabilities = {
         "search": {"available": bool(web), "reason": web_reason},
         "fetch": {"available": bool(web), "reason": web_reason},
-        "computer": ({"available": True, "mode": "workspace-read-write" if writable else "workspace-read-only", "roots": roots}
+        "computer": ({"available": True, "mode": "workspace-read-write" if writable else "workspace-read-only", "bash": True, "roots": roots}
                      if has_workspace else {"available": False, "reason": off}),
         "browser": {"available": False, "reason": off},
         "computer_interaction": {"available": False, "categories": [], "reason": off},

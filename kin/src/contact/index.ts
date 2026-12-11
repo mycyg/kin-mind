@@ -20,7 +20,7 @@ import type { Host } from '../index.js'
 import { Conversations, fileOf, IMAGE_TYPES, partsOf, PLATFORMS } from './conversations.js'
 import { Deliveries, PART_WORDS, type Delivery } from './deliveries.js'
 import { look } from './look.js'
-import { EMPTY, isGroup, nameOf, OWNER, revise, type People } from './people.js'
+import { EMPTY, isGroup, mutateCallnames, nameOf, OWNER, revise, type CallnameMutation, type People } from './people.js'
 import { Reaching, type Place } from './proactive.js'
 import { asked, corePolicy, DEFAULT_RULES, quiet, quietEnds, reached, reviseRules, type Activity, type Rules } from './rules.js'
 
@@ -66,6 +66,8 @@ export interface ContactService {
   look(sessionId: string, who?: string, query?: string, limit?: number): Promise<string>
   /** The people and groups she can tell things to. */
   names(): string[]
+  /** Add/remove a person's nickname/title or context-specific way to refer to them in front of another person/group. */
+  updateCallnames(input: CallnameMutation): string
   /** Bound destinations and agendas for her main heartbeat review. */
   reviewTargets(): Promise<Record<string, unknown>>
 }
@@ -701,6 +703,13 @@ export function contact(host: Host) {
     },
     look: (sessionId, who, query, limit) => look(host, people, sessionId, who, deliveries.list(), query, limit),
     names: () => everyone().map(nameOf),
+    updateCallnames(input) {
+      const { people: next, summary } = mutateCallnames(people, input)
+      people = next
+      host.save('people.json', people)
+      host.introduce(people)
+      return summary
+    },
   } satisfies ContactService)
 
   // What she already sent is kept every minute, in the middle of a reply too: receipts asked about again, what

@@ -88,7 +88,9 @@ IMPRESSION_SYSTEM = (
     "- fact：长期生活事实、重要背景或稳定的人际情况；\n"
     "- preference：稳定常用的喜好、习惯、饮食或相处偏好；\n"
     "- dated_cue：带有明确绝对日期的重要周期、纪念日或时间节点；填具体日期 YYYY-MM-DD（as_of），"
-    "别写“过几天、上周、明天、最近几天”这类会过期的相对时间词；\n"
+    "别写“过几天、上周、明天、最近几天”这类会过期的相对时间词；"
+    "对周期性节点（如生理期、定期复查、循环提醒），若新证据里出现了更新的实际起止日期，务必原地更新 as_of 为最新真实日期并顺延推算，"
+    "若已过原推算日期但仍无实际日期证据，则如实保留未确认状态；\n"
     "- recent：近期会持续几天的近况（在做的项目、出行、正在折腾的事），建议填 as_of（YYYY-MM-DD），默认 14 天后自然淡出（也可填 expires_at）；"
     "一次性的小不适或聊天记岔乌龙不用写进长期印象卡。\n\n"
     "写作与更新要求：\n"
@@ -407,11 +409,18 @@ def mark_dirty(conn, scope: str, person_id: str, *, immediate: bool = False, now
         return
 
     # Non-immediate mark: preserve an already-urgent next_at=0 trigger; otherwise apply 6h cooldown.
+    # If prior transient failures exhausted MAX_ATTEMPTS and the backoff window has elapsed, reset
+    # attempts so fresh conversation recovers the card instead of leaving it permanently deadlocked.
     existing_dirty = bool(row["dirty"])
     existing_next = float(row["next_at"])
+    existing_attempts = int(row["attempts"] or 0)
     refreshed_epoch = _epoch(row["refreshed_at"])
+    recover_exhausted = existing_dirty and existing_attempts >= MAX_ATTEMPTS and now_ts >= existing_next
     if existing_dirty and existing_next <= 0.0:
         next_at = 0.0
+    elif recover_exhausted:
+        cooldown_until = (refreshed_epoch + REFRESH_COOLDOWN_SECONDS) if refreshed_epoch > 0.0 else 0.0
+        next_at = max(now_ts, cooldown_until)
     elif refreshed_epoch > 0.0:
         cooldown_until = refreshed_epoch + REFRESH_COOLDOWN_SECONDS
         next_at = max(now_ts, cooldown_until)
@@ -420,11 +429,71 @@ def mark_dirty(conn, scope: str, person_id: str, *, immediate: bool = False, now
     else:
         next_at = 0.0
 
+    new_attempts = 0 if (not existing_dirty or recover_exhausted) else existing_attempts
     conn.execute(
-        "UPDATE mind_person_impressions SET dirty=1, next_at=?, attempts=CASE WHEN dirty=0 THEN 0 ELSE attempts END, data=?"
+        "UPDATE mind_person_impressions SET dirty=1, next_at=?, attempts=?, data=?"
         " WHERE scope=? AND person_id=?",
-        (next_at, dumps(data), scope, person_id),
+        (next_at, new_attempts, dumps(data), scope, person_id),
     )
+
+
+def _load_people_aliases(conn, scope: str) -> dict[str, list[str]]:
+    """Read optional `{person_id: [names...]}` from `mind_memory_config` for cross-person matching."""
+    if not conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='mind_memory_config'"
+    ).fetchone():
+        return {}
+    row = conn.execute("SELECT data FROM mind_memory_config WHERE scope=?", (scope,)).fetchone()
+    if not row or not row[0]:
+        return {}
+    try:
+        raw = (json.loads(row[0]) or {}).get("known_people_aliases")
+    except ValueError:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, list[str]] = {}
+    for pid, names in raw.items():
+        if not is_person(pid) or not isinstance(names, list):
+            continue
+        cleaned = list(dict.fromkeys(
+            n.strip() for n in names if isinstance(n, str) and len(n.strip()) >= 2
+        ))
+        if cleaned:
+            out[pid] = cleaned
+    return out
+
+
+def _aliases_for_person(conn, scope: str, person_id: str, person_name: str) -> list[str]:
+    names: list[str] = []
+    if person_name and len(person_name.strip()) >= 2:
+        names.append(person_name.strip())
+    for alias in _load_people_aliases(conn, scope).get(person_id, ()):
+        if alias not in names:
+            names.append(alias)
+    return names
+
+
+def mark_mentioned_dirty(
+    conn,
+    scope: str,
+    text: str,
+    *,
+    exclude_person_id: str | None = None,
+    now: float | None = None,
+) -> list[str]:
+    """Mark any OTHER known person dirty when their name or nickname (>=2 chars) appears in `text`."""
+    if not text:
+        return []
+    aliases_map = _load_people_aliases(conn, scope)
+    marked: list[str] = []
+    for pid, aliases in aliases_map.items():
+        if pid == exclude_person_id or not is_person(pid):
+            continue
+        if any(alias in text for alias in aliases):
+            mark_dirty(conn, scope, pid, immediate=False, now=now)
+            marked.append(pid)
+    return marked
 
 
 def due(mind) -> int:
@@ -483,7 +552,14 @@ def _load_source_meta_map(conn, scope: str, source_ids: list[str]) -> dict[str, 
     return out
 
 
-def _matches_person_turn(event: dict, src_info: dict | None, person_id: str, person_name: str) -> bool:
+def _matches_person_turn(
+    event: dict,
+    src_info: dict | None,
+    person_id: str,
+    person_name: str,
+    *,
+    aliases: list[str] | None = None,
+) -> bool:
     ann = (src_info or {}).get("annotation") or {}
     meta = (src_info or {}).get("metadata") or {}
     speaker = event.get("speaker_person_id") or ann.get("speaker_person_id") or meta.get("speaker_person_id") or event.get("actor")
@@ -504,12 +580,20 @@ def _matches_person_turn(event: dict, src_info: dict | None, person_id: str, per
         if not other_speaker and not other_recipient:
             return True
     text = str(event.get("text") or "")
-    if person_name and len(person_name) >= 2 and person_name in text:
+    match_names = aliases if aliases is not None else ([person_name] if person_name and len(person_name) >= 2 else [])
+    if any(len(name) >= 2 and name in text for name in match_names):
         return True
     return False
 
 
-def _matches_person_record(record: dict, src_infos: list[dict], person_id: str, person_name: str) -> bool:
+def _matches_person_record(
+    record: dict,
+    src_infos: list[dict],
+    person_id: str,
+    person_name: str,
+    *,
+    aliases: list[str] | None = None,
+) -> bool:
     attrs = record.get("attributes") if isinstance(record.get("attributes"), dict) else {}
     mentioned_people: set[str] = set()
     for key in ("speaker_person_id", "recipient_person_id", "person_id", "actor"):
@@ -536,9 +620,10 @@ def _matches_person_record(record: dict, src_infos: list[dict], person_id: str, 
         return True
     if person_id == person_a and not mentioned_people:
         return True
-    if person_name and len(person_name) >= 2:
+    match_names = aliases if aliases is not None else ([person_name] if person_name and len(person_name) >= 2 else [])
+    if match_names:
         blob = f"{record.get('title') or ''} {record.get('content') or ''}"
-        if person_name in blob:
+        if any(len(name) >= 2 and name in blob for name in match_names):
             return True
     return False
 
@@ -561,6 +646,13 @@ def _collect_material(
 
     scope = mind.scope.key()
     prefixes = envelope_prefixes(mind.engine, conn)
+    aliases = _aliases_for_person(conn, scope, person_id, person_name)
+    display_name = person_name
+    fallback_slug = person_id.split(":", 1)[-1]
+    if display_name == fallback_slug:
+        configured = _load_people_aliases(conn, scope).get(person_id) or []
+        if configured:
+            display_name = configured[0]
     allowed_ids: set[str] = set()
     explicit_user_times: dict[str, str] = {}
     max_seen_at = last_source_at
@@ -614,7 +706,7 @@ def _collect_material(
             src_info = src_map.get(sid)
             if src_info is None:
                 continue
-            if not _matches_person_turn(ev, src_info, person_id, person_name):
+            if not _matches_person_turn(ev, src_info, person_id, display_name, aliases=aliases):
                 continue
             text = " ".join(str(ev.get("text") or "").split()).strip()
             if not text:
@@ -701,7 +793,7 @@ def _collect_material(
         if rec_to_sids.get(rid) and not linked_sids:
             continue
         src_infos = [rec_src_map[sid] for sid in linked_sids]
-        if not _matches_person_record(rec, src_infos, person_id, person_name):
+        if not _matches_person_record(rec, src_infos, person_id, display_name, aliases=aliases):
             continue
         bump_seen(row["updated_at"])
         allowed_ids.add(rid)
@@ -802,7 +894,7 @@ def _collect_material(
         return {
             "prompt_version": PROMPT_VERSION,
             "person_id": person_id,
-            "person_name": person_name,
+            "person_name": display_name,
             "today": today_str,
             "char_budget": CHAR_BUDGET,
             "mode": "bootstrap" if is_bootstrap else "incremental",

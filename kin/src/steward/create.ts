@@ -13,6 +13,8 @@ import type { ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
 import type { Host } from '../index.js'
 import type { Helpers } from './helpers.js'
 import type { Outing } from './explore.js'
+import { skillsGuide } from './skills.js'
+import { DEFAULT_WORKSPACE_WATCH, normalizeWorkspaceConfig, scanWorkspaceActivity, WORKSPACE_WATCH_FILE, type WorkspaceWatchConfig } from './workspace-watch.js'
 
 const RENEW_MS = 20_000
 const RENEW_MAX_FAILURES = 3
@@ -69,10 +71,11 @@ export const CREATION_SCHEMA: ObjectJsonSchema = {
   },
 }
 
-const BRIEF = '请在这个工作区里完成下面选定的创作或计算步骤。附带的记忆背景只用来参考，别往外发消息、读渠道密钥，也别改动共同记忆、人设或权限。\n'
+const BRIEF = '请在这个工作区里完成下面选定的创作、工作协助或计算步骤。附带的记忆背景只用来参考，别往外发消息、读渠道密钥，也别改动共同记忆、人设或权限。\n'
+  + '如果小光开启了白名单工作目录（见下方 workspace_activity），你可以用 read / read_image / glob / grep 或通用 bash（如 Python 与 DSH 内置 office 技能）只读查阅她的文档、PPT、表格、PDF 或代码；但严禁修改、覆盖或删除小光原文件——所有改稿、审阅批注、竞品/文献简报、图表、脚本等交付物一律写入当前工作区。\n'
   + '如果文件夹里已有做到一半的内容，先核对已有回执接着往下做，没改过的成果直接复用，只补缺的检查步骤，不用推翻重来。本步只把眼下这件做好，后面的对外交付和对方回应留给后续步骤。\n'
   + '每次创作必须在当前工作区内写出至少 1 个非空产物文件（哪怕只是纯文字点阵、草图或推演笔记，也要存成工作区里的 .txt/.md 等文件；若步骤提到“只做文字/不写文件”，指的是不碰工作区外的文件，绝不是让 artifacts 为空）。\n'
-  + '如果这件小作品是随笔、小诗、灵感卡片、手写信或有趣的创意草稿，尽量带着 Kin 自己鲜活、自然的口吻和人味去写，不要写成千篇一律的公文或报告模板。\n'
+  + '如果这件小作品是随笔、小诗、灵感卡片、手写信或有趣的创意草稿，尽量带着 Kin 自己鲜活、自然的口吻和人味去写；如果是帮小光分担工作的审阅/调研/改稿/脚本，务必扎实、结构清晰、可直接拿来用。\n'
   + '缺参考细节时可以顺手联网查证，做好后用本地工具检查一遍。完成后调用 structured_output 交回结果：产物路径写成相对工作区的路径，没解决的条件如实留在 remaining。\n'
 
 interface Claimed {
@@ -83,11 +86,14 @@ interface Claimed {
   brief: unknown
 }
 
-export function creating(host: Host, run: Helpers): Outing {
+export function creating(host: Host, run: Helpers, skillsDir?: string): Outing {
   const { mind } = host
   // Core's own setting (mind.ts): it checks every artifact is inside it; never fall back to CWD.
   const configuredRoot = host.load<{ creation_directory?: string }>('mind-config.json', {}).creation_directory?.trim()
   const root = configuredRoot || join(host.config.dataDir, 'KIN', 'creations')
+  const readWatchConfig = () => normalizeWorkspaceConfig(
+    typeof host.load === 'function' ? host.load<WorkspaceWatchConfig>(WORKSPACE_WATCH_FILE, DEFAULT_WORKSPACE_WATCH) : DEFAULT_WORKSPACE_WATCH,
+  )
   // This plugin's own lease name: a run a previous one left is Core's to take back (plan-recover).
   const owner = 'kin-creator-' + randomBytes(4).toString('hex')
   let current: { title: string; since: string; stop: AbortController } | null = null
@@ -120,10 +126,22 @@ export function creating(host: Host, run: Helpers): Outing {
       const workspace = join(root, digest(plan.id), digest(step.id))
       mkdirSync(workspace, { recursive: true, mode: 0o700 })
       const begun = Date.now()
+      const watchCfg = readWatchConfig()
+      const readOnlyRoots = watchCfg.enabled ? watchCfg.roots : []
+      const workspaceActivity = readOnlyRoots.length ? scanWorkspaceActivity(watchCfg) : null
+      const writableDirs = skillsDir ? [workspace, skillsDir] : [workspace]
+      const skillHint = skillsDir ? `\n${skillsGuide(skillsDir)}\n` : ''
       const made = await run({
         label: '创作：' + plan.goal, cwd: workspace, timeoutMs: TIMEOUT_MS, signal: stop.signal, outputSchema: CREATION_SCHEMA,
-        prompt: BRIEF + JSON.stringify({
+        readOnlyRoots, writableDirs, allowBash: true,
+        prompt: BRIEF + skillHint + JSON.stringify({
           plan: { id: plan.id, goal: plan.goal, motivation: plan.motivation }, step, brief: claimed.brief,
+          ...(workspaceActivity?.roots.length ? {
+            workspace_activity: {
+              roots: workspaceActivity.roots,
+              recent_files: workspaceActivity.recent_files.slice(0, 12).map((f) => ({ path: f.path, rel: f.rel, mtime: f.mtime })),
+            },
+          } : {}),
           host_verification_capabilities: { static_html_render: false },
         }),
         onStarted: () => void mind.call('plan-started', fence).catch((error: Error) => host.log('creation start not recorded: ' + error.message)),

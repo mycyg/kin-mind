@@ -10,6 +10,7 @@ import { join } from 'node:path'
 import type { Host } from '../index.js'
 import type { Helpers } from './helpers.js'
 import { DEFAULT_WORKSPACE_WATCH, normalizeWorkspaceConfig, scanWorkspaceActivity, WORKSPACE_WATCH_FILE, type WorkspaceWatchConfig } from './workspace-watch.js'
+import { skillsGuide } from './skills.js'
 
 /** One exploration's budget, the old host's (selection included). */
 const BUDGET_SECONDS = 1200
@@ -44,7 +45,7 @@ export interface Outing {
   stop(): void
 }
 
-export function exploring(host: Host, run: Helpers): Outing {
+export function exploring(host: Host, run: Helpers, skillsDir?: string): Outing {
   const state = join(host.config.dataDir, 'state')
   const stopFile = join(state, 'exploration-stop.json')
   let current: ReturnType<Outing['current']> = null
@@ -57,9 +58,14 @@ export function exploring(host: Host, run: Helpers): Outing {
   host.ctx.effect(() => host.bridge.serve('/v1/kin/helper', async (body, signal) => {
     const watchCfg = readWatchConfig()
     const isComputer = body.mode === 'computer' && watchCfg.enabled && watchCfg.roots.length > 0
+    const skillHint = isComputer && skillsDir ? `\n${skillsGuide(skillsDir)}` : ''
     const helper = await run({
-      label: '出门：' + body.label, prompt: body.prompt, cwd: body.cwd, timeoutMs: body.timeout_ms, signal,
-      ...(isComputer ? { readOnlyRoots: watchCfg.roots, workspaceWritable: watchCfg.allowWrite === true } : {}),
+      label: '出门：' + body.label, prompt: String(body.prompt ?? '') + skillHint, cwd: body.cwd, timeoutMs: body.timeout_ms, signal,
+      ...(isComputer ? {
+        readOnlyRoots: watchCfg.roots,
+        writableDirs: skillsDir ? [body.cwd, skillsDir] : [body.cwd],
+        allowBash: true,
+      } : {}),
     })
     return {
       state: helper.state, reason: helper.state === 'complete' ? undefined : helper.state,

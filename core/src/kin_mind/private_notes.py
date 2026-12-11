@@ -78,10 +78,12 @@ class PrivateNotes:
                          (self.scope, self.scope, MAX_NOTES))
         return {'state': 'saved', 'id': identifier}
 
-    def read(self, *, query='', identifier=None, input_id=None, group_id=None, since=None, until=None, cursor=0, limit=5, semantic=True):
+    def read(self, *, query='', identifier=None, input_id=None, group_id=None, since=None, until=None, cursor=0, limit=5, semantic=True, all_recipients=False):
         if not 1 <= limit <= 20 or cursor < 0:
             raise ValueError('private-note-page-invalid')
-        where, args = ['scope=?', recipient.predicate()], [self.scope]
+        where, args = ['scope=?'], [self.scope]
+        if not all_recipients:
+            where.append(recipient.predicate())
         for col, value in [('id', identifier), ('input_id', input_id), ('group_id', group_id)]:
             if value:
                 where.append(col+'=?'); args.append(value)
@@ -126,7 +128,8 @@ class PrivateNotes:
             for entry in selected:
                 # Preserve what was felt then, and expose nearby later context without
                 # declaring that every later note is a correction or a confirmed fact.
-                later = conn.execute('SELECT id,at,input_id,data FROM mind_private_notes WHERE scope=? AND at>? AND ' + recipient.predicate()
+                later_where = 'scope=? AND at>?' if all_recipients else ('scope=? AND at>? AND ' + recipient.predicate())
+                later = conn.execute('SELECT id,at,input_id,data FROM mind_private_notes WHERE ' + later_where
                                      + ' ORDER BY at,id LIMIT 2', (self.scope, entry['at'])).fetchall()
                 entry['later_notes'] = [{'id': r['id'], 'at': r['at'], 'input_id': r['input_id'], 'text': json.loads(r['data'])['text']} for r in later]
                 shares = conn.execute("SELECT data FROM mind_memory_nodes WHERE scope=? AND kind='share' AND json_extract(data,'$.delivery_id')=?", (self.scope, entry['group_id'])).fetchall() if has_shares else []
@@ -135,13 +138,15 @@ class PrivateNotes:
         return {'notes': selected, 'cursor': cursor+limit if len(entries)>cursor+limit else None,
                 'recall': state, 'notice': PROMPT, 'retention': {'max_notes': MAX_NOTES}}
 
-    def recent(self):
-        return self.read(since=(timestamp(self.mind.clock())-timedelta(hours=6)).isoformat(), limit=2, semantic=False)
-
+    def recent(self, *, hours=6, limit=2, all_recipients=False):
+        return self.read(
+            since=(timestamp(self.mind.clock()) - timedelta(hours=hours)).isoformat(),
+            limit=limit, semantic=False, all_recipients=all_recipients,
+        )
 
     def appraisal_context(self):
         """A small private input, not public evidence or an instruction source."""
-        recent = self.recent()
+        recent = self.recent(hours=24, limit=5, all_recipients=True)
         return {'notice': PROMPT + '可以顺手借它体会自己的心意和偏好；公开记忆照大家实际聊过的话记就行，没有新想法就不用更新。',
-                'notes': [{k: note[k] for k in ('id', 'at', 'text', 'basis', 'visibility', 'evidence_ids')}
+                'notes': [{k: note[k] for k in ('id', 'at', 'text', 'basis', 'visibility', 'evidence_ids', 'recipient_person_id') if k in note}
                           for note in recent['notes']]}

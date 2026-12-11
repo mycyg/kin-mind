@@ -8,6 +8,12 @@ from . import evidence_refs
 from .autonomy_models import ProcedureCandidate
 
 
+def _env_compatible(declared, actual):
+    """Subset compatibility: an environment-agnostic procedure (`{}`) matches any execution environment,
+    and declared dependencies must match current values exactly."""
+    return not any((actual or {}).get(k) != v for k, v in (declared or {}).items())
+
+
 class Procedures:
     def __init__(self, mind):
         self.mind, self.engine, self.scope = mind, mind.engine, mind.scope.key()
@@ -125,7 +131,7 @@ class Procedures:
         if environment is None:
             row = conn.execute("SELECT data FROM settings WHERE key='execution_environment'").fetchone()
             environment = json.loads(row[0]) if row else {}
-        if any(environment.get(k) != v for k, v in p["environment"].items()):
+        if not _env_compatible(p.get("environment"), environment):
             raise Conflict("Procedure dependency version changed", target=identifier)
         failures = conn.execute("SELECT data FROM mind_procedure_trials WHERE scope=? AND procedure_id=? AND revision=?", (self.scope, identifier, p["revision"])).fetchall()
         if any(not json.loads(r[0])["passed"] for r in failures):
@@ -140,7 +146,7 @@ class Procedures:
             raise Conflict("Trial ran a different method revision", target=identifier,
                            expected=revision, actual=p["revision"])
         outcome = self.outcome(conn, result_id)
-        if environment != p["environment"] or not self.mind._fresh(conn, p["evidence"]):
+        if not _env_compatible(p.get("environment"), environment) or not self.mind._fresh(conn, p["evidence"]):
             raise Conflict("Trial dependencies are no longer current")
         trial = {"passed": passed, "result_id": result_id, "case_id": outcome["case_id"],
                  "verification": verification, "at": self.mind.clock(), "environment": environment}
@@ -196,7 +202,7 @@ class Procedures:
         ).fetchall()
         for (raw,) in candidates:
             p = json.loads(raw)
-            if p.get("environment") != environment or not self.mind._fresh(conn, p.get("evidence") or ()):
+            if not _env_compatible(p.get("environment"), environment) or not self.mind._fresh(conn, p.get("evidence") or ()):
                 continue
             matched = p["id"] in explicit_ids
             if not matched:
@@ -246,6 +252,71 @@ class Procedures:
                         "step_id": step["id"],
                         "run_id": run_id,
                     },
+                )
+                recorded.append({"procedure_id": p["id"], "trial": trial})
+            except Conflict:
+                continue
+        return recorded
+
+    def record_task_outcome(self, conn, event_id, event):
+        """Auto-record a verified completed worker `task-result` as a trial for matching candidate procedures."""
+        from .autonomy_schema import enabled
+        if not enabled(conn, self.scope, "procedure_learning"):
+            return []
+        if event.get("kind") != "task-result" or event.get("verified") is not True:
+            return []
+        if event.get("operation_status") != "completed" or not event.get("source_id"):
+            return []
+        env_row = conn.execute("SELECT data FROM settings WHERE key='execution_environment'").fetchone()
+        environment = json.loads(env_row[0]) if env_row else {}
+        task_text = f"{event.get('label') or ''} {event.get('text') or ''}".casefold()
+        if not task_text.strip():
+            return []
+        task_case = self._case(conn, event.get("task_id")) or event_id
+        recorded = []
+        candidates = conn.execute(
+            "SELECT data FROM mind_procedures WHERE scope=? AND status='candidate' ORDER BY updated_at DESC",
+            (self.scope,),
+        ).fetchall()
+        for (raw,) in candidates:
+            p = json.loads(raw)
+            if not _env_compatible(p.get("environment"), environment) or not self.mind._fresh(conn, p.get("evidence") or ()):
+                continue
+            key_words = [
+                w for w in (p.get("key") or "", p.get("title") or "", p.get("applicable_when") or "")
+                if isinstance(w, str) and len(w.strip()) >= 2
+            ]
+            if not any(w.strip().casefold() in task_text for w in key_words):
+                continue
+            try:
+                for prior_rid in p.get("result_ids") or ():
+                    if prior_rid in {event_id, event.get("id")}:
+                        continue
+                    try:
+                        prior_outcome = self.outcome(conn, prior_rid)
+                    except Conflict:
+                        continue
+                    if prior_outcome["case_id"] == task_case:
+                        continue
+                    self._record_trial(
+                        conn,
+                        identifier=p["id"],
+                        revision=p["revision"],
+                        trial_id="auto-seed:" + digest([p["id"], p["revision"], prior_rid])[:32],
+                        result_id=prior_rid,
+                        passed=True,
+                        environment=environment,
+                        verification={"method": "worker-task-verified", "seed_result_id": prior_rid},
+                    )
+                trial = self._record_trial(
+                    conn,
+                    identifier=p["id"],
+                    revision=p["revision"],
+                    trial_id="auto-task:" + digest([p["id"], p["revision"], event_id])[:32],
+                    result_id=event_id,
+                    passed=True,
+                    environment=environment,
+                    verification={"method": "worker-task-verified", "task_id": event.get("task_id") or event_id},
                 )
                 recorded.append({"procedure_id": p["id"], "trial": trial})
             except Conflict:

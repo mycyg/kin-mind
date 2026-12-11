@@ -58,7 +58,7 @@ const SKIP_DIRS = new Set([
   '.git', 'node_modules', '.venv', 'venv', '__pycache__', '.pytest_cache', '.mypy_cache',
   'dist', 'build', '.next', '.nuxt', '.turbo', '.cache', 'Cache', 'cache', 'Caches',
   'temp', 'tmp', 'Temp', 'db_storage', 'Thumb', 'thumb', 'avatar', 'Avatar', 'video', 'Video',
-  'attach', 'Attach', '.Trash', 'DerivedData', 'Pods', 'target', '.gradle',
+  '.Trash', 'DerivedData', 'Pods', 'target', '.gradle',
 ])
 
 const SENSITIVE_SEGMENTS = new Set(['db_storage', '.ssh', '.gnupg', '.aws', '.kube', 'Keychains'])

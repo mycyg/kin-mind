@@ -1,0 +1,431 @@
+"""Targeted tests for background thinking continuity, KV-cache ordering, memory/persona fixes,
+rhythm pacing (`coalesce_delivery`), stale concern aging, and procedure subset-env graduation."""
+import json
+from datetime import datetime, timedelta, timezone
+
+from eventmem.core.db import dumps
+from eventmem.core.engine import Engine
+from eventmem.core.models import Scope, SourceInput
+from eventmem.core.self_knowledge import AssessmentInput, ClaimInput, PredictionInput, SelfKnowledge
+
+from kin_mind import (
+    AffectiveEvent,
+    Mind,
+    concern_archive,
+    host,
+    person_impressions,
+    recipient,
+)
+from kin_mind.appraisal import Appraisal, DailyReview, DeepSeek
+from kin_mind.compat import stamp as compat_stamp
+from kin_mind.continuity import ConcernChange, ConcernProposal, ContinuityConfig, RhythmProposal, Understanding
+from kin_mind.memory import MemoryContinuity
+from kin_mind.private_notes import PrivateNotes
+from kin_mind.procedures import Procedures
+from kin_mind.state import Evolution
+
+SCOPE = Scope(project="personal", persona="Kin", collection="default", world="real")
+
+
+def _setup(tmp_path, start="2026-12-01T08:00:00+00:00"):
+    now = [datetime.fromisoformat(start)]
+    engine = Engine(tmp_path)
+    mind = Mind(engine, SCOPE, clock=lambda: now[0].isoformat())
+    seed = engine.receive(SourceInput(
+        namespace="setup", key="init", scope=SCOPE, text="Synthetic init.",
+        authority="explicit", occurred_at=mind.clock(), extract=False,
+    ))["id"]
+    mind.initialize(agent_version="test-v1", evidence_ids=[seed])
+    mind.configure_continuity(ContinuityConfig(
+        command_id="cc-init", agent_version="test-v1", expected_revision=mind.read()["revision"],
+        evidence_ids=[seed], features={"interpretation": True, "concerns": True, "rhythm": True},
+        activation="active", reason="enable continuity",
+    ))
+    memory = MemoryContinuity(mind)
+    memory.configure({
+        "records": True, "semantic": True, "context": True, "idle": True,
+        "operational_lanes": True, "sharing": True, "graph": True,
+        "autonomous_plans": True, "creative_execution": True, "procedure_learning": True,
+        "concern_archive": True, "person_impressions": True,
+    })
+    return engine, mind, memory, now, seed
+
+
+def _rid(mind, source_id):
+    with mind.engine.db.connect() as conn:
+        return mind._evidence(conn, [source_id])[0]["record_id"]
+
+
+def test_assessment_trail_preserves_understanding_across_delivery_and_erases_cleanly(tmp_path):
+    engine, mind, _memory, now, _seed = _setup(tmp_path)
+    s1 = engine.receive(SourceInput(
+        namespace="chat", key="m1", scope=SCOPE, text="Synthetic owner message one.",
+        authority="explicit", occurred_at=mind.clock(), extract=False,
+    ))["id"]
+    r1 = _rid(mind, s1)
+
+    # Substantive appraisal with understanding and rhythm activity
+    ev1 = AffectiveEvent(
+        command_id="cmd-1", agent_version="test-v1", expected_revision=mind.read()["revision"],
+        evidence_ids=[r1], reason="Thought through synthetic topic alpha.",
+        values={"contentment": 75},
+        understanding=Understanding(topic="topic-alpha", meaning="Alpha plan decided.", importance=70, basis="internal_thought", evidence_ids=[r1], confidence=0.9),
+        rhythm=RhythmProposal(phase="awake", alertness=70, target=65, half_life_minutes=60,
+                              reason="awake", current_activity="Drafting synthetic alpha note", evidence_ids=[r1]),
+    )
+    mind.record(ev1)
+
+    now[0] += timedelta(minutes=25)
+    s2 = engine.receive(SourceInput(
+        namespace="chat", key="m2", scope=SCOPE, text="Synthetic delivery receipt.",
+        authority="operation", occurred_at=mind.clock(), extract=False,
+    ))["id"]
+    r2 = _rid(mind, s2)
+
+    # Delivery update: publish_reason=False must NOT clobber last_assessment.understanding,
+    # while still appending to assessment_trail and keeping rhythm.current_activity_at intact.
+    ev2 = AffectiveEvent(
+        command_id="cmd-2", agent_version="test-v1", expected_revision=mind.read()["revision"],
+        evidence_ids=[r2], reason="Delivery confirmed cleanly.",
+        values={"contentment": 76},
+    )
+    mind._mutate(ev2, "affect", lambda conn, st, eid: mind._apply_event(
+        conn, st, ev2, eid, publish_reason=False, stimulus="delivery",
+        actions=[{"kind": "wish:contact", "summary": "sent note"}],
+    ))
+
+    view = mind.read()
+    assert view["appraisal_summary"]["understanding"]["topic"] == "topic-alpha"
+    assert view["rhythm"]["current_activity"] == "Drafting synthetic alpha note"
+    assert view["rhythm"]["current_activity_age_minutes"] == 25
+    trail = view["recent_thinking_trail"]
+    assert len(trail) == 2
+    assert trail[-1]["stimulus"] == "delivery"
+    assert trail[-1]["actions"] == [{"kind": "wish:contact", "summary": "sent note"}]
+
+    # Light follow-up affect without understanding should preserve existing fresh understanding
+    now[0] += timedelta(minutes=5)
+    ev3 = AffectiveEvent(
+        command_id="cmd-3", agent_version="test-v1", expected_revision=view["revision"],
+        evidence_ids=[r2], reason="Quick follow-up check.",
+        values={"contentment": 77},
+    )
+    mind.record(ev3)
+    view3 = mind.read()
+    assert view3["appraisal_summary"]["reason"] == "Quick follow-up check."
+    assert view3["appraisal_summary"]["understanding"]["topic"] == "topic-alpha"
+
+    # Ring buffer caps at 5 entries
+    for idx in range(5):
+        now[0] += timedelta(minutes=2)
+        ev_n = AffectiveEvent(
+            command_id=f"cmd-fill-{idx}", agent_version="test-v1", expected_revision=mind.read()["revision"],
+            evidence_ids=[r2], reason=f"Synthetic reflection {idx}",
+        )
+        mind.record(ev_n)
+    assert len(mind.read()["recent_thinking_trail"]) == 5
+
+    # Deleting record r2 must scrub every trail entry resting on r2
+    engine.delete(r2)
+    after_erase = mind.read()["recent_thinking_trail"]
+    assert all(entry["reason"] == "[已删除]" for entry in after_erase)
+
+
+def test_private_notes_appraisal_context_unifies_recipients_while_default_read_stays_scoped(tmp_path):
+    engine, mind, _memory, now, _seed = _setup(tmp_path)
+    notes = PrivateNotes(mind)
+    with recipient.target_scope(mind, recipient.person_a):
+        notes.save({"id": "n-owner", "group_id": "g-1", "text": "Synthetic owner private note."})
+    now[0] += timedelta(hours=8)  # beyond old 6h window, inside new 24h window
+    with recipient.target_scope(mind, "person:friend_b"):
+        notes.save({"id": "n-friend", "group_id": "g-2", "text": "Synthetic friend private note."})
+
+    # Default read() stays recipient-scoped
+    with recipient.target_scope(mind, recipient.person_a):
+        scoped = notes.read(limit=5, semantic=False)
+        assert [n["id"] for n in scoped["notes"]] == ["n-owner"]
+        # appraisal_context() sees both recipients within 24h
+        app_ctx = notes.appraisal_context()
+        ids = {n["id"] for n in app_ctx["notes"]}
+        assert ids == {"n-owner", "n-friend"}
+        assert any(n.get("recipient_person_id") == "person:friend_b" for n in app_ctx["notes"])
+
+
+def test_kv_cache_peels_play_after_slow_state_and_workspace_activity_spans_action_stimuli():
+    base = {
+        "context_projection": "affect-decision-v4",
+        "state": {
+            "scope": {"world": "w"},
+            "revision": 10,
+            "traits": {"established": [{"id": "t1", "text": "steady"}]},
+            "exploration_decisions": {"e1": {"decision": "defer"}},
+            "concerns": [{"id": "c1", "content": "steady concern"}],
+            "desires": [{"id": "d1", "topic": "steady desire"}],
+            "appraisal_summary": {"reason": "r1"},
+            "recent_thinking_trail": [{"stimulus": "idle-review", "reason": "r1"}],
+            "rhythm": {"phase": "awake", "current_activity": "working", "current_activity_age_minutes": 35},
+        },
+        "autonomy_context": {
+            "semantic_actions": True,
+            "plans": {"plans": [{"id": "p1", "goal": "steady plan"}]},
+            "play": {"boredom": 42, "quiet_minutes": 15},
+        },
+        "recent_dialogue": [{"id": "d1", "text": "hello"}],
+    }
+    ticked = {
+        **base,
+        "autonomy_context": {
+            **base["autonomy_context"],
+            "play": {"boredom": 48, "quiet_minutes": 25},
+        },
+    }
+    b1 = DeepSeek._appraisal_user_blocks(dumps(base))
+    b2 = DeepSeek._appraisal_user_blocks(dumps(ticked))
+    assert len(b1) == 2 and b1[0] == b2[0]
+    v1 = json.loads(b1[1]["text"])
+    v2 = json.loads(b2[1]["text"])
+    keys = list(v1.keys())
+    # play_context is peeled out of autonomy_delta and placed AFTER state_delta
+    assert "play" not in v1["autonomy_delta"]
+    assert "play_context" in v1
+    assert keys.index("autonomy_delta") < keys.index("recent_dialogue") < keys.index("state_delta") < keys.index("play_context")
+    # Prefix of blocks[1] up to play_context stays byte-identical when only play ticks
+    cut = b1[1]["text"].index('"play_context"')
+    assert b1[1]["text"][:cut] == b2[1]["text"][:cut]
+    assert v1["play_context"]["boredom"] == 42 and v2["play_context"]["boredom"] == 48
+
+
+def test_person_impressions_recovers_exhausted_attempts_after_backoff(tmp_path):
+    engine, mind, _memory, now, _seed = _setup(tmp_path)
+    scope = SCOPE.key()
+    with engine.db.connect(write=True) as conn:
+        person_impressions._ensure(conn)
+        conn.execute(
+            "INSERT INTO mind_person_impressions VALUES(?,?,?,?,?,?,?,?,?)",
+            (scope, recipient.person_a, 3, 1, mind.clock(), "2026-11-30T00:00:00+00:00", 1000.0, person_impressions.MAX_ATTEMPTS, "{}"),
+        )
+        # Before backoff expires, attempts stays exhausted
+        person_impressions.mark_dirty(conn, scope, recipient.person_a, immediate=False, now=500.0)
+        row_before = conn.execute("SELECT attempts FROM mind_person_impressions WHERE scope=? AND person_id=?", (scope, recipient.person_a)).fetchone()
+        assert row_before["attempts"] == person_impressions.MAX_ATTEMPTS
+
+        # Once backoff has elapsed and new conversation arrives, attempts resets to 0
+        person_impressions.mark_dirty(conn, scope, recipient.person_a, immediate=False, now=2000.0)
+        row_after = conn.execute("SELECT dirty, attempts FROM mind_person_impressions WHERE scope=? AND person_id=?", (scope, recipient.person_a)).fetchone()
+        assert row_after["dirty"] == 1 and row_after["attempts"] == 0
+
+
+def test_concern_archive_ages_out_stale_active_concerns_but_keeps_timed_and_wish_linked(tmp_path):
+    engine, mind, memory, now, _seed = _setup(tmp_path, start="2026-10-01T08:00:00+00:00")
+    s1 = engine.receive(SourceInput(
+        namespace="chat", key="c-old", scope=SCOPE, text="Synthetic old topic.",
+        authority="explicit", occurred_at=mind.clock(), extract=False,
+    ))["id"]
+    r1 = _rid(mind, s1)
+    memory.configure({"timed_concerns": True})
+    # Add two active concerns: one plain stale, one with future timed window
+    mind.manage_concern(ConcernChange(
+        command_id="add-c1", agent_version="test-v1", expected_revision=mind.read()["revision"],
+        action="create", key="stale-one", kind="curiosity", topic="Old topic", content="Old content",
+        intensity=40, basis="explicit", confidence=0.9, evidence_ids=[r1],
+    ))
+    c2_res = mind.manage_concern(ConcernChange(
+        command_id="add-c2", agent_version="test-v1", expected_revision=mind.read()["revision"],
+        action="create", key="timed-one", kind="shared_plan", topic="Future event", content="Upcoming date",
+        intensity=50, basis="explicit", confidence=0.9, evidence_ids=[r1],
+    ))
+    with engine.db.connect(write=True) as conn:
+        st = mind._load(conn)
+        st["concerns"][c2_res["concern_id"]]["surface_after"] = "2026-12-20T00:00:00+00:00"
+        conn.execute("UPDATE mind_state SET data=? WHERE scope=?", (dumps(st), SCOPE.key()))
+
+    # Advance 60 days and enable concern_stale_days = 30
+    now[0] += timedelta(days=60)
+    memory.configure({"concern_stale_days": 30})
+    report = concern_archive.archive(mind, apply=True)
+    assert report["moved_count"] == 1
+    with engine.db.connect() as conn:
+        st = mind._load(conn)
+        remaining_keys = {c.get("key") for c in st["concerns"].values()}
+        assert "stale-one" not in remaining_keys
+        assert "timed-one" in remaining_keys
+        archived_entry = concern_archive.archived(conn, SCOPE.key(), report["moved"][0])
+        assert archived_entry["status"] == "archived"
+        assert archived_entry["archive_reason"] == "aged-out-inactive"
+
+
+def test_coalesce_delivery_skips_enqueue_for_accepted_but_wakes_on_unconfirmed(tmp_path):
+    engine, mind, memory, _now, _seed = _setup(tmp_path)
+    assert "memory-config" in host.RESIDENT_ACTIONS
+    memory.configure({"coalesce_delivery": True})
+    cfg = {
+        "root": str(tmp_path), "scope": SCOPE.model_dump(),
+        "agent_version": "test-v1", "creation_directory": str(tmp_path / "creations"),
+    }
+
+    res_ok = host.dispatch(cfg, "runtime-event", {
+        "id": "del-ok-1", "kind": "delivery", "at": mind.clock(), "channel": "feishu",
+        "state": "accepted", "message_id": "msg-1", "text": "Synthetic ok bubble",
+    })
+    assert "appraisal" not in res_ok
+
+    res_fail = host.dispatch(cfg, "runtime-event", {
+        "id": "del-unconf-1", "kind": "delivery", "at": mind.clock(), "channel": "feishu",
+        "state": "unconfirmed", "text": "Synthetic unconfirmed bubble",
+    })
+    assert "appraisal" in res_fail
+
+
+def test_procedures_subset_env_graduates_from_verified_worker_task_results(tmp_path):
+    engine, mind, memory, now, _seed = _setup(tmp_path)
+    with engine.db.connect(write=True) as conn:
+        conn.execute("INSERT OR REPLACE INTO settings(key,data) VALUES('execution_environment',?)",
+                     (dumps({"creator_model": "synthetic-model", "python": "3.13"}),))
+    # First verified worker task result
+    t1 = memory.ingest({
+        "id": "work:w1:t1", "kind": "task-result", "at": mind.clock(), "task_id": "w1",
+        "operation_status": "completed", "verified": True,
+        "label": "Synthetic report audit", "text": "Completed synthetic report audit cleanly.",
+    })
+    with engine.db.connect(write=True) as conn:
+        refs = mind._evidence(conn, [t1["source_id"]])
+        proc = Procedures(mind).propose(
+            conn,
+            {
+                "key": "report-audit", "title": "Synthetic report audit",
+                "applicable_when": "report audit", "steps": ["Read file", "Write review"],
+                "tools": ["bash"], "environment": {}, "success_criteria": "Verified review",
+                "reason": "Reusable synthetic report audit method",
+                "evidence_ids": [refs[0]["record_id"]], "result_ids": [t1["id"]],
+            },
+            command="cmd-proc-1", receipt={"model": "test"}, allowed=refs,
+        )
+        assert proc["status"] == "candidate"
+
+    # Second independent verified worker task result auto-graduates the candidate to `active`
+    now[0] += timedelta(minutes=10)
+    memory.ingest({
+        "id": "work:w2:t2", "kind": "task-result", "at": mind.clock(), "task_id": "w2",
+        "operation_status": "completed", "verified": True,
+        "label": "Second synthetic report audit", "text": "Completed second synthetic report audit.",
+    })
+    with engine.db.connect() as conn:
+        graduated = Procedures(mind).get(conn, proc["id"])
+        assert graduated["status"] == "active"
+        # require_current succeeds despite non-empty execution_environment
+        assert Procedures(mind).require_current(conn, proc["id"])["status"] == "active"
+
+
+def test_daily_review_rebases_on_concurrent_revision_drift(tmp_path):
+    engine, mind, memory, now, _seed = _setup(tmp_path)
+    memory.configure({"trait_ledger": False, "behavior_chain": False})
+    user_recs = []
+    for idx in range(3):
+        now[0] = datetime.now(timezone.utc)
+        sid = engine.receive(SourceInput(
+            namespace="chat", key=f"u-{idx}", scope=SCOPE, text=f"Synthetic message {idx}",
+            authority="explicit", occurred_at=mind.clock(), extract=False,
+            metadata={"host_event": "message", "role": "user"},
+        ))["id"]
+        user_recs.append(_rid(mind, sid))
+
+    sk = SelfKnowledge(engine, SCOPE)
+    with engine.db.connect() as conn:
+        compat = compat_stamp(mind, conn)
+    claim = sk.claim(ClaimInput(
+        command_id="hyp-1", aspect="curiosity", context="puzzle-check",
+        agent_version="test-v1", claim="Likes exploring synthetic puzzles",
+        evidence_ids=user_recs,
+    ), compat=compat)
+    prediction = sk.predict(PredictionInput(
+        command_id="pred-1", claim_id=claim["id"], expected_revision=1,
+        case_id="case-1", behavior="Checks synthetic details",
+        information="Next question is open", probability=0.8,
+    ), compat=compat)
+    now[0] = datetime.now(timezone.utc)
+    later_sid = engine.receive(SourceInput(
+        namespace="chat", key="later-behavior", scope=SCOPE, text="Checked synthetic details.",
+        authority="explicit", occurred_at=mind.clock(), extract=False,
+    ))["id"]
+    later_rec = _rid(mind, later_sid)
+    assessment = sk.assess(AssessmentInput(
+        command_id="assess-1", prediction_id=prediction["id"], expected_revision=1,
+        outcome=True, evidence_ids=[later_rec], note="Observed synthetic check",
+    ), compat=compat)
+    baseline = mind.read()["dimensions"]["curiosity"]["baseline"]
+
+    class ConcurrentBumpProvider:
+        def appraise(self, context):
+            now[0] = datetime.now(timezone.utc)
+            s_extra = engine.receive(SourceInput(
+                namespace="chat", key="race-msg", scope=SCOPE, text="Concurrent message",
+                authority="explicit", occurred_at=mind.clock(), extract=False,
+            ))["id"]
+            r_extra = _rid(mind, s_extra)
+            mind.record(AffectiveEvent(
+                command_id="concurrent-bump", agent_version="test-v1",
+                expected_revision=mind.read()["revision"],
+                evidence_ids=[r_extra], reason="Concurrent bump.",
+            ))
+            proposal = Appraisal(
+                reason="Synthetic daily reflection survived concurrent revision bump.",
+                evolution=Evolution(
+                    claim_id=claim["id"], assessment_id=assessment["id"],
+                    baseline_changes={"curiosity": baseline + 2},
+                ),
+            )
+            return proposal, {"model": "synthetic", "verified_at": mind.clock()}
+
+    res = DailyReview(mind).run(ConcurrentBumpProvider(), agent_version="test-v1")
+    assert res["state"] == "complete", f"unexpected daily review result: {res}"
+    assert res.get("result") is not None
+    assert mind.read()["dimensions"]["curiosity"]["baseline"] == baseline + 2
+
+
+def test_cross_person_alias_mention_marks_dirty_and_matches_in_impressions(tmp_path):
+    """When owner mentions another known person by nickname in owner's chat, Core marks that
+    person's impression dirty and includes the turn when collecting incremental material."""
+    engine, mind, memory, now, _seed = _setup(tmp_path)
+    memory.configure({
+        "known_people_aliases": {
+            "person:person_a": ["小光"],
+            "person:friend_b": ["陈明", "阿明"],
+        },
+    })
+    cfg = {
+        "root": str(tmp_path), "scope": SCOPE.model_dump(),
+        "agent_version": "test-v1", "session_id": "sess-owner",
+        "creation_directory": str(tmp_path / "creations"),
+    }
+    res = host.dispatch(cfg, "ingest", {
+        "id": "msg-cross-mention-1",
+        "at": now[0].isoformat(),
+        "channel": "app",
+        "session": "sess-owner",
+        "speaker_person_id": "person:person_a",
+        "recipient_person_id": "person:person_a",
+        "text": "对了，阿明 12月5号去复查过了，医生说隔28天再去一次。",
+    })
+    assert res.get("source_id")
+
+    with engine.db.connect() as conn:
+        row = conn.execute(
+            "SELECT dirty, attempts FROM mind_person_impressions WHERE scope=? AND person_id=?",
+            (SCOPE.key(), "person:friend_b"),
+        ).fetchone()
+        assert row is not None and row["dirty"] == 1
+        material = person_impressions._collect_material(
+            mind,
+            conn,
+            "person:friend_b",
+            "friend_b",
+            last_source_at=None,
+            last_event_seq=0,
+            is_bootstrap=True,
+            current_items=[],
+            today_str="2026-12-06",
+        )
+    assert material["has_material"] is True
+    assert material["payload"]["person_name"] == "陈明"
+    turns = material["payload"].get("dialogue_turns") or []
+    assert any("阿明 12月5号去复查过了" in t["text"] for t in turns)

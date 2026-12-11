@@ -1043,7 +1043,7 @@ export function calendar(host: Host) {
             }
           } else if (change.kind === 'routine') {
             if (change.action === 'add') {
-              await routine(change.text ?? '', change.time ?? '', change.weekdays)
+              await routine(change.text ?? '', change.time ?? '', change.weekdays, change.recipient_person_id ?? undefined)
             } else if (change.action === 'remove') {
               if (!change.id) throw new Error('routine remove missing id')
               if (!(await unroutine(change.id))) throw new Error(`routine not found: ${change.id}`)
@@ -1323,7 +1323,9 @@ export function calendar(host: Host) {
       sections.push('接下来两天的其他日程：\n' + agenda(otherUpcoming))
     }
 
-    if (!sections.length) return ''
+    if (!sections.length) {
+      return `当前日程与今日打算（今天 ${today}）：眼下还没有待办、提醒或记着的日子；如需安排或续接周期性提醒，可在 calendar_changes 里新增，涉及具体对象时 recipient_person_id 必须写准确编号（自己写 "own"）。`
+    }
     return `当前日程与今日打算（今天 ${today}；如需增改、勾选完成或移除，可在 calendar_changes 里引用下列 id；涉及具体对象时 recipient_person_id 必须写准确编号，自己写 "own"）：\n`
       + sections.join('\n\n')
   }

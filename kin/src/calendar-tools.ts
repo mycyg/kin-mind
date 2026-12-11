@@ -16,7 +16,7 @@ export function apply(ctx: Context) {
 
   ctx.tools.register(defineTool({
     name: 'kin_remind',
-    description: '定一条一次性定时提醒（带提前提醒、对象隔离和日程编号）。'
+    description: '定一条一次性定时提醒（带提前提醒、对象隔离和日程编号；既适合近期提醒，也适合数周后的周期/复查/跟进提醒）。'
       + 'add 定一条，list 看看还没到点的提醒和编号，remove 按编号取消。'
       + '工具分工：一次性定时提醒用 kin_remind；单日可勾选打算用 kin_daily_plan；每天/每周重复习惯用 kin_routine；多天或整日备忘用 kin_calendar_mark。'
       + '提醒对象（recipient）不填时默认按当前对话的对象（在小光对话里就是小光，在自己对话里就是自己）；给别人或自己定提醒时务必写清 recipient。',

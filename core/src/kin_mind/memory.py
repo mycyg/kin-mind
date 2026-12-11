@@ -217,9 +217,19 @@ DEFAULTS = {"native_window_context": False, "records": False, "semantic": False,
             # When set, `commit_action` clamps the idle schedule to [idle_min_minutes, idle_max_minutes],
             # and stretches nighttime quiet-hours reviews to at least `idle_quiet_minutes`.
             "idle_min_minutes": None, "idle_max_minutes": None, "idle_quiet_minutes": None,
+            # When True, cleanly accepted delivery receipts are recorded without enqueueing a standalone
+            # `delivery` appraisal; failed/unconfirmed deliveries still wake immediately.
+            "coalesce_delivery": False,
+            # Optional age-out threshold (days, None = disabled) for inactive `active`/`easing` concerns
+            # with no open wish and no future timed window.
+            "concern_stale_days": None,
             # What the owner is called, for the recall lane that looks for their own words. Empty
             # by default: with none configured that lane uses generic first/second-person words.
             "recall_owner_aliases": [],
+            # Optional mapping `{person_id: [canonical_name, nicknames...]}` synced from the contact
+            # directory so cross-person mentions mark the mentioned person's impression dirty and match
+            # their aliases during incremental synthesis.
+            "known_people_aliases": {},
             # Relevance admission for the automatic context (recall_admission.py), off by default:
             # "shadow" decides and records without changing what is injected, "on" injects only what
             # scored at the threshold, at most `quota` items. `recall_quiet_marks` makes an automatic
@@ -439,6 +449,7 @@ class MemoryContinuity:
                     "context_cache_sweep", "metrics_name_ring", "vector_optimize", "deferred_routes",
                     "checkpoint_texture", "window_notes", "timed_concerns", "anti_retreat", "dreams", "diary_replies", "anniversaries",
                     "recall_quiet_marks", "context_usage_hint", "recall_reranker", "event_continuation",
+                    "coalesce_delivery",
                     *memory_formation.SWITCHES):
             if key in values and type(values[key]) is not bool:
                 raise ValueError("Feature flags are boolean")
@@ -455,6 +466,12 @@ class MemoryContinuity:
         if "concern_retention_keep" in values and (type(values["concern_retention_keep"]) is not int
                                                    or not KEEP_RANGE[0] <= values["concern_retention_keep"] <= KEEP_RANGE[1]):
             raise ValueError("A concern retention cap is a whole number of concerns")
+        from .concern_archive import STALE_DAYS_RANGE
+        if "concern_stale_days" in values and values["concern_stale_days"] is not None and (
+            type(values["concern_stale_days"]) is not int
+            or not STALE_DAYS_RANGE[0] <= values["concern_stale_days"] <= STALE_DAYS_RANGE[1]
+        ):
+            raise ValueError("A stale concern window is a positive whole number of days or null")
         with self.engine.db.connect(write=True) as conn:
             previous = self.settings(conn)
             config = previous | values
@@ -496,6 +513,14 @@ class MemoryContinuity:
             if (type(aliases) is not list or len(aliases) > 8
                     or any(type(a) is not str or not a.strip() or len(a) > 40 for a in aliases)):
                 raise ValueError("Owner aliases are up to eight short names")
+            people_aliases = config["known_people_aliases"]
+            if type(people_aliases) is not dict or len(people_aliases) > 64:
+                raise ValueError("Known people aliases must be a mapping of up to 64 people")
+            for pid, names in people_aliases.items():
+                if (type(pid) is not str or not pid.startswith("person:") or len(pid) > 64
+                        or type(names) is not list or len(names) > 16
+                        or any(type(n) is not str or not n.strip() or len(n) > 40 for n in names)):
+                    raise ValueError("Known people aliases must map person:* ids to up to 16 short names")
             if type(config["max_charged_attempts"]) is not int or not 1 <= config["max_charged_attempts"] <= 20:
                 raise ValueError("Charged appraisal attempts must be between 1 and 20")
             from .settling import SETTING, SETTLE_RANGE
@@ -753,6 +778,9 @@ class MemoryContinuity:
                 receipt["event_id"] = self.graph.runtime(conn, event, receipt, event_id)["id"]
             cursor = conn.execute("INSERT INTO mind_runtime_events(id,scope,kind,occurred_at,digest,data) VALUES(?,?,?,?,?,?)",
                                   (event_id, self.scope.key(), kind, event["at"], "", dumps({**event, "artifact": artifact, "source_id": source_id, "receipt": receipt})))
+            if kind == "task-result" and event.get("verified") is True and event.get("operation_status") == "completed":
+                from .procedures import Procedures
+                Procedures(self.mind).record_task_outcome(conn, event_id, {**event, "source_id": source_id})
             if kind in settling.CONVERSATION and not event.get("historical"):
                 # The conversation moved: what waits for it to be quiet waits from here (settling).
                 settling.push(conn, self.scope.key(), settling.minutes(self.settings(conn)), event.get("recipient_person_id", "person:person_a"))

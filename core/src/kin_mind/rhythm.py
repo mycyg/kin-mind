@@ -144,6 +144,12 @@ def rhythm_view(entry, at, interactions, *, fresh=True):
     # The phase Kin gave stays hers when its half-life has passed: no timer moves her into or out
     # of rest. Its end only asks her to look again (review_due; K1-04).
     review_due = elapsed >= entry["half_life_minutes"] * 60
+    cur_act = entry.get("current_activity")
+    cur_act_at = entry.get("current_activity_at") or (entry["at"] if cur_act else None)
+    cur_act_age = (
+        int(max(0.0, (stamp(at) - stamp(cur_act_at)).total_seconds()) // 60)
+        if cur_act and cur_act_at else None
+    )
     return {
         "mode": "independent",
         "status": "current",
@@ -160,7 +166,8 @@ def rhythm_view(entry, at, interactions, *, fresh=True):
         "half_life_minutes": entry["half_life_minutes"],
         "reason": entry.get("reason", ""),
         "note": entry.get("note"),
-        "current_activity": entry.get("current_activity"),
+        "current_activity": cur_act,
+        **({"current_activity_at": cur_act_at, "current_activity_age_minutes": cur_act_age} if cur_act else {}),
         "previous": entry.get("previous"),
         "basis": "subjective",
         "observed_at": entry["at"],

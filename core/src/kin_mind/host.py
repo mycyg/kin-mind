@@ -720,11 +720,19 @@ def _dispatch(config, action, request):
         return PromptStore(engine.db.root / "prompts").write("persona", text)
     if action == "configure-memory":
         return memory.configure(request)
+    if action == "memory-config":
+        return memory.settings()
     if action == "runtime-event":
         no_appraisal = bool(request.pop("no_appraisal", False))
         result = memory.ingest(request)
+        mem_settings = memory.settings()
+        coalesce_ok_delivery = (
+            request.get("kind") == "delivery"
+            and bool(mem_settings.get("coalesce_delivery"))
+            and request.get("state") == "accepted"
+        )
         # What she said in a group is remembered; no review waits for it there (as with group talk, `ingest`).
-        if not no_appraisal and result.get("source_id") and memory.settings()["semantic"] and not request.get("historical") and not _conversation(request, None).get("conversation_kind") == "group":
+        if not no_appraisal and not coalesce_ok_delivery and result.get("source_id") and mem_settings["semantic"] and not request.get("historical") and not _conversation(request, None).get("conversation_kind") == "group":
             result["appraisal"] = jobs.enqueue([result["source_id"]], config["agent_version"], origin="reflection", stimulus="delivery" if request["kind"] == "delivery" else "runtime-result")
         return result
     if action == "memory-context":
@@ -836,9 +844,14 @@ def _dispatch(config, action, request):
         _dirty_person = speaker if is_person(speaker) else _owner_person
         with engine.db.connect(write=True) as conn:
             if person_impressions.is_enabled(conn, mind.scope.key()):
+                _imp_now = person_impressions._now(mind)
                 person_impressions.mark_dirty(
                     conn, mind.scope.key(), _dirty_person,
-                    immediate=False, now=person_impressions._now(mind),
+                    immediate=False, now=_imp_now,
+                )
+                person_impressions.mark_mentioned_dirty(
+                    conn, mind.scope.key(), request.get("text") or "",
+                    exclude_person_id=_dirty_person, now=_imp_now,
                 )
         # A resident action only stores (CR4-MM-05): whatever the request asks, `ingest` prepares no
         # context. A context that may call a model -- a deep recall, an embedding -- is prepared by
@@ -1306,7 +1319,7 @@ RESIDENT_ACTIONS = frozenset({
     # The DSH plugin's per-turn context and its home page reads. The plugin asks for `mode: light`
     # context, which never calls a model, so these stay short like the rest of this set.
     "ensure-initialized", "memory-context", "state-overview", "autonomous-plans", "graph", "event-thread",
-    "persona-save", "work-history", "share-history", "creations", "diary", "diary-reply", "dreams", "explorations", "letters", "letter-read", "seal-letter", "anniversaries", "configure-memory",
+    "persona-save", "work-history", "share-history", "creations", "diary", "diary-reply", "dreams", "explorations", "letters", "letter-read", "seal-letter", "anniversaries", "configure-memory", "memory-config",
     "traits", "trait-revoke",
     # Her chat tools (chat_tools: plans, store reads and writes, no model) and the owner's choices on her page.
     "chat-tools", "chat-tool", "owner-habit", "compact-db", "concern-archive",
