@@ -898,10 +898,9 @@ CALENDAR_CHANGES_PROMPT = (
     "daily_plan（今日打算 add/complete/remove，填 text/id、可选 day YYYY-MM-DD、time HH:MM、remind_before_minutes）；"
     "mark（特别日子 add/remove，from_day 与可选 to_day）；"
     "reminder（单次提醒 add/remove，at ISO 时间与可选 remind_before_minutes）；"
-    "routine（固定日常 add/remove，time HH:MM 与可选 weekdays 1–7）。"
-    "给自己安排写 recipient_person_id=\"own\"（或留空），给小光（person:person_a）或其他联系人/群写清对应编号。"
-    "遇到带周期或明确下次节点的关心事项（如确认了新一轮周期起算日、约定了复查或定期提醒），顺手加一条未来日期的 reminder 或 mark 接上下一轮；"
-    "如果某条周期提醒只发了预告、实际日期还没确认，别直接翻篇忘掉，可以记个轻量跟进提醒等确认后再顺延。")
+    "routine（固定日常 add/remove，time HH:MM 与可选 weekdays 1–7）；"
+    "cycle（自适应周期追踪 add/log/remove：新建填 text/prior_days/可选 day 与 recipient_person_id，确认新一轮实际开始日期时用 action=\"log\" 填 id 与 day YYYY-MM-DD，宿主会自动校准周期均值并续排下一轮提醒）。"
+    "给自己安排写 recipient_person_id=\"own\"（或留空），给小光（person:person_a）或其他联系人/群写清对应编号。")
 
 RECIPIENT_TARGETS_PROMPT = (
     "\nrecipient_targets 里是当前绑定过联系渠道的人和群（编号对应人格里的「你认识的人」，person:person_a 是小光），"

@@ -7,7 +7,7 @@
  * item, or mark some days. The same days show as a week on her collection tile and as a strip on 此刻.
  */
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from 'react'
-import { inOrder, KINDS, timeOf, type Item, type Kind } from '../calendar.js'
+import { inOrder, KINDS, timeOf, type CycleTracker, type Item, type Kind } from '../calendar.js'
 import { api, invalidateApi, useApi } from './api.js'
 import { glide } from './glass.js'
 import { Back, Bubble, Check, Close, Sparkle } from './icons.js'
@@ -25,7 +25,7 @@ export interface CalendarRoutine {
   recipientLabel?: string
   nextAt?: number
 }
-interface Calendar { items: Item[]; partial: boolean; recipients?: RecipientOption[]; routines?: CalendarRoutine[] }
+interface Calendar { items: Item[]; partial: boolean; recipients?: RecipientOption[]; routines?: CalendarRoutine[]; cycles?: CycleTracker[] }
 
 /** Takes a line into her chat, the composer started with it. */
 type Talk = (text: string) => void
@@ -33,7 +33,7 @@ type Talk = (text: string) => void
 /** Three families of marks, in her colours; each kind's place in her little world, where it has one. */
 type Tint = 'rose' | 'peach' | 'lilac'
 const LOOK: Record<Kind, { tint: Tint; door?: Place }> = {
-  reminder: { tint: 'rose' }, promise: { tint: 'rose' }, held: { tint: 'rose' }, waiting: { tint: 'rose' }, sent: { tint: 'rose' },
+  reminder: { tint: 'rose' }, cycle: { tint: 'rose' }, promise: { tint: 'rose' }, held: { tint: 'rose' }, waiting: { tint: 'rose' }, sent: { tint: 'rose' },
   anniversary: { tint: 'rose' },
   letter: { tint: 'peach', door: 'letters' }, darkroom: { tint: 'peach', door: 'letters' }, diary: { tint: 'peach', door: 'diary' },
   outing: { tint: 'peach', door: 'wander' }, work: { tint: 'peach' }, period: { tint: 'peach' },
@@ -41,7 +41,7 @@ const LOOK: Record<Kind, { tint: Tint; door?: Place }> = {
   dream: { tint: 'lilac', door: 'dreams' }, review: { tint: 'lilac' }, routine: { tint: 'lilac' }, daily: { tint: 'lilac' },
 }
 const LEGEND: [Tint, string][] = [['rose', '提醒和要说的话'], ['peach', '信、日记和外面的事'], ['lilac', '打算和梦']]
-const OPEN_ORDER: Kind[] = ['work', 'plan', 'promise', 'wish']
+const OPEN_ORDER: Kind[] = ['cycle', 'work', 'plan', 'promise', 'wish']
 const WEEK = ['一', '二', '三', '四', '五', '六', '日']
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December']
 const DEFAULT_RECIPIENTS: RecipientOption[] = [{ id: 'own', name: 'Kin 自己' }, { id: 'person:person_a', name: '小光' }]
@@ -214,9 +214,130 @@ export function CalendarView({ go, day, talk }: { go: (place: Place) => void; da
           </ul>
         ) : <p className="kin-quiet">{data ? '眼下没有搁着的事。' : '正在看她手头还有什么…'}</p>}
       </section>
+      {data ? <CyclesSection cycles={data.cycles ?? []} today={today} recipients={recipients} onSaved={reload} /> : null}
       {data ? <RoutinesSection routines={data.routines ?? []} recipients={recipients} onSaved={reload} /> : null}
       {data?.partial ? <p className="kin-footnote">有几样这次没读出来，过一会儿会再看。</p> : null}
     </>
+  )
+}
+
+function CyclesSection({ cycles, today, recipients, onSaved }: {
+  cycles: CycleTracker[]; today: string; recipients: RecipientOption[]; onSaved: () => unknown
+}) {
+  const [adding, setAdding] = useState(false)
+  const [title, setTitle] = useState('')
+  const [recipient, setRecipient] = useState('person:person_a')
+  const [priorDays, setPriorDays] = useState('28')
+  const [lastStart, setLastStart] = useState('')
+  const [note, setNote] = useState('')
+  const [loggingId, setLoggingId] = useState<string>()
+  const [logDate, setLogDate] = useState(today)
+  const [busy, setBusy] = useState<string>()
+  const [problem, setProblem] = useState<string>()
+
+  const labelOf = (id: string) => recipients.find((r) => r.id === id)?.name ?? id
+  const submit = (key: string, payload: Record<string, unknown>, onOk?: () => void) => {
+    if (busy) return
+    setBusy(key)
+    setProblem(undefined)
+    void api('api/kin/calendar', { kind: 'cycle', ...payload })
+      .then(() => { invalidateApi('api/kin/calendar'); onOk?.(); void onSaved() })
+      .catch((reason: Error) => setProblem(reason.message))
+      .finally(() => setBusy(undefined))
+  }
+
+  const create = () => {
+    if (!title.trim()) return setProblem('请填写周期事项名称')
+    const prior = Number(priorDays)
+    if (!Number.isFinite(prior) || prior < 7 || prior > 365) return setProblem('先验周期需在 7 到 365 天之间')
+    submit('create', {
+      action: 'create',
+      title: title.trim(),
+      recipient,
+      priorDays: Math.round(prior),
+      ...(lastStart.trim() ? { lastStart: lastStart.trim() } : {}),
+      ...(note.trim() ? { note: note.trim() } : {}),
+    }, () => {
+      setTitle('')
+      setLastStart('')
+      setNote('')
+      setAdding(false)
+    })
+  }
+
+  return (
+    <section className="kin-card kin-cal-routines">
+      <div className="kin-card-bar">
+        <h3 className="kin-card-title">周期推算与校准</h3>
+        <button type="button" className="kin-link" onClick={() => { setAdding((v) => !v); setProblem(undefined) }}>
+          {adding ? '收起' : '新增周期'}
+        </button>
+      </div>
+      {cycles.length ? (
+        <ul className="kin-list kin-list-scroll" tabIndex={0} aria-label="周期事项">
+          {cycles.map((c) => {
+            const last = c.history.at(-1)
+            const overdue = c.state === 'due_unconfirmed'
+            return (
+              <li key={c.id} className="kin-routine-row" data-paused={c.state === 'paused' ? '' : undefined}>
+                <div className="kin-routine-main">
+                  <span>
+                    <strong>{c.title}</strong>
+                    <span className="kin-dim"> · {labelOf(c.recipient)}</span>
+                    <span className="kin-dim"> · 约 {c.estimatedDays}±{c.stdDays} 天（提前 {c.leadDays} 天提醒）</span>
+                  </span>
+                  <div className="kin-dim">
+                    {last ? `上次 ${last}` : '暂无起点'}
+                    {c.nextPredicted ? ` · 下次推算 ${c.nextPredicted}${c.windowStart && c.windowEnd ? `（${c.windowStart.slice(5)}~${c.windowEnd.slice(5)}）` : ''}` : ''}
+                    {overdue ? ' · 已过推算日待确认' : ''}
+                    {c.note ? ` · ${c.note}` : ''}
+                  </div>
+                  {loggingId === c.id ? (
+                    <div className="kin-inline-form" style={{ marginTop: 6 }}>
+                      <input type="date" value={logDate} aria-label="实际开始日期" onChange={(e) => setLogDate(e.target.value)} />
+                      <button type="button" className="kin-btn" data-primary="" disabled={Boolean(busy)}
+                        onClick={() => submit('log:' + c.id, { action: 'log', id: c.id, date: logDate }, () => setLoggingId(undefined))}>
+                        确认并校准
+                      </button>
+                      <button type="button" className="kin-link" onClick={() => setLoggingId(undefined)}>取消</button>
+                    </div>
+                  ) : null}
+                </div>
+                <div className="kin-routine-actions">
+                  <button type="button" className="kin-link" onClick={() => { setLoggingId(c.id); setLogDate(today); setProblem(undefined) }}>
+                    记实际日期
+                  </button>
+                  <button type="button" className="kin-link" disabled={Boolean(busy)}
+                    onClick={() => submit('del:' + c.id, { action: 'delete', id: c.id })}>
+                    删除
+                  </button>
+                </div>
+              </li>
+            )
+          })}
+        </ul>
+      ) : <p className="kin-quiet">还没有追踪周期事项（生理期、复查、宠物驱虫等均可自动推算并校准）。</p>}
+      {adding ? (
+        <div className="kin-cal-edit-form" style={{ marginTop: 8 }}>
+          <div className="kin-inline-form">
+            <input value={title} maxLength={60} placeholder="名称，如 生理期 / 猫驱虫" aria-label="周期名称"
+              onChange={(e) => { setTitle(e.target.value); setProblem(undefined) }} />
+            <select className="kin-cal-select" value={recipient} aria-label="对象" onChange={(e) => setRecipient(e.target.value)}>
+              {recipients.map((option) => <option key={option.id} value={option.id}>{option.name}{option.group ? '（群）' : ''}</option>)}
+            </select>
+            <input type="number" min={7} max={365} value={priorDays} aria-label="先验周期天数" style={{ width: 72 }}
+              onChange={(e) => { setPriorDays(e.target.value); setProblem(undefined) }} />
+            <input type="date" value={lastStart} aria-label="上次实际开始日期" onChange={(e) => setLastStart(e.target.value)} />
+          </div>
+          <div className="kin-inline-form" style={{ marginTop: 6 }}>
+            <input value={note} maxLength={120} placeholder="备注（可选，如 提醒备好物资）" aria-label="周期备注"
+              onChange={(e) => setNote(e.target.value)} />
+            <button type="button" className="kin-btn" data-primary="" onClick={create} disabled={Boolean(busy)}>保存</button>
+          </div>
+        </div>
+      ) : null}
+      {problem ? <p className="kin-error">{problem}</p> : null}
+    </section>
   )
 }
 

@@ -429,3 +429,41 @@ def test_cross_person_alias_mention_marks_dirty_and_matches_in_impressions(tmp_p
     assert material["payload"]["person_name"] == "陈明"
     turns = material["payload"].get("dialogue_turns") or []
     assert any("阿明 12月5号去复查过了" in t["text"] for t in turns)
+
+
+def test_validate_calendar_change_supports_cycle_add_log_and_remove():
+    from kin_mind.autonomy_models import validate_calendar_change
+
+    now_iso = "2026-12-11T03:00:00+00:00"
+    allowed = {"person:person_a", "person:friend_b"}
+
+    added = validate_calendar_change(
+        {
+            "kind": "cycle",
+            "action": "add",
+            "text": "定期复查",
+            "day": "2026-11-10",
+            "prior_days": 30,
+            "time": "09:30",
+            "recipient_person_id": "person:friend_b",
+        },
+        now_iso=now_iso,
+        allowed_recipients=allowed,
+    )
+    assert added["kind"] == "cycle" and added["action"] == "add"
+    assert added["prior_days"] == 30 and added["day"] == "2026-11-10"
+    assert added["recipient_person_id"] == "person:friend_b"
+
+    logged = validate_calendar_change(
+        {"kind": "cycle", "action": "log", "id": "cyc12345", "day": "2026-12-08"},
+        now_iso=now_iso,
+        allowed_recipients=allowed,
+    )
+    assert logged == {"kind": "cycle", "action": "log", "id": "cyc12345", "day": "2026-12-08"}
+
+    removed = validate_calendar_change(
+        {"kind": "cycle", "action": "remove", "id": "cyc12345"},
+        now_iso=now_iso,
+        allowed_recipients=allowed,
+    )
+    assert removed == {"kind": "cycle", "action": "remove", "id": "cyc12345"}

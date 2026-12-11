@@ -2,6 +2,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { daysOf, repeatOf } from './calendar.js'
+import { formatCycleLine } from './cycle.js'
 import { stamp } from './render.js'
 import type {} from './index.js'
 
@@ -167,6 +168,77 @@ export function apply(ctx: Context) {
       if (!what || !time) throw new Error('写上想做什么和几点')
       const task = await kinCalendar.routine(what, time, weekdays)
       return `定好了（编号 ${task.id}）：${repeatOf(task)?.words} ${time}「${task.title}」，第一次在 ${stamp(task.scheduledAt)}。`
+    },
+  }))
+
+  ctx.tools.register(defineTool({
+    name: 'kin_cycle',
+    description: '追踪会按周期循环且需要自适应校准的事项（如生理期、定期复查、宠物驱虫、耗材更换等）。'
+      + '用贝叶斯收缩 + 指数加权算法自动校准周期长度与波动范围（自动过滤漏记/异常间隔），并自动在日程上排好提前提醒和逾期未确认跟进提醒。'
+      + 'add 新建周期追踪；log 记录最新确认的实际开始日期（自动重算周期并续排下一轮提醒）；list 查看所有周期事项和推算窗口；update 修改参数或暂停/恢复；remove 删除。',
+    parameters: {
+      action: { type: 'string', enum: ['add', 'log', 'list', 'update', 'remove'], required: true },
+      id: { type: 'string', description: 'log/update/remove：周期编号（log 也可填事项标题）' },
+      title: { type: 'string', description: 'add/update：周期事项名称，如「生理期」「猫驱虫」' },
+      recipient: { type: 'string', description: 'add/log/update：对象，own 表示自己，或填联系人名字/外号/编号（如 person:person_a）' },
+      date: { type: 'string', description: 'add（可选最近一次开始日）/ log（必填实际开始日）：YYYY-MM-DD' },
+      prior_days: { type: 'integer', description: 'add/update：先验周期天数（7–365，默认 28）' },
+      duration_days: { type: 'integer', description: 'add/update：可选持续天数（如 5–7）' },
+      lead_days: { type: 'integer', description: 'add/update：可选固定提前提醒天数（不填则根据个人周期波动自动决定 2–5 天）' },
+      remind_time: { type: 'string', description: 'add/update：可选提醒时刻 HH:MM（默认 09:30）' },
+      note: { type: 'string', description: 'add/update：可选简短提醒备注' },
+      paused: { type: 'boolean', description: 'update：true 暂停追踪，false 恢复' },
+    },
+    output: answer,
+    async execute({ action, id, title, recipient, date, prior_days, duration_days, lead_days, remind_time, note, paused }) {
+      const today = new Date().toISOString().slice(0, 10)
+      if (action === 'list') {
+        const items = kinCalendar.cycles()
+        if (!items.length) return '眼下还没有登记周期事项。'
+        return '当前追踪的周期事项：\n' + items.map((item) => '- ' + formatCycleLine(item, kinCalendar.recipientLabel(item.recipient), today)).join('\n')
+      }
+      if (action === 'remove') {
+        if (!id?.trim()) throw new Error('写上要删除的周期编号')
+        return await kinCalendar.removeCycle(id.trim()) ? '删掉了，关联的周期提醒也已取消。' : '没有这个编号的周期事项。'
+      }
+      if (action === 'add') {
+        if (!title?.trim()) throw new Error('写上周期事项名称')
+        const added = await kinCalendar.addCycle({
+          title: title.trim(),
+          recipient,
+          lastStart: date?.trim() || undefined,
+          priorDays: prior_days,
+          durationDays: duration_days,
+          leadDays: lead_days,
+          remindTime: remind_time,
+          note,
+          by: 'kin',
+        })
+        return '已建好周期追踪：\n- ' + formatCycleLine(added, kinCalendar.recipientLabel(added.recipient), today)
+      }
+      if (action === 'log') {
+        const target = id?.trim() || title?.trim() || ''
+        if (!target || !date?.trim()) throw new Error('写上周期编号（或名称）和实际开始日期 YYYY-MM-DD')
+        const res = await kinCalendar.logCycle(target, date.trim(), recipient)
+        const c = res.cycle
+        const deltaNote = res.previousEstimatedDays !== c.estimatedDays
+          ? `（周期已由 ${res.previousEstimatedDays} 天自动校准为 ${c.estimatedDays} 天）`
+          : ''
+        return `已记录 ${date.trim()} 并自动续排下一轮提醒${deltaNote}：\n- ` + formatCycleLine(c, kinCalendar.recipientLabel(c.recipient), today)
+      }
+      if (!id?.trim()) throw new Error('写上要修改的周期编号')
+      const updated = await kinCalendar.updateCycle(id.trim(), {
+        title,
+        recipient,
+        priorDays: prior_days,
+        durationDays: duration_days,
+        leadDays: lead_days,
+        remindTime: remind_time,
+        note,
+        paused,
+      })
+      if (!updated) return '没有这个编号的周期事项。'
+      return '已更新周期追踪：\n- ' + formatCycleLine(updated, kinCalendar.recipientLabel(updated.recipient), today)
     },
   }))
 }

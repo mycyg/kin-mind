@@ -16,7 +16,20 @@ import type { ScheduleCatalogEntry } from '@deepseek-ai/dsh-schedule'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { Delivery } from './contact/deliveries.js'
 import type { People } from './contact/people.js'
+import {
+  addDays,
+  daysBetween,
+  estimateCycle,
+  evaluateCycleState,
+  formatCycleLine,
+  isValidCycleDay,
+  normalizeHistory,
+  normalizePriorDays,
+  type CycleTracker,
+} from './cycle.js'
 import type { Host } from './index.js'
+
+export type { CycleTracker } from './cycle.js'
 // Her page reads this file's words and order too (client/Calendar.tsx): nothing here may need Node to load.
 import { stamp } from './render.js'
 import type { Work } from './steward/work.js'
@@ -83,6 +96,42 @@ export interface KinCalendar {
   }): Promise<CalendarReminder>
   /** Removes a tracked reminder and deletes its DSH schedule. */
   unremind(id: string): Promise<boolean>
+  /** Tracked recurring cycles with adaptive calibration and auto-relay calendar reminders. */
+  cycles(): CycleTracker[]
+  /** Creates a recurring cycle tracker and arms its advance or confirmation follow-up reminder. */
+  addCycle(input: {
+    title: string
+    recipient?: string
+    lastStart?: string
+    history?: string[]
+    priorDays?: number
+    durationDays?: number
+    leadDays?: number
+    remindTime?: string
+    note?: string
+    by: 'kin' | 'owner'
+  }): Promise<CycleTracker>
+  /** Logs a confirmed actual start date, recalibrates cycle mean/std, and auto-schedules the next reminder. */
+  logCycle(idOrTitle: string, date: string, recipientHint?: string): Promise<{
+    cycle: CycleTracker
+    previousEstimatedDays: number
+    previousNextPredicted?: string
+  }>
+  /** Updates cycle parameters or pauses/resumes tracking. */
+  updateCycle(id: string, patch: {
+    title?: string
+    recipient?: string
+    priorDays?: number
+    durationDays?: number | null
+    leadDays?: number | null
+    remindTime?: string
+    note?: string
+    paused?: boolean
+  }): Promise<CycleTracker | null>
+  /** Removes a cycle tracker and cancels its linked reminder. */
+  removeCycle(id: string): Promise<boolean>
+  /** Reconciles overdue confirmation transitions and linked reminders for all cycles. */
+  syncCycles(now?: Date): Promise<void>
   /** Idempotently applies Core background review `calendar_changes` keyed by `eventId`. */
   applyChanges(eventId: string, changes: CalendarChange[]): Promise<{ applied: number; skipped: number; errors: string[] }>
   /** Concise calendar summary with IDs and recipient IDs for Core background reviews. */
@@ -140,14 +189,17 @@ export interface CalendarReminder {
   recipient?: string
   remindBeforeMinutes?: number
   scheduleId?: string
+  /** Optional cycle tracker id that owns this auto-relayed reminder. */
+  cycleId?: string
+  cycleRole?: 'advance' | 'followup'
   by: 'kin' | 'owner'
   createdAt: string
 }
 
 /** Structured change returned by Core background reviews (`answer.result.calendar_changes`). */
 export interface CalendarChange {
-  kind: 'daily_plan' | 'mark' | 'reminder' | 'routine'
-  action: 'add' | 'complete' | 'remove'
+  kind: 'daily_plan' | 'mark' | 'reminder' | 'routine' | 'cycle'
+  action: 'add' | 'complete' | 'remove' | 'log'
   id?: string
   text?: string
   day?: string
@@ -156,6 +208,7 @@ export interface CalendarChange {
   time?: string
   weekdays?: number[]
   at?: string
+  prior_days?: number
   target?: 'own' | 'owner'
   recipient_person_id?: string | null
   remind_before_minutes?: number
@@ -178,12 +231,13 @@ interface CalendarBook {
   routineMeta?: Record<string, { recipient?: string; rule?: string }>
   daily: DailyPlan[]
   reminders: CalendarReminder[]
+  cycles: CycleTracker[]
   appliedEvents: string[]
 }
 
 /** What a thing on her calendar is, in a word: her page's tags, and `agenda`. */
 export const KINDS = {
-  reminder: '提醒', routine: '自己的打算', daily: '今日打算', held: '晚点回', waiting: '待发', letter: '时光信', darkroom: '暗房日记', review: '再想想',
+  reminder: '提醒', routine: '自己的打算', daily: '今日打算', cycle: '周期事项', held: '晚点回', waiting: '待发', letter: '时光信', darkroom: '暗房日记', review: '再想想',
   step: '计划的一步', plan: '计划', work: '帮手的活', wish: '心愿', promise: '约好的',
   sent: '发出的话', diary: '日记', dream: '梦', outing: '出门', period: '记着的日子', anniversary: '纪念日',
 } as const
@@ -224,6 +278,9 @@ export interface Item {
   recipient?: string
   /** Resolved recipient display name for display in UI and agenda. */
   recipientName?: string
+  /** Linked cycle tracker id & state when `kind === 'cycle'`. */
+  cycleId?: string
+  cycleState?: CycleTracker['state']
 }
 
 const HOUR = 3_600_000
@@ -533,6 +590,7 @@ export function calendar(host: Host) {
     routineMeta: rawBook.routineMeta && typeof rawBook.routineMeta === 'object' ? { ...rawBook.routineMeta } : {},
     daily: Array.isArray(rawBook.daily) ? rawBook.daily : [],
     reminders: Array.isArray(rawBook.reminders) ? rawBook.reminders : [],
+    cycles: Array.isArray(rawBook.cycles) ? rawBook.cycles : [],
     appliedEvents: Array.isArray(rawBook.appliedEvents) ? rawBook.appliedEvents : [],
   }
   const pruneHistory = () => {
@@ -592,6 +650,8 @@ export function calendar(host: Host) {
     if (byId) return byId.id
     const byName = all.find((entry) => entry.name.trim() && entry.name.trim() === raw)
     if (byName) return byName.id
+    const byNick = dir.people.find((person) => person.nicknames?.some((nick) => nick.trim() === raw))
+    if (byNick) return byNick.id
     throw new Error(`找不到提醒对象「${raw}」`)
   }
 
@@ -883,6 +943,307 @@ export function calendar(host: Host) {
     return true
   }
 
+  function applyEstimate(cycle: CycleTracker, today: string): void {
+    const est = estimateCycle({
+      history: cycle.history,
+      priorDays: cycle.priorDays,
+      pinnedLeadDays: cycle.pinnedLeadDays,
+    })
+    cycle.history = est.history
+    cycle.estimatedDays = est.estimatedDays
+    cycle.stdDays = est.stdDays
+    cycle.leadDays = est.leadDays
+    cycle.validIntervals = est.validIntervals
+    cycle.skippedGaps = est.skippedGaps
+    if (est.nextPredicted) {
+      cycle.nextPredicted = est.nextPredicted
+      cycle.windowStart = est.windowStart
+      cycle.windowEnd = est.windowEnd
+    } else {
+      delete cycle.nextPredicted
+      delete cycle.windowStart
+      delete cycle.windowEnd
+    }
+    cycle.state = evaluateCycleState(cycle, today)
+  }
+
+  async function syncOneCycle(cycle: CycleTracker, now = new Date()): Promise<boolean> {
+    const today = dayKey(now)
+    const prevState = cycle.state
+    const prevPredicted = cycle.nextPredicted
+    applyEstimate(cycle, today)
+    let dirty = cycle.state !== prevState || cycle.nextPredicted !== prevPredicted
+
+    const existingRem = cycle.reminderId
+      ? book.reminders.find((item) => item.id === cycle.reminderId)
+      : undefined
+
+    if (cycle.state === 'paused' || !cycle.nextPredicted) {
+      if (existingRem) {
+        await unremind(existingRem.id)
+        delete cycle.reminderId
+        delete cycle.reminderKind
+        dirty = true
+      }
+      return dirty
+    }
+
+    const scheduleAvailable = Boolean(host.ctx.get('schedule'))
+    const who = labelOf(cycle.recipient, true)
+    const nowMs = now.getTime()
+
+    if (cycle.state === 'predicted') {
+      const fireDay = addDays(cycle.nextPredicted, -cycle.leadDays)
+      const fireAtRaw = `${fireDay}T${cycle.remindTime}`
+      const fireDate = parseAt(fireAtRaw)
+      const desiredIso = fireDate.toISOString()
+
+      // Keep existing advance reminder if it already targets this exact predicted cycle fire time.
+      if (existingRem && cycle.reminderKind === 'advance' && existingRem.at === desiredIso) {
+        return dirty
+      }
+      // If a stale reminder from a prior state/date exists, cancel it cleanly before re-arming.
+      if (existingRem && (cycle.reminderKind !== 'advance' || existingRem.at !== desiredIso)) {
+        await unremind(existingRem.id)
+        delete cycle.reminderId
+        delete cycle.reminderKind
+        dirty = true
+      }
+      // Only arm when the advance reminder time is still in the future (avoid re-firing past pre-reminders).
+      if (scheduleAvailable && fireDate.getTime() > nowMs + 1_000) {
+        const win = cycle.windowStart && cycle.windowEnd ? `（窗口 ${cycle.windowStart}~${cycle.windowEnd}，约 ${cycle.estimatedDays}±${cycle.stdDays} 天）` : ''
+        const noteSuffix = cycle.note ? `。${cycle.note}` : ''
+        const text = `周期预告：${cycle.title}预计 ${cycle.nextPredicted} 前后${win}${noteSuffix}；实际日期确认后用 kin_cycle(action="log", id="${cycle.id}", date="YYYY-MM-DD") 校准下轮`
+        const created = await remind({
+          at: fireAtRaw,
+          text,
+          recipient: cycle.recipient,
+          by: cycle.by,
+        })
+        created.cycleId = cycle.id
+        created.cycleRole = 'advance'
+        cycle.reminderId = created.id
+        cycle.reminderKind = 'advance'
+        dirty = true
+      }
+      return dirty
+    }
+
+    // state === 'due_unconfirmed': overdue past predicted + grace days with no newly confirmed log.
+    // Arm ONE lightweight confirmation follow-up reminder so the cycle never silently drops off,
+    // without spamming every day once the follow-up for this overdue cycle has already been scheduled.
+    if (cycle.reminderKind === 'followup' && cycle.reminderId) {
+      return dirty
+    }
+    if (existingRem) {
+      await unremind(existingRem.id)
+      delete cycle.reminderId
+      delete cycle.reminderKind
+      dirty = true
+    }
+    if (scheduleAvailable) {
+      const todayCandidate = parseAt(`${today}T${cycle.remindTime}`)
+      const followupAtRaw = todayCandidate.getTime() > nowMs + 60_000
+        ? `${today}T${cycle.remindTime}`
+        : `${dayAfter(today)}T${cycle.remindTime}`
+      const overdue = Math.max(0, daysBetween(cycle.nextPredicted, today))
+      const text = `周期待确认：${who}的「${cycle.title}」原推算 ${cycle.nextPredicted}（已过 ${overdue} 天）还没确认实际日期；合适时顺嘴确认一下，确认后用 kin_cycle(action="log", id="${cycle.id}", date="YYYY-MM-DD") 自动校准并排上下轮提醒`
+      const created = await remind({
+        at: followupAtRaw,
+        text,
+        recipient: 'own',
+        by: 'kin',
+      })
+      created.cycleId = cycle.id
+      created.cycleRole = 'followup'
+      cycle.reminderId = created.id
+      cycle.reminderKind = 'followup'
+      dirty = true
+    }
+    return dirty
+  }
+
+  async function syncCycles(now = new Date()): Promise<void> {
+    if (!book.cycles.length) return
+    let changed = false
+    for (const entry of book.cycles) {
+      try {
+        if (await syncOneCycle(entry, now)) changed = true
+      } catch (error) {
+        host.log(`calendar: syncCycle(${entry.id}) skipped: ${(error as Error).message}`)
+      }
+    }
+    if (changed) {
+      keep()
+      invalidateCalendar()
+    }
+  }
+
+  async function addCycle(input: {
+    title: string
+    recipient?: string
+    lastStart?: string
+    history?: string[]
+    priorDays?: number
+    durationDays?: number
+    leadDays?: number
+    remindTime?: string
+    note?: string
+    by: 'kin' | 'owner'
+  }): Promise<CycleTracker> {
+    const title = input.title?.trim() ?? ''
+    if (!title) throw new Error('写一句周期事项名称，比如「生理期」「猫驱虫」')
+    const recipient = resolveRecipient({ recipient: input.recipient }, 'own')
+    const priorDays = normalizePriorDays(input.priorDays)
+    const remindTime = input.remindTime?.trim() ? normalizeTime(input.remindTime) : '09:30'
+    const rawDates = [...(input.history ?? []), ...(input.lastStart?.trim() ? [input.lastStart.trim()] : [])]
+    for (const d of rawDates) {
+      if (!isValidCycleDay(d)) throw new Error(`日期格式不对（${d}），请写成 YYYY-MM-DD`)
+    }
+    const history = normalizeHistory(rawDates)
+    const durationDays = input.durationDays !== undefined && input.durationDays !== null
+      ? Math.max(1, Math.min(30, Math.round(Number(input.durationDays))))
+      : undefined
+    const pinnedLeadDays = input.leadDays !== undefined && input.leadDays !== null
+      ? Math.max(0, Math.min(30, Math.round(Number(input.leadDays))))
+      : undefined
+    const now = new Date()
+    const nowIso = now.toISOString()
+    const est = estimateCycle({ history, priorDays, pinnedLeadDays })
+    const entry: CycleTracker = {
+      id: crypto.randomUUID().slice(0, 8),
+      title: title.slice(0, 80),
+      recipient,
+      priorDays,
+      ...(durationDays ? { durationDays } : {}),
+      history: est.history,
+      estimatedDays: est.estimatedDays,
+      stdDays: est.stdDays,
+      leadDays: est.leadDays,
+      ...(pinnedLeadDays !== undefined ? { pinnedLeadDays } : {}),
+      remindTime,
+      ...(est.nextPredicted ? { nextPredicted: est.nextPredicted, windowStart: est.windowStart, windowEnd: est.windowEnd } : {}),
+      state: evaluateCycleState({ state: 'predicted', nextPredicted: est.nextPredicted }, dayKey(now)),
+      validIntervals: est.validIntervals,
+      skippedGaps: est.skippedGaps,
+      ...(input.note?.trim() ? { note: input.note.trim().slice(0, 160) } : {}),
+      by: input.by,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    }
+    book.cycles.push(entry)
+    await syncOneCycle(entry, now).catch((error: Error) => host.log(`calendar: cycle reminder not armed: ${error.message}`))
+    keep()
+    invalidateCalendar()
+    return entry
+  }
+
+  function findCycle(idOrTitle: string, recipientHint?: string): CycleTracker | undefined {
+    const q = idOrTitle.trim().replace(/^cycle:/, '')
+    if (!q) return undefined
+    const byId = book.cycles.find((c) => c.id === q)
+    if (byId) return byId
+    let resolvedRec: string | undefined
+    if (recipientHint?.trim()) {
+      try { resolvedRec = resolveRecipient({ recipient: recipientHint }, 'own') } catch {}
+    }
+    const candidates = book.cycles.filter((c) => c.title === q || c.title.includes(q))
+    if (resolvedRec) {
+      const scoped = candidates.find((c) => c.recipient === resolvedRec)
+      if (scoped) return scoped
+    }
+    return candidates[0]
+  }
+
+  async function logCycle(idOrTitle: string, date: string, recipientHint?: string): Promise<{
+    cycle: CycleTracker
+    previousEstimatedDays: number
+    previousNextPredicted?: string
+  }> {
+    const cleanDate = date?.trim() ?? ''
+    if (!isValidCycleDay(cleanDate)) throw new Error('日期写成 2026-12-06 这样')
+    const entry = findCycle(idOrTitle, recipientHint)
+    if (!entry) throw new Error(`找不到周期事项「${idOrTitle}」`)
+    const previousEstimatedDays = entry.estimatedDays
+    const previousNextPredicted = entry.nextPredicted
+    entry.history = normalizeHistory([...entry.history, cleanDate])
+    if (entry.state === 'due_unconfirmed') entry.state = 'predicted'
+    // Clear any prior advance/followup reminder before recalibrating and arming the next cycle.
+    if (entry.reminderId) {
+      await unremind(entry.reminderId)
+      delete entry.reminderId
+      delete entry.reminderKind
+    }
+    const now = new Date()
+    entry.updatedAt = now.toISOString()
+    await syncOneCycle(entry, now).catch((error: Error) => host.log(`calendar: cycle log reminder not armed: ${error.message}`))
+    keep()
+    invalidateCalendar()
+    return { cycle: entry, previousEstimatedDays, previousNextPredicted }
+  }
+
+  async function updateCycle(id: string, patch: {
+    title?: string
+    recipient?: string
+    priorDays?: number
+    durationDays?: number | null
+    leadDays?: number | null
+    remindTime?: string
+    note?: string
+    paused?: boolean
+  }): Promise<CycleTracker | null> {
+    const entry = findCycle(id)
+    if (!entry) return null
+    if (patch.title !== undefined) {
+      const next = patch.title.trim()
+      if (!next) throw new Error('周期事项名称不能为空')
+      entry.title = next.slice(0, 80)
+    }
+    if (patch.recipient !== undefined) {
+      entry.recipient = resolveRecipient({ recipient: patch.recipient }, entry.recipient)
+    }
+    if (patch.priorDays !== undefined) entry.priorDays = normalizePriorDays(patch.priorDays)
+    if (patch.durationDays !== undefined) {
+      if (patch.durationDays === null) delete entry.durationDays
+      else entry.durationDays = Math.max(1, Math.min(30, Math.round(Number(patch.durationDays))))
+    }
+    if (patch.leadDays !== undefined) {
+      if (patch.leadDays === null) delete entry.pinnedLeadDays
+      else entry.pinnedLeadDays = Math.max(0, Math.min(30, Math.round(Number(patch.leadDays))))
+    }
+    if (patch.remindTime !== undefined) entry.remindTime = normalizeTime(patch.remindTime)
+    if (patch.note !== undefined) {
+      const clean = patch.note.trim()
+      if (clean) entry.note = clean.slice(0, 160)
+      else delete entry.note
+    }
+    if (patch.paused !== undefined) {
+      entry.state = patch.paused ? 'paused' : 'predicted'
+    }
+    const now = new Date()
+    entry.updatedAt = now.toISOString()
+    if (entry.reminderId) {
+      await unremind(entry.reminderId)
+      delete entry.reminderId
+      delete entry.reminderKind
+    }
+    await syncOneCycle(entry, now).catch((error: Error) => host.log(`calendar: cycle update reminder not armed: ${error.message}`))
+    keep()
+    invalidateCalendar()
+    return entry
+  }
+
+  async function removeCycle(id: string): Promise<boolean> {
+    const cleanId = id.trim().replace(/^cycle:/, '')
+    const index = book.cycles.findIndex((item) => item.id === cleanId)
+    if (index < 0) return false
+    const [removed] = book.cycles.splice(index, 1)
+    if (removed?.reminderId) await unremind(removed.reminderId)
+    keep()
+    invalidateCalendar()
+    return true
+  }
+
   function routinePrompt(what: string, when: string, recipient: string): string {
     const clean = what.trim()
     if (recipient === 'own') {
@@ -1050,6 +1411,28 @@ export function calendar(host: Host) {
             } else {
               throw new Error(`unsupported routine action: ${String(change.action)}`)
             }
+          } else if (change.kind === 'cycle') {
+            if (change.action === 'add') {
+              const recipient = resolveRecipient({ recipient_person_id: change.recipient_person_id, target: change.target }, 'own')
+              await addCycle({
+                title: change.text ?? '',
+                recipient,
+                lastStart: change.day ?? change.from_day,
+                priorDays: change.prior_days,
+                remindTime: change.time,
+                by: 'kin',
+              })
+            } else if (change.action === 'log') {
+              const target = change.id || change.text || ''
+              const actualDay = change.day ?? change.from_day ?? ''
+              if (!target || !actualDay) throw new Error('cycle log requires id/text and day')
+              await logCycle(target, actualDay, change.recipient_person_id ?? undefined)
+            } else if (change.action === 'remove') {
+              if (!change.id) throw new Error('cycle remove missing id')
+              if (!(await removeCycle(change.id))) throw new Error(`cycle not found: ${change.id}`)
+            } else {
+              throw new Error(`unsupported cycle action: ${String(change.action)}`)
+            }
           } else {
             throw new Error(`unsupported calendar change kind: ${String((change as { kind?: unknown }).kind)}`)
           }
@@ -1208,6 +1591,26 @@ export function calendar(host: Host) {
         id: 'mark:' + mark.id, kind: 'period', at: mark.from, until: mark.to, title: mark.text, mark: mark.id, by: mark.by,
         note: mark.to === mark.from ? undefined : `到 ${dayWords(mark.to)}`, done: mark.to < today || undefined,
       })),
+      book.cycles.filter((cycle) => cycle.state !== 'paused' && cycle.nextPredicted).map((cycle): Item => {
+        const currentState = evaluateCycleState(cycle, today)
+        const win = cycle.windowStart && cycle.windowEnd ? `${cycle.windowStart.slice(5)}~${cycle.windowEnd.slice(5)}` : ''
+        const note = currentState === 'due_unconfirmed'
+          ? `已过推算日待确认（原预计 ${cycle.nextPredicted} · 周期约 ${cycle.estimatedDays}±${cycle.stdDays} 天）`
+          : `推算周期约 ${cycle.estimatedDays}±${cycle.stdDays} 天${win ? ` · 窗口 ${win}` : ''}`
+        return {
+          id: 'cycle:' + cycle.id,
+          kind: 'cycle',
+          at: cycle.nextPredicted!,
+          title: cycle.title,
+          note,
+          open: currentState === 'due_unconfirmed' ? true : undefined,
+          recipient: cycle.recipient,
+          recipientName: labelOf(cycle.recipient, false, peopleDir),
+          cycleId: cycle.id,
+          cycleState: currentState,
+          by: cycle.by,
+        }
+      }),
       // The owner's anniversaries that fall on these days (none while the owner has them off). Core's `to` is the day after.
       read('anniversaries', async () => ((await mind.call('anniversaries', { from: dayKey(new Date(from)), to: dayAfter(dayKey(new Date(to - 1))) }))
         .items as { date: string; title: string; years: number | null }[]).map((entry): Item => (
@@ -1253,12 +1656,20 @@ export function calendar(host: Host) {
   }
 
   async function reviewContext(now = new Date()): Promise<string> {
+    await syncCycles(now).catch((error: Error) => host.log(`calendar: reviewContext syncCycles skipped: ${error.message}`))
     const today = dayKey(now)
     const tomorrow = dayAfter(today)
     const nowMs = now.getTime()
     const horizonMs = nowMs + 2 * DAY
     const sections: string[] = []
     const peopleDir = directory()
+
+    if (book.cycles.length) {
+      sections.push(
+        '周期事项与自动校准（cycle；收到新实际开始日期时可用 calendar_changes {kind:"cycle", action:"log", id, day:"YYYY-MM-DD"} 自动校准并续排下轮提醒）：\n'
+        + book.cycles.map((entry) => '- ' + formatCycleLine(entry, labelOf(entry.recipient, true, peopleDir), today)).join('\n'),
+      )
+    }
 
     const dailyItems = book.daily
       .filter((entry) => entry.day >= today && entry.day <= tomorrow)
@@ -1354,14 +1765,23 @@ export function calendar(host: Host) {
     reminders: () => [...book.reminders].sort((a, b) => Date.parse(a.at) - Date.parse(b.at)),
     remind,
     unremind,
+    cycles: () => [...book.cycles],
+    addCycle,
+    logCycle,
+    updateCycle,
+    removeCycle,
+    syncCycles,
     applyChanges,
     reviewContext,
     recipientLabel: (recipient?: string) => labelOf(recipient, true),
     rest: () => align(managedScheduleIds),
   } satisfies KinCalendar)
 
-  // Reconcile freeze state on startup (e.g. a one-shot paused before restart that expired, or drift across restarts).
-  void host.ready?.then?.(() => align(managedScheduleIds), () => {})
+  // Reconcile freeze state and cycle reminder relays on startup.
+  void host.ready?.then?.(async () => {
+    await align(managedScheduleIds)
+    await syncCycles()
+  }, () => {})
 
   host.route('/api/kin/calendar', {
     GET: async (request) => {
@@ -1390,19 +1810,27 @@ export function calendar(host: Host) {
             gatheredCache.set(key, { at: nowMs, value: pending })
             return pending
           })()
-      return { ...result, recipients: recipientOptions(), routines: await listRoutines() }
+      return { ...result, recipients: recipientOptions(), routines: await listRoutines(), cycles: book.cycles }
     },
-    // The owner creates/toggles/edits/removes daily plans, reminders, routines, and stretches of days.
+    // The owner creates/toggles/edits/removes daily plans, reminders, routines, cycles, and stretches of days.
     POST: async (request) => {
       const payload = await host.body<{
-        kind: 'routine' | 'edit'
-        action: 'create' | 'update' | 'toggle' | 'delete'
+        kind: 'routine' | 'edit' | 'cycle'
+        action: 'create' | 'update' | 'toggle' | 'delete' | 'log'
         id: string
         entryKind: 'daily' | 'reminder' | 'mark'
         title: string
         rule: string
         active: boolean
         date: string
+        lastStart: string
+        history: string[]
+        priorDays: number
+        durationDays: number | null
+        leadDays: number | null
+        remindTime: string
+        note: string
+        paused: boolean
         at: string
         text: string
         remove: string
@@ -1420,6 +1848,54 @@ export function calendar(host: Host) {
         removeDaily: string
       }>(request)
       try {
+        if (payload.kind === 'cycle') {
+          const action = payload.action
+          if (action === 'create') {
+            const added = await addCycle({
+              title: payload.title ?? payload.text ?? '',
+              recipient: payload.recipient,
+              lastStart: payload.lastStart ?? payload.date ?? payload.day,
+              history: Array.isArray(payload.history) ? payload.history : undefined,
+              priorDays: payload.priorDays,
+              durationDays: payload.durationDays ?? undefined,
+              leadDays: payload.leadDays ?? undefined,
+              remindTime: payload.remindTime ?? payload.time,
+              note: payload.note,
+              by: 'owner',
+            })
+            return { saved: true, cycle: added }
+          }
+          if (action === 'log') {
+            const target = payload.id || payload.title || ''
+            const dayStr = payload.date || payload.day || ''
+            if (!target || !dayStr) throw badRequest('缺少周期编号和实际日期（YYYY-MM-DD）')
+            const res = await logCycle(target, dayStr, payload.recipient)
+            const who = res.cycle.recipient !== 'own' ? `${labelOf(res.cycle.recipient, true)}的` : ''
+            await remember(`我在你的日程上记录了${who}「${res.cycle.title}」在 ${dayStr} 开始，系统已自动校准周期为约 ${res.cycle.estimatedDays} 天并排好下轮提醒。`)
+            return { saved: true, ...res }
+          }
+          if (action === 'update') {
+            if (!payload.id) throw badRequest('缺少周期编号')
+            const updated = await updateCycle(payload.id, {
+              title: payload.title,
+              recipient: payload.recipient,
+              priorDays: payload.priorDays,
+              durationDays: payload.durationDays,
+              leadDays: payload.leadDays,
+              remindTime: payload.remindTime ?? payload.time,
+              note: payload.note,
+              paused: payload.paused,
+            })
+            if (!updated) throw badRequest('没有这个周期事项')
+            return { saved: true, cycle: updated }
+          }
+          if (action === 'delete') {
+            if (!payload.id) throw badRequest('缺少周期编号')
+            if (!(await removeCycle(payload.id))) throw badRequest('没有这个周期事项')
+            return { removed: true }
+          }
+          throw badRequest('不支持的周期操作')
+        }
         if (payload.kind === 'routine') {
           const action = payload.action
           if (action === 'create') {

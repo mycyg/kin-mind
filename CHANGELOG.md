@@ -1,3 +1,11 @@
+## 2026-12-11 — Adaptive cycle tracker with Bayesian/EWMA calibration and calendar auto-relay
+
+- **Deterministic adaptive cycle engine** (`kin/src/cycle.ts`, `kin/test/cycle-tracker.test.mjs`):
+  - Add a pure, zero-dependency cycle estimation engine using Bayesian shrinkage toward the prior interval + EWMA recency weights, automatic missed-cycle / short-gap duplicate filtering (so skipped logs never drag mean length), and personal variability (`stdDays`) driving automatic advance reminder lead days (`leadDays`) and prediction windows.
+- **Three-state automatic calendar relay, `kin_cycle` tool, UI & Core `calendar_changes` integration** (`kin/src/calendar.ts`, `kin/src/calendar-tools.ts`, `kin/src/client/Calendar.tsx`, `kin/src/client/Chat.tsx`, `kin/src/preset.ts`, `core/src/kin_mind/autonomy_models.py`, `core/src/kin_mind/appraisal.py`, `core/tests/business/test_continuity_cache_and_fixes.py`):
+  - Persist recurring `cycles` in `calendar.json`, surface upcoming/overdue cycles in calendar `items()`, `reviewContext()`, and `<CyclesSection />`, and reconcile linked `CalendarReminder` relays (`predicted` advance pre-reminder -> `due_unconfirmed` single confirmation follow-up when overdue -> recalibration + automatic next-cycle scheduling on `logCycle`).
+  - Also resolve calendar reminder/cycle recipients by `person.nicknames` in `resolveRecipient()`, expose `kin_cycle` for foreground chats, and extend Core `CalendarChange` (`kind: "cycle"`, `action: "add" | "log" | "remove"`) so background appraisals can log confirmed cycle start dates automatically.
+
 ## 2026-12-11 — Background continuity, KV-cache prefix tuning, global skills, callnames, rhythm controls & cross-person/calendar fixes
 
 - **Background thinking continuity & KV-cache longest-prefix tuning** (`core/src/kin_mind/continuity.py`, `core/src/kin_mind/rhythm.py`, `core/src/kin_mind/state.py`, `core/src/kin_mind/private_notes.py`, `core/src/kin_mind/appraisal.py`, `core/tests/business/test_continuity_cache_and_fixes.py`):

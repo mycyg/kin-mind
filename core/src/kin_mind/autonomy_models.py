@@ -112,16 +112,17 @@ def _calendar_zone(zone=None) -> ZoneInfo:
 
 
 class CalendarChange(Model):
-    kind: Literal["daily_plan", "mark", "reminder", "routine"]
-    action: Literal["add", "complete", "remove"]
-    id: str | None = Field(default=None, max_length=160, description="complete 或 remove 必填：现有日程条目的 id。")
-    text: str | None = Field(default=None, max_length=300, description="add 必填：今日打算、标记、提醒或固定日常的内容。")
-    day: str | None = Field(default=None, max_length=32, description="daily_plan add 可选日期 YYYY-MM-DD，省略默认为当地今天。")
+    kind: Literal["daily_plan", "mark", "reminder", "routine", "cycle"]
+    action: Literal["add", "complete", "remove", "log"]
+    id: str | None = Field(default=None, max_length=160, description="complete、log 或 remove 必填：现有日程或周期条目的 id。")
+    text: str | None = Field(default=None, max_length=300, description="add 必填：今日打算、标记、提醒、固定日常或周期事项的内容。")
+    day: str | None = Field(default=None, max_length=32, description="daily_plan add 可选日期，或 cycle add/log 实际开始日期 YYYY-MM-DD。")
     from_day: str | None = Field(default=None, max_length=32, description="mark add 起始日期 YYYY-MM-DD。")
     to_day: str | None = Field(default=None, max_length=32, description="mark add 结束日期 YYYY-MM-DD，省略则同 from_day。")
-    time: str | None = Field(default=None, max_length=16, description="HH:MM；routine add 必填，daily_plan add 可选。")
+    time: str | None = Field(default=None, max_length=16, description="HH:MM；routine add 必填，daily_plan/cycle add 可选。")
     weekdays: list[StrictInt] | None = Field(default=None, max_length=7, description="routine add 可选：1（周一）到 7（周日）。")
     at: str | None = Field(default=None, max_length=64, description="reminder add 必填：ISO-8601 时间或 YYYY-MM-DDTHH:MM。")
+    prior_days: StrictInt | None = Field(default=None, ge=7, le=365, description="cycle add 可选：先验周期天数（7–365，默认 28）。")
     recipient_person_id: str | None = Field(
         default=None, max_length=120,
         description="daily_plan 或 reminder 的对象：自己填 \"own\" 或留空；给小光填 \"person:person_a\"；给其他绑定联系人或群填对应的 person:*/group:* 编号。",
@@ -194,6 +195,24 @@ def validate_calendar_change(
     item = change if isinstance(change, CalendarChange) else CalendarChange.model_validate(change)
     if item.action == "complete" and item.kind != "daily_plan":
         raise ValueError("Only daily_plan supports complete")
+    if item.action == "log" and item.kind != "cycle":
+        raise ValueError("Only cycle supports log")
+    if item.action == "log":
+        identifier = (item.id or item.text or "").strip()
+        if not identifier:
+            raise ValueError("cycle log requires id or text")
+        day_raw = item.day if (item.day and item.day.strip()) else item.from_day
+        if not day_raw or not day_raw.strip():
+            raise ValueError("cycle log requires day")
+        day = _parse_calendar_day(day_raw, "day")
+        rec, _ = _resolve_calendar_recipient(item, allowed_recipients) if (item.recipient_person_id or item.target) else (None, None)
+        return {
+            "kind": "cycle",
+            "action": "log",
+            "id": identifier,
+            "day": day,
+            **({"recipient_person_id": rec} if rec else {}),
+        }
     if item.action in {"complete", "remove"}:
         identifier = (item.id or "").strip()
         if not identifier:
@@ -248,6 +267,24 @@ def validate_calendar_change(
             "recipient_person_id": rec,
             **({"target": tgt} if tgt else {}),
             **({"remind_before_minutes": rbm} if rbm is not None else {}),
+        }
+    if item.kind == "cycle":
+        day_raw = item.day if (item.day and item.day.strip()) else item.from_day
+        day = _parse_calendar_day(day_raw, "day") if day_raw and day_raw.strip() else None
+        clock_time = _parse_calendar_time(item.time) if item.time and item.time.strip() else None
+        prior = item.prior_days
+        if prior is not None and (isinstance(prior, bool) or not 7 <= prior <= 365):
+            raise ValueError("Invalid cycle prior_days")
+        rec, tgt = _resolve_calendar_recipient(item, allowed_recipients)
+        return {
+            "kind": "cycle",
+            "action": "add",
+            "text": text,
+            **({"day": day} if day else {}),
+            **({"prior_days": prior} if prior is not None else {}),
+            **({"time": clock_time} if clock_time else {}),
+            "recipient_person_id": rec,
+            **({"target": tgt} if tgt else {}),
         }
     # kind == "routine"
     if not item.time or not item.time.strip():

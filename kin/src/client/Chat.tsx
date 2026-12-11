@@ -1445,6 +1445,7 @@ export function actOf(name: string, raw: string): string {
     case 'kin_daily_plan': return args.action === 'add' ? '记了一条今日打算' + said('text') : args.action === 'done' ? '勾选完成了一条今日打算' : args.action === 'undone' ? '改回了一条今日打算' : args.action === 'remove' ? '去掉了一条今日打算' : '看了看今日打算'
     case 'kin_calendar_mark': return args.remove ? '从日程上去掉了一段日子' : args.text ? '在日程上记了一段日子' + said('text') : '看了看日程上记着的日子'
     case 'kin_routine': return args.action === 'add' ? '给自己定了件常做的事' + said('what') : args.action === 'remove' ? '去掉了一件常做的事' : '看了看给自己定的事'
+    case 'kin_cycle': return args.action === 'log' ? '记录并校准了周期' + said('date', 'title') : args.action === 'add' ? '建了条周期追踪' + said('title') : args.action === 'remove' ? '删了条周期追踪' : '看了看周期追踪'
     case 'todo_write': return '记了个小清单'
     case 'schedule_create': return '定了个提醒' + said('title', 'prompt', 'description')
     case 'schedule_update': return '改了个提醒'
