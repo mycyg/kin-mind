@@ -1,3 +1,12 @@
+## 2026-12-11 — Prevent recalled memories from hijacking replies as incoming messages
+
+- **Prepend `kin-context` before spoken user turns and harden recalled memory framing** (`kin/src/preset.ts`, `kin/src/render.ts`, `kin/test/context-dedup.test.mjs`):
+  - Place `kin-context` and reply-note background blocks BEFORE the turn's new spoken user message(s) so the model's final user message is always what the person just said, never a recalled memory snippet.
+  - Attribute `share_*` recall items without `speaker_person_id` as Kin's own past outbound message (`你之前发过`), collapse internal newlines inside recalled memory bullets so multi-line historical texts never escape their `- ` prefix, and clarify the recalled-memories heading as background context.
+  - Skip semantic recall expansion for 1–3 char banter lacking question/follow-up markers, and exclude recent same-window source IDs and verbatim spoken texts so the conversation's own recent turns never self-recall.
+- **Require 2+ character terms for concern manifest keyword bypass** (`core/src/kin_mind/continuity_manifest.py`, `core/tests/business/test_continuity_cache_and_fixes.py`):
+  - Ignore 1-character tokens when checking `ContinuityManifest` concern keyword overlap so single Chinese characters do not pull unrelated active concerns into live chat.
+
 ## 2026-12-11 — Fix session recall deduplication receipts, expired/stale concern filtering, and memory dedup
 
 - **Restore Core context delivery receipts and `window.seen` deduplication** (`core/src/kin_mind/context_delivery.py`, `core/src/kin_mind/context.py`, `core/tests/business/test_continuity_cache_and_fixes.py`):

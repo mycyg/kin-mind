@@ -53,7 +53,7 @@ class ContinuityManifest:
             now_dt = timestamp(now_iso)
             if now_dt.tzinfo is None:
                 now_dt = now_dt.replace(tzinfo=timezone.utc)
-            concern_query_terms = {t for t in terms if t not in CONCERN_FILLER_TERMS}
+            concern_query_terms = {t for t in terms if len(t) >= 2 and t not in CONCERN_FILLER_TERMS}
             entry_terms = {}
             def overlap(entry, *, kind='concerns'):
                 # One tokenization per entry per select: the sort key and the priority

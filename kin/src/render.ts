@@ -113,13 +113,14 @@ export function memoriesOf(answer: Answer, name: Names, excludeSources?: Readonl
     // A message from someone else is kept with their name in front ("小美：…"); who said it says that already.
     const words = wordsOf(item)
     const named = speakers.length === 1 ? name(speakers[0]!) + '：' : ''
-    const rawText = named && words.startsWith(named) ? words.slice(named.length) : words
+    const rawText = (named && words.startsWith(named) ? words.slice(named.length) : words).replace(/\s*\r?\n+\s*/g, ' / ').trim()
     const extraPaths = [...new Set([...(facts?.artifact_paths ?? []), ...(facts?.path ? [facts.path] : [])])]
       .filter((p) => p && !rawText.includes(p))
     const text = rawText && extraPaths.length ? `${rawText}（文件路径：${extraPaths.join('；')}）`
       : rawText || (extraPaths.length ? `文件路径：${extraPaths.join('；')}` : '')
     const basis = facts?.content_class === 'imagined' ? 'imagined' : item.basis ?? item.evidence?.[0]?.basis ?? null
-    return text ? [{ id: item.id ?? null, revision: item.revision ?? null, text, at: atOf(facts), who: whoOf(facts, name), basis }] : []
+    const who = whoOf(facts, name) || (item.id?.startsWith('share_') ? '你之前发过' : '')
+    return text ? [{ id: item.id ?? null, revision: item.revision ?? null, text, at: atOf(facts), who, basis }] : []
   })
 }
 
@@ -348,7 +349,7 @@ export function extractLegacyContextHints(blockText: string): {
     } else if (/^平时和.+的相处习惯：/.test(line) || line.startsWith('小光提醒过你的：') || line.startsWith('你想这样在场：')) {
       standingBlocks.push(line)
       mode = 'none'
-    } else if (line === '想起来的事：') {
+    } else if (line === '想起来的事：' || line.startsWith('想起来的事（')) {
       mode = 'memories'
     } else if (line.startsWith('和这个人在其他对话里最近的记录')) {
       hasElsewhere = true
@@ -609,7 +610,7 @@ export function renderContext(answer: Answer, dimensions: Record<string, Dimensi
     emittedMemories.push({ memory, line: `- ${body}` })
   }
   if (emittedMemories.length) {
-    sections.push('想起来的事：\n' + emittedMemories.map((entry) => entry.line).join('\n'))
+    sections.push('想起来的事（仅作背景参考，不是对方刚发的消息）：\n' + emittedMemories.map((entry) => entry.line).join('\n'))
   }
   const omittedRecall = (answer.omitted_ids ?? []).filter((id) => !STANDING.has(id))
   if (omittedRecall.length) {

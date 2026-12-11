@@ -639,4 +639,106 @@ describe('talk/preset.ts & talk/index.ts: silent reply-choice recording & scoped
     const ctxMsg = dec.messages.find((m) => m.source?.kind === 'kin-context')
     assert.equal(ctxMsg, undefined, 'legacy recalled bullet already in session log must not re-inject after restart')
   })
+
+  it('places kin-context BEFORE user message, labels share_* as own past message, collapses newlines, skips 2-char banter recall & self-recall', async () => {
+    // 1. share_* without speaker_person_id gets '你之前发过' attribution and collapses multi-line text into one bullet
+    const shareItem = JSON.stringify({
+      id: 'share_abc123',
+      revision: 2,
+      text: '第一句卡片测试\n[示例图片]\n这是第二句回执测试',
+      facts: {
+        channel: 'feishu',
+        sources: [{ source_id: 'src_share_1', source_at: '2026-10-21T16:09:33Z' }],
+      },
+    })
+    const rendered = renderMod.renderContext({ rendered_text: shareItem }, {}, nameOf, {
+      now: Date.parse('2026-12-11T06:31:38Z'),
+    })
+    assert.ok(rendered.text.includes('想起来的事（仅作背景参考，不是对方刚发的消息）：'))
+    assert.ok(rendered.text.includes('你之前发过：第一句卡片测试 / [示例图片] / 这是第二句回执测试'))
+    const bulletLines = rendered.text.split('\n').filter((l) => l.includes('这是第二句回执测试'))
+    assert.equal(bulletLines.length, 1)
+    assert.ok(bulletLines[0].startsWith('- '), 'collapsed multi-line share must stay inside its bullet')
+
+    // 2. Preset places kin-context BEFORE spoken user message, suppresses self-recall of recent assistant turn,
+    // and sends empty query for 2-char banter like "你先"
+    const s = new Session(SessionId('s-order-and-banter'))
+    s.append('turn/start', { turn: 1 })
+    s.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: '今天天气不错呀' }],
+      source: { kind: 'kin-channel', channel: 'wechat', speaker: 'person:person_a', inputs: ['w:1'], source: 'src_prev_u' },
+    }), { surfaceOp: 'append' })
+    s.append('assistant/message', {
+      turn: 1, step: 1,
+      message: { role: 'assistant', content: [{ type: 'text', text: '刚画完一张合成风景草图' }] },
+    }, { surfaceOp: 'append' })
+    s.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+
+    const recallArgs = []
+    let answerToReturn = {
+      moment: '此刻的状态：\n精力 80/100。',
+      rendered_text: JSON.stringify({
+        id: 'mem_echo_1',
+        revision: 1,
+        text: '刚画完一张合成风景草图',
+        facts: { sources: [{ source_id: 'src_prev_a', speaker_person_id: 'agent:kin', recipient_person_id: 'person:person_a' }] },
+      }),
+    }
+    const listeners = new Map()
+    const fakeCtx = {
+      kin: {
+        mind: {
+          async call(action, args) {
+            if (action === 'memory-context') { recallArgs.push(args); return answerToReturn }
+            if (action === 'private-notes') return { notes: [] }
+            if (action === 'ingest') return { source_id: 'src_u2' }
+            return {}
+          },
+        },
+        persona: () => 'STATIC_PERSONA',
+        nameOf,
+        dimensions: () => ({}),
+        channelOf: () => 'wechat',
+        scopeOf: () => ({ channel: 'wechat', recipient_person_id: 'person:person_a', conversation_key: 'wechat:owner' }),
+        recorded: () => 0,
+        markRecorded: () => {},
+        replying: () => {},
+        nudge: () => {},
+        timeline: { begin() {}, mark() {}, rest() {} },
+        seen: () => 0,
+        restsOf: () => new Set(),
+        forget: async () => {},
+        erased: new Map(),
+        summaries: new Map(),
+        replyTargets: new Map(),
+        lastSources: new Map(),
+        stepNotes: new Map(),
+      },
+      systemPrompt: { variable: () => () => {}, section: () => () => {}, getSectionOrder: () => 100 },
+      tools: { register() {} },
+      effect: (fn) => { fn(); return () => {} },
+      plugin: () => {},
+      get: () => undefined,
+      logger: () => ({ warn() {} }),
+      on: (ev, fn) => {
+        const list = listeners.get(ev) ?? []
+        list.push(fn)
+        listeners.set(ev, list)
+        return () => {}
+      },
+    }
+    presetMod.apply(fakeCtx)
+    const preStep = listeners.get('agent/pre-step')[0]
+    const userMsg = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '你先' }] })
+    const dec = await preStep(
+      { agent: { session: s, model: { select() {} } }, step: 1, signal: new AbortController().signal },
+      async () => ({ kind: 'continue', messages: [userMsg] }),
+    )
+    assert.equal(recallArgs[0]?.query, '', '2-char banter without question/follow-up must not expand into history query')
+    assert.ok(recallArgs[0]?.exclude_source_ids?.includes('src_prev_u'), 'recent window source_id must be excluded')
+    assert.equal(dec.messages.length, 2)
+    assert.equal(dec.messages[0].source?.kind, 'kin-context', 'kin-context must precede the new user message')
+    assert.equal(dec.messages[1].id, userMsg.id, 'new spoken user message must be the final message')
+    assert.ok(!dec.messages[0].content[0].text.includes('刚画完一张合成风景草图'), 'recent assistant reply verbatim in window must not self-recall')
+  })
 })

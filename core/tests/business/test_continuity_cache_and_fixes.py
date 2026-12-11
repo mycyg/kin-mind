@@ -586,6 +586,10 @@ def test_continuity_manifest_skips_expired_decayed_concerns_and_filler_matches(t
     ids_chitchat = [i["id"] for i in chitchat["items"]]
     assert old_c not in ids_chitchat, "expired/decayed concern must not match filler word 今天"
 
+    # Single-character Chinese tokens like '先' must not falsely trigger unrelated active concerns
+    single_char = manifest.select("你先", gated=True)
+    assert fresh_c not in [i["id"] for i in single_char["items"]]
+
     matched = manifest.select("电吉他怎么样", gated=True)
     fresh_item = next((i for i in matched["items"] if i["id"] == fresh_c), None)
     assert fresh_item is not None

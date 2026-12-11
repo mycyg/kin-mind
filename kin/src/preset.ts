@@ -119,6 +119,9 @@ const FOLLOWUP_RE = /(?:^|[，,\s])(?:那|这|它|他|她|那个|这个|刚才|�
 function buildRecallQuery(agent: Agent, messages: readonly UserMessage[]): string {
   const raw = messages.map(textOf).join('\n').trim()
   if (!raw || (raw.length <= 8 && PHATIC_RE.test(raw))) return ''
+  // Very short banter (1-3 chars like "你先" / "切") without a question mark or follow-up marker does not
+  // need semantic history expansion, avoiding pulling unrelated old memories from prior banter words.
+  if (raw.length <= 3 && !/^(?:mem|src|graph)_/.test(raw) && !FOLLOWUP_RE.test(raw) && !/[？?]/.test(raw)) return ''
   if (!/^(?:mem|src|graph)_/.test(raw) && (raw.length < 22 || FOLLOWUP_RE.test(raw))) {
     const snippets: string[] = []
     let inCurrentTurn = true
@@ -137,6 +140,40 @@ function buildRecallQuery(agent: Agent, messages: readonly UserMessage[]): strin
     if (prior) return `${raw}\n${prior}`
   }
   return raw
+}
+
+/** Collect recent source_ids and spoken text keys already verbatim in the current compaction window,
+ * so memory recall never self-recalls the conversation's own recent messages as "recalled memories". */
+function recentWindowContext(session: Session): { sourceIds: string[]; memoryKeys: string[] } {
+  const sourceIds: string[] = []
+  const memoryKeys: string[] = []
+  const end = Number(session.seq)
+  let startSeq = 0
+  for (let seq = end - 1; seq >= 0; seq--) {
+    const event = session.eventAt(SessionSeq(seq))
+    if (event?.type === 'compaction/end' && !event.data.error) {
+      startSeq = seq + 1
+      break
+    }
+  }
+  let spokenSeen = 0
+  for (let seq = end - 1; seq >= startSeq && spokenSeen < 12; seq--) {
+    const event = session.eventAt(SessionSeq(seq))
+    if (!event) continue
+    if (event.type === 'user/message' && spoken(event.data)) {
+      spokenSeen += 1
+      if (event.data.source.kind === 'kin-channel' && event.data.source.source) {
+        sourceIds.push(event.data.source.source)
+      }
+      const norm = textOf(event.data).replace(/\s*\r?\n+\s*/g, ' / ').trim().replace(/\s+/g, ' ')
+      if (norm) memoryKeys.push(`txt:${impressionDigest(norm)}`)
+    } else if (event.type === 'assistant/message') {
+      spokenSeen += 1
+      const norm = textOf(event.data.message).replace(/\s*\r?\n+\s*/g, ' / ').trim().replace(/\s+/g, ' ')
+      if (norm) memoryKeys.push(`txt:${impressionDigest(norm)}`)
+    }
+  }
+  return { sourceIds, memoryKeys }
 }
 
 export function apply(ctx: Context) {
@@ -356,12 +393,17 @@ export function apply(ctx: Context) {
     let emittedMemoryKeys: string[] = []
     let elsewhere: DialogueTurn[] = []
     let elsewhereSeenIds: string[] = []
+    const recentInWindow = recentWindowContext(agent.session)
     const excludeSources = [...new Set([
       ...decision.messages.flatMap((message) => (message.source.kind === 'kin-channel' && message.source.source ? [message.source.source] : [])),
       ...(step > 1 && kin.lastSources.get(session) ? [kin.lastSources.get(session)!] : []),
+      ...recentInWindow.sourceIds,
     ])]
     const excludeSet = excludeSources.length ? new Set(excludeSources) : undefined
     const hints = hydrateSessionHints(agent.session)
+    const effectiveShownMemories = recentInWindow.memoryKeys.length
+      ? new Set([...(hints.memories ?? []), ...recentInWindow.memoryKeys])
+      : hints.memories
     const impressionsSeen = hints.impressions
     const seenElsewhere = hints.elsewhere
     const recallBudget = impressionsSeen.size && standings.has(session) && receiptsSeen.has(session) ? 3200 : 6000
@@ -375,7 +417,9 @@ export function apply(ctx: Context) {
           elsewhere = filtered.turns
           elsewhereSeenIds = filtered.seenIds
           const tracked = intimacyTracker.get(session)
-          const pendingTurns = tracked ? tracked.turns + (said ? 1 : 0) : 0
+          // With kin-context prepended ahead of the turn's spoken message, `tracked.turns` already includes
+          // the spoken message of the turn that received the invite, so turn N+6 hits `tracked.turns === 6`.
+          const pendingTurns = tracked ? tracked.turns : 0
           const refreshMomentSlots = tracked
             && (pendingTurns >= INTIMACY_REFRESH_TURNS || Date.now() - tracked.lastAt >= INTIMACY_REFRESH_MS)
             && hasIntimacyInvite(String(answer.moment ?? ''))
@@ -385,7 +429,7 @@ export function apply(ctx: Context) {
             shown: hints.feeling,
             shownStanding: hints.standing,
             shownImpressions: impressionsSeen,
-            shownMemories: hints.memories,
+            shownMemories: effectiveShownMemories,
             impressionKey: impressionDigest,
             memoryKey: impressionDigest,
             ...(excludeSet ? { excludeSources: excludeSet } : {}),
@@ -413,7 +457,7 @@ export function apply(ctx: Context) {
         .catch((error) => (warn('recall skipped')(error), '')),
       !checkedBeforeNext && forget(agent.session).catch(warn('deleted memories not checked')),
     ])
-    const withNotes = (messages: UserMessage[]) => noteContext ? [...messages, noteContext] : messages
+    const withNotes = (messages: UserMessage[]) => noteContext ? [noteContext, ...messages] : messages
     // What was just said joins her memory now: after her recall, so it is not recalled back to her, and
     // before she answers, so what she does with it this turn (a plan made of it, a reply held back) can name it.
     const source = await hear(session, decision.messages).catch((error) => (warn('not recorded yet')(error), ''))
@@ -470,7 +514,9 @@ export function apply(ctx: Context) {
       ...(needHere ? { here: true } : {}),
       ...(elsewhereSeenIds.length ? { elsewhereIds: elsewhereSeenIds } : {}),
     })
-    return { ...decision, messages: withNotes([...decision.messages, block]) }
+    // Place background context BEFORE the user's new spoken message(s) so the model's final user message
+    // is always what the person just said, never a recalled memory or state snapshot.
+    return { ...decision, messages: withNotes([block, ...decision.messages]) }
   }, { prepend: true })
 
   // The session has kept a block of her memories: Core counts them as given to this session from now, so a
