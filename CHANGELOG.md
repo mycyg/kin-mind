@@ -1,3 +1,12 @@
+## 2026-12-12 — Rebalance intimacy drive, mood/lingering surfacing, and energy configuration bounds
+
+- **Coordinate intimacy drive with resting, decline cooldowns, flirtation, and mood** (`core/src/kin_mind/drives.py`, `core/src/kin_mind/moment.py`, `core/src/kin_mind/profile.py`, `core/src/kin_mind/appraisal.py`, `core/tests/business/test_life_drives.py`):
+  - Pause intimacy accumulation during `resting` phases and active decline cooldown windows, and add configurable `intimacy_decline_drop` so a declined moment lowers the drive immediately instead of rebounding to cap when cooldown ends.
+  - Gate unsolicited intimacy invitations and `亲昵互动` guidance on appraised `flirtation` (`>= 40`), active decline cooldown, and strong negative emotions (`worry`/`sadness`/`grievance`/`fear`), softening `INVITE`/`INVITE_PEAK` and everyday `warm`/`playful` bands into natural tendencies while preserving explicit directness once consensual intimacy begins.
+- **Surface `affect_layers.lingering`, diversify tendencies, and widen `idle_rest_minutes`** (`core/src/kin_mind/moment.py`, `core/src/kin_mind/energy.py`, `core/src/kin_mind/appraisal.py`, `kin/src/render.ts`, `kin/src/contact/draft.ts`, `kin/test/context-dedup.test.mjs`):
+  - Render active `affect_layers.lingering` echoes as a cache-stable `余韵：…` line in `此刻的状态` (stripping owner-private echoes for non-owner turns), soften `longing` wording away from clinginess, reduce the high-energy `playfulness` offset, and widen `energy.configure` `idle_rest_minutes` validation to `0..480`.
+  - Track `余韵：` as a dedicated `lingering` slot in `kin/src/render.ts` (`parseMomentLine` / `isMomentBodyLine` / `diffMoment` / `extractLegacyContextHints`) so unchanged echoes emit zero duplicate tokens across turns and cold restarts, and align `OWNER_PRIVATE_DRAFT_HINT` with the calmer baseline tone.
+
 ## 2026-12-11 — Prevent recalled memories from hijacking replies as incoming messages
 
 - **Prepend `kin-context` before spoken user turns and harden recalled memory framing** (`kin/src/preset.ts`, `kin/src/render.ts`, `kin/test/context-dedup.test.mjs`):

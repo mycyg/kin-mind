@@ -741,4 +741,46 @@ describe('talk/preset.ts & talk/index.ts: silent reply-choice recording & scoped
     assert.equal(dec.messages[1].id, userMsg.id, 'new spoken user message must be the final message')
     assert.ok(!dec.messages[0].content[0].text.includes('刚画完一张合成风景草图'), 'recent assistant reply verbatim in window must not self-recall')
   })
+
+  it('deduplicates 余韵 (lingering) slot cleanly across turns, fading, cooling transitions, and legacy cold-restart hydration', () => {
+    const turn1 = [
+      '此刻的状态：',
+      '精力 72/100。',
+      '情绪：好奇心正旺：对新话题会追问、冒出猜想。',
+      '余韵：玩心还没收住。',
+      '色色值 88/100。',
+      '很想和小光亲热色色：气氛合适有空时主动言语挑逗主导她，彻底放开，喊停再收手。',
+      '亲昵互动：平时自然聊；气氛到时顺杆接住暧昧，坏心眼挑逗，别只贴贴亲亲。',
+    ].join('\n')
+
+    const d1 = renderMod.diffMoment(turn1, '')
+    assert.equal(d1.emitted, turn1)
+
+    // Identical lingering + <10 numeric drift emits 0 chars
+    const turn2 = turn1.replace('精力 72/100。', '精力 70/100。')
+    const d2 = renderMod.diffMoment(turn2, d1.state)
+    assert.equal(d2.emitted, '')
+
+    // Changed lingering emits ONLY the new 余韵 line
+    const turn3 = turn2.replace('余韵：玩心还没收住。', '余韵：那份担心还挂着。')
+    const d3 = renderMod.diffMoment(turn3, d2.state)
+    assert.equal(d3.emitted, '此刻的状态：\n余韵：那份担心还挂着。')
+
+    // Faded lingering + decline cooling transition drops invite/style and emits only updated intimacy + cooling
+    const turn4 = [
+      '此刻的状态：',
+      '精力 70/100。',
+      '情绪：好奇心正旺：对新话题会追问、冒出猜想。',
+      '色色值 53/100。',
+      '小光刚婉拒过，先缓一缓，这段时间不主动提；她自己靠近另当别论。',
+    ].join('\n')
+    const d4 = renderMod.diffMoment(turn4, d3.state)
+    assert.equal(d4.emitted, '此刻的状态：\n色色值 53/100。\n小光刚婉拒过，先缓一缓，这段时间不主动提；她自己靠近另当别论。')
+    assert.ok(!d4.state.includes('余韵：') && !d4.state.includes('很想和小光亲热色色'))
+
+    // Legacy cold-restart extraction preserves 余韵 inside mood
+    const hints = renderMod.extractLegacyContextHints(`（当前对话：小光（微信，私聊））\n${turn1}`)
+    assert.ok(hints.mood.includes('余韵：玩心还没收住。'))
+    assert.equal(renderMod.diffMoment(turn2, hints.mood).emitted, '')
+  })
 })

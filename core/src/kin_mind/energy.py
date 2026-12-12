@@ -160,9 +160,12 @@ def configure(mind, request):
         cfg = {**previous, **request, "costs": {**previous["costs"], **request.get("costs", {})}}
         if type(cfg["enabled"]) is not bool or set(cfg["costs"]) != set(DEFAULTS["costs"]):
             raise ValueError("Invalid energy configuration")
-        for value in [*(cfg[key] for key in ("initial", "recovery_per_hour", "settling_recovery_per_hour", "rest_recovery_per_hour", "awake_fatigue_per_hour", "rest_fatigue_recovery_per_hour", "max_fatigue", "night_penalty", "low_threshold", "high_threshold", "idle_rest_minutes")), *cfg["costs"].values()]:
+        for value in [*(cfg[key] for key in ("initial", "recovery_per_hour", "settling_recovery_per_hour", "rest_recovery_per_hour", "awake_fatigue_per_hour", "rest_fatigue_recovery_per_hour", "max_fatigue", "night_penalty", "low_threshold", "high_threshold")), *cfg["costs"].values()]:
             if isinstance(value, bool) or not isinstance(value, (float, int)) or not math.isfinite(value) or not 0 <= value <= 100:
                 raise ValueError("Energy parameters must be finite values from 0 to 100")
+        idle_mins = cfg["idle_rest_minutes"]
+        if isinstance(idle_mins, bool) or not isinstance(idle_mins, (float, int)) or not math.isfinite(idle_mins) or not 0 <= idle_mins <= 480:
+            raise ValueError("idle_rest_minutes must be a finite value from 0 to 480")
         try:
             ZoneInfo(cfg["timezone"])
         except (ZoneInfoNotFoundError, TypeError, ValueError) as error:

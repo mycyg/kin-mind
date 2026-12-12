@@ -179,6 +179,7 @@ function parseMomentLine(line: string): MomentSlot {
   const bored = /^有点无聊[（(](\d+)\/100[）)]/.exec(line)
   if (bored) return { slot: 'boredom', value: Number(bored[1]), line }
   if (line.startsWith('情绪：')) return { slot: 'emotion', line }
+  if (line.startsWith('余韵：')) return { slot: 'lingering', line }
   if (line.startsWith('休息时没回的消息：')) return { slot: 'rested', line }
   if (line.startsWith('很想和') && line.includes('亲热色色')) return { slot: 'invite', line }
   if (line.includes('刚婉拒过，先缓一缓')) return { slot: 'cooling', line }
@@ -188,7 +189,7 @@ function parseMomentLine(line: string): MomentSlot {
 }
 
 function isMomentBodyLine(line: string): boolean {
-  return /^(?:精力|情绪：|休息时没回的消息：|有点无聊|色色值|很想和|亲昵互动：)/.test(line)
+  return /^(?:精力|情绪：|余韵：|休息时没回的消息：|有点无聊|色色值|很想和|亲昵互动：)/.test(line)
     || line.includes('刚婉拒过，先缓一缓')
     || line.includes('report_private_moment')
 }

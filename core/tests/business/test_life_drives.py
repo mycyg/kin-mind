@@ -253,3 +253,89 @@ def test_host_read_reuses_drive_projection_without_recording_activity(env):
     assert private["drives"]["intimacy"]["value"] == 80
     with mind.engine.db.connect() as conn:
         assert conn.execute("SELECT COUNT(*) FROM mind_drive_events").fetchone()[0] == before
+
+
+def test_intimacy_pauses_when_resting_and_decline_drops_and_freezes_during_cooldown(env):
+    mind, memory, clock, _ = env
+    clock[0] = (clock[0] + timedelta(days=1)).replace(hour=4, minute=0, second=0, microsecond=0)  # local noon
+    drives.configure(mind, {
+        "enabled": True,
+        "intimacy_initial": 80,
+        "intimacy_per_hour": 0.6,
+        "decline_cooldown_hours": 14,
+        "intimacy_decline_drop": 35,
+    })
+    with mind.engine.db.connect(write=True) as conn:
+        drives.phase_changed(conn, mind, "resting")
+    clock[0] += timedelta(hours=12)  # crosses night window while resting -> 0 growth
+    with mind.engine.db.connect(write=True) as conn:
+        assert drives.view(conn, mind.scope.key(), mind.clock(), private=True)["intimacy"]["value"] == 80
+        drives.phase_changed(conn, mind, "awake")
+    own = message(memory, mind, "own-decline-drop")
+    with companion_scope(CompanionView(mind.engine, mind.scope, OWNER, "owner-chat")):
+        declined = drives.report(mind, {"input_id": own, "outcome": "declined"})
+    assert declined["intimacy"]["value"] == 45 and declined["intimacy"]["cooldown_until"]
+    # Move clock to 10h after decline (still inside 14h cooldown) -> frozen at 45
+    clock[0] += timedelta(hours=10)
+    with mind.engine.db.connect() as conn:
+        mid = drives.view(conn, mind.scope.key(), mind.clock(), private=True)["intimacy"]
+    assert mid["value"] == 45 and mid["cooldown_until"] is not None
+    # Move 6h further (local 16:00 -> 2h past cooldown, all daytime) -> grows only for 2h at 0.6/h
+    clock[0] += timedelta(hours=6)
+    with mind.engine.db.connect() as conn:
+        after = drives.view(conn, mind.scope.key(), mind.clock(), private=True)["intimacy"]
+    assert after["cooldown_until"] is None and after["value"] == 46.2
+
+
+def test_moment_gates_intimacy_on_flirtation_mood_cooldown_and_surfaces_lingering_safely(env):
+    mind, memory, clock, source = env
+    energy.configure(mind, {"enabled": True, "initial": 80, "night_penalty": 0, "idle_rest_minutes": 120})
+    with pytest.raises(ValueError):
+        energy.configure(mind, {"idle_rest_minutes": 481})
+    drives.configure(mind, {
+        "enabled": True,
+        "intimacy_initial": 90,
+        "decline_cooldown_hours": 14,
+        "intimacy_decline_drop": 35,
+    })
+    src = source("pref-direct")
+    mind.configure_behavior({
+        "command_id": "pref-direct",
+        "agent_version": "life-test",
+        "expected_revision": mind.read()["revision"],
+        "style": "affectionate-direct",
+        "evidence_ids": [src],
+        "reason": "synthetic preference",
+    })
+    assert "黏" not in moment.TENDENCIES["longing"][1]
+
+    # 1. Low appraised flirtation suppresses INVITE & 亲昵互动; flirtation lingering stays owner-only.
+    view = mind.read()
+    view["dimensions"]["flirtation"]["value"] = 20
+    view["affect_layers"]["lingering"] = {"dimension": "flirtation", "text": "暧昧的心思先收了收"}
+    with companion_scope(CompanionView(mind.engine, mind.scope, OWNER, "owner-chat")):
+        low_flirt = moment.current(mind, view, record=False)
+    assert moment.INVITE not in low_flirt and "亲昵互动：" not in low_flirt
+    assert "余韵：暧昧的心思先收了收。" in low_flirt
+    with companion_scope(CompanionView(mind.engine, mind.scope, OTHER, "other-chat")):
+        other_view = moment.current(mind, view, record=False)
+    assert "余韵：" not in other_view and "暧昧" not in other_view
+
+    # 2. Strong worry suppresses INVITE & 亲昵互动, while non-private lingering renders for everyone.
+    view = mind.read()
+    view["dimensions"]["worry"]["value"] = 30
+    view["affect_layers"]["lingering"] = {"dimension": "worry", "text": "那份担心还挂着"}
+    with companion_scope(CompanionView(mind.engine, mind.scope, OWNER, "owner-chat")):
+        worried = moment.current(mind, view, record=False)
+    assert moment.INVITE not in worried and "亲昵互动：" not in worried
+    assert "余韵：那份担心还挂着。" in worried
+    with companion_scope(CompanionView(mind.engine, mind.scope, OTHER, "other-chat")):
+        other_worried = moment.current(mind, view, record=False)
+    assert "余韵：那份担心还挂着。" in other_worried
+
+    # 3. Decline cooldown suppresses both INVITE and 亲昵互动 even when flirtation & mood are normal.
+    own = message(memory, mind, "own-cool")
+    with companion_scope(CompanionView(mind.engine, mind.scope, OWNER, "owner-chat")):
+        drives.report(mind, {"input_id": own, "outcome": "declined"})
+        cooled = moment.current(mind, mind.read(), record=False)
+    assert moment.COOLING in cooled and moment.INVITE not in cooled and "亲昵互动：" not in cooled

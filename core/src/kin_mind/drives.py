@@ -23,6 +23,7 @@ OWNER = "person:person_a"
 DEFAULTS = {"enabled": False, "timezone": "Asia/Singapore",
             "intimacy_initial": 30.0, "intimacy_per_hour": 1.5, "intimacy_night_factor": 1.5,
             "intimacy_threshold": 70.0, "intimacy_after_release": 10.0, "decline_cooldown_hours": 6.0,
+            "intimacy_decline_drop": 0.0,
             "boredom_initial": 20.0, "boredom_per_hour": 5.0, "boredom_high_energy_factor": 1.5,
             "boredom_threshold": 60.0,
             # What one logical activity eases; a reply answers someone, a contact only reaches out.
@@ -92,9 +93,18 @@ def _night_hours(start, end, zone):
 def _intimacy(data, at):
     cfg, entry = data["config"], data["intimacy"]
     start, end = stamp(data["as_of"]), stamp(at)
-    if not cfg["enabled"] or end <= start:
+    # Asleep/resting or inside a decline cooldown, intimacy does not climb.
+    if not cfg["enabled"] or end <= start or data["mode"] == "resting":
         return entry["value"]
-    night = 0.0 if data["mode"] == "resting" else _night_hours(start, end, ZoneInfo(cfg["timezone"]))
+    declined = entry.get("declined_at")
+    if declined and cfg["decline_cooldown_hours"] > 0:
+        until = stamp(declined) + timedelta(hours=cfg["decline_cooldown_hours"])
+        if end <= until:
+            return entry["value"]
+        start = max(start, until)
+        if end <= start:
+            return entry["value"]
+    night = _night_hours(start, end, ZoneInfo(cfg["timezone"]))
     hours = (end - start).total_seconds() / 3600 + (cfg["intimacy_night_factor"] - 1) * night
     return min(100.0, entry["value"] + cfg["intimacy_per_hour"] * hours)
 
@@ -248,7 +258,8 @@ def report(mind, request):
             if request["outcome"] == "satisfied":
                 data["intimacy"].update(value=min(data["intimacy"]["value"], data["config"]["intimacy_after_release"]), released_at=at, declined_at=None)
             else:
-                data["intimacy"]["declined_at"] = at
+                drop = data["config"].get("intimacy_decline_drop", 0.0)
+                data["intimacy"].update(value=max(0.0, data["intimacy"]["value"] - drop), declined_at=at)
             _save(conn, scope, revision, data)
             state = "recorded"
         else:
