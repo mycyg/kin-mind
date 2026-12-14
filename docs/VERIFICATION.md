@@ -1,8 +1,8 @@
 # 验证记录
 
-> 下文保留历次结果；当前代码目标 DSH `>=0.2.2-rc.5 <0.3.0`（Node `>=24.9.0`），CI 覆盖 Core pytest、Node 业务测试、`kin` 单元测试（`npm test`）、17 套 `e2e:all` 及 `check-stop` / `check-runtime` / `check-session-head` / `check-migration`。旧版数量与待办不是当前状态，详见末尾补充。
+> 下文保留历次结果；当前代码目标 DSH `>=0.3.0-rc.1 <0.4.0`（Node `>=24.9.0`），CI 覆盖 Core pytest、Node 业务测试、`kin` 单元测试（`npm test`）、17 套 `e2e:all` 及 `check-stop` / `check-runtime` / `check-session-head` / `check-migration`。旧版数量与待办不是当前状态，详见末尾补充。
 
-> 全部在本机离线跑：真实的无头 DSH（`>=0.2.2-rc.5 <0.3.0`）+ dsh-kin + 她真实的 Python 心智（合成数据），模型由脚本扮演，微信 / 飞书是 127.0.0.1 上的假平台，她的微信、飞书传输层是真的。等待按开发节奏 `pace 0.05` 过（她的一分钟约 3 秒）。
+> 全部在本机离线跑：真实的无头 DSH（`>=0.3.0-rc.1 <0.4.0`）+ dsh-kin + 她真实的 Python 心智（合成数据），模型由脚本扮演，微信 / 飞书是 127.0.0.1 上的假平台，她的微信、飞书传输层是真的。等待按开发节奏 `pace 0.05` 过（她的一分钟约 3 秒）。
 > 没碰真实模型、真实账号、真实数据；各套件只读写仓库里的 `.dev/`。功能对照见 [PARITY.md](PARITY.md)，施工顺序见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
 ## 怎么跑
@@ -304,3 +304,9 @@ CI 首轮发现 contact 合成场景先等主人联系，再确认朋友的未�
 仅在该测试的 mind.run 包装中让 review-enrichment 等到目标 review 完成再执行，超时和异常同样释放；不修改生产后台调度或 Core 规则。保留原心情下降和 interaction-batch 实际 committed 的断言。Core 的已整合事件免调用/免收费及真实 enrichment 队列两项定向测试通过。
 
 夹具修正后，本机目标场景 22/22、公开副本 21/21 通过，均观察到真实 admission 等待后 interaction-batch committed，心情 68→60。其他集成套件已在本次完整运行通过；停止、运行时及会话恢复 12 项检查通过。
+
+
+## 2026-12-14 — DeepSeek Harness `0.3.0-rc.1` 适配与全栈实测
+
+- 依赖升级至 `@deepseek-ai/cordis` `~4.2.0`、`@deepseek-ai/schemastery` `~3.20.0` 及全部 `@deepseek-ai/dsh-*` `0.3.0-rc.1`；`index.ts` 改用 `ctx.llm` 原生接口构建模型目录，`mcp-bridges/preset.ts` 改用 `ctx.tools.include()` 实现作用域工具隔离，`steward/helpers.ts` 补齐 `structured_output` 与 `0.3.0` 帮手工具放行。
+- 验证通过：`kin` 类型检查与构建 0 错、`npm test` **149/149** 单元测试 + 运行时检查全过、全部 **17 套** `e2e:all` 离线集成套件全过、隔离真实 DeepSeek API 全栈 E2E **12/12** 全过（覆盖工具调用、作用域 MCP 桥接隔离、`kin_persona` 追加式 `system/message` 增量更新、Steward 派活、Core 后台任务与客户端插件包）。

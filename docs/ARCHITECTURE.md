@@ -112,4 +112,4 @@ Core 瘦身已做一轮：core 152K → 93K 行（src 61K → 52K，tests 43K �
 ## 边界
 
 - 开发全程用合成数据和本地假模型；真实模型、真实微信 / 飞书账号、上线和上线后观察由你来做。
-- 目标 DSH 版本：`>=0.2.2-rc.5 <0.3.0`（`kin/package.json` 的 `engines.dsh` 声明），需要 Node `>=24.9.0`。
+- 目标 DSH 版本：`>=0.3.0-rc.1 <0.4.0`（`kin/package.json` 的 `engines.dsh` 声明），需要 Node `>=24.9.0`。
