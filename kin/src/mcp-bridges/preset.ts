@@ -1,12 +1,14 @@
 /**
  * Preset half of external Streamable HTTP MCP bridges (mounted inside KIN's agent preset).
  *
- * Registers upstream tools on `ctx.tools` using step-time `when` predicates so that
+ * Contributes upstream tools via a scoped `ctx.tools.include()` registry so that
  * `owner-private` bridges are excluded from both tool declarations and dispatch outside
  * private conversations with the owner.
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { createMcpToolDefinition } from '@deepseek-ai/dsh-mcp-client'
+import type { ScopeKey } from '@deepseek-ai/dsh-scope'
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { isGroup, OWNER } from '../contact/people.js'
 import type {} from '../index.js'
 import { checkedTool } from '../tool-arguments.js'
@@ -32,13 +34,34 @@ export function qualifiedBridgeToolName(bridgeId: string, rawToolName: string): 
 
 export async function apply(ctx: Context) {
   const { kin, kinMcpBridges } = ctx
-  const disposers = new Map<string, () => void>()
+  const entries = new Map<string, { bridgeId: string; scope: BridgeScope; definition: ToolDefinition }>()
   const loadedBridges = new Set<string>()
   let syncing: Promise<void> | undefined
 
-  const disposeAll = () => {
-    for (const dispose of disposers.values()) dispose()
-    disposers.clear()
+  const canSee = (entry: { bridgeId: string; scope: BridgeScope }, scope?: ScopeKey): boolean => {
+    if (!kinMcpBridges.isActive(entry.bridgeId)) return false
+    if (!scope) return true
+    const sessionId = (scope as { session?: { id?: string } }).session?.id
+    if (!sessionId) return true
+    return canUseBridge(entry.scope, kin.scopeOf(sessionId).recipient_person_id)
+  }
+
+  const disposeInclude = ctx.tools.include({
+    get(name, scope) {
+      const entry = entries.get(name)
+      return entry && canSee(entry, scope) ? entry.definition : undefined
+    },
+    getAll(scope) {
+      const visible: ToolDefinition[] = []
+      for (const entry of entries.values()) {
+        if (canSee(entry, scope)) visible.push(entry.definition)
+      }
+      return visible
+    },
+  })
+
+  const clearAll = () => {
+    entries.clear()
     loadedBridges.clear()
   }
 
@@ -53,7 +76,7 @@ export async function apply(ctx: Context) {
         for (const tool of tools) {
           const publicName = qualifiedBridgeToolName(bridge.id, tool.name)
           activeNames.add(publicName)
-          if (disposers.has(publicName)) continue
+          if (entries.has(publicName)) continue
           const validated = checkedTool(createMcpToolDefinition(ctx, {
             name: publicName,
             rawName: tool.name,
@@ -68,18 +91,11 @@ export async function apply(ctx: Context) {
               return kinMcpBridges.callTool(bridge.id, tool.name, args, execution.signal)
             },
           }))
-          const dispose = ctx.tools.register(validated, {
-            when: ({ agent }) => kinMcpBridges.isActive(bridge.id)
-              && canUseBridge(bridge.scope, kin.scopeOf(agent.session.id).recipient_person_id),
-          })
-          disposers.set(publicName, dispose)
+          entries.set(publicName, { bridgeId: bridge.id, scope: bridge.scope, definition: validated })
         }
       }
-      for (const [registeredName, dispose] of disposers) {
-        if (!activeNames.has(registeredName)) {
-          dispose()
-          disposers.delete(registeredName)
-        }
+      for (const registeredName of entries.keys()) {
+        if (!activeNames.has(registeredName)) entries.delete(registeredName)
       }
     })().finally(() => { syncing = undefined })
     return syncing
@@ -88,7 +104,7 @@ export async function apply(ctx: Context) {
   await sync()
 
   const unsubReload = kinMcpBridges.onReload(() => {
-    disposeAll()
+    clearAll()
     void sync()
   })
 
@@ -100,6 +116,7 @@ export async function apply(ctx: Context) {
 
   ctx.effect(() => () => {
     unsubReload()
-    disposeAll()
+    disposeInclude()
+    clearAll()
   }, 'kin mcp-bridges cleanup')
 }

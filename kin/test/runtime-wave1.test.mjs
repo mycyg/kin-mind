@@ -11,7 +11,8 @@ import ToolResultPruner from '@deepseek-ai/dsh-compaction-tool-result-pruner'
 import {
   ToolCallId, createAssistantMessage, createSystemMessage, createToolResultMessage, createUserMessage,
 } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { createTestSession as makeSession } from './helpers/session.mjs'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 
 const kinRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -128,6 +129,7 @@ function makeCompactionHarness({
     llm: services.llm,
     tokenMeter: meter,
     sessions: services.sessions,
+    sessionProjections: { register: () => Promise.resolve({ read: () => undefined }) },
     get: (name) => services[name],
     on: () => () => {},
     effect: () => () => {},
@@ -150,7 +152,7 @@ describe('P0-2: compaction erasure sync & context-overflow safety', () => {
     const erased = new Map()
     const summaries = new Map()
     let forgetCalls = 0
-    const session = new Session(SessionId('s-erasure'))
+    const session = makeSession(SessionId('s-erasure'))
     const secretText = 'SYNTHETIC_ERASED_MEMORY_PAYLOAD_DO_NOT_LEAK'
     session.append('system/message', { message: createSystemMessage('sys') }, APPEND)
     session.append('turn/start', { turn: 1 })
@@ -227,7 +229,7 @@ describe('P0-2: compaction erasure sync & context-overflow safety', () => {
   })
 
   it('compactNow fails closed if forget() cannot verify deleted memories', async () => {
-    const session = new Session(SessionId('s-fail-closed'))
+    const session = makeSession(SessionId('s-fail-closed'))
     session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'data '.repeat(250) }] }), APPEND)
     const { engine, upstreamCalls } = makeCompactionHarness({
       kinService: {
@@ -249,7 +251,7 @@ describe('P0-2: compaction erasure sync & context-overflow safety', () => {
   })
 
   it('compactIfNeeded(context-overflow) prunes oversized current-turn tool results and skips re-summarizing a small prior checkpoint', async () => {
-    const session = new Session(SessionId('s-overflow-prune'))
+    const session = makeSession(SessionId('s-overflow-prune'))
     session.append('system/message', { message: createSystemMessage('sys') }, APPEND)
     session.append('user/message', createUserMessage({
       content: [{ type: 'text', text: VALID_CHECKPOINT }],
@@ -285,7 +287,7 @@ describe('P0-2: compaction erasure sync & context-overflow safety', () => {
   })
 
   it('compactIfNeeded(context-overflow) backs off unbalanced mid-tool boundary and keeps pruned earlier tool results contiguous', async () => {
-    const session = new Session(SessionId('s-overflow-balanced'))
+    const session = makeSession(SessionId('s-overflow-balanced'))
     session.append('system/message', { message: createSystemMessage('sys') }, APPEND)
     // Earlier Turn 1: balanced user + tool exchange (with a large tool result that will be pruned) + an unbalanced trailing tool-call before Turn 2.
     session.append('turn/start', { turn: 1 })

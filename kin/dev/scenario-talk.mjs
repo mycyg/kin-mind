@@ -29,7 +29,7 @@ class Chat extends LlmAdapter {
     // The tool whose answer she is reading, if any: the call in her last message.
     const answered = messages.findLast((m) => m.role === 'assistant')?.content.find((block) => block.type === 'tool-call')?.name
     const result = last?.role === 'tool' ? textOf(last) : null
-    this.requests.push({ purpose: options.purpose, tools: (options.tools ?? []).map((tool) => tool.name), system: messages[0]?.role === 'system' ? textOf(messages[0]) : '',
+    this.requests.push({ purpose: options.purpose, tools: (options.tools ?? []).map((tool) => tool.name), system: messages.filter((m) => m.role === 'system').map(textOf).join('\n'),
       said, notes, answered, result })
     // A wish: her state first (its revision and version), then the wish; host fills current-turn evidence_ids automatically.
     const wish = (expires) => call('manage_desire', { request: {

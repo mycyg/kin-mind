@@ -99,8 +99,9 @@ try {
   writeFileSync(join(root, 'conversations.json'), JSON.stringify({ desk: JSON.parse(desk), hong: JSON.parse(hong), toOwner }, null, 2))
   // Her intimacy is in what she brings to the owner, her note in the owner's recall at the desk; 小红's own recall,
   // asked about the same thing, finds neither.
-  checks['the owner-only side (intimacy, her private note) reaches the owner, never 小红'] = toOwner.some((facts) => facts.includes('色色值'))
-    && desk.includes('替主人保密') && hong.includes('kin_recall') && !hong.includes('色色值') && !hong.includes('替主人保密')
+  const hasIntimacy = (text) => text.includes('色色值') || text.includes('余韵：刚才的心动还没平复')
+  checks['the owner-only side (intimacy, her private note) reaches the owner, never 小红'] = toOwner.some(hasIntimacy)
+    && desk.includes('替主人保密') && hong.includes('kin_recall') && !hasIntimacy(hong) && !hong.includes('替主人保密')
 
   // ── The family group ──────────────────────────────────────────────────────────────────────────────
   onFeishu('oc_family', 'ou_hong', '今晚吃什么呀', { kind: 'group' })

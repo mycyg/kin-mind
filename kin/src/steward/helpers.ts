@@ -19,9 +19,12 @@ import { expandRootPath, isSafeReadablePath } from './workspace-watch.js'
 /** The DSH preset of the owner's own coding sessions — shell, files, web — which every worker of hers runs. */
 export const WORKER_PRESET = 'standard'
 
-const READ_ONLY_WORKSPACE_TOOLS = new Set(['read', 'read_image', 'glob', 'grep', 'web_search', 'web_fetch'])
+const READ_ONLY_WORKSPACE_TOOLS = new Set(['read', 'read_image', 'glob', 'grep', 'web_search', 'web_fetch', 'structured_output'])
 const READ_WRITE_WORKSPACE_TOOLS = new Set([...READ_ONLY_WORKSPACE_TOOLS, 'write', 'edit'])
-const BASH_WORKSPACE_EXTRA_TOOLS = new Set(['bash', 'skill', 'todo', 'subagent', 'subagent_control', 'present'])
+const BASH_WORKSPACE_EXTRA_TOOLS = new Set([
+  'bash', 'skill', 'todo', 'todo_write', 'subagent', 'subagent_fork', 'subagent_control',
+  'list_agents', 'send_message', 'wait_agent', 'list_subagent_models', 'present',
+])
 const READ_PATH_TOOLS = new Set(['read', 'read_image', 'glob', 'grep'])
 const WRITE_PATH_TOOLS = new Set(['write', 'edit'])
 const EXPLICIT_PATH_TOOLS = new Set(['read', 'read_image', 'write', 'edit'])
@@ -179,8 +182,10 @@ export function helpers(host: Host, permit: Permit): Helpers {
         : scope.allowWrite ? 'read/read_image/glob/grep/write/edit/web' : 'read/read_image/glob/grep/web'
       return { kind: 'deny', reason: `Workspace exploration allows only ${allowedList} tools (blocked ${exec.name}).` }
     }
-    if (exec.name === 'web_search' || exec.name === 'web_fetch' || exec.name === 'skill'
-      || exec.name === 'todo' || exec.name === 'subagent' || exec.name === 'subagent_control' || exec.name === 'present') {
+    if (exec.name === 'structured_output' || exec.name === 'web_search' || exec.name === 'web_fetch' || exec.name === 'skill'
+      || exec.name === 'todo' || exec.name === 'todo_write' || exec.name === 'subagent' || exec.name === 'subagent_fork'
+      || exec.name === 'subagent_control' || exec.name === 'list_agents' || exec.name === 'send_message'
+      || exec.name === 'wait_agent' || exec.name === 'list_subagent_models' || exec.name === 'present') {
       return next()
     }
     const args = (exec.arguments && typeof exec.arguments === 'object') ? exec.arguments as Record<string, unknown> : {}

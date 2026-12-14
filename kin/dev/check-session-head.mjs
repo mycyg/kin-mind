@@ -3,7 +3,7 @@ import { build } from 'esbuild'
 import { rmSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { createSystemMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
-import { Session } from '@deepseek-ai/dsh-session'
+import { createTestSession } from '../test/helpers/session.mjs'
 import { sessionFormatCatalog } from '@deepseek-ai/dsh-session-format-catalog'
 
 const conversationOutput = fileURLToPath(new URL('../.session-head-conversations-check.mjs', import.meta.url))
@@ -29,23 +29,23 @@ try {
   }
   const late = number([user(), ...turn])
   assert.throws(() => validate(late), /system\/message requires a protected first surface head/)
-  const blank = Session.create(header.id, [], header, 0)
+  const blank = createTestSession(header.id, [], header, 0)
   const blankBefore = JSON.stringify(blank.snapshotEvents())
   assert.throws(() => assertReceiptSurfaceReady(blank), error => error instanceof ReceiptSurfaceNotReadyError && /receipt write deferred/.test(error.message))
   assert.equal(JSON.stringify(blank.snapshotEvents()), blankBefore)
-  const earlyNotice = Session.create(header.id, number([user()]), header, 0)
+  const earlyNotice = createTestSession(header.id, number([user()]), header, 0)
   assert.throws(() => assertReceiptSurfaceReady(earlyNotice), /receipt write deferred/)
   const readyEvents = number(turn)
   validate(readyEvents)
-  const ready = Session.create(header.id, readyEvents, header, 0)
+  const ready = createTestSession(header.id, readyEvents, header, 0)
   assert.doesNotThrow(() => assertReceiptSurfaceReady(ready))
   validate(number([...turn, user()]))
   const emptyHead = structuredClone(turn)
   emptyHead[2].data.message = createSystemMessage('')
-  assert.doesNotThrow(() => assertReceiptSurfaceReady(Session.create(header.id, number(emptyHead), header, 0)))
+  assert.doesNotThrow(() => assertReceiptSurfaceReady(createTestSession(header.id, number(emptyHead), header, 0)))
   const { Conversations } = await import(conversationOutput)
   let appended = 0, flushed = 0, maintained = 0
-  const appSession = Session.create(header.id, [], header, 0)
+  const appSession = createTestSession(header.id, [], header, 0)
   appSession.append = () => { appended++; throw new Error('Unexpected append') }
   const agent = { session: appSession, whenIdle: async () => {}, runMaintenance: async job => { maintained++; return job() } }
   const host = {

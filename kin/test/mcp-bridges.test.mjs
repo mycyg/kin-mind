@@ -186,7 +186,7 @@ describe('external scoped MCP bridges', () => {
       ])
 
       const client = new bridgesMod.StreamableMcpClient(() => configs, () => {})
-      const registered = []
+      let includedRegistry = null
       const fakeService = {
         listConfigs: () => configs,
         isActive: (id) => configs.some((b) => b.id === id && b.enabled),
@@ -203,8 +203,8 @@ describe('external scoped MCP bridges', () => {
         kin: { scopeOf: (sid) => scopes[sid] ?? { channel: 'app', recipient_person_id: 'person:person_b', conversation_key: 'unknown' } },
         kinMcpBridges: fakeService,
         tools: {
-          register(def, options) {
-            registered.push({ def, options })
+          include(registry) {
+            includedRegistry = registry
             return () => {}
           },
         },
@@ -213,36 +213,40 @@ describe('external scoped MCP bridges', () => {
       }
 
       await presetMod.apply(fakeCtx)
+      assert.ok(includedRegistry, 'expected preset to contribute a scoped registry via ctx.tools.include()')
 
-      // login_start was denied; read_metric + private_action registered
-      const names = registered.map((r) => r.def.name).sort()
-      assert.deepEqual(names, ['ext_control_private_action', 'ext_status_read_metric'])
+      // login_start was denied; read_metric + private_action registered in unscoped catalog
+      const unscoped = includedRegistry.getAll()
+      assert.deepEqual(unscoped.map((d) => d.name).sort(), ['ext_control_private_action', 'ext_status_read_metric'])
 
-      const statusReg = registered.find((r) => r.def.name === 'ext_status_read_metric')
-      const controlReg = registered.find((r) => r.def.name === 'ext_control_private_action')
+      // Visibility check via scoped registry getAll(agent) and get(name, agent)
+      const ownerScope = { session: { id: 'sess-owner' } }
+      const otherScope = { session: { id: 'sess-other' } }
+      const groupScope = { session: { id: 'sess-group' } }
 
-      // Visibility check via step-time `when` predicate
-      assert.equal(statusReg.options.when({ agent: { session: { id: 'sess-owner' } } }), true)
-      assert.equal(statusReg.options.when({ agent: { session: { id: 'sess-other' } } }), true)
-      assert.equal(statusReg.options.when({ agent: { session: { id: 'sess-group' } } }), true)
+      assert.deepEqual(includedRegistry.getAll(ownerScope).map((d) => d.name).sort(), ['ext_control_private_action', 'ext_status_read_metric'])
+      assert.deepEqual(includedRegistry.getAll(otherScope).map((d) => d.name).sort(), ['ext_status_read_metric'])
+      assert.deepEqual(includedRegistry.getAll(groupScope).map((d) => d.name).sort(), ['ext_status_read_metric'])
+      assert.ok(includedRegistry.get('ext_control_private_action', ownerScope))
+      assert.equal(includedRegistry.get('ext_control_private_action', otherScope), undefined)
+      assert.equal(includedRegistry.get('ext_control_private_action', groupScope), undefined)
 
-      assert.equal(controlReg.options.when({ agent: { session: { id: 'sess-owner' } } }), true)
-      assert.equal(controlReg.options.when({ agent: { session: { id: 'sess-other' } } }), false)
-      assert.equal(controlReg.options.when({ agent: { session: { id: 'sess-group' } } }), false)
+      const statusDef = includedRegistry.get('ext_status_read_metric', otherScope)
+      const controlDef = includedRegistry.get('ext_control_private_action', ownerScope)
 
       // Execute status tool from another person's session -> succeeds over SSE
-      const statusOut = await statusReg.def.execute({}, { agent: { session: { id: 'sess-other' } } })
+      const statusOut = await statusDef.execute({}, { agent: otherScope })
       assert.equal(statusOut.content[0].text, 'ok:read_metric')
 
       // Execute owner-private tool from group session -> fail-closed (rejects) without hitting upstream!
       await assert.rejects(
-        () => controlReg.def.execute({ level: 50 }, { agent: { session: { id: 'sess-group' } } }),
+        () => controlDef.execute({ level: 50 }, { agent: groupScope }),
         /当前对话不能使用这个工具/,
       )
       assert.equal(mock.calls.filter((c) => c.tool === 'private_action').length, 0)
 
       // Execute owner-private tool from owner private session -> succeeds!
-      const allowedOut = await controlReg.def.execute({ level: 50 }, { agent: { session: { id: 'sess-owner' } } })
+      const allowedOut = await controlDef.execute({ level: 50 }, { agent: ownerScope })
       assert.equal(allowedOut.content[0].text, 'ran:private_action:50')
       assert.equal(mock.calls.filter((c) => c.tool === 'private_action').length, 1)
     } finally {

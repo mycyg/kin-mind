@@ -5,7 +5,8 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { createTestSession as makeSession } from './helpers/session.mjs'
 
 const kinRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const tempRoot = mkdtempSync(join(kinRoot, '.test-person-impressions-'))
@@ -266,7 +267,7 @@ describe('preset.ts: KV-cache-safe system prompt, cold-restart dedup, compaction
   }
 
   it('deduplicates across live turns, hydrates across cold restarts, resets on compaction/end, and keeps system prompt immutable', async () => {
-    const session = new Session(SessionId('s-imp-lifecycle'))
+    const session = makeSession(SessionId('s-imp-lifecycle'))
     let currentAnswer = makeAnswer({
       mood: '平静',
       traits: ['细心'],
@@ -362,7 +363,7 @@ describe('preset.ts: KV-cache-safe system prompt, cold-restart dedup, compaction
   })
 
   it('redacts old kin-context blocks via KinModel when an impression source_id is erased and re-hydrates cleanly after restart', async () => {
-    const session = new Session(SessionId('s-imp-erasure'))
+    const session = makeSession(SessionId('s-imp-erasure'))
     const erased = new Map()
     let answer = makeAnswer({
       people: [

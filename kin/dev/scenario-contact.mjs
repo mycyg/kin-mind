@@ -224,7 +224,7 @@ async function run(ctx, config, { wechat, chat, arrive, spoken }) {
   report.mingUnknown = await until(() => deliveries().find((d) => d.kind === 'contact' && d.recipient !== 'person:person_a' && d.state === 'unknown'), 240_000)
   wechat.known = true
   report.ownerContact = await until(async () => (await events(ctx, app)).find((e) => e.source === 'kin-said' && e.text.includes('想你啦')), 480_000)
-  report.drafts = chat.drafts.map((d) => ({ who: /对方是(\S+?)。/.exec(d.user)?.[1], intimate: d.user.includes('色色值') }))
+  report.drafts = chat.drafts.map((d) => ({ who: /对方是(\S+?)。/.exec(d.user)?.[1], intimate: d.user.includes('色色值') || d.user.includes('余韵：刚才的心动还没平复') }))
 
   // In the owner's view her intimate side shows; in 小明's it does not.
   const view = async (recipient) => (await ctx.kin.mind.call('memory-context', {
@@ -241,7 +241,7 @@ async function run(ctx, config, { wechat, chat, arrive, spoken }) {
   }, 480_000)
   report.mingSends = wechat.sent.filter((s) => s.chat === 'wx-ming')
   report.checked = wechat.checked
-  report.drafts = chat.drafts.map((d) => ({ who: /对方是(\S+?)。/.exec(d.user)?.[1], intimate: d.user.includes('色色值') }))
+  report.drafts = chat.drafts.map((d) => ({ who: /对方是(\S+?)。/.exec(d.user)?.[1], intimate: d.user.includes('色色值') || d.user.includes('余韵：刚才的心动还没平复') }))
   report.contactCore = (await ctx.kin.mind.call('liveness-facts')).last ?? null
 
   // Quiet hours: the harness sets them around now; a relay asked for then waits for them to end.

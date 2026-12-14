@@ -8,7 +8,8 @@ import { Context } from '@deepseek-ai/cordis'
 import {
   ToolCallId, createAssistantMessage, createSystemMessage, createToolResultMessage, createUserMessage,
 } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { createTestSession as makeSession } from './helpers/session.mjs'
 
 const kinRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const tempRoot = mkdtempSync(join(kinRoot, '.test-wave34-'))
@@ -282,7 +283,7 @@ describe('Wave 3B: BPE LRU cache, fast-path skip, turn IPC reduction & compactio
     assert.ok(renderedMem.rests.includes('src_42'))
 
     // replyNoteContext: when live process observed empty private_note (knownStepNote === false), 0 Core IPC reads!
-    const s = new Session(SessionId('s-note-skip'))
+    const s = makeSession(SessionId('s-note-skip'))
     s.append('turn/start', { turn: 1 })
     s.append('step/start', { turn: 1, step: 1 })
     let reads = 0
@@ -318,6 +319,7 @@ describe('Wave 3B: BPE LRU cache, fast-path skip, turn IPC reduction & compactio
     // Verify summarize() strips leading system message while preserving kin-context source metadata.
     let capturedRequest
     const cmpCtx = new Context()
+    cmpCtx.sessionProjections = { register: () => Promise.resolve({ read: () => undefined }) }
     cmpCtx.llm = {
       async *stream(req) {
         capturedRequest = req
@@ -329,7 +331,7 @@ describe('Wave 3B: BPE LRU cache, fast-path skip, turn IPC reduction & compactio
     }
     const engine = new compactionMod.default(cmpCtx, { auto: false, modelPolicies: [], summarizationProvider: 'kin', summarizationModel: 'task' })
 
-    const s = new Session(SessionId('s-cmp'))
+    const s = makeSession(SessionId('s-cmp'))
     await engine.summarize({
       messages: [
         createSystemMessage('HUGE SYSTEM PERSONA PROMPT THAT MUST BE STRIPPED'),
@@ -695,7 +697,7 @@ if (args.includes('worker')) {
           if (k === 'sessionController') return {
             create: async ({ cwd }) => {
               const id = 's-w4-worker'
-              const s = new Session(SessionId(id))
+              const s = makeSession(SessionId(id))
               agents.set(id, {
                 session: s, status: 'running', cwd,
                 send: (msg) => sentMessages.push(msg),

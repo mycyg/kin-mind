@@ -1,3 +1,13 @@
+## 2026-12-14 — Upgrade `dsh-kin` to DeepSeek Harness `0.3.0-rc.1`
+
+- **Adapt runtime, model catalog, and scoped MCP bridges for DSH `0.3.0-rc.1`** (`kin/package.json`, `kin/package-lock.json`, `kin/src/index.ts`, `kin/src/mcp-bridges/preset.ts`):
+  - Bump `engines.dsh` (`>=0.3.0-rc.1 <0.4.0`), `@deepseek-ai/cordis` (`~4.2.0`), `@deepseek-ai/schemastery` (`~3.20.0`), and all `@deepseek-ai/dsh-*` packages to `0.3.0-rc.1`, explicitly declaring `@deepseek-ai/dsh-compaction`, `@deepseek-ai/dsh-scope`, `@deepseek-ai/dsh-session-store`, and `@deepseek-ai/dsh-session-data`.
+  - Replace removed `sessionController.modelCatalog()` with `buildModelCatalog()` over `ctx.llm.listProviders()`, `ctx.llm.listModels()`, `ctx.llm.resolveModelInfo()`, and `agentDefaultModel.currentSelection()`, preserving the settings catalog schema and 5-minute stale-while-revalidate cache.
+  - Migrate scoped external MCP bridge visibility in `kin/src/mcp-bridges/preset.ts` from removed 2-arg `ctx.tools.register(tool, { when })` to DSH `0.3.0`'s scoped `ctx.tools.include({ get, getAll })`, while retaining defense-in-depth fail-closed scope verification inside `call()`.
+- **Fix scoped helper tool allowlist and update tests/E2E harness for `0.3.0-rc.1`** (`kin/src/steward/helpers.ts`, `kin/test/helpers/session.mjs`, `kin/test/*.test.mjs`, `kin/dev/*.mjs`):
+  - Allow `structured_output` and DSH `0.3.0` helper tools (`todo_write`, `subagent_fork`, `list_agents`, `send_message`, `wait_agent`, `list_subagent_models`) in `kin/src/steward/helpers.ts` so scoped creation helpers complete cleanly instead of getting blocked on final output submission.
+  - Update test session factories and dev E2E suites for `@deepseek-ai/dsh-session-store` (`Session.fromData`), `BasicCompactionEngine` `sessionProjections`, `@deepseek-ai/dsh-tool-registry-native`, appended `system/message` live-update deltas, and owner-private lingering echo checks.
+
 ## 2026-12-12 — Rebalance intimacy drive, mood/lingering surfacing, and energy configuration bounds
 
 - **Coordinate intimacy drive with resting, decline cooldowns, flirtation, and mood** (`core/src/kin_mind/drives.py`, `core/src/kin_mind/moment.py`, `core/src/kin_mind/profile.py`, `core/src/kin_mind/appraisal.py`, `core/tests/business/test_life_drives.py`):

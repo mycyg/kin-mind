@@ -7,7 +7,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
   ToolCallId, createAssistantMessage, createToolResultMessage, createUserMessage,
 } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { createTestSession as makeSession } from './helpers/session.mjs'
 
 const kinRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const tempRoot = mkdtempSync(join(kinRoot, '.test-wave2-'))
@@ -503,7 +504,7 @@ describe('Wave 2.4: steward work, preset, explore, helpers, create, permission &
     const agents = new Map()
     let flushed = 0
     const followups = []
-    const mainSession = new Session(SessionId('s-main'))
+    const mainSession = makeSession(SessionId('s-main'))
     agents.set('s-main', {
       session: mainSession,
       status: 'idle',
@@ -526,7 +527,7 @@ describe('Wave 2.4: steward work, preset, explore, helpers, create, permission &
           if (k === 'sessionController') return {
             create: async ({ cwd }) => {
               const id = `s-work-${nextWorkNum++}`
-              const s = new Session(SessionId(id))
+              const s = makeSession(SessionId(id))
               agents.set(id, {
                 session: s, status: 'running', cwd,
                 followup() {}, send() {}, cancel() {}, model: { select() {} },
@@ -560,7 +561,7 @@ describe('Wave 2.4: steward work, preset, explore, helpers, create, permission &
     writeFileSync(join(item.folder, 'notes.md'), 'hello output')
 
     // Simulate a descendant teammate session emitting approval/asked, routed to lead Work item!
-    const teammateSession = new Session(SessionId('s-teammate-1'), undefined, {
+    const teammateSession = makeSession(SessionId('s-teammate-1'), undefined, {
       version: 4, id: SessionId('s-teammate-1'), createdAt: Date.now(), cwd: item.folder, parentSession: SessionId(item.id), isSeeded: false,
     })
     teammateSession.append('approval/asked', { id: 'appr-team-1234', toolName: 'bash', reason: 'run script' })
@@ -582,7 +583,7 @@ describe('Wave 2.4: steward work, preset, explore, helpers, create, permission &
   })
 
   it('steward/preset avoids concluding turn prematurely when parallel handoff calls exist', () => {
-    const s1 = new Session(SessionId('s-single'))
+    const s1 = makeSession(SessionId('s-single'))
     s1.append('step/start', { turn: 1, step: 1 })
     s1.append('assistant/message', {
       turn: 1, step: 1,
@@ -596,7 +597,7 @@ describe('Wave 2.4: steward work, preset, explore, helpers, create, permission &
     }, { surfaceOp: 'append' })
     assert.equal(stewardPresetMod.spokeOnlyAsyncHandoff({ session: s1 }), true)
 
-    const s2 = new Session(SessionId('s-parallel'))
+    const s2 = makeSession(SessionId('s-parallel'))
     s2.append('step/start', { turn: 1, step: 1 })
     s2.append('assistant/message', {
       turn: 1, step: 1,
@@ -619,11 +620,11 @@ describe('Wave 2.4: steward work, preset, explore, helpers, create, permission &
 
     let toolResultHandler
     const agents = new Map()
-    const ownSession = new Session(SessionId('s-own'))
-    const childSession = new Session(SessionId('s-helper-1'), undefined, {
+    const ownSession = makeSession(SessionId('s-own'))
+    const childSession = makeSession(SessionId('s-helper-1'), undefined, {
       version: 4, id: SessionId('s-helper-1'), createdAt: Date.now(), cwd: tempRoot, parentSession: SessionId('s-own'), isSeeded: false,
     })
-    const grandSession = new Session(SessionId('s-grand-1'), undefined, {
+    const grandSession = makeSession(SessionId('s-grand-1'), undefined, {
       version: 4, id: SessionId('s-grand-1'), createdAt: Date.now(), cwd: tempRoot, parentSession: SessionId('s-helper-1'), isSeeded: false,
     })
     agents.set('s-own', { session: ownSession })
@@ -732,7 +733,7 @@ describe('Wave 2.4: steward work, preset, explore, helpers, create, permission &
       route: () => {},
       body: async (r) => r.json(),
     })
-    assert.doesNotThrow(() => permit(new Session(SessionId('s-perm')), 'workspace-write'))
+    assert.doesNotThrow(() => permit(makeSession(SessionId('s-perm')), 'workspace-write'))
   })
 
   it('talk/index re-reads projected state per due reply and talk/preset holds reply before merge & guards kin_note target', async () => {
@@ -751,7 +752,7 @@ describe('Wave 2.4: steward work, preset, explore, helpers, create, permission &
       ctx: {
         provide: () => {},
         get: (k) => {
-          if (k === 'sessionController') return { resolveAgent: async () => ({ agent: { session: new Session(SessionId('s-1')), followup() {} } }) }
+          if (k === 'sessionController') return { resolveAgent: async () => ({ agent: { session: makeSession(SessionId('s-1')), followup() {} } }) }
           if (k === 'sessions') return { flush: async () => {} }
           return undefined
         },
@@ -792,7 +793,7 @@ describe('Wave 2.4: steward work, preset, explore, helpers, create, permission &
     const tools = new Map()
     const held = []
     let savedNote = null
-    const s = new Session(SessionId('s-talk'))
+    const s = makeSession(SessionId('s-talk'))
     s.append('turn/start', { turn: 1 })
     s.append('user/message', createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'first' }] }), { surfaceOp: 'append' })
     s.append('user/message', createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'second' }] }), { surfaceOp: 'append' })
@@ -847,7 +848,7 @@ describe('Wave 2.5: preset serialization, host HTTP 400 / pre-validation & rotat
     const listeners = new Map()
     const ingestCalls = []
     let recordedSeq = 0
-    const s = new Session(SessionId('s-preset-w2'))
+    const s = makeSession(SessionId('s-preset-w2'))
     const msg1 = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'hello' }] })
     s.append('turn/start', { turn: 1 })
     s.append('user/message', msg1, { surfaceOp: 'append' })

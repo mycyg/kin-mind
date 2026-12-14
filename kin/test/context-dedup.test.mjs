@@ -5,7 +5,8 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { createTestSession as makeSession } from './helpers/session.mjs'
 
 const kinRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const tempRoot = mkdtempSync(join(kinRoot, '.test-context-dedup-'))
@@ -264,7 +265,7 @@ describe('preset.ts: filterElsewhere, cold-restart full hydration & legacy sessi
   }
 
   it('hydrates header, moment delta, standing, and elsewhere across cold restarts (including legacy pre-patch blocks)', async () => {
-    const session = new Session(SessionId('s-legacy-hydrate'))
+    const session = makeSession(SessionId('s-legacy-hydrate'))
     const nowIso = new Date().toISOString()
     // Seed a legacy pre-patch kin-context block (no source.mood / source.standing / source.here / source.elsewhereIds!)
     const legacyText = [
@@ -358,7 +359,7 @@ describe('preset.ts: filterElsewhere, cold-restart full hydration & legacy sessi
   })
 
   it('refreshes high-intimacy moment slots after 6 user turns without breaking back-to-back dedup', async () => {
-    const session = new Session(SessionId('s-intimacy-refresh'))
+    const session = makeSession(SessionId('s-intimacy-refresh'))
     const answer = {
       moment: [
         '此刻的状态：',
@@ -435,7 +436,7 @@ describe('talk/preset.ts & talk/index.ts: silent reply-choice recording & scoped
     const onStatus = statusListeners[0]
 
     // Case 1: Completed silent turn on a 2-bubble burst -> records silent on last input + merged on earlier input.
-    const s1 = new Session(SessionId('s-silent-1'))
+    const s1 = makeSession(SessionId('s-silent-1'))
     s1.append('turn/start', { turn: 1 })
     s1.append('user/message', createUserMessage({
       content: [{ type: 'text', text: '嗯\n先去忙了' }],
@@ -456,7 +457,7 @@ describe('talk/preset.ts & talk/index.ts: silent reply-choice recording & scoped
 
     // Case 2: Turn sent a sticker with no extra text -> must NOT record reply-choice(silent)!
     mindCalls.length = 0
-    const s2 = new Session(SessionId('s-silent-sticker'))
+    const s2 = makeSession(SessionId('s-silent-sticker'))
     s2.append('turn/start', { turn: 1 })
     s2.append('user/message', createUserMessage({
       content: [{ type: 'text', text: '哈哈' }],
@@ -577,7 +578,7 @@ describe('talk/preset.ts & talk/index.ts: silent reply-choice recording & scoped
     assert.deepEqual(r3.rests, ['mem_coffee_1', 'src_coffee_2'])
 
     // 4. Cold restart hydration from legacy kin-context block without memoryKeys prevents repeating legacy bullets
-    const legacySession = new Session(SessionId('s-legacy-mem-dedup'))
+    const legacySession = makeSession(SessionId('s-legacy-mem-dedup'))
     legacySession.append('user/message', createUserMessage({
       content: [{ type: 'text', text: '（当前对话：小光（微信，私聊））\n想起来的事：\n- 上次买了浅烘耶加雪菲' }],
       source: { kind: 'kin-context', form: 'snapshot', sections: [{ name: 'kin-context', text: '' }] },
@@ -662,7 +663,7 @@ describe('talk/preset.ts & talk/index.ts: silent reply-choice recording & scoped
 
     // 2. Preset places kin-context BEFORE spoken user message, suppresses self-recall of recent assistant turn,
     // and sends empty query for 2-char banter like "你先"
-    const s = new Session(SessionId('s-order-and-banter'))
+    const s = makeSession(SessionId('s-order-and-banter'))
     s.append('turn/start', { turn: 1 })
     s.append('user/message', createUserMessage({
       content: [{ type: 'text', text: '今天天气不错呀' }],

@@ -381,17 +381,70 @@ export function apply(ctx: Context, config: Config) {
     return opening.get(key)!
   }
 
+  interface CatalogModel {
+    id: string
+    name: string
+    description?: string
+    reasoning?: {
+      efforts: { id: string; name: string; description?: string }[]
+      defaultEffort?: string
+    }
+    badge?: unknown
+  }
+  interface CatalogGroup {
+    id: string
+    name: string
+    models: CatalogModel[]
+  }
+  interface ModelCatalog {
+    default: { provider: string; model: string; reasoningEffort?: string } | null
+    groups: CatalogGroup[]
+  }
+
+  const buildModelCatalog = async (): Promise<ModelCatalog> => {
+    const defaultSelection = ctx.get('agentDefaultModel')?.currentSelection() ?? null
+    const providers = ctx.llm.listProviders().filter((provider) => provider.id !== PROVIDER)
+    const settled = await Promise.all(providers.map(async (provider): Promise<CatalogGroup | null> => {
+      try {
+        const models = await ctx.llm.listModels(provider.id)
+        const entries = await Promise.all(models.map(async (entry): Promise<CatalogModel> => {
+          const resolved = await ctx.llm.resolveModelInfo(provider.id, entry.id)
+          const reasoning = resolved.reasoning === undefined ? undefined : {
+            efforts: resolved.reasoning.efforts.map((effort) => ({
+              id: effort.id,
+              name: effort.name,
+              ...(effort.description === undefined ? {} : { description: effort.description }),
+            })),
+            ...(resolved.reasoning.defaultEffort === undefined ? {} : { defaultEffort: resolved.reasoning.defaultEffort }),
+          }
+          return {
+            id: entry.id,
+            name: entry.name,
+            ...(entry.description === undefined ? {} : { description: entry.description }),
+            ...(reasoning === undefined ? {} : { reasoning }),
+            ...(entry.badge === undefined ? {} : { badge: entry.badge }),
+          }
+        }))
+        return entries.length ? { id: provider.id, name: provider.name, models: entries } : null
+      } catch {
+        return null
+      }
+    }))
+    return {
+      default: defaultSelection ? { ...defaultSelection } : null,
+      groups: settled.filter((group): group is CatalogGroup => group !== null),
+    }
+  }
+
   const CATALOG_TTL_MS = 5 * 60_000
-  let catalogCache: { value: Awaited<ReturnType<NonNullable<ReturnType<typeof ctx.get<'sessionController'>>>['modelCatalog']>> | null; at: number } | undefined
-  let catalogPending: Promise<NonNullable<typeof catalogCache>['value']> | undefined
+  let catalogCache: { value: ModelCatalog | null; at: number } | undefined
+  let catalogPending: Promise<ModelCatalog | null> | undefined
   const getCatalog = async (refresh = false) => {
     const fresh = !refresh && catalogCache && Date.now() - catalogCache.at < CATALOG_TTL_MS
     if (fresh) return catalogCache!.value
-    const controller = ctx.get('sessionController')
-    if (!controller) return null
     const fetchNow = () => {
       if (catalogPending) return catalogPending
-      catalogPending = controller.modelCatalog()
+      catalogPending = buildModelCatalog()
         .then((value) => { catalogCache = { value, at: Date.now() }; return value })
         .catch(() => catalogCache?.value ?? null)
         .finally(() => { catalogPending = undefined })

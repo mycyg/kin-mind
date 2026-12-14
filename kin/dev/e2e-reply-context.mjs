@@ -3,14 +3,15 @@ import assert from 'node:assert/strict'
 import { build } from 'esbuild'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { createTestSession } from '../test/helpers/session.mjs'
 import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 const dir = mkdtempSync(resolve('.note-context-'))
 await build({ stdin: { contents: "export * from './reply-context.ts'; export * from './models.ts'", resolveDir: resolve('src') }, outfile: join(dir, 'bundle.mjs'), bundle: true, packages: 'external', platform: 'node', format: 'esm' })
 const { replyNoteContext, toolNoteId, KinModel } = await import(join(dir, 'bundle.mjs'))
 let failures = 0
 const check = async (name, fn) => { try { await fn(); console.log('✓ ' + name) } catch (error) { failures++; console.error('✗ ' + name + '\n' + error.stack) } }
-const session = Session.create(SessionId('synthetic-notes'))
+const session = createTestSession(SessionId('synthetic-notes'))
 const appendStep = (turn, step = 1) => { session.append('turn/start', { turn }); session.append('step/start', { turn, step }) }
 const note = (id, text = '我刚才有点不舍，现在轻松些了。') => ({ id, at: '2026-01-01T00:00:00.000Z', text, evidence_ids: ['src_synthetic'] })
 try {
@@ -25,14 +26,14 @@ try {
     assert.equal(block.content[0].text.split(note('').text).length - 1, 1)
     assert.ok(!block.content[0].text.includes('reply_text')); assert.ok(!block.content[0].text.includes('provider'))
     session.append('user/message', block, { surfaceOp: 'append' })
-    const restored = Session.create(session.id, JSON.parse(JSON.stringify(session.snapshotEvents())))
+    const restored = createTestSession(session.id, JSON.parse(JSON.stringify(session.snapshotEvents())))
     assert.equal(await replyNoteContext(restored, async () => assert.fail('already appended note must not be fetched again')), undefined)
   })
   await check('compacted note markers remain durable and never reinsert the old package', async () => {
     const context = session.snapshotEvents().find(e => e.type === 'user/message' && e.data.source.noteIds)
     session.append('user/message', createUserMessage({ source: { kind: 'synthetic-summary' }, content: [{ type: 'text', text: 'A checkpoint retains the earlier subjective feeling as a feeling, not a fact.' }] }),
       { surfaceOp: { op: 'replace', startSeq: context.seq, endSeq: context.seq }, sourceEventSeqs: [context.seq] })
-    const restored = Session.create(session.id, JSON.parse(JSON.stringify(session.snapshotEvents())))
+    const restored = createTestSession(session.id, JSON.parse(JSON.stringify(session.snapshotEvents())))
     assert.equal(await replyNoteContext(restored, async () => assert.fail('compacted note must not be reinjected')), undefined)
   })
   await check('a failed read stays recoverable and tool notes do not mutate the call/result prefix', async () => {
@@ -48,7 +49,7 @@ try {
     assert.deepEqual(requested, ['note:synthetic-notes:1001:1', id]); assert.deepEqual(block.source.noteIds, [id])
     assert.deepEqual(session.snapshotEvents(), before)
     session.append('user/message', block, { surfaceOp: 'append' })
-    const restored = Session.create(session.id, session.snapshotEvents())
+    const restored = createTestSession(session.id, session.snapshotEvents())
     let reads = 0
     assert.equal(await replyNoteContext(restored, async key => { reads++; assert.notEqual(key, id); return { notes: [] } }), undefined)
     assert.equal(reads, 1)

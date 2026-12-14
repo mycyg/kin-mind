@@ -2,11 +2,14 @@
 import assert from 'node:assert/strict'
 import { Context } from '@deepseek-ai/cordis'
 import LlmRuntime, { LlmAdapter, createUserMessage, createAssistantMessage, assistantStreamChunks } from '@deepseek-ai/dsh-llm'
-import SessionStore, { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId, checkSessionLog } from '@deepseek-ai/dsh-session'
+import { ArraySessionData, SessionDataService } from '@deepseek-ai/dsh-session-data'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import { createTestSession } from '../test/helpers/session.mjs'
 import Projections from '@deepseek-ai/dsh-session-projection'
 import Agents from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
-import * as Executor from '@deepseek-ai/dsh-tool-executor-native'
+import * as Executor from '@deepseek-ai/dsh-tool-registry-native'
 import Tools from '@deepseek-ai/dsh-tools'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
@@ -31,18 +34,23 @@ class Synthetic extends LlmAdapter {
     yield { type: 'finish', reason: partial && options.purpose !== 'compaction' ? { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'Synthetic late overflow' } } : { kind: 'stop' } }
   }
 }
+class MemorySessionData extends SessionDataService {
+  async createData(header, options = {}) {
+    return new ArraySessionData(checkSessionLog(header.id, header, options.seed, options.inheritedEventCount, 'snapshot'), this)
+  }
+}
 const ctx = new Context()
 try {
-  for (const plugin of [SessionStore, Projections, LlmRuntime, Agents, Tools, TokenMeter]) {
+  for (const plugin of [MemorySessionData, SessionStore, Projections, LlmRuntime, Agents, Tools, TokenMeter]) {
     if (plugin === Tools) await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false, includeRuntimeContext: true })
     await ctx.plugin(plugin)
   }
   await ctx.plugin(Executor)
-  await ctx.plugin(AgentLoop, { agents: [], maxParallelToolCalls: 10 })
+  await ctx.plugin(AgentLoop, { maxParallelToolCalls: 10 })
   await ctx.plugin(KinCompaction, { thresholdRatio: 0.9, headroomTokens: 32768, maxTokens: 16384 })
   ctx.llm.registerAdapter(['synthetic'], new Synthetic())
   ctx.llm.registerAdapter(['kin'], new KinModel(ctx, () => [{ provider: 'synthetic', model: 'synthetic' }]))
-  const seed = Session.create(SessionId('synthetic-seed'))
+  const seed = createTestSession(SessionId('synthetic-seed'))
   for (let turn = 1; turn <= 4; turn++) {
     seed.append('turn/start', { turn })
     seed.append('user/message', createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '汉'.repeat(150000) }] }), { surfaceOp: 'append' })

@@ -2,7 +2,10 @@
 import assert from 'node:assert/strict'
 import { Context } from '@deepseek-ai/cordis'
 import LlmRuntime, { LlmAdapter, createUserMessage, createAssistantMessage, createSystemMessage } from '@deepseek-ai/dsh-llm'
-import SessionStore, { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import Projections from '@deepseek-ai/dsh-session-projection'
+import { createTestSession } from '../test/helpers/session.mjs'
 import { CompactionId } from '@deepseek-ai/dsh-compaction'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import Basic from '@deepseek-ai/dsh-compaction-basic'
@@ -26,7 +29,7 @@ class Synthetic extends LlmAdapter {
   }
 }
 function seed() {
-  const session = Session.create(SessionId('synthetic-continuity-' + Math.random()))
+  const session = createTestSession(SessionId('synthetic-continuity-' + Math.random()))
   session.append('system/message', { turn: 1, step: 1, message: createSystemMessage('You are the conversational companion. Answer the speaker warmly.') }, { surfaceOp: 'append' })
   for (let turn = 1; turn <= 3; turn++) {
     session.append('turn/start', { turn })
@@ -41,7 +44,7 @@ function seed() {
 }
 function harness() {
   const ctx = new Context()
-  new LlmRuntime(ctx); new SessionStore(ctx); new TokenMeter(ctx)
+  new LlmRuntime(ctx); new SessionStore(ctx); new Projections(ctx); new TokenMeter(ctx)
   // Detached synthetic sessions: durability is verified by JSON round-trip and fresh Session replay below.
   ctx.sessions.flush = async () => false
   ctx.llm.registerAdapter(['synthetic'], new Synthetic())
@@ -82,7 +85,7 @@ await check('cumulative checkpoint and untouched tail survive replacement and se
     const source = JSON.stringify(request.messages)
     assert.match(source, /blue notebook/); assert.match(source, /meeting is Saturday/)
     assert.deepEqual(session.snapshotEvents().slice(0, before.length), before, 'raw history is append-only')
-    const replay = Session.create(session.id, JSON.parse(JSON.stringify(session.snapshotEvents())))
+    const replay = createTestSession(session.id, JSON.parse(JSON.stringify(session.snapshotEvents())))
     assert.deepEqual(replay.deriveMessages(), session.deriveMessages())
     const visible = JSON.stringify(replay.deriveMessages())
     assert.match(visible, /blue notebook/); assert.match(visible, /meeting is Saturday/)
@@ -120,7 +123,7 @@ if (!process.env.KIN_COMPACTION_BASELINE) {
   await check('idle session over threshold auto-compacts after quiet window while smaller sessions stay untouched', async () => {
     const runIdle = async (threshold) => {
       const ctx = new Context()
-      new LlmRuntime(ctx); new SessionStore(ctx); new TokenMeter(ctx)
+      new LlmRuntime(ctx); new SessionStore(ctx); new Projections(ctx); new TokenMeter(ctx)
       ctx.sessions.flush = async () => false
       ctx.llm.registerAdapter(['synthetic'], new Synthetic())
       const engine = new Engine(ctx, { auto: true, headroomTokens: 1024, maxTokens: 2048, retainTokens: 4000, idleCompactTokens: threshold, idleCompactMs: 60 })
