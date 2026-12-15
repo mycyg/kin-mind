@@ -310,3 +310,9 @@ CI 首轮发现 contact 合成场景先等主人联系，再确认朋友的未�
 
 - 依赖升级至 `@deepseek-ai/cordis` `~4.2.0`、`@deepseek-ai/schemastery` `~3.20.0` 及全部 `@deepseek-ai/dsh-*` `0.3.0-rc.1`；`index.ts` 改用 `ctx.llm` 原生接口构建模型目录，`mcp-bridges/preset.ts` 改用 `ctx.tools.include()` 实现作用域工具隔离，`steward/helpers.ts` 补齐 `structured_output` 与 `0.3.0` 帮手工具放行。
 - 验证通过：`kin` 类型检查与构建 0 错、`npm test` **149/149** 单元测试 + 运行时检查全过、全部 **17 套** `e2e:all` 离线集成套件全过、隔离真实 DeepSeek API 全栈 E2E **12/12** 全过（覆盖工具调用、作用域 MCP 桥接隔离、`kin_persona` 追加式 `system/message` 增量更新、Steward 派活、Core 后台任务与客户端插件包）。
+
+
+## 2026-12-15 — 隔离式微信工作上下文、三层事件化记忆与专用只读查询接口
+
+- 新增纯 Python + `cryptography` SQLCipher 4 增量影子解密、`wx4_sqlcipher`/`wxr_sqlite`/`wx4_dir`/`moect_sqlite` 只读适配器、独立 `<dataDir>/wechat-archive.sqlite3` 与 `<dataDir>/wechat-vectors/`、L1→L2→L3 跨会话事件化记忆、纯云端 DeepSeek ASR（`hearCloud`）+ `memoryVision` VLM 富化、日常被动聊天隔离（屏蔽 `kin-wechat-observation`）、工作评估 `wechat_events_pulse`、前台 4 个 `kin_wechat_*` 工具、后台短命 loopback Token + `scripts/wechat-query.mjs` CLI 以及设置页「微信工作上下文」卡片。
+- 全量回归全部通过：Core Python `pytest -q` **1622 passed, 1 skipped, 0 failed**；`kin` `tsc --noEmit` 0 错、`npm run build` 通过、`npm test` **168/168 passed**（含 Node Host ↔ 真实 Python `Mind` ↔ 合成 SQLCipher 4 ↔ Loopback ↔ `wechat-query.mjs` 真实跨层端到端测试与 7 项 UI 测试）+ `check-runtime.mjs` 通过；`npm run e2e:all` 全部 **17 套 180/180 passed**；全文件隐私与密钥扫描 0 真实敏感数据泄露。

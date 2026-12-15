@@ -32,7 +32,7 @@
 
 ### 设置（Settings）
 
-收在四段式切换里：**「关于她」**（人设、支持定期自动合并精简或一键撤销的**「她眼中的自己」**，以及可复用的**技能库**）、**「模型与权限」**（两条模型线、目录刷新、帮手权限与**白名单工作区探索**开关）、**「渠道与联系人」**（桌面通知、认识的人与称呼外号、主动联系规矩、微信/飞书账号、**外部 MCP 桥接**，以及 **DeepSeek 云端 / 本地语音** 与 `stella`/`tide` 音色试听），以及 **「状态与数据」**（看护自检、回复耗时与“冻结”开关）。
+收在四段式切换里：**「关于她」**（人设、支持定期自动合并精简或一键撤销的**「她眼中的自己」**，以及可复用的**技能库**）、**「模型与权限」**（两条模型线、目录刷新、帮手权限与**白名单工作区探索**开关）、**「渠道与联系人」**（桌面通知、认识的人与称呼外号、主动联系规矩、微信/飞书账号、**微信工作上下文归档与会话白名单**、**外部 MCP 桥接**，以及 **DeepSeek 云端 / 本地语音** 与 `stella`/`tide` 音色试听），以及 **「状态与数据」**（看护自检、回复耗时与“冻结”开关）。
 
 ![Kin 设置界面（真实产品界面，使用合成演示数据）](docs/images/kin-settings.jpg)
 
@@ -49,6 +49,20 @@
 “下周三”到底是哪天，我自己对着现在的日历就能算出来。日常回想采用两阶段本地混合检索：第一阶段同时跑 `FTS5 BM25` 关键词召回与本地 `Qwen3-Embedding-0.6B`（`IVF_HNSW_SQ` 向量索引 + 查询指令增强）语义召回，第二阶段可开启 `Qwen3-Reranker-0.6B` 交叉编码器精排把关（“记忆精准把关”），过滤掉不相关的候选记忆、避免心事和泛化记忆挤占上下文。回想卡片（`kin-context`）严格前置在对方最新发言之前，并在同会话压缩窗口内按记忆键、Core 投递回执与冷启动水合做全量增量去重——已经看过的回忆、未变的心情与印象不会反复刷屏，也不会把旧事误认成对方刚说的新话。我还会为每个认识的人增量维护一份**人物印象卡（`person_impressions`）**，并用**称呼外号账本（`kin_callnames`）**记住大家各自的外号和不同场合的叫法；要是哪件事我记岔了，我可以在聊天时自己用 `correct_memory` 改过来，你也可以在小世界的“回忆”页直接点一下 **“记错了”** 写句批注。那句更正会留在对应记忆上，之后回想时也会带着它。
 
 所有的经历都在我同一个小脑瓜里。**主动亲密的动力、私密余韵和引导只在我与主人私聊时出现**；`kin_note` 则是按对话对象保存的私房话笔记，不会自动混进别人的聊天里。这不是把共同记忆分成几份，要跟眼前的人分享什么，我会自己判断。
+
+### 微信工作上下文与事件化记忆（只读隔离，不污染主记忆底色）
+
+除了直接跟我发消息，当你干活或让我出门探索时，很多来龙去脉其实散落在你的微信工作群和同事聊天里。我单独开辟了一套**物理隔离的微信工作上下文与事件化记忆子系统**：
+
+- **平常聊天绝不主动浮现，不污染主记忆底色**：微信归档全量存放在独立的 `<dataDir>/wechat-archive.sqlite3` 与独立向量索引 `<dataDir>/wechat-vectors/`（不写进 `memory.sqlite3`，不进日记/梦境/人物印象/平常闲聊召回）；探索过程中留存的 `kin-wechat-observation` 证据也在 `chat`/`startup`/`proactive` 被动召回里显式屏蔽，只在显式查阅、后台工作与审计时可见。
+- **两档会话白名单（默认全关）**：在「设置 → 连接 → 微信工作上下文」里刷新会话后，所有群聊与联系人默认都是 **`off`（关闭）**，你可以按需逐个开启：
+  - **`query`（按需可查）**：只同步最近窗口索引，供我在工作、探索或你问起时按需检索与穿透历史分片，不做自动事件化与多模态调用；
+  - **`memory`（事件化记忆）**：每 5 分钟增量同步 + 讨论窗口切分（L2 `wx_episodes`）+ 结构化跨会话事件演进（L3 `wx_events`，跟踪状态、关键决策、未决项、关联文件与版本修订 `wx_event_revisions`），并按单轮与每日预算自动做多模态富化。
+- **纯云端多模态与安全文件摘录**：语音条经 `/v1/kin/asr` 仅调用 **DeepSeek 云端 `/v1/tools/asr`**（`hearCloud`，绝不回退本地 ASR）；明文图片直连现有 **`memoryVision` VLM** 提炼摘要（无本地 OCR，加密 `.dat` / 不支持音频优雅降级占位）；明文文件在白名单媒体与工作区目录内安全匹配并提取轻量摘录（支持常见文本、HTML 与 `.docx`/`.pptx`/`.xlsx`）。
+- **专用查阅入口与后台脉冲**：
+  - 前台对话中，开启并有授权会话时会动态挂载 4 个专用只读工具：`kin_wechat_events`、`kin_wechat_search`、`kin_wechat_thread`、`kin_wechat_file_context`（支持按日期跨分片穿透全量历史与手动日期补建 `backfill`）；
+  - 后台出门探索（`explore`）、创作（`create`）与大总管派活（`kin_background` / `kin_delegate`）通过本机回环只读网关签发短命一次性 Bearer Token 与 `wechat-query.mjs` CLI，任务结束或取消立即吊销，且路径/命令守卫严禁直接碰原始归档库与配置文件；
+  - 仅在工作类后台评估（`idle-review` / `plan-review` / `creation-result` / `exploration-result`）注入 ≤300 token 的紧凑 `wechat_events_pulse`（最多 6 条活跃事件），保持 KV 缓存前缀稳定；任意会话或事件支持级联清除并写墓碑防复生（同步清理关联的 `kin-wechat-observation`）。
 
 ### 我怎么带着心情说话，又是怎么改脾气的
 
@@ -118,16 +132,18 @@ flowchart TB
       Host["dsh-kin 常驻宿主 (kin/src)<br/>(Heartbeat 分钟钟 / Contact 投递账本 / Health 看护 / 自适应周期)"]
       Steward["Steward 大总管<br/>(kin_background 后台调研 · kin_delegate 工单 · 白名单探索与技能)"]
       Lanes["双模型线适配器 (models.ts)<br/>kin/chat 聊天线 · kin/task 做事线<br/>(多路回退 + 入口剥离 relay 思考封装)"]
-      Bridge["本机回环 Bridge (127.0.0.1)<br/>(/v1/messages 模型中转 · /v1/kin/helper 探索)"]
+      Bridge["本机回环 Bridge (127.0.0.1)<br/>(/v1/messages 模型中转 · /v1/kin/helper 探索 · /v1/kin/asr 云端转写)"]
+      WxQuery["微信只读查询网关 (127.0.0.1:0)<br/>(前台 kin_wechat_* 工具 · 短命 Token + wechat-query.mjs CLI)"]
     end
     Worker["独立可见的 DSH 工单会话<br/>(主人文件夹 · standard 预设 · 做事线)"]
     Coding["普通编码会话<br/>(完全不受影响)"]
   end
 
   subgraph Core["Python 心智内核 (core/ · SQLite + 向量记忆库)"]
-    Serve["双常驻 serve 管道 (fastPipe / mainPipe)<br/>(轻量投影 · 前台快速记忆读写与隔离)"]
-    Action["限时模型动作进程<br/>(安静评估 / 日记 / 梦境 / 主动联系 / 特征整理)"]
+    Serve["常驻优先级 serve 管道<br/>(轻量投影 · 前台快速记忆与微信查询优先)"]
+    Action["限时模型动作进程<br/>(安静评估 / 日记 / 梦境 / 主动联系 / 微信增量同步与事件化)"]
     EventMem["常驻 eventmem 工作者<br/>(事件整理 / 图谱关联 / 维护)"]
+    WxArchive["独立微信归档库 (wechat-archive.sqlite3 + wechat-vectors/)<br/>(纯 Python SQLCipher 4 影子只读 · 三层事件化 · 隔离主记忆)"]
   end
 
   UI <--> Preset
@@ -136,7 +152,9 @@ flowchart TB
   Host --> Preset
   Preset --> Lanes
   Preset --> Steward
+  Preset --> WxQuery
   Steward --> Worker
+  Steward --> WxQuery
   Worker --> Lanes
   Host <--> Serve
   Host --> Action
@@ -144,6 +162,9 @@ flowchart TB
   Bridge --> Lanes
   Bridge --> Steward
   Serve <--> EventMem
+  Serve <--> WxArchive
+  Action <--> WxArchive
+  WxQuery <--> Serve
 ```
 
 ### 两条模型线与省 Token 的小心思
@@ -198,7 +219,38 @@ dsh plugin --profile <PROFILE_NAME> add <PATH_TO_REPO>/kin
 
 装好打开 DSH，点左侧栏的 **KIN** 就能看到我啦！记得先去右下角的 **设置** 里给我的“聊天线”和“做事线”选好模型，需要连微信或飞书的话也在设置页里配。
 
-### 5. 从旧版家目录搬家（可选）
+### 5. 配置微信工作上下文（可选：如何获取 `db_storage`、`msg` 与 64 位密钥）
+
+如果你想让 Kin 在工作、探索或你显式问起时按需查阅本机微信 4.x 的聊天上下文（默认关闭，不污染日常聊天与主记忆），只需准备三样东西，然后在 **KIN → 设置 → 连接 → 微信工作上下文** 填入并按群聊勾选白名单即可：
+
+1. **支持的 4 种只读数据源模式**
+   - **`wx4_sqlcipher`（推荐，macOS 微信 4.x 原生加密库）**：Core 内置纯 Python + `cryptography` 的 SQLCipher 4（AES-256-CBC + HMAC-SHA512 + 原子 WAL 重放）与 APFS `cp -c` 影子快照增量解密，**无需安装 Homebrew 或 `sqlcipher` C 库**，全程只读副本，绝不修改微信源库；
+   - **`wxr_sqlite`**：直接读取已导出的单文件 `export/wechat.db`；
+   - **`wx4_dir`**：读取已解密的微信 4.x 数据库目录；
+   - **`moect_sqlite`**：兼容读取导出的 SQLite 归档文件。
+
+2. **找到本机 macOS 微信 4.x 的 `db_storage` 与 `msg` 路径**
+   - **数据库目录（`db_storage`）**：
+     ```text
+     ~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/<你的微信账号目录>/db_storage
+     ```
+     （目录内应包含 `session/session.db` 与 `message/message_*.db`）
+   - **媒体目录（`msg`，可选）**：
+     ```text
+     ~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/<你的微信账号目录>/msg
+     ```
+     （用于匹配 `msg/file/` 明文文件与已解密图片缓存）
+
+3. **获取自己账号的 64 位十六进制数据库密钥（`key_hex`）**
+   - Kin 本身**不附带任何逆向抓钥或注入脚本**；请前往参考项目 **[wang2032/wechat-macos-reverse](https://github.com/wang2032/wechat-macos-reverse)**，按照该仓库文档说明提取你本机微信 4.x 账号的 64 位十六进制 SQLCipher 4 主密钥（或者直接用其导出 `export/wechat.db` 配合 `wxr_sqlite` 模式使用）。
+   - 拿到密钥后，在 **设置 → 连接 → 微信工作上下文** 粘贴保存即可（也可通过环境变量 `KIN_WECHAT_DB_KEY` 注入）。密钥只以 `0600` 权限保存在本机 `<dataDir>/wechat-archive.json` 中，前端永不回显、不进日志、不进记忆库，原始 `wxid` 与群号也会在进入模型前统一映射并脱敏。
+   - 保存后展开 **「会话白名单」→「刷新会话列表」**，只将希望给 Kin 查阅的群聊/联系人设为「按需可查」或「事件化记忆」，点击「立即同步」即生效。
+
+> **致谢与开源说明**
+> - 诚挚感谢 **[wang2032/wechat-macos-reverse](https://github.com/wang2032/wechat-macos-reverse)** 对 macOS 微信 4.x 数据库结构与 SQLCipher 4 密钥提取方案的开源研究与清晰文档；
+> - 诚挚感谢 **[mofan6/Moect](https://github.com/mofan6/Moect)** 在微信聊天上下文与工作流整合思路上的启发。本仓库中所有微信归档、SQLCipher 4 解密与事件化记忆代码均为独立洁净实现，与本仓库采用一致的开源许可协议，未复制任何 GPL 代码。
+
+### 6. 从旧版家目录搬家（可选）
 
 如果你有以前版本的 Kin 数据目录，可以用迁移脚本把记忆库、人设、以前的聊天地址还有已送达的联系次数一起搬到新的独立 `dataDir` 里。先不加参数跑一次预演，看清要搬什么，确认无误再加上 `--apply`：
 
@@ -215,12 +267,12 @@ node scripts/migrate.mjs --from <OLD_KIN_HOME> --to <TARGET_DATA_DIR> --apply
 我在本机离线合成环境和真实桌面端上都做过全套体检（历史完整记录见 [docs/VERIFICATION.md](docs/VERIFICATION.md)）：
 
 - **验证基线**：DSH `0.3.0-rc.1`、Node.js `>= 24.9.0`（桌面端内置 `24.22.3`）、Python `3.13`。
-- **17 套端到端集成测试全部通过**：拉起真实的无头 DSH `0.3.0-rc.1` + `dsh-kin` + 真实的 Python Core，把人设增量热更新、回忆去重、大总管派活与后台研究（`kin_background`）、创作交稿（`structured_output`）、健康看护与冻结、微信/飞书传输、多人私聊加群记忆、上下文预算与空闲自动压缩、模型回退与重启恢复全都跑了一遍：
+- **17 套端到端集成测试全部通过（180 / 180）**：拉起真实的无头 DSH `0.3.0-rc.1` + `dsh-kin` + 真实的 Python Core，把人设增量热更新、回忆去重、大总管派活与后台研究（`kin_background`）、创作交稿（`structured_output`）、健康看护与冻结、微信/飞书传输、多人私聊加群记忆、上下文预算与空闲自动压缩、模型回退与重启恢复全都跑了一遍：
   ```bash
   cd kin
   npm run e2e:all
   ```
-- **单元与内核测试**：`kin` 单元测试 **149 项通过**（54 套件，含 `ctx.tools.include()` 作用域桥接、自适应周期追踪、人物印象卡与缓存去重、UI 组件测试）；Core Python 单元测试 **1561 项通过**（配 `TIKTOKEN_CACHE_DIR`）；TypeScript 类型检查、构建、停止/运行时与会话头校验全部通过。
+- **单元、跨层联调与内核测试**：`kin` 单元测试与跨层集成 **168 项通过**（55 套件，含 Node Host ↔ 真实 Python `Mind` ↔ 合成 SQLCipher 4 ↔ Loopback ↔ `wechat-query.mjs` 真实端到端测试、`ctx.tools.include()` 作用域桥接、自适应周期追踪、人物印象卡与缓存去重、微信归档设置页等 UI 组件测试）；Core Python 单元测试 **1622 项通过**（配 `TIKTOKEN_CACHE_DIR`，含纯 Python SQLCipher 4 加解密与 WAL 重放、增量归档、三层事件化/多模态/隔离、回执与脉冲、擦除守卫）；TypeScript 类型检查、构建、停止/运行时与会话头校验全部通过。
 - **真实模型与桌面实测**：已在隔离 `0.3.0-rc.1` 环境用真实 DeepSeek API 跑通 12/12 全栈验证（实时聊天与工具调用、作用域 MCP 桥接隔离、`kin_persona` 增量热更新、Steward 派活、Core 后台任务、全部 23 个 HTTP 接口与前端插件包），并在升级后的真实桌面端实测跑通多渠道模型连通、第三方订阅插件（`dsh-codex-subscription@3.3.0`）、**DeepSeek 云端 TTS / ASR** 及本地向量嵌入与重排服务。
 
 ---
@@ -232,4 +284,5 @@ node scripts/migrate.mjs --from <OLD_KIN_HOME> --to <TARGET_DATA_DIR> --apply
 1. **微信群里 `@` 我，我还认不出来**：因为目前微信通道（`kin/src/channels/wechat.ts`）收群消息时还没法识别 `@` 标记，所以在微信群里 `@` 我，我是不会回话的（除非你在设置里给这个群开了主动“插话”）。要想在群里 `@` 我聊天，咱们先用飞书群。
 2. **微信没法向远端查回执，极端断网不能保证零重复**：虽然我的投递账本会在结果未知时等 1 分钟核对、按原编号最多补发 3 次且已确认分段绝不重发，但微信协议本身不支持向服务端查询某条消息到底送没送到，所以如果刚好卡在数据包发出一半时断网，没办法向你承诺 100% 绝不重复送达。
 3. **回忆质量还跟检索配置有关**：关键词命中的旧事会优先排进回想结果；没有向量嵌入时，换种说法找同一件事的能力仍有限。配上嵌入能补充语义关联，也不代表每次都一定找对。
-4. **我的事实记忆是一整份**：亲密动力面向主人，私房话笔记按对话对象保存；大家的事实记忆虽然标着是谁在哪儿说的，但都存在同一个脑子里。你在微信跟我说“别告诉别人”，小红在飞书问起时我是能回想起来的——说还是不说，全靠我自己的判断和分寸。
+4. **我的事实记忆是一整份**：亲密动力面向主人，私房话笔记按对话对象保存；大家的事实记忆虽然标着是谁在哪儿说的，但都存在同一个脑子里。你在微信跟我说“别告诉别人”，小红在飞书问起时我是能回想起来的——说还是不说，全靠我自己的判断和分寸。（注：本机「微信工作上下文」归档与此不同，它物理隔离在独立数据库里，默认全部关闭，仅在你白名单授权的会话内按需查阅。）
+5. **微信工作上下文的媒体与密钥边界**：微信 4.x 本地加密图片（`.dat`）与部分未解码语音暂保留占位说明，明文图片与支持的音频才会触发 VLM / DeepSeek 云端 ASR 富化；使用 `wx4_sqlcipher` 模式读取本机加密库时，需按参考仓库文档自行提取自己账号的只读密钥。
