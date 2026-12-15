@@ -109,6 +109,31 @@ def _dispatch(config, action, request):
         binding = json.loads(Path(registry).read_text())["binding"]
         config = {**config, "session_id": binding["threadId"]}
     engine = Engine(Path(config["root"]))
+    if action.startswith("wechat-archive-"):
+        from .wechat_archive import service as archive
+
+        root = engine.db.root
+        data_dir = Path(config.get("wechat_archive_dir") or config.get("data_dir")
+                        or (root.parent if root.name == "db" else root))
+        source = {**(request.get("config") or {}), "_scope": config.get("scope")}
+        if action == "wechat-archive-status":
+            return archive.status(data_dir, source)
+        if action == "wechat-archive-discover":
+            return archive.discover(data_dir, source)
+        if action == "wechat-archive-set-tier":
+            return archive.set_tier(data_dir, request["conv_id"], request["tier"], request.get("linked_person_id"))
+        if action == "wechat-archive-sync":
+            return archive.sync(data_dir, source, engine=engine, limit_episodes=request.get("limit_episodes", 8))
+        if action == "wechat-archive-backfill":
+            return archive.backfill(data_dir, source, request["conv_id"], request["start"], request["end"],
+                                    engine=engine, limit_episodes=request.get("limit_episodes", 8))
+        if action == "wechat-archive-query":
+            return archive.query(data_dir, {**request, "config": source}, engine=engine)
+        if action == "wechat-archive-purge":
+            return archive.purge(data_dir, engine=engine, scope=Scope.model_validate(config["scope"]),
+                                 conv_id=request.get("conv_id"), event_id=request.get("event_id"),
+                                 all_data=request.get("all") is True or request.get("all_data") is True)
+        raise ValueError("Unknown WeChat archive action")
     from .model_lanes import context_lane, declared, sync_capacity
     # `recover` is the host's start-up call: there the configured capacity replaces what meta
     # holds. Any other action only fills a missing value.
@@ -137,6 +162,7 @@ def _dispatch(config, action, request):
     mind.unified_targets = request.get("unified_targets") or {}
     mind.workspace_activity = request.get("workspace_activity") if isinstance(request.get("workspace_activity"), dict) else None
     mind.external_context = request.get("external_context") if isinstance(request.get("external_context"), dict) else None
+    mind.wechat_events_pulse = request.get("wechat_events_pulse") if isinstance(request.get("wechat_events_pulse"), dict) else None
     workspace_roots = list(
         (mind.workspace_activity or {}).get("roots")
         or request.get("workspace_roots")
@@ -1198,6 +1224,7 @@ def _dispatch(config, action, request):
             workspace_roots=workspace_roots,
             workspace_activity=mind.workspace_activity,
             workspace_writable=workspace_writable,
+            **({"wechat_events_pulse": mind.wechat_events_pulse} if mind.wechat_events_pulse else {}),
         )
     if action == "contact-gate":
         return mind.observe_contact_gate(request)
@@ -1325,6 +1352,7 @@ RESIDENT_ACTIONS = frozenset({
     "chat-tools", "chat-tool", "owner-habit", "compact-db", "concern-archive",
     "window-notes-list", "explore-controls", "erase-memory",
     "person-impressions-list", "person-impressions-edit",
+    "wechat-archive-status", "wechat-archive-discover", "wechat-archive-set-tier", "wechat-archive-query",
 })
 
 

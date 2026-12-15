@@ -32,10 +32,12 @@ UNRESERVED = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123
 RESPELLED = re.compile(r"%[0-9A-Fa-f]{2}|[^A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%\\]")
 DEFAULT_PORTS = {"http": "80", "https": "443"}
 ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
-EVIDENCE_ID_SHAPE = re.compile(r"(?:web|computer|mem)_[0-9a-f]*|[0-9a-f]{64}")
+EVIDENCE_ID_SHAPE = re.compile(r"(?:web|computer|wechat|mem)_[0-9a-f]*|[0-9a-f]{64}")
 SOURCE_RECEIPT_FORMAT = "kin-source-receipt-v1"
 SOURCE_RECEIPT_V2 = "kin-source-receipt-v2"
 COMPUTER_ADAPTERS = {"kin-computer-reader-v1", "kin-computer-use-v1"}
+WECHAT_ADAPTERS = {"kin-wechat-reader-v1"}
+WECHAT_LOCATOR = re.compile(r"^wechat://(?:event|thread|file)/[A-Za-z0-9_.:/-]{1,200}$")
 WEB_RECEIPT_V2 = "kin-web-receipt-v2"
 
 
@@ -183,8 +185,30 @@ def valid_computer_receipt(receipt, *, execution_id, attempt):
     )
 
 
-def build_ledger(topic, *, web_observations=(), computer_observations=(), continuation=None,
-                 execution_id=None, attempt=None):
+def valid_wechat_locator(locator):
+    # Dots are legal in ids, but a path must never be resolved relative to another item.
+    return bool(isinstance(locator, str) and WECHAT_LOCATOR.fullmatch(locator)
+                and all(part not in {"", ".", ".."} for part in locator.split("/")[3:]))
+
+
+def valid_wechat_receipt(receipt, *, execution_id, attempt):
+    if not isinstance(receipt, dict) or receipt.get("state") != LAYER_OBSERVED:
+        return False
+    if receipt.get("execution_id") != str(execution_id) or receipt.get("attempt") != int(attempt):
+        return False
+    return bool(
+        type(receipt.get("attempt")) is int
+        and isinstance(receipt.get("adapter"), str) and receipt["adapter"] in WECHAT_ADAPTERS
+        and receipt.get("tool") == "read_wechat_archive"
+        and re.fullmatch(r"wechat_[0-9a-f]{32}", str(receipt.get("evidence_id") or ""))
+        and isinstance(receipt.get("version"), str) and receipt["version"].strip()
+        and valid_wechat_locator(receipt.get("locator"))
+        and isinstance(receipt.get("observed_at"), str) and receipt["observed_at"].strip()
+    )
+
+
+def build_ledger(topic, *, web_observations=(), computer_observations=(), wechat_observations=(),
+                 continuation=None, execution_id=None, attempt=None):
     """The run's citable universe plus the known non-citable states."""
     entries = []
 
@@ -247,6 +271,13 @@ def build_ledger(topic, *, web_observations=(), computer_observations=(), contin
                                   execution_id=observation.get("execution_id"),
                                   attempt=observation.get("attempt"), tool=observation.get("tool"),
                                   adapter=observation.get("adapter")))
+    for obs in wechat_observations or []:
+        if (execution_id is not None and attempt is not None
+                and valid_wechat_receipt(obs, execution_id=execution_id, attempt=attempt)):
+            entries.append(_entry(LAYER_OBSERVED, obs["locator"], evidence_id=obs["evidence_id"],
+                                  version=obs["version"], title=obs.get("title", ""), basis="wechat",
+                                  recorded_at=obs.get("observed_at"), execution_id=obs.get("execution_id"),
+                                  attempt=obs.get("attempt"), tool=obs.get("tool"), adapter=obs.get("adapter")))
     validated_carried, _ = validate_continuation_sources(continuation, topic)
     for carried in validated_carried:
         # A previous attempt's legitimate receipts continue as historical — shape-

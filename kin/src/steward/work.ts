@@ -30,13 +30,13 @@ import type {} from '@deepseek-ai/dsh-session-projection'
 import type {} from '@deepseek-ai/dsh-subagent'
 import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval'
 import { randomUUID } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, type Dirent } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync, type Dirent } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { BadRequestError, type Host } from '../index.js'
 import { PROVIDER } from '../models.js'
 import { attachmentPathsOf } from '../turn.js'
-import { WORKER_PRESET, textOf } from './helpers.js'
+import { attachWechatCli, wechatHint, WORKER_PRESET, textOf } from './helpers.js'
 import type { Permit } from './permission.js'
 import { skillsGuide } from './skills.js'
 
@@ -93,12 +93,12 @@ export interface Steward {
    * Start a worker in `folder` on `task`, for the conversation `session`; with `team`, as the lead of a team
    * (the returned work says whether this DSH could give it one). Throws what she should hear.
    */
-  delegate(request: { session: string; label: string; task: string; folder: string; team?: boolean }): Promise<Work>
+  delegate(request: { session: string; label: string; task: string; folder: string; team?: boolean; wechatQuery?: string }): Promise<Work>
   /**
    * Run general non-folder work (research, fact-checking, web fetching, synthesis) asynchronously on the
    * background `kin/task` lane in an isolated scratch workspace; delivers the result back when done.
    */
-  background(request: { session: string; label: string; task: string; team?: boolean }): Promise<Work>
+  background(request: { session: string; label: string; task: string; team?: boolean; wechatQuery?: string }): Promise<Work>
   /** Open work first, then what ended lately, newest first. */
   list(): Work[]
   /** A word to a worker: steers it while it works, sets it going again once it has stopped. */
@@ -216,6 +216,39 @@ export function work(host: Host, permit: Permit, skillsDir?: string) {
   // Teams being stopped, the quiet each running team is waiting out, approvals waiting out their grace, and
   // what each running work last read as when she was briefed on it.
   const stopping = new Set<string>()
+  const wechatTasks = new Map<string, () => void>()
+  const releaseWechat = (id: string) => {
+    const release = wechatTasks.get(id)
+    wechatTasks.delete(id)
+    try { release?.() } catch (error) { host.log('wechat worker cleanup: ' + (error as Error).message) }
+  }
+  const prepareWechat = async (item: Work, term?: string) => {
+    const archive = ctx.get('kinWechatArchive')
+    if (!archive?.isEnabled()) return ''
+    const markdown = term ? await archive.prefetchContextMarkdown(term).catch((error: Error) => {
+      host.log('wechat worker context: ' + error.message)
+      return ''
+    }) : ''
+    if (!archive.isEnabled() || stopping.has(item.id)) return ''
+    const temp = host.file('wechat-tmp')
+    mkdirSync(temp, { recursive: true, mode: 0o700 })
+    const path = join(temp, 'worker-' + randomUUID() + '.mjs')
+    const access = await archive.issueScopedAccess(item.id)
+    const release = attachWechatCli(access, path)
+    let contextFile: string | undefined
+    wechatTasks.set(item.id, () => {
+      release()
+      if (contextFile) rmSync(contextFile, { force: true })
+    })
+    const hint = wechatHint("node '" + path.replaceAll("'", "'\\''") + "'")
+    if (!markdown) return hint
+    if (!item.scratch) return hint + markdown.slice(0, 2000) + '\n'
+    const dir = join(item.folder, '.kin-context')
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    contextFile = join(dir, 'wechat-context.md')
+    writeFileSync(contextFile, markdown, { mode: 0o600 })
+    return hint + '相关事件和讨论见 .kin-context/wechat-context.md。\n'
+  }
   const quiet = new Map<string, NodeJS.Timeout>()
   const asking = new Map<string, { workId: string; timer: NodeJS.Timeout }>()
   const briefed = new Map<string, string>()
@@ -227,6 +260,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string) {
     }
   }
   ctx.effect(() => () => {
+    for (const id of wechatTasks.keys()) releaseWechat(id)
     for (const timer of quiet.values()) clearTimeout(timer)
     for (const pending of asking.values()) clearTimeout(pending.timer)
   }, 'kin steward waits')
@@ -386,6 +420,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string) {
   ctx.effect(() => () => clearInterval(owing), 'kin steward owed results')
 
   const settle = (item: Work, session?: Session) => {
+    releaseWechat(item.id)
     clearTimeout(quiet.get(item.id))
     quiet.delete(item.id)
     clearAskingFor(item.id)
@@ -502,8 +537,8 @@ export function work(host: Host, permit: Permit, skillsDir?: string) {
     }
   }
 
-  const launch = async ({ session, label, folder, task, team, scratch }: {
-    session: string; label: string; folder: string; task: string; team?: boolean; scratch?: boolean
+  const launch = async ({ session, label, folder, task, team, scratch, wechatQuery }: {
+    session: string; label: string; folder: string; task: string; team?: boolean; scratch?: boolean; wechatQuery?: string
   }): Promise<Work> => {
     // A lead needs DSH's team tools. With the owner's own Agent Teams on, every session has them; otherwise her
     // crew preset carries them, when this DSH could load it.
@@ -527,13 +562,19 @@ export function work(host: Host, permit: Permit, skillsDir?: string) {
       const scratchRule = scratch
         ? '（如任务涉及读取小光桌面/文档原稿，请只读参考、绝不覆盖或删除原文件，所有改稿/报告/脚本和产物都写进当前工作区文件夹以便自动收集。）\n'
         : ''
+      const wechatNote = await prepareWechat(item, wechatQuery?.trim() || label)
+      if (item.state !== 'running' || stopping.has(item.id)) {
+        releaseWechat(item.id)
+        return item
+      }
       const skillHint = skillsDir ? skillsGuide(skillsDir) + '\n' : ''
       agent.followup(createUserMessage({
-        content: [{ type: 'text', text: task + '\n\n' + (item.team ? LEAD : '') + scratchRule + skillHint + '（做完时用几句话说清楚做了什么、结果放在哪。）' }],
+        content: [{ type: 'text', text: task + '\n\n' + (item.team ? LEAD : '') + scratchRule + skillHint + wechatNote + '（做完时用几句话说清楚做了什么、结果放在哪。）' }],
         source: { kind: 'agent-message', form: 'relay', senderSessionId: session as SessionId },
       }))
       return item
     } catch (error) {
+      releaseWechat(sessionId)
       delete ledger[sessionId]
       save()
       throw error
@@ -541,7 +582,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string) {
   }
 
   ctx.provide('kinSteward', {
-    async delegate({ session, label, task, folder, team }) {
+    async delegate({ session, label, task, folder, team, wechatQuery }) {
       if (!isAbsolute(folder) || !existsSync(folder) || !statSync(folder).isDirectory()) {
         throw new Error(`没有「${folder}」这个文件夹。问清楚小光要在哪个文件夹做（绝对路径）再交出去。`)
       }
@@ -550,13 +591,13 @@ export function work(host: Host, permit: Permit, skillsDir?: string) {
       if (realFolder === realData || realFolder.startsWith(realData + sep) || realData.startsWith(realFolder + sep)) {
         throw new Error('这是你自己的数据目录（或包含了它），不是干活的地方。问清楚小光要在哪个文件夹做。')
       }
-      return launch({ session, label, folder, task, team })
+      return launch({ session, label, folder, task, team, wechatQuery })
     },
-    async background({ session, label, task, team }) {
+    async background({ session, label, task, team, wechatQuery }) {
       const folder = join(worksRoot(), randomUUID())
       mkdirSync(folder, { recursive: true, mode: 0o700 })
       try {
-        return await launch({ session, label, folder, task, team, scratch: true })
+        return await launch({ session, label, folder, task, team, scratch: true, wechatQuery })
       } catch (error) {
         try { rmSync(folder, { recursive: true, force: true }) } catch {}
         throw error
@@ -576,22 +617,27 @@ export function work(host: Host, permit: Permit, skillsDir?: string) {
         mkdirSync(item.folder, { recursive: true, mode: 0o700 })
       }
       const agent = await agentOf(id)
-      const message = createUserMessage({
-        content: [{ type: 'text', text }], source: { kind: 'agent-message', form: 'relay', senderSessionId: item.session as SessionId },
+      const message = (note = '') => createUserMessage({
+        content: [{ type: 'text', text: text + note }], source: { kind: 'agent-message', form: 'relay', senderSessionId: item.session as SessionId },
       })
-      if (agent.status === 'running') return agent.send(message, 'next-step', true)
+      if (agent.status === 'running') return agent.send(message(), 'next-step', true)
       // A word after a stop means carry on; a team's lead may be quiet while its work still runs.
       stopping.delete(id)
+      const note = wechatTasks.has(id) ? '' : await prepareWechat(item)
       if (item.state !== 'running') {
         Object.assign(item, { state: 'running', started: new Date().toISOString() })
         delete item.ended
         save()
       }
-      agent.followup(message)
+      try { agent.followup(message(note)) } catch (error) {
+        releaseWechat(id)
+        throw error
+      }
     },
     stop(id) {
       const item = ledger[id]
       if (item?.state !== 'running') throw new Error('这件活已经不在做了。')
+      releaseWechat(id)
       const lead = live(id)
       // A team stops whole: each teammate's turn ends too, and the quiet that follows settles the work.
       if (item.team) {

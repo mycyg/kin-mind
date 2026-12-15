@@ -143,6 +143,14 @@ export function channels(host: Host) {
       removedListeners.add(listener)
       return () => void removedListeners.delete(listener)
     },
+    async hearCloud(file) {
+      const key = await deepseekKey()
+      if (!key) return undefined
+      return hearDeepSeek(file, {
+        apiKey: key, ffmpeg: ffmpegPath(), python: accounts.hearing?.python || host.config.python,
+        workDir: host.file('hearing'), baseUrl: process.env.KIN_DEEPSEEK_AUDIO_BASE_URL,
+      })
+    },
     async hear(file) {
       if (accounts.voice?.provider !== 'local') {
         const key = await deepseekKey()

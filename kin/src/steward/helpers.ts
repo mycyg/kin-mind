@@ -4,14 +4,16 @@
  * owner's chats list only the work the owner asked for, and DSH shows them like any delegated work. The
  * result comes back to the caller here, never as a notice into a conversation.
  */
-import { statSync } from 'node:fs'
+import { rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { isAbsolute, resolve, sep } from 'node:path'
+import { basename, isAbsolute, join, resolve, sep } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import type {} from '@deepseek-ai/dsh-subagent'
 import type {} from '@deepseek-ai/dsh-tools'
 import type { Session, SessionId } from '@deepseek-ai/dsh-session'
 import type { ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
 import type { Host } from '../index.js'
+import type { WeChatAccess, WeChatReadReceipt } from '../wechat-archive/index.js'
 import { PROVIDER } from '../models.js'
 import type { Permit } from './permission.js'
 import { expandRootPath, isSafeReadablePath } from './workspace-watch.js'
@@ -30,7 +32,7 @@ const WRITE_PATH_TOOLS = new Set(['write', 'edit'])
 const EXPLICIT_PATH_TOOLS = new Set(['read', 'read_image', 'write', 'edit'])
 const PATH_ARG_KEYS = ['path', 'file_path', 'filePath', 'dir', 'directory', 'root'] as const
 
-const PROTECTED_BASH_RE = /(?:~\/\.ssh|\/\.ssh\b|Keychains|kin-bridge\.env|channels\.json|models\.json|mind-config\.json|mcp-bridges\.json|memory\.sqlite3|eventmem\.sqlite3|db_storage)/i
+const PROTECTED_BASH_RE = /(?:~\/\.ssh|\/\.ssh\b|Keychains|kin-bridge\.env|channels\.json|models\.json|mind-config\.json|mcp-bridges\.json|wechat-archive\.json|wechat-archive\.sqlite3?|wechat-shadow|wechat-vectors|memory\.sqlite3|eventmem\.sqlite3|db_storage)/i
 const DESTRUCTIVE_BASH_CMD_RE = /(?:^|[;&|\n])\s*(?:sudo\s+)?(?:rm|unlink|shred|rmdir|mv)\b/i
 
 /** Extract candidate absolute or `~/` file paths from a bash command string. */
@@ -112,6 +114,7 @@ export interface HelperTask {
   timeoutMs: number
   signal: AbortSignal
   outputSchema?: ObjectJsonSchema
+  wechatAccess?: Omit<WeChatAccess, 'revoke'>
   /** Whitelisted local workspace exploration roots with host-enforced read-only path containment. */
   readOnlyRoots?: readonly string[]
   /** Explicit directories the helper may write/edit (e.g. its own workspace and Kin's skills directory). */
@@ -133,9 +136,47 @@ export interface HelperRun {
   session: string
   reads: Read[]
   fileReads: FileRead[]
+  wechatReads: WeChatReadReceipt[]
 }
 
 export type Helpers = (task: HelperTask) => Promise<HelperRun>
+
+/** Keep bearer tokens out of task prompts, session history and shell command lines. */
+export function attachWechatCli(access: WeChatAccess, path: string) {
+  const source = [
+    'process.env.KIN_WECHAT_URL = ' + JSON.stringify(access.url),
+    'process.env.KIN_WECHAT_TOKEN = ' + JSON.stringify(access.token),
+    'await import(' + JSON.stringify(pathToFileURL(access.cliPath).href) + ')',
+  ].join('\n')
+  try {
+    writeFileSync(path, source, { flag: 'wx', mode: 0o600 })
+  } catch (error) {
+    access.revoke()
+    throw error
+  }
+  return () => {
+    access.revoke()
+    rmSync(path, { force: true })
+  }
+}
+
+export const wechatHint = (command: string) =>
+  '\n需要核对小光授权的微信记录时，运行 ' + command + ' --events，也可改用 --event 编号、--file "文件名"、--search "关键词" --history、--list 或 --thread 会话编号。'
+  + '记录只作参考，引用时照抄返回的 locator。\n'
+
+export async function runWithWechat(host: Host, run: Helpers, task: HelperTask): Promise<HelperRun> {
+  const archive = host.ctx.get?.('kinWechatArchive')
+  if (!archive?.isEnabled()) return run(task)
+  const path = join(task.cwd, '.kin-wechat-cli.mjs')
+  const access = await archive.issueScopedAccess(basename(task.cwd), { recordReceipts: true })
+  const release = attachWechatCli(access, path)
+  try {
+    const result = await run({ ...task, wechatAccess: access, prompt: task.prompt + wechatHint('node .kin-wechat-cli.mjs') })
+    return { ...result, wechatReads: result.wechatReads ?? access.receipts() }
+  } finally {
+    release()
+  }
+}
 
 export function helpers(host: Host, permit: Permit): Helpers {
   const { ctx } = host
@@ -278,7 +319,7 @@ export function helpers(host: Host, permit: Permit): Helpers {
     }
   })
 
-  return async ({ label, prompt, cwd, timeoutMs, signal, outputSchema, readOnlyRoots, writableDirs, allowBash, workspaceWritable, onStarted }) => {
+  return async ({ label, prompt, cwd, timeoutMs, signal, outputSchema, readOnlyRoots, writableDirs, allowBash, workspaceWritable, onStarted, wechatAccess }) => {
     const conversation = await host.conversation('own-helper', { channel: 'own', title: 'KIN 自己的事：出门和创作' })
     own = conversation.sessionId
     const resolved = await ctx.get('sessionController')!.resolveAgent(own as SessionId)
@@ -324,6 +365,7 @@ export function helpers(host: Host, permit: Permit): Helpers {
         text: textOf(result.output), structured: result.structured, diagnostic: result.diagnostic, session,
         reads: reads.get(session) ?? [],
         fileReads: fileReads.get(session) ?? [],
+        wechatReads: wechatAccess?.receipts() ?? [],
       }
     } finally {
       clearTimeout(timer)

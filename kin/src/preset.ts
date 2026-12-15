@@ -20,6 +20,7 @@ import { PLATFORMS } from './contact/conversations.js'
 import { dialogueLine, type DialogueTurn } from './contact/draft.js'
 import * as contact from './contact/preset.js'
 import * as mcpBridgesPreset from './mcp-bridges/preset.js'
+import * as wechatArchivePreset from './wechat-archive/preset.js'
 import { MindError } from './mind.js'
 import { replyNoteContext } from './reply-context.js'
 import { REPLY_INSTRUCTION } from './reply-output.js'
@@ -786,4 +787,5 @@ export function apply(ctx: Context) {
 
   // Optional external Streamable HTTP MCP bridges configured in `<dataDir>/mcp-bridges.json`.
   ctx.plugin(mcpBridgesPreset)
+  ctx.plugin(wechatArchivePreset)
 }

@@ -388,12 +388,17 @@ def test_p0_1_schema_guard_all_model_free_text_fields_scrubbed():
         "member_ids", "observation_refs", "omitted_ids", "previous_share_ids",
         "prior_record_ids", "procedure_ids", "protected_ids", "record_ids", "result_ids",
         "retire_ids", "trait_refs",
+        "conv_id", "episode_ids", "internal_id", "linked_person_id", "msg_id",
+        "sender_person_id", "skip_episode_ids",
         # Timestamps & calendar dates/times
-        "as_of", "at", "day", "expires_at", "from_day", "next_review_at", "not_after", "not_before",
+        "as_of", "at", "day", "expires_at", "from_day", "last_message_at", "next_review_at",
+        "not_after", "not_before",
         "occurred_at", "surface_after", "surface_until", "time", "to_day", "unlock_at",
         "valid_from", "valid_until",
         # Runtime / provider / technical codes, paths, URLs, and schema metadata
         "agent_version", "category", "code", "config_digest", "executor", "executor_version",
+        "kind", "media_key", "media_kind", "shard",
+        "db_dir", "db_path", "key_hex", "media_dir", "workspace_roots",
         "model", "native_error", "native_reason", "provider", "reasoning", "stage",
         "tools", "url", "workdir", "environment",
         # WindowNote is rendered to text into a derived source (never stored as raw JSON fields)

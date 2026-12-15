@@ -8,6 +8,7 @@ import { ContactRules, People } from './People.js'
 import { Permission } from './steward/Permission.js'
 import { TalkSettings } from './Talk.js'
 import { StaleBanner } from './StaleBanner.js'
+import { WeChatArchive } from './WeChatArchive.js'
 import { ago } from './time.js'
 
 type Lane = keyof Data['models']['lanes']
@@ -149,6 +150,7 @@ export function Settings({ tabRequest }: { tabRequest?: { tab: SettingsTab; id: 
           <DesktopNotifyCard />
           <Channels />
           <ExternalBridges />
+          <WeChatArchive />
           <People />
           <ContactRules />
         </div>

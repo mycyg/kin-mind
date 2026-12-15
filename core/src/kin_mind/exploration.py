@@ -41,6 +41,7 @@ from eventmem.core.models import Model, SourceInput
 
 from . import liveness
 from .memory import MemoryContinuity
+from .source_ledger import valid_wechat_locator, valid_wechat_receipt
 from .state import DesireChange, timestamp
 
 EXECUTION_STATES = ("complete", "failed", "timed-out", "preempted")
@@ -110,6 +111,10 @@ class Citation(Model):
     def source_url(cls, value):
         if value == "computer://current-context" or re.fullmatch(
                 r"computer://app/[A-Za-z0-9_.:-]{1,300}", value):
+            return value
+        if value.startswith("wechat://"):
+            if not valid_wechat_locator(value):
+                raise ValueError("A WeChat citation names an event, thread or file returned by the reader")
             return value
         if value.startswith("memory://"):
             # A host-internal evidence locator: the source id of material the host
@@ -256,6 +261,8 @@ class Explorations:
                 "SELECT id,state FROM mind_explorations WHERE scope=? AND state!='running'", (self.mind.scope.key(),))}
         try:
             swept = workdirs.sweep(directory, settled)
+            for eid in swept:
+                workdirs.scrub_file(Path(directory) / eid / "wechat-observations.json")
             workdirs.archive(directory, settled)
             return swept
         except OSError:
@@ -302,7 +309,7 @@ class Explorations:
     def run(
         self, executable, directory, agent_version, *, canceled=lambda: False,
         model=None, runner, brief=None, budget_seconds=1200, desire_id=None, web=None,
-        workspace_roots=(), workspace_activity=None, workspace_writable=False,
+        workspace_roots=(), workspace_activity=None, workspace_writable=False, wechat_events_pulse=None,
     ):
         from . import workdirs
         from .actions import ActionEvents
@@ -425,6 +432,11 @@ class Explorations:
                  **({"workspace_activity": workspace_activity} if isinstance(workspace_activity, dict) else {})}
                 if target == "computer" else {}
             )
+            if target == "computer" and isinstance(wechat_events_pulse, dict) and wechat_events_pulse.get("active_events"):
+                from .appraisal import compact_wechat_pulse
+                pulse = compact_wechat_pulse(wechat_events_pulse)
+                if pulse:
+                    mode_extra["wechat_events_pulse"] = options["wechat_events_pulse"] = pulse
             output = runner(executable, {**reviewed_brief, "topic": desire["topic"],
                 "source_ids": data["evidence_ids"], **mode_extra}, Path(directory)/eid,
                 budget_seconds=budget_seconds, canceled=self._stop_when(canceled, desire["id"]), model=model, **options)
@@ -449,6 +461,10 @@ class Explorations:
                                                            attempt=data.get("attempt", 1))]
         if computer_observations:
             data["computer_observations"] = computer_observations
+        wechat_observations = [receipt for receipt in data.pop("wechat_observations", []) or []
+                               if valid_wechat_receipt(receipt, execution_id=eid, attempt=data.get("attempt", 1))]
+        if wechat_observations:
+            data["wechat_observations"] = wechat_observations
         for receipt in computer_observations:
             observed = self.engine.receive(SourceInput(namespace="kin-computer-observation", key=receipt["evidence_id"],
                 scope=self.mind.scope, authority="document", kind="observation", session=eid,
@@ -458,6 +474,16 @@ class Explorations:
                           "actor": "agent:kin", "knowledge_basis": "external_source",
                           "locator": receipt["locator"], "resource_version": receipt["version"], "stored_content": "excerpt"}))
             observation_ids.append(observed["id"])
+        for receipt in wechat_observations:
+            observed = self.engine.receive(SourceInput(namespace="kin-wechat-observation", key=receipt["evidence_id"],
+                scope=self.mind.scope, authority="document", kind="observation", session=eid,
+                text=dumps({k: v for k, v in receipt.items() if k in {"locator", "title", "version", "excerpt", "tool", "adapter"}}),
+                occurred_at=receipt.get("observed_at") or self.mind.clock(), extract=False,
+                metadata={"host_event": "wechat-observation", "executor": "dsh-helper", "speaker_person_id": "agent:kin",
+                          "actor": "agent:kin", "knowledge_basis": "external_source",
+                          "locator": receipt["locator"], "resource_version": receipt["version"], "stored_content": "excerpt"}))
+            observation_ids.append(observed["id"])
+            shown.append({"source_id": observed["id"]})
         for receipt in web_observations:
             # Observed pages are this run's evidence; a search_result or a failed
             # read is operational record, never content for memory.
@@ -590,6 +616,7 @@ class Explorations:
         try:
             # Settled: the report, the checkpoint and the receipts are in the store, where a delete
             # reaches them. The working directory keeps its files without their words (CL6-MM-07).
+            workdirs.scrub_file(Path(directory) / eid / "wechat-observations.json")
             workdirs.scrub(Path(directory) / eid, state=state)
         except OSError:
             pass

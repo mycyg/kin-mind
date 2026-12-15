@@ -1,0 +1,279 @@
+"""Synthetic WeChat bridge reads, exploration sources and work-only appraisal context."""
+
+import hashlib
+import json
+from datetime import datetime, timedelta, timezone
+from unittest.mock import Mock
+
+import pytest
+
+from eventmem.core import Engine
+from eventmem.core.db import digest, dumps
+from eventmem.core.models import Scope, SourceInput
+from eventmem.core.read_policy import origin_of
+from eventmem.core.retrieval import tokens
+from kin_mind import appraisal
+from kin_mind import dsh_executor as dsh
+from kin_mind.exploration import Citation, Explorations, Findings
+from kin_mind.memory import MemoryContinuity
+from kin_mind.source_ledger import (
+    build_ledger,
+    rejection_counts,
+    valid_source_receipt,
+    valid_wechat_receipt,
+    verify_citations,
+)
+from kin_mind.state import DesireChange, Mind
+
+EVENT = "wechat://event/wxev_demo"
+UNREAD = "wechat://event/wxev_fake"
+PULSE = {"active_events": [{"event_id": "wxev_demo", "title": "样稿校对", "status": "active"}]}
+CONTEXT = {"execution_id": "explore_demo", "attempt": 1}
+READ = {"call": "read-1", "locator": EVENT, "title": "样稿校对", "text": "图表标题待核对",
+        "at": "2026-10-10T12:00:00+00:00"}
+
+
+def findings(url):
+    return {"summary": "校对中", "findings": ["待核对图表标题"], "open_questions": [],
+            "sources": [{"title": "样稿校对", "url": url}]}
+
+
+@pytest.mark.parametrize("url", [EVENT, "wechat://thread/wxconv_1/10:1..10:20", "wechat://file/wxconv_1/msg-2.1"])
+def test_wechat_locator_is_preserved_exactly(url):
+    assert Citation(url=url, title="sample").url == url
+
+
+@pytest.mark.parametrize("url", [
+    "wechat://bad", "wechat://event/../escape", "wechat://file/conv/..", "wechat://thread//range",
+    "wechat://event/", "wechat://event/id?key=value", "wechat://event/" + "x" * 201,
+])
+def test_malformed_locator_cannot_be_cited_or_attested(url):
+    with pytest.raises(ValueError):
+        Citation(url=url, title="sample")
+    assert dsh._wechat_receipt({**READ, "locator": url}, CONTEXT)["state"] == "failed"
+
+
+def test_only_current_successful_bridge_reads_back_citations_and_evidence_ids():
+    valid = dsh._wechat_receipt(READ, CONTEXT)
+    assert valid_wechat_receipt(valid, **CONTEXT)
+    invalid = [None, {**valid, "adapter": []}] + [
+        {**valid, key: value} for key, value in (
+            ("state", "failed"), ("execution_id", "another"), ("attempt", 2), ("attempt", True),
+            ("adapter", "kin-computer-reader-v1"), ("tool", "web_fetch"), ("evidence_id", "wechat_ab"),
+            ("version", " "), ("version", 3), ("locator", "wechat://event/../escape"), ("observed_at", ""),
+        )
+    ]
+    assert not any(valid_wechat_receipt(r, **CONTEXT) for r in invalid)
+    assert build_ledger({}, wechat_observations=[valid]) == []
+    ledger = build_ledger({}, wechat_observations=[valid, *invalid], **CONTEXT)
+    entry, = ledger
+    assert entry["basis"] == "wechat" and entry["state"] == "observed"
+    assert entry["version"] == valid["version"] and entry["recorded_at"] == READ["at"]
+    backed = Findings(**findings(EVENT), evidence_map={"1": [valid["evidence_id"], EVENT]})
+    assert verify_citations(backed, ledger) == ([], [])
+    fake = Findings(**findings(UNREAD), evidence_map={"1": ["wechat_ab"]})
+    assert verify_citations(fake, ledger) == ([UNREAD], ["wechat_ab"])
+    assert rejection_counts(fake, ledger)["evidence_map"] == {"id-shape": 1}
+
+
+def relay_exchange(monkeypatch, directory, topic, answer):
+    """Stub just the HTTP transport so the real exchange writes the host's receipt file."""
+    connection = Mock()
+    connection.getresponse.return_value.status = 200
+    connection.getresponse.return_value.read.return_value = dumps(answer).encode()
+    monkeypatch.setattr(dsh.http.client, "HTTPConnection", Mock(return_value=connection))
+    monkeypatch.setattr(dsh, "credential", lambda relay: "synthetic")
+
+    def exchange(request, on_started=None):
+        return dsh._exchange({"endpoint": "http://relay.invalid"}, request, topic, directory,
+                             lambda: False, on_started)
+
+    return exchange
+
+
+@pytest.mark.parametrize("url", [EVENT, UNREAD])
+def test_exchange_seals_only_the_item_read_by_the_helper(tmp_path, monkeypatch, url):
+    directory = tmp_path / CONTEXT["execution_id"]
+    topic = {"mode": "computer", "wechat_events_pulse": PULSE}
+    text = READ["text"] * 400
+    answer = {"state": "complete", "session": "synthetic", "text": dumps(findings(url)),
+              "wechat_reads": [{**READ, "text": text}, {**READ, "call": "read-2", "locator": UNREAD, "text": " "}]}
+    report = dsh.run_exploration(topic, directory, exchange=relay_exchange(monkeypatch, directory, topic, answer))
+    assert report["capabilities"]["wechat_archive"] is True
+    assert report["rejected_tool_receipts"]["wechat"] == 1
+    assert report["source_ledger"] == {"observed": 1}
+    observed, = report["wechat_observations"]
+    evidence_id = "wechat_" + digest([directory.name, 1, READ["call"], EVENT])[:32]
+    stored = json.loads((directory / "wechat-observations.json").read_text())
+    assert len(stored) == 2 and stored[evidence_id] == observed
+    assert observed["version"] == hashlib.sha256(text.encode()).hexdigest()
+    assert observed["excerpt"] == text[:dsh.EXCERPT_CHARS]
+    if url == UNREAD:
+        assert report["state"] == "failed" and report["reason"] == "unbacked-citation"
+        assert report["result"] is None
+    else:
+        assert report["state"] == "complete"
+        sealed = report["result"]["sources"][0]["receipt"]
+        assert valid_source_receipt(sealed, **CONTEXT)
+        assert sealed["locator"] == EVENT and sealed["evidence_id"] == evidence_id
+        assert sealed["basis"] == "wechat" and sealed["version"] == observed["version"]
+
+
+def test_pulse_and_helper_workspace_cannot_stand_in_for_a_bridge_read(tmp_path, monkeypatch):
+    directory = tmp_path / CONTEXT["execution_id"]
+    directory.mkdir()
+    forged = dsh._wechat_receipt(READ, CONTEXT)
+    (directory / "wechat-observations.json").write_text(dumps({forged["evidence_id"]: forged}))
+    topic = {"mode": "computer", "wechat_events_pulse": PULSE}
+    canceled = dsh.run_exploration(topic, directory, exchange=pytest.fail, canceled=lambda: True)
+    assert canceled["state"] == "preempted" and "wechat_observations" not in canceled
+    answer = {"state": "complete", "session": "synthetic", "text": dumps(findings(EVENT))}
+    report = dsh.run_exploration(topic, directory, exchange=relay_exchange(monkeypatch, directory, topic, answer))
+    assert report["reason"] == "unbacked-citation"
+    assert "wechat_observations" not in report and "wechat" not in report["rejected_tool_receipts"]
+
+
+def test_guide_is_conditional_and_archive_can_be_available_without_a_pulse(tmp_path):
+    assert dsh.WECHAT_EXPLORE_GUIDE not in dsh.exploration_prompt({}, budget_seconds=5)
+    assert dsh.WECHAT_EXPLORE_GUIDE in dsh.exploration_prompt({"wechat_events_pulse": PULSE}, budget_seconds=5)
+
+    def exchange(request, on_started=None):
+        assert dsh.WECHAT_EXPLORE_GUIDE in request["system"]
+        return {"state": "waiting", "reason": "owner-preempted"}
+
+    result = dsh.run_exploration({}, tmp_path, exchange=exchange, wechat_archive_enabled=True)
+    assert result["capabilities"]["wechat_archive"] is True
+    assert "wechat_observations" not in result
+
+
+@pytest.fixture
+def world(tmp_path):
+    mind = Mind(Engine(tmp_path / "memory"), Scope(persona="synthetic-reader"))
+
+    def source(key):
+        return mind.engine.receive(SourceInput(namespace="synthetic", key=key, scope=mind.scope,
+            authority="explicit", text=key, metadata={"role": "user", "host_event": "message"}))["id"]
+
+    mind.initialize(agent_version="test-v1", evidence_ids=[source("setup")])
+    return mind, source
+
+
+@pytest.mark.parametrize("target", ["computer", "knowledge"])
+def test_exploration_stores_only_verified_observations_and_routes_pulse_to_computer(world, tmp_path, monkeypatch, target):
+    mind, source = world
+    mind.manage_desire(DesireChange(command_id="wish", agent_version="test-v1", expected_revision=1,
+        evidence_ids=[source("question")], action="create", kind="explore", exploration_target=target,
+        content="Check the draft", topic="synthetic", strength=80, reason="Review requested",
+        expires_at=(datetime.now(timezone.utc) + timedelta(days=1)).isoformat(), completion="Report"))
+    seen = []
+
+    def runner(executable, topic, directory, **options):
+        seen.append((topic, options))
+        answer = {"state": "complete", "session": "synthetic",
+                  "text": dumps(findings(EVENT) if target == "computer" else {**findings(EVENT), "sources": []}),
+                  "wechat_reads": [READ] if target == "computer" else []}
+        output = dsh.run_exploration(topic, directory, exchange=relay_exchange(monkeypatch, directory, topic, answer),
+                                     continuation={"attempt": 1}, **options)
+        stale = dsh._wechat_receipt({**READ, "text": "unverified"}, {"execution_id": directory.name, "attempt": 1})
+        output.setdefault("wechat_observations", []).append(stale)
+        return output
+
+    report = Explorations(mind).run(None, tmp_path / "jobs", "test-v1", runner=runner,
+                                    model=dsh.MODEL, workspace_roots=[tmp_path], wechat_events_pulse=PULSE)
+    assert report["state"] == "complete", report
+    topic, options = seen[0]
+    assert "unverified" not in dumps(report)
+    if target == "knowledge":
+        assert "wechat_events_pulse" not in topic and "wechat_events_pulse" not in options
+        assert not report["observation_ids"] and "wechat_observations" not in report
+        return
+    assert topic["wechat_events_pulse"] == options["wechat_events_pulse"] == PULSE
+    sid, = report["observation_ids"]
+    receipt, = report["wechat_observations"]
+    assert report["result"]["sources"][0]["receipt"]["evidence_id"] == receipt["evidence_id"]
+    assert READ["text"] not in (tmp_path / "jobs" / report["id"] / "wechat-observations.json").read_text()
+    stored = mind.engine.source(sid)
+    assert stored["namespace"] == "kin-wechat-observation" and stored["key"] == receipt["evidence_id"]
+    assert origin_of(stored["namespace"]) == stored["evidence_label"] == "observation"
+    assert stored["authority"] == "document" and stored["extract"] is False
+    assert stored["session"] == report["id"] and stored["metadata"]["host_event"] == "wechat-observation"
+    assert stored["metadata"]["knowledge_basis"] == "external_source"
+    assert {"source_id": sid} in mind.engine.source(report["source_id"])["derived_from"]
+    assert json.loads(mind.engine.source(sid, content=True).read_text()) == {
+        k: receipt[k] for k in ("locator", "title", "version", "excerpt", "tool", "adapter")}
+
+
+def test_pulse_only_changes_the_volatile_block_after_workspace_activity():
+    base = {"state": {"scope": {"world": "w"}}, "workspace_activity": {"roots": ["demo"]},
+            "recent_dialogue": [], "clock": "tick"}
+    assert appraisal.inner_life_prompts({}) == ""
+    assert appraisal.inner_life_prompts(base) == appraisal.WORKSPACE_ACTIVITY_PROMPT
+    assert appraisal.inner_life_prompts({"wechat_events_pulse": PULSE}) == appraisal.WECHAT_EVENTS_PULSE_PROMPT
+    plain = appraisal.DeepSeek._appraisal_user_blocks(dumps(base))
+    with_pulse = appraisal.DeepSeek._appraisal_user_blocks(dumps({**base, "wechat_events_pulse": PULSE}))
+    assert len(plain) == len(with_pulse) == 2 and plain[0] == with_pulse[0]
+    volatile = json.loads(with_pulse[1]["text"])
+    assert volatile["wechat_events_pulse"] == PULSE
+    assert list(volatile).index("wechat_events_pulse") == list(volatile).index("workspace_activity") + 1
+    assert list(volatile).index("wechat_events_pulse") < list(volatile).index("recent_dialogue")
+
+
+def appraise(world, pulse, *stimuli):
+    mind, source = world
+    MemoryContinuity(mind).configure({"records": True, "semantic": True, "semantic_actions": True,
+                                      "operational_lanes": True})
+    mind.wechat_events_pulse = pulse
+    jobs = appraisal.Appraisals(mind)
+    for i, stimulus in enumerate(stimuli):
+        jobs.enqueue([source(f"review-{i}")], "test-v1", stimulus=stimulus)
+    seen = []
+
+    class Reader:
+        def appraise(self, context):
+            seen.append(context)
+            return appraisal.Appraisal(reason="暂时没有需要跟进的事"), {"provider": "deepseek", "model": "synthetic"}
+
+    result = jobs.run_one(Reader())
+    assert result["state"] == "complete", result
+    return seen[0]
+
+
+@pytest.mark.parametrize("stimulus", ["idle-review", "plan-review", "creation-result", "exploration-result"])
+def test_only_sanitized_work_event_fields_reach_background_reviews(world, stimulus):
+    pulse = {"active_events": [{
+        "event_id": "wxev_sample", "status": "active", "title": "wxid_test " + "a" * 100,
+        "summary": "123@chatroom " + "b" * 220, "open_items": ["wxid_item " + "c" * 100] * 5,
+        "related_files": ["wxid_file.txt", "draft.txt", "a", "b", "c"],
+        "conv_names": ["123@CHATROOM", "wxid_", "@chatroom", "other"],
+        "messages": ["raw-message"], "platform_key": "wxid_hidden",
+    }], "secret": "raw-message"}
+    context = appraise(world, pulse, stimulus)
+    shown = context["wechat_events_pulse"]
+    visible = dumps(shown).lower()
+    assert "wxid_" not in visible and "@chatroom" not in visible and "raw-message" not in visible
+    assert tokens(dumps({"wechat_events_pulse": shown})) <= 300
+    event, = shown["active_events"]
+    assert event["event_id"] == "wxev_sample" and event["status"] == "active"
+    assert len(event["title"]) <= 80 and len(event["summary"]) <= 180
+    assert 0 < len(event["open_items"]) <= 4 and max(map(len, event["open_items"])) <= 80
+    assert 0 < len(event["related_files"]) <= 4 and 0 < len(event["conv_names"]) <= 3
+    assert "wxid_test" in pulse["active_events"][0]["title"]
+
+
+def test_pulse_caps_event_count_and_serialized_tokens_even_for_dense_text():
+    small = {"active_events": [{"title": str(i)} for i in range(9)]}
+    assert appraisal.compact_wechat_pulse(small)["active_events"] == small["active_events"][:6]
+    large = {"active_events": [{"title": "核对表格" * 30, "summary": "检查图表" * 100,
+                                "open_items": ["需要核对" * 30] * 6} for _ in range(8)]}
+    shown = appraisal.compact_wechat_pulse(large)
+    assert 1 <= len(shown["active_events"]) <= 6
+    assert tokens(dumps({"wechat_events_pulse": shown})) <= 300
+
+
+@pytest.mark.parametrize("stimuli", [(None,), ("idle-review", None), ("wish-review",)])
+def test_ordinary_interaction_even_when_merged_with_idle_review_gets_no_pulse(world, stimuli):
+    context = appraise(world, PULSE, *stimuli)
+    if len(stimuli) > 1:
+        assert context["stimulus"] == "interaction-batch"
+    assert "wechat_events_pulse" not in context
+    assert appraisal.WECHAT_EVENTS_PULSE_PROMPT not in appraisal.inner_life_prompts(context)

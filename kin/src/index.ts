@@ -30,6 +30,7 @@ import { steward } from './steward/index.js'
 import { DEFAULT_WORKSPACE_WATCH, normalizeWorkspaceConfig, rootStatus, scanWorkspaceActivity, WORKSPACE_WATCH_FILE, type WorkspaceWatchConfig } from './steward/workspace-watch.js'
 import { talk } from './talk/index.js'
 import { Timeline } from './timeline.js'
+import { wechatArchive } from './wechat-archive/index.js'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -145,7 +146,7 @@ export interface Scope {
 type Handler = (request: Request) => Promise<unknown>
 
 /** Her feature modules, each applied once with the host. */
-const MODULES: ((host: Host) => void)[] = [channels, health, talk, steward, contact, calendar, mcpBridges]
+const MODULES: ((host: Host) => void)[] = [channels, health, talk, wechatArchive, steward, contact, calendar, mcpBridges]
 
 export interface Config {
   dataDir: string
@@ -234,12 +235,10 @@ export class BadRequestError extends Error {
 }
 
 /** Write UTF-8 text atomically via a unique temp file + rename. */
-function writeAtomic(target: string, content: string, mode?: number) {
+export function writeAtomic(target: string, content: string, mode?: number) {
   const tmp = `${target}.tmp.${process.pid}.${randomUUID().slice(0, 8)}`
   writeFileSync(tmp, content, mode !== undefined ? { mode } : undefined)
-  if (mode !== undefined) {
-    try { chmodSync(tmp, mode) } catch {}
-  }
+  if (mode !== undefined) chmodSync(tmp, mode)
   renameSync(tmp, target)
 }
 
@@ -295,7 +294,8 @@ export function apply(ctx: Context, config: Config) {
       const activity = scanWorkspaceActivity(watchCfg)
       return activity?.roots.length ? (activity as unknown as Record<string, unknown>) : null
     },
-    async () => ((await ctx.get('kinMcpBridges')?.backgroundSnapshot()) ?? null) as unknown as Record<string, unknown> | null)
+    async () => ((await ctx.get('kinMcpBridges')?.backgroundSnapshot()) ?? null) as unknown as Record<string, unknown> | null,
+    () => ctx.get('kinWechatArchive')?.pulseSnapshot() ?? null)
   ctx.effect(() => () => heartbeat.close(), 'kin heartbeat')
 
   const RHYTHM_PRESETS = {

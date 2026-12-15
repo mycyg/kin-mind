@@ -354,6 +354,68 @@ export interface McpBridgeStatus {
   backgroundEnabled: boolean
 }
 
+export interface WeChatArchivePublicConfig {
+  enabled: boolean
+  adapter: 'wx4_sqlcipher' | 'wxr_sqlite' | 'wx4_dir' | 'moect_sqlite'
+  dbDir: string
+  dbPath: string
+  mediaDir: string
+  hasKey: boolean
+  pollMinutes: number
+  backfillDays: number
+  eventizeEnabled: boolean
+  multimodal: {
+    voiceAsr: boolean
+    imageVision: boolean
+    imageDailyLimit: number
+    fileExcerpt: boolean
+  }
+}
+
+export interface WeChatArchiveStatus {
+  enabled: boolean
+  adapter: string
+  ready: boolean
+  key_configured: boolean
+  last_sync_at: string | null
+  last_error: string | null
+  stats: {
+    conversations_total: number
+    conversations_query: number
+    conversations_memory: number
+    messages_indexed: number
+    episodes_total: number
+    events_total: number
+    events_ongoing: number
+    file_links_total: number
+  }
+}
+
+export interface WeChatArchiveConversation {
+  conv_id: string
+  display_name: string
+  kind: 'p2p' | 'group'
+  tier: 'off' | 'query' | 'memory'
+  linked_person_id?: string | null
+  last_message_at?: string | null
+  message_count: number
+}
+
+export interface WeChatArchiveEvent {
+  event_id: string
+  title: string
+  status: 'ongoing' | 'pending' | 'resolved' | 'archived' | string
+  summary: string
+  key_decisions: string[]
+  open_items: string[]
+  related_files: string[]
+  participants: string[]
+  conv_names: string[]
+  first_at: string
+  last_at: string
+  revision: number
+}
+
 export interface WorkspaceWatchStatus {
   enabled: boolean
   roots: string[]

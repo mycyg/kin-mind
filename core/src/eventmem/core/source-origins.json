@@ -77,6 +77,7 @@
     "kin-dream": "kin_dream",
     "kin-exploration": "observation",
     "kin-computer-observation": "observation",
+    "kin-wechat-observation": "observation",
     "kin-web-observation": "external_excerpt"
   },
   "metadata": {

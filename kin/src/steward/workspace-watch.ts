@@ -57,13 +57,13 @@ export const WORKSPACE_WATCH_FILE = 'explore-workspace.json'
 const SKIP_DIRS = new Set([
   '.git', 'node_modules', '.venv', 'venv', '__pycache__', '.pytest_cache', '.mypy_cache',
   'dist', 'build', '.next', '.nuxt', '.turbo', '.cache', 'Cache', 'cache', 'Caches',
-  'temp', 'tmp', 'Temp', 'db_storage', 'Thumb', 'thumb', 'avatar', 'Avatar', 'video', 'Video',
+  'temp', 'tmp', 'Temp', 'db_storage', 'wechat-shadow', 'wechat-vectors', 'wechat-tmp', 'Thumb', 'thumb', 'avatar', 'Avatar', 'video', 'Video',
   '.Trash', 'DerivedData', 'Pods', 'target', '.gradle',
 ])
 
-const SENSITIVE_SEGMENTS = new Set(['db_storage', '.ssh', '.gnupg', '.aws', '.kube', 'Keychains'])
+const SENSITIVE_SEGMENTS = new Set(['db_storage', 'wechat-shadow', 'wechat-vectors', 'wechat-tmp', '.ssh', '.gnupg', '.aws', '.kube', 'Keychains'])
 
-const SENSITIVE_FILE_RE = /^(?:\.env(?:\..+)?|\.DS_Store|id_(?:rsa|ed25519|ecdsa|dsa).*|kin-bridge\.env|mind-config\.json|mcp-bridges\.json|channels\.json|models\.json|credentials\.env|.*\.pem|.*\.key|.*\.p12|.*\.pfx|.*\.kdbx|.*\.db(?:-wal|-shm)?|.*\.sqlite3?(?:-wal|-shm)?|.*\.dat|.*(?:secret|token|credential|password|passwd|private[_-]?key).*)$/i
+const SENSITIVE_FILE_RE = /^(?:\.env(?:\..+)?|\.DS_Store|id_(?:rsa|ed25519|ecdsa|dsa).*|kin-bridge\.env|mind-config\.json|mcp-bridges\.json|wechat-archive\.json(?:\..*)?|wechat-archive\.sqlite3?(?:-wal|-shm)?|\.kin-wechat-cli\.mjs|channels\.json|models\.json|credentials\.env|.*\.pem|.*\.key|.*\.p12|.*\.pfx|.*\.kdbx|.*\.db(?:-wal|-shm)?|.*\.sqlite3?(?:-wal|-shm)?|.*\.dat|.*(?:secret|token|credential|password|passwd|private[_-]?key).*)$/i
 
 const WORK_EXTENSIONS = new Set([
   '.md', '.txt', '.rst', '.org', '.adoc', '.tex',
@@ -160,6 +160,9 @@ export function isSafeReadablePath(
   if (!realTarget) {
     return { ok: false, reason: 'path-unresolvable' }
   }
+  if (realTarget.split(sep).some((part) => SENSITIVE_SEGMENTS.has(part))) {
+    return { ok: false, reason: 'sensitive-directory-blocked' }
+  }
   const matchedRoot = realRoots.find((root) => insideRoot(realTarget, root))
   if (!matchedRoot) {
     return { ok: false, reason: 'outside-whitelisted-roots' }
@@ -177,18 +180,8 @@ export function isSafeReadablePath(
       }
     }
   }
-  const rel = relative(matchedRoot, realTarget)
-  if (rel) {
-    const parts = rel.split(sep).filter(Boolean)
-    for (const part of parts) {
-      if (SENSITIVE_SEGMENTS.has(part)) {
-        return { ok: false, reason: 'sensitive-directory-blocked' }
-      }
-    }
-    const leaf = parts[parts.length - 1] ?? ''
-    if (leaf && isSensitiveFilename(leaf)) {
-      return { ok: false, reason: 'sensitive-file-blocked' }
-    }
+  if (isSensitiveFilename(basename(realTarget))) {
+    return { ok: false, reason: 'sensitive-file-blocked' }
   }
   return { ok: true, realPath: realTarget }
 }
@@ -242,6 +235,7 @@ export function scanWorkspaceActivity(
     let realRoot: string
     try {
       realRoot = realpathSync(expanded)
+      if (realRoot.split(sep).some((part) => SENSITIVE_SEGMENTS.has(part))) continue
       // Verify directory readability upfront (catches macOS TCC EPERM cleanly).
       readdirSync(realRoot)
     } catch {

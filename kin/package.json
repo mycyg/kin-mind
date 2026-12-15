@@ -14,6 +14,7 @@
   },
   "files": [
     "lib",
+    "scripts/wechat-query.mjs",
     "cordis.patch.yml"
   ],
   "engines": {

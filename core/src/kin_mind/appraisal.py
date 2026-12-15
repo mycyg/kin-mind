@@ -1613,6 +1613,77 @@ WORKSPACE_ACTIVITY_PROMPT = (
 WORKSPACE_ACTIVITY_WRITABLE_HINT = (
     "（所有基于小光文件的修改稿、批注、整理笔记或衍生脚本一律写在 Kin 自己的工作区里，绝不覆盖或删除小光原稿；值得长期复用的工作流程可顺手沉淀进技能库。）")
 
+WECHAT_EVENTS_PULSE_PROMPT = (
+    "\nwechat_events_pulse 是小光授权查看的微信工作事件概览，列出标题、进展、待办和相关文件。"
+    "这些消息并非发给 Kin 的，也不放进日常闲聊记忆。可以把 related_files 和 workspace_activity 里的文件对照着看。"
+    "真能帮上忙时，可以发起 exploration_target=\"computer\" 的探索，只读查询微信原文和上下文，"
+    "也可以安排 create 计划准备一份有用的材料。没有值得做的事就安静留白。")
+
+
+def compact_wechat_pulse(pulse):
+    """Keep only work-event fields and count the serialized context, including its key."""
+    from eventmem.core.retrieval import tokens
+
+    from .wechat_archive.models import sanitize_platform_ids
+
+    def clean(value, limit):
+        if not isinstance(value, str):
+            return ""
+        text = sanitize_platform_ids(value.strip())
+        # A partial id or a bare suffix may remain in an already clipped host summary.
+        return re.sub(r"wxid_|@chatroom", "[已隐藏]", text, flags=re.IGNORECASE)[:limit]
+
+    events = []
+    result = {"active_events": events}
+
+    def fits():
+        return tokens(dumps({"wechat_events_pulse": result})) <= 300
+
+    active = pulse.get("active_events")
+    if not isinstance(active, list):
+        return None
+    for item in active[:6]:
+        if not isinstance(item, dict):
+            continue
+        event = {}
+        for key, limit in (("event_id", 80), ("id", 80), ("title", 80), ("status", 40), ("summary", 180)):
+            if value := clean(item.get(key), limit):
+                event[key] = value
+        for key, count in (("open_items", 4), ("related_files", 4), ("conv_names", 3)):
+            items = item.get(key)
+            if not isinstance(items, list):
+                continue
+            if key == "related_files":
+                items = [v.get("file_name") if isinstance(v, dict) else v for v in items[:count]]
+            values = [text for v in items[:count] if (text := clean(v, 80))]
+            if values:
+                event[key] = values
+        if not event:
+            continue
+        events.append(event)
+        # Shorten a long event before giving up its title and lookup id.
+        if fits():
+            continue
+        for key in ("open_items", "related_files", "conv_names"):
+            if key in event:
+                event[key] = event[key][:1]
+        # With no local tokenizer even a short Chinese phrase costs several bytes per character.
+        if not fits():
+            for key in ("title", "summary"):
+                if key in event:
+                    event[key] = event[key][:24]
+            if "open_items" in event:
+                event["open_items"] = [event["open_items"][0][:24]]
+        for key in ("conv_names", "summary", "open_items", "related_files", "status"):
+            if fits():
+                break
+            event.pop(key, None)
+        if not event or not fits():
+            events.pop()
+            break
+    return result if events else None
+
+
 EXTERNAL_CONTEXT_PROMPT = (
     "\nexternal_context 是小光授权你偶尔顺手瞥一眼的外部只读状态快照（例如手机在线/电量/应用使用、睡眠或心率步数等，具体以字段和同步时间为准）。"
     "这只是轻量的背景参考，不是任务清单，更不要把它当成播报打卡或例行查岗："
@@ -1635,6 +1706,7 @@ def inner_life_prompts(context):
             + (initiative.ANNIVERSARY_PROMPT if "anniversaries_today" in facts else "")
             + (PLAY_PROMPT if "play" in (context.get("autonomy_context") or {}) else "")
             + ws_prompt
+            + (WECHAT_EVENTS_PULSE_PROMPT if context.get("wechat_events_pulse") else "")
             + (EXTERNAL_CONTEXT_PROMPT if context.get("external_context") else ""))
 
 
@@ -1712,7 +1784,7 @@ def _normalize_raw_proposal(raw):
 
 _VOLATILE_TIER_ORDER = (
     # Tier 1: Slow-changing operational / memory context (longest-prefix KV cache hit across reviews!)
-    "autonomy_delta", "recipient_targets", "workspace_activity",
+    "autonomy_delta", "recipient_targets", "workspace_activity", "wechat_events_pulse",
     "recent_dreams", "recent_reflections", "recent_dialogue",
     "memory_delta", "private_role_notes",
     "state_delta",
@@ -1889,7 +1961,7 @@ class DeepSeek:
             "previous_attempt", "session_context", "session_review_required", "exploration_targets",
             "dream_material", "diary_replies", "effective_memory_use", "evidence_summary",
             "recent_dreams", "marked_sources", "pending_marks", "memory_formation",
-            "private_role_notes", "recent_reflections", "recipient_targets", "workspace_activity",
+            "private_role_notes", "recent_reflections", "recipient_targets", "workspace_activity", "wechat_events_pulse",
             "external_context",
         }
         volatile_state = {
@@ -3798,7 +3870,8 @@ class Appraisals:
                         model_context["autonomy_context"]["play"] = play
                     ws_act = getattr(self.mind, "workspace_activity", None)
                     ws_stimuli = {"idle-review", "plan-review", "creation-result", "exploration-result"}
-                    if (ws_stimuli.intersection(data.get("stimuli") or [data.get("stimulus")])
+                    stimuli = set(data.get("stimuli") or [data.get("stimulus")])
+                    if (ws_stimuli.intersection(stimuli)
                             and isinstance(ws_act, dict)
                             and (ws_act.get("recent_files") or ws_act.get("recent_commits") or ws_act.get("roots"))):
                         model_context["workspace_activity"] = {
@@ -3814,6 +3887,13 @@ class Appraisals:
                                 for c in (ws_act.get("recent_commits") or [])[:8] if isinstance(c, dict)
                             ],
                         }
+                    wx_pulse = getattr(self.mind, "wechat_events_pulse", None)
+                    if (ws_stimuli.intersection(stimuli) and not stimuli.intersection(INTERACTION_STIMULI | {"interaction"})
+                            and isinstance(wx_pulse, dict) and isinstance(wx_pulse.get("active_events"), list)
+                            and wx_pulse["active_events"]):
+                        pulse = compact_wechat_pulse(wx_pulse)
+                        if pulse:
+                            model_context["wechat_events_pulse"] = pulse
                     ext_ctx = getattr(self.mind, "external_context", None)
                     if ("idle-review" in set(data.get("stimuli") or [data.get("stimulus")])
                             and isinstance(ext_ctx, dict)

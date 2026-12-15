@@ -96,6 +96,8 @@ export interface Transports {
    */
   /** Locally transcribe incoming voice when hearing is configured. */
   hear?(file: string): Promise<string | undefined>
+  /** Cloud-only DeepSeek ASR without local model fallback (used by WeChat archive enrichment). */
+  hearCloud?(file: string): Promise<string | undefined>
   speak(text: string, id: string, style?: string): Promise<string>
   /** Stickers from her meme library that fit `words`, best first. */
   stickers(words: string): Sticker[]

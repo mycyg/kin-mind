@@ -51,12 +51,16 @@ TEXT_KEYS = frozenset({
     # Exploration / trait / reply-review / rhythm / person-impression free-text fields that also carry copied words.
     "snippet", "response_excerpt", "citation_title", "semantic_note", "public_text", "remainder_owed",
     "current_activity", "enjoyment", "reply_text", "recall_hint", "topic_key", "rendered",
+    # WeChat archive event/message/file free-text fields.
+    "change_note", "event_key", "display_name", "conv_name", "sender_name",
+    "file_name", "file_path", "local_path", "media_summary",
 })
 # Keys whose value is a list of such words: each string goes, and a structured item keeps its ids
 # (a session advice's findings are records with a source id; an exploration's are sentences).
 TEXT_LISTS = frozenset({
     "findings", "open_questions", "advisory", "downstream", "remaining", "step_remaining", "grounds",
     "avoid", "conditions_met", "preconditions", "queries", "bubbles", "topic_tags", "new_interests",
+    "key_decisions", "open_items", "related_files", "participants", "conv_names",
 })
 # Keys whose value maps names to words: every word goes, the names stay.
 TEXT_MAPS = frozenset({"traits"})

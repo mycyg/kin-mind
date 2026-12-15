@@ -8,7 +8,7 @@
 import { existsSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Host } from '../index.js'
-import type { Helpers } from './helpers.js'
+import { runWithWechat, type Helpers } from './helpers.js'
 import { DEFAULT_WORKSPACE_WATCH, normalizeWorkspaceConfig, scanWorkspaceActivity, WORKSPACE_WATCH_FILE, type WorkspaceWatchConfig } from './workspace-watch.js'
 import { skillsGuide } from './skills.js'
 
@@ -59,7 +59,7 @@ export function exploring(host: Host, run: Helpers, skillsDir?: string): Outing 
     const watchCfg = readWatchConfig()
     const isComputer = body.mode === 'computer' && watchCfg.enabled && watchCfg.roots.length > 0
     const skillHint = isComputer && skillsDir ? `\n${skillsGuide(skillsDir)}` : ''
-    const helper = await run({
+    const helper = await runWithWechat(host, run, {
       label: '出门：' + body.label, prompt: String(body.prompt ?? '') + skillHint, cwd: body.cwd, timeoutMs: body.timeout_ms, signal,
       ...(isComputer ? {
         readOnlyRoots: watchCfg.roots,
@@ -71,6 +71,7 @@ export function exploring(host: Host, run: Helpers, skillsDir?: string): Outing 
       state: helper.state, reason: helper.state === 'complete' ? undefined : helper.state,
       text: helper.text, session: helper.session, reads: helper.reads,
       ...(helper.fileReads.length ? { file_reads: helper.fileReads } : {}),
+      wechat_reads: helper.wechatReads ?? [],
     }
   }), 'kin helper route')
 
@@ -94,7 +95,9 @@ export function exploring(host: Host, run: Helpers, skillsDir?: string): Outing 
       }
       const watchCfg = readWatchConfig()
       const workspaceActivity = watchCfg.enabled && watchCfg.roots.length ? scanWorkspaceActivity(watchCfg) : null
+      const wechat = host.ctx.get?.('kinWechatArchive')?.pulseSnapshot()
       const result = await host.mind.run('explore', {
+        ...(wechat ? { wechat_events_pulse: wechat } : {}),
         brief: context.brief, desire_id: context.desire.id, budget_seconds: budgetSeconds,
         ...(workspaceActivity?.roots.length ? {
           workspace_roots: workspaceActivity.roots,

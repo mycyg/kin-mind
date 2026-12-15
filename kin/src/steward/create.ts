@@ -11,7 +11,7 @@ import { closeSync, createReadStream, mkdirSync, openSync, readSync, realpathSyn
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
 import type { Host } from '../index.js'
-import type { Helpers } from './helpers.js'
+import { runWithWechat, type Helpers } from './helpers.js'
 import type { Outing } from './explore.js'
 import { skillsGuide } from './skills.js'
 import { DEFAULT_WORKSPACE_WATCH, normalizeWorkspaceConfig, scanWorkspaceActivity, WORKSPACE_WATCH_FILE, type WorkspaceWatchConfig } from './workspace-watch.js'
@@ -131,7 +131,8 @@ export function creating(host: Host, run: Helpers, skillsDir?: string): Outing {
       const workspaceActivity = readOnlyRoots.length ? scanWorkspaceActivity(watchCfg) : null
       const writableDirs = skillsDir ? [workspace, skillsDir] : [workspace]
       const skillHint = skillsDir ? `\n${skillsGuide(skillsDir)}\n` : ''
-      const made = await run({
+      const wechat = host.ctx.get?.('kinWechatArchive')?.pulseSnapshot()
+      const made = await runWithWechat(host, run, {
         label: '创作：' + plan.goal, cwd: workspace, timeoutMs: TIMEOUT_MS, signal: stop.signal, outputSchema: CREATION_SCHEMA,
         readOnlyRoots, writableDirs, allowBash: true,
         prompt: BRIEF + skillHint + JSON.stringify({
@@ -142,12 +143,14 @@ export function creating(host: Host, run: Helpers, skillsDir?: string): Outing {
               recent_files: workspaceActivity.recent_files.slice(0, 12).map((f) => ({ path: f.path, rel: f.rel, mtime: f.mtime })),
             },
           } : {}),
+          ...(wechat ? { wechat_events_pulse: wechat } : {}),
           host_verification_capabilities: { static_html_render: false },
         }),
         onStarted: () => void mind.call('plan-started', fence).catch((error: Error) => host.log('creation start not recorded: ' + error.message)),
       })
       const receipt = {
         executor: 'dsh-helper', model: 'kin/task', run_id: lease.id, thread_id: made.session, exit_code: made.state === 'complete' ? 0 : null,
+        ...(made.wechatReads?.length ? { wechat_reads: made.wechatReads } : {}),
         workspace, elapsed_ms: Date.now() - begun,
       }
       const checked = stop.signal.aborted ? null : await inspectCreationOutputAsync(made.structured, workspace, lease.id, receipt)

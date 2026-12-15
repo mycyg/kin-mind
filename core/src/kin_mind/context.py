@@ -1229,6 +1229,15 @@ class Contexts:
         # `purpose` is the budget this context is built for; `recall_purpose` is what the recalled
         # records may be. One policy for the whole build, handed to every record lane.
         policy = ReadPolicy.load(self.engine, self.mind.scope, recall_purpose)
+        wechat_obs_ids = set()
+        if purpose in {"chat", "startup", "proactive"}:
+            with self.engine.db.connect() as conn:
+                wechat_obs_ids = {
+                    row[0] for row in conn.execute(
+                        "SELECT id FROM sources WHERE scope=? AND namespace='kin-wechat-observation' AND deleted=0",
+                        (self.mind.scope.key(),),
+                    ).fetchall()
+                }
         window = self.window(session) if session else {"used": 0, "epoch": "", "seen": {}, "receipts": {}}
         # Relevance admission and quiet marks (recall_admission), for the automatic injection only.
         # Both off, nothing below differs from what this build did before them.
@@ -1382,7 +1391,8 @@ class Contexts:
             docs, _, _ = candidates(self.engine, request, full_lexical=True, policy=policy)
             # The policy decides about host envelopes; the prefix rule stands only with its switch off.
             eligible = [r for r in docs if valid(r, request, policy) is None and
-                        not (settings["adaptive_recall"] and not policy.enabled and host_envelope(r["content"]))]
+                        not (settings["adaptive_recall"] and not policy.enabled and host_envelope(r["content"])) and
+                        not (wechat_obs_ids and r.get("source_ids") and set(r["source_ids"]) <= wechat_obs_ids)]
             for r in eligible[:24]:
                 items.append(recalled_as(self.record_item(r, historical=history, policy=policy),
                                          "constraint" if (r.get("attributes") or {}).get("constraint")
@@ -1445,7 +1455,7 @@ class Contexts:
             else:
                 unique.setdefault(item["id"], item)
         items = list(unique.values())
-        excluded_sources = {s for s in (exclude_source_ids or ()) if isinstance(s, str) and s}
+        excluded_sources = {s for s in (exclude_source_ids or ()) if isinstance(s, str) and s} | wechat_obs_ids
         if excluded_sources:
             def _from_excluded_only(item):
                 if item["id"] in state_ids:

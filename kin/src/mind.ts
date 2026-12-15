@@ -42,6 +42,7 @@ interface Pending {
 export function timeoutOf(action: string): number {
   if (action === 'explore') return 1_500_000
   if (action === 'prepare-memory') return 390_000
+  if (action === 'wechat-archive-sync' || action === 'wechat-archive-backfill') return 360_000
   if (action === 'review' || action === 'review-enrichment' || action === 'daily') return 660_000
   return 180_000
 }
@@ -147,7 +148,7 @@ export class ResidentPipe {
 const FOREGROUND_ACTIONS = new Set([
   'ensure-initialized', 'memory-context', 'context-delivery-begin', 'context-delivery-ack',
   'deleted-sources', 'ingest', 'private-notes', 'private-note-save',
-  'chat-tool', 'chat-tools', 'reply-choice', 'observe', 'runtime-event',
+  'chat-tool', 'chat-tools', 'reply-choice', 'observe', 'runtime-event', 'wechat-archive-query',
 ])
 
 export class Mind {

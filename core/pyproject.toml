@@ -19,6 +19,8 @@ dependencies = [
     "tiktoken>=0.9,<1",
     "jieba>=0.42.1",
     "mcp>=1.12,<2",
+    "cryptography>=43",
+    "zstandard>=0.23",
 ]
 
 [project.optional-dependencies]

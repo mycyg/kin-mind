@@ -39,6 +39,8 @@ from .source_ledger import (
     seal_source_receipt,
     valid_computer_receipt,
     valid_web_receipt,
+    valid_wechat_locator,
+    valid_wechat_receipt,
     validate_continuation_sources,
     verified_sources,
     verify_citations,
@@ -70,6 +72,15 @@ WORKSPACE_WRITABLE_GUIDE = (
     "并结合 web_search / web_fetch 联网查证最新资料；可复用的工作技能沉淀到技能库。"
     "真正读过或改动过的文件把完整绝对路径记进 sources 的 url（没读过的别编）。"
     "summary 和 findings 用你自己的鲜活口吻写，有顺口想跟小光聊或提醒她的一两句短话放进 suggested_share。\n"
+)
+
+WECHAT_EXPLORE_GUIDE = (
+    "用宿主提供的只读命令行助手（通过 KIN_WECHAT_URL 和 KIN_WECHAT_TOKEN 连接）查看小光授权的微信工作资料。"
+    "用 --events 看事件列表，--event 看详情，--search 搜消息，加 --history 查完整历史，"
+    "--thread 看对话上下文，--file 查文件相关讨论。"
+    "只引用你实际读过的内容，sources 的 url 原样填查询工具返回的定位符"
+    "（wechat://event/<event_id>、wechat://thread/<conv_id>/<range> 或 wechat://file/<conv_id>/<msg_id>）。"
+    "事件概览只提供线索，没查证的别编引用。\n"
 )
 
 
@@ -163,6 +174,8 @@ def exploration_prompt(topic, *, budget_seconds, continuation=None, web=False):
     elif topic.get("mode") == "computer":
         writable = bool(topic.get("workspace_writable") or (topic.get("capabilities") or {}).get("workspace_writable"))
         prompt += WORKSPACE_WRITABLE_GUIDE if writable else WORKSPACE_GUIDE
+    if topic.get("wechat_events_pulse") or (topic.get("capabilities") or {}).get("wechat_archive"):
+        prompt += WECHAT_EXPLORE_GUIDE
     if web:
         prompt += "手头联网工具是 web_search（搜线索）和 web_fetch（读网页正文）：拿到网页响应只证明传输成功，内容是否相关、是否支持结论仍需自己判断。\n"
     prompt += "最终只返回符合以下结构的单个 JSON 对象，不添加前后说明：" + dumps(findings_schema()) + "\n"
@@ -226,7 +239,8 @@ def _elapsed_ms(since):
 
 
 def run_exploration(topic, directory, *, exchange, budget_seconds=1200, canceled=lambda: False,
-                    model=MODEL, continuation=None, web=None, workspace_roots=(), workspace_writable=False, repair=None, on_started=None, provider="kin-dsh"):
+                    model=MODEL, continuation=None, web=None, workspace_roots=(), workspace_writable=False,
+                    wechat_events_pulse=None, wechat_archive_enabled=False, repair=None, on_started=None, provider="kin-dsh"):
     """One bounded attempt, its work done by `exchange(request, on_started=...)`. Returns the
     ExecutionReport-shaped receipt.
 
@@ -248,9 +262,13 @@ def run_exploration(topic, directory, *, exchange, budget_seconds=1200, canceled
     writable_ok = computer_ok and bool(workspace_writable or topic.get("workspace_writable"))
     web_ledger = directory / "web-observations.json"
     computer_ledger = directory / "computer-observations.json"
+    wechat_ledger = directory / "wechat-observations.json"
+    if wechat_events_pulse:
+        topic = {**topic, "wechat_events_pulse": wechat_events_pulse}
     capabilities = {
         "computer": computer_ok, "search": web, "fetch": web,
         **({"watch_roots": roots, **({"workspace_writable": True} if writable_ok else {})} if computer_ok else {}),
+        **({"wechat_archive": True} if topic.get("wechat_events_pulse") or wechat_archive_enabled else {}),
     }
     topic = {**topic, "capabilities": capabilities}
     continuation_dropped = []
@@ -323,9 +341,17 @@ def run_exploration(topic, directory, *, exchange, budget_seconds=1200, canceled
     computer_observations = [entry for entry in computer_observations if valid_computer_receipt(
         entry, execution_id=directory.name, attempt=attempt)]
     rejected_computer_receipts -= len(computer_observations)
+    # A run canceled before dispatch or before the relay answered has no host-attested reads.
+    wechat_observations = (list(json.loads(wechat_ledger.read_text()).values())
+                           if (state != "preempted" or thread_id) and wechat_ledger.exists() else [])
+    rejected_wechat_receipts = len(wechat_observations)
+    wechat_observations = [entry for entry in wechat_observations if valid_wechat_receipt(
+        entry, execution_id=directory.name, attempt=attempt)]
+    rejected_wechat_receipts -= len(wechat_observations)
     # The run's source ledger: citable receipts vs merely-mentioned locators.
     ledger = build_ledger(topic, web_observations=web_observations, computer_observations=computer_observations,
-                          continuation=continuation, execution_id=directory.name, attempt=attempt)
+                          wechat_observations=wechat_observations, continuation=continuation,
+                          execution_id=directory.name, attempt=attempt)
     final_text = last_file.read_text(encoding="utf-8", errors="replace") if last_file.exists() else None
     final_repair = None
     result = None
@@ -473,7 +499,11 @@ def run_exploration(topic, directory, *, exchange, budget_seconds=1200, canceled
         "evidence_coverage": evidence_coverage,
         **({"citation_rejections": citation_rejections} if citation_rejections else {}),
         "continuation_dropped": continuation_dropped,
-        "rejected_tool_receipts": {"web": rejected_web_receipts, **({"computer": rejected_computer_receipts} if rejected_computer_receipts else {})},
+        "rejected_tool_receipts": {
+            "web": rejected_web_receipts,
+            **({"computer": rejected_computer_receipts} if rejected_computer_receipts else {}),
+            **({"wechat": rejected_wechat_receipts} if rejected_wechat_receipts else {}),
+        },
         "native_execution_id": thread_id,
         "started_at": started_at,
         "finished_at": time.time(),
@@ -487,6 +517,7 @@ def run_exploration(topic, directory, *, exchange, budget_seconds=1200, canceled
         "usage": usage,
         **({"web_observations": web_observations} if web_observations else {}),
         **({"computer_observations": computer_observations} if computer_observations else {}),
+        **({"wechat_observations": wechat_observations} if wechat_observations else {}),
         **({"checkpoint": checkpoint} if checkpoint else {}),
         # The one text-only correction, paid or not, is part of this attempt's record (K2-08).
         **({"final_repair": final_repair} if final_repair else {}),
@@ -574,6 +605,11 @@ def _exchange(relay, request, topic, directory, canceled, on_started):
     file_receipts = [_file_receipt(read, context) for read in answer.get("file_reads") or [] if read.get("path")]
     if file_receipts:
         atomic_write(Path(directory) / "computer-observations.json", dumps({r["evidence_id"]: r for r in file_receipts}))
+    wechat_receipts = [_wechat_receipt(read, context) for read in answer.get("wechat_reads") or [] if isinstance(read, dict)]
+    wechat_ledger = Path(directory) / "wechat-observations.json"
+    # Only relay reads may attest a citation, even if the helper wrote a file in its own workspace.
+    if "wechat_reads" in answer or wechat_ledger.exists():
+        atomic_write(wechat_ledger, dumps({r["evidence_id"]: r for r in wechat_receipts}))
     text = answer.get("text") or ""
     found = _json_candidates(text)
     session = answer.get("session")
@@ -613,4 +649,17 @@ def _file_receipt(read, context):
             "state": "observed" if text.strip() else "failed",
             "locator": locator, "title": Path(locator).name if locator else "",
             "version": hashlib.sha256(text.encode()).hexdigest() if text.strip() else None,
+            "observed_at": read.get("at"), "excerpt": text[:EXCERPT_CHARS]}
+
+
+def _wechat_receipt(read, context):
+    """The host records the bridge's read, independently of the helper's final answer."""
+    text = str(read.get("text") or "")
+    locator = str(read.get("locator") or "")
+    return {"evidence_id": "wechat_" + digest([context["execution_id"], context["attempt"], read.get("call"), locator])[:32],
+            "execution_id": context["execution_id"], "attempt": context["attempt"],
+            "adapter": "kin-wechat-reader-v1", "tool": "read_wechat_archive",
+            "state": "observed" if text.strip() and valid_wechat_locator(locator) else "failed",
+            "locator": locator, "title": str(read.get("title") or ""),
+            "version": hashlib.sha256(text.encode()).hexdigest(),
             "observed_at": read.get("at"), "excerpt": text[:EXCERPT_CHARS]}
