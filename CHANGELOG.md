@@ -1,3 +1,13 @@
+## 2026-12-16 — WeChat event cadence/continuity/auto-consolidation & Kin main-memory event continuity and UI
+
+- **Decouple WeChat eventization cadence, prevent fragmentation, add timelines & automatic consolidation** (`core/src/kin_mind/wechat_archive/{models,store,events,service,__init__}.py`, `core/src/kin_mind/{host,erasure,appraisal,dsh_executor}.py`, `core/tests/test_wechat_{events,receipts_and_pulse}.py`, `core/tests/business/test_wave1_core_p0.py`):
+  - Keep message sync at `poll_minutes = 5` while decoupling LLM eventization to `eventize_minutes = 30` (clamped `10..240`), preferring settled/closed episodes so active chats are not sliced mid-discussion.
+  - Upgrade archive schema idempotently from v2 to v3 with structured chronological `timeline_json` (auto-backfilling existing events from `wx_event_revisions` and indexing timeline notes in FTS5/LanceDB) and surface `latest_progress` in `wechat_events_pulse` while preserving the 300-token cap.
+  - Batch up to 12 pending episodes per conversation with 3-tier candidate recall (up to 24 events carrying recent timelines), continuity-first updates, `merge_events` in proposals, automatic background consolidation (`consolidate_events`, triggered on first upgrade, every `consolidate_minutes = 240`, or after 6+ newly created events), plus manual `update_event` / `merge_events` / `eventize` actions (strictly excluded from read-only loopback `/query`).
+- **Fix Kin main-memory multi-turn `append` binding rejections and expose event timeline editing** (`core/src/kin_mind/{lifecycle,appraisal,host,erasure}.py`, `kin/src/{index,mind}.ts`, `kin/src/wechat-archive/{index,preset}.ts`, `kin/src/client/{api,WeChatArchive,World}.tsx`, `kin/test/{wechat-archive,ui-wechat-archive,ui-memory-events}.test.mjs`):
+  - Add optional `EventRoute.quotes` and static `binding_reject_reason` diagnostics (`event_route_binding_rejected` metric) in `lifecycle.py` while keeping all existing `stray-member` binding invariants intact, and refine `EVENT_CONTINUATION_PROMPT`, `DEFERRED_ROUTES_PROMPT`, `submit_event_digest`, `WECHAT_EVENTS_PULSE_PROMPT`, `WECHAT_EXPLORE_GUIDE`, and WeChat eventization/consolidation/vision prompts.
+  - Expose `graph-detail` / `graph-revise` in `RESIDENT_ACTIONS`, Host routes for WeChat event detail/edit/merge/eventize and Kin main-memory event list/detail/revise (`/api/kin/memories/events|event|event/revise`), Settings UI event timeline/editing/merging/organize controls, and a「事件脉络」tab in Memories (`World.tsx`).
+
 ## 2026-12-16 — Fix SILK v3 Python lookup order and WeChat archive ASR error reporting
 
 - **Try managed Core Python first when decoding WeChat SILK v3 audio** (`kin/src/channels/voice.ts`, `kin/src/channels/index.ts`):

@@ -35,6 +35,7 @@ export interface WeChatArchiveConfig {
   backfillDays: number
   multimodal: { voiceAsr: boolean; imageVision: boolean; imageDailyLimit: number; fileExcerpt: boolean }
   eventizeEnabled: boolean
+  eventizeMinutes: number
 }
 
 export type PublicWeChatArchiveConfig = Omit<WeChatArchiveConfig, 'keyHex'> & { hasKey: boolean }
@@ -84,6 +85,19 @@ export function normalizeWeChatConfig(raw?: ConfigPatch | null): WeChatArchiveCo
       imageDailyLimit: clamp(media?.imageDailyLimit, 0, 200, 30), fileExcerpt: media?.fileExcerpt !== false,
     },
     eventizeEnabled: raw?.eventizeEnabled !== false,
+    eventizeMinutes: clamp(raw?.eventizeMinutes, 10, 240, 30),
+  }
+}
+
+type EventFields = { title?: string; status?: string; summary?: string }
+function eventFields({ title, status, summary }: EventFields) {
+  if (status !== undefined && !['ongoing', 'pending', 'resolved', 'archived'].includes(status)) {
+    throw new BadRequestError('事件状态无效。')
+  }
+  return {
+    ...(title !== undefined ? { title } : {}),
+    ...(status !== undefined ? { status } : {}),
+    ...(summary !== undefined ? { summary } : {}),
   }
 }
 
@@ -284,7 +298,7 @@ export function wechatArchive(host: Host) {
         voice_asr: media.voiceAsr, image_vision: media.imageVision,
         image_daily_limit: media.imageDailyLimit, file_excerpt: media.fileExcerpt,
       },
-      eventize_enabled: config.eventizeEnabled,
+      eventize_enabled: config.eventizeEnabled, eventize_minutes: config.eventizeMinutes,
       asr_endpoint: new URL('/v1/kin/asr', await host.bridge.url).href,
     }
   }
@@ -295,7 +309,7 @@ export function wechatArchive(host: Host) {
     const payload = ['set-tier', 'purge'].includes(action) ? args : { ...args, config: await coreConfig() }
     const name = 'wechat-archive-' + action
     try {
-      const result = ['sync', 'backfill', 'purge'].includes(action)
+      const result = ['sync', 'backfill', 'purge', 'eventize'].includes(action)
         ? await mind.run(name, payload) : await mind.call(name, payload)
       return publicResult(result, key)
     } catch (error) {
@@ -345,11 +359,11 @@ export function wechatArchive(host: Host) {
   if (config.enabled) void host.ready.then(refreshStatus, () => undefined)
 
   let syncing: Promise<Row> | undefined
-  const syncNow = () => {
+  const syncNow = (forceEventize = false) => {
     if (syncing) return syncing
     const revision = pulseRevision
     lastSync = Date.now()
-    syncing = rpc('sync').then(async (report) => {
+    syncing = rpc('sync', { ...(forceEventize ? { force_eventize: true } : {}) }).then(async (report) => {
       if (revision === pulseRevision && config.enabled) {
         pulse = report.pulse ?? null
         await refreshStatus()
@@ -360,7 +374,7 @@ export function wechatArchive(host: Host) {
   }
   host.heartbeat.every('wechat-sync', async () => {
     if (!config.enabled || Date.now() - lastSync < host.ms(config.pollMinutes * 60000)) return
-    await syncNow()
+    await syncNow(false)
     return { state: 'complete' }
   }, { everyMinutes: 1, whileReplying: false })
 
@@ -417,7 +431,73 @@ export function wechatArchive(host: Host) {
       return { events: rows((await rpc('query', params)).events) }
     },
   })
-  host.route(base + 'sync', { POST: async () => ({ synced: true, report: await syncNow() }) })
+  host.route(base + 'event', {
+    GET: async (request) => {
+      const eventId = clean(new URL(request.url).searchParams.get('eventId'))
+      if (!eventId) throw new BadRequestError('请指定事件编号。')
+      return { event: (await rpc('query', { op: 'event_detail', event_id: eventId })).event ?? null }
+    },
+  })
+  host.route(base + 'event/update', {
+    POST: async (request) => {
+      const input = await host.body<EventFields & {
+        eventId: string; keyDecisions?: string[]; openItems?: string[]; relatedFiles?: string[]
+        timeline?: unknown[]; addProgress?: { note: string; at?: string; conv_name?: string }; changeNote?: string
+      }>(request)
+      const eventId = clean(input.eventId)
+      if (!eventId) throw new BadRequestError('请指定事件编号。')
+      const result = await rpc('event-update', {
+        event_id: eventId, ...eventFields(input),
+        ...(input.keyDecisions !== undefined ? { key_decisions: input.keyDecisions } : {}),
+        ...(input.openItems !== undefined ? { open_items: input.openItems } : {}),
+        ...(input.relatedFiles !== undefined ? { related_files: input.relatedFiles } : {}),
+        ...(input.timeline !== undefined ? { timeline: input.timeline } : {}),
+        ...(input.addProgress !== undefined ? { add_progress: input.addProgress } : {}),
+        ...(input.changeNote !== undefined ? { change_note: input.changeNote } : {}),
+      })
+      clearPulse()
+      await refreshStatus()
+      return { ok: true, event: result.event ?? result }
+    },
+  })
+  host.route(base + 'event/merge', {
+    POST: async (request) => {
+      const input = await host.body<EventFields & {
+        targetEventId: string; sourceEventIds: string[]; progressNote?: string
+      }>(request)
+      const targetEventId = clean(input.targetEventId)
+      if (!targetEventId) throw new BadRequestError('请指定目标事件编号。')
+      const sourceEventIds = Array.isArray(input.sourceEventIds) ? input.sourceEventIds.map(clean) : []
+      if (!sourceEventIds.length || sourceEventIds.some((id) => !id || id === targetEventId)
+          || new Set(sourceEventIds).size !== sourceEventIds.length) {
+        throw new BadRequestError('请选择要并入目标事件的其他事件。')
+      }
+      const result = await rpc('event-merge', {
+        target_event_id: targetEventId, source_event_ids: sourceEventIds, ...eventFields(input),
+        ...(input.progressNote !== undefined ? { progress_note: input.progressNote } : {}),
+      })
+      clearPulse()
+      await refreshStatus()
+      return { ok: true, event: result.event ?? result, ...publicResult({ mergedIds: sourceEventIds }, effectiveKeyHex()) }
+    },
+  })
+  host.route(base + 'eventize', {
+    POST: async (request) => {
+      const body: { consolidate?: boolean } = await host.body<{ consolidate?: boolean }>(request).catch(() => ({}))
+      const revision = pulseRevision
+      const args = typeof body?.consolidate === 'boolean' ? { consolidate: body.consolidate } : {}
+      const report = await rpc('eventize', args)
+      if (revision === pulseRevision && config.enabled && report.pulse !== undefined) pulse = report.pulse ?? null
+      await refreshStatus()
+      return { ok: true, report }
+    },
+  })
+  host.route(base + 'sync', {
+    POST: async (request) => {
+      const body: { forceEventize?: boolean } = await host.body<{ forceEventize?: boolean }>(request).catch(() => ({}))
+      return { synced: true, report: await syncNow(body?.forceEventize === true) }
+    },
+  })
   host.route(base + 'backfill', {
     POST: async (request) => {
       const { convId, start, end } = await host.body<{ convId: string; start: string; end: string }>(request)

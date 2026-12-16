@@ -101,6 +101,9 @@ SELECT internal_id,display_name,kind,tier,linked_person_id,last_message_at,
        (SELECT count(*) FROM wx_messages m WHERE m.conv_id=c.internal_id) AS message_count
 FROM wx_conversations c
 """
+_PENDING = """FROM wx_episodes p JOIN wx_conversations c ON c.internal_id=p.conv_id
+    WHERE c.tier='memory' AND p.eventized_rev<p.revision
+    AND NOT EXISTS (SELECT 1 FROM wx_tombstones WHERE kind IN ('episode','event_source') AND key=p.id)"""
 _ORDER = ("create_time", "shard", "local_id", "msg_id")
 _FIELDS = tuple(WeChatMessage.model_fields)
 _UPDATES = ",".join(f"{k}=excluded.{k}" for k in _FIELDS if k not in ("conv_id", "msg_id"))
@@ -415,6 +418,7 @@ class WeChatArchiveStore:
                 "conv_names_json": "TEXT NOT NULL DEFAULT '[]'",
                 "first_at": "TEXT",
                 "last_at": "TEXT",
+                "timeline_json": "TEXT NOT NULL DEFAULT '[]'",
             },
             "wx_event_episodes": {
                 "relation": "TEXT NOT NULL DEFAULT 'origin'",
@@ -426,7 +430,7 @@ class WeChatArchiveStore:
             },
         }
         with self._connect() as db:
-            if self._meta(db, "schema_version") == "2":
+            if self._meta(db, "schema_version") == "3":
                 return
             db.execute("BEGIN IMMEDIATE")
             for table, definitions in columns.items():
@@ -451,7 +455,45 @@ class WeChatArchiveStore:
             db.execute("""UPDATE wx_events SET first_at=start_at,last_at=end_at,conv_ids_json=json_array(conv_id),
                        conv_names_json=json_array((SELECT display_name FROM wx_conversations c
                        WHERE c.internal_id=wx_events.conv_id)) WHERE conv_ids_json='[]'""")
-            db.execute("UPDATE wx_meta SET value='2' WHERE key='schema_version'")
+            self._backfill_timelines(db)
+            db.execute("UPDATE wx_meta SET value='3' WHERE key='schema_version'")
+
+    @staticmethod
+    def _backfill_timelines(db):
+        from .events import _event, _event_text, _index
+
+        for row in db.execute("SELECT rowid,* FROM wx_events WHERE timeline_json='[]'").fetchall():
+            entries, seen = [], set()
+            for rev in db.execute(
+                "SELECT * FROM wx_event_revisions WHERE event_id=? ORDER BY revision ASC", (row["id"],)
+            ):
+                snapshot = json.loads(rev["snapshot_json"])
+                note = rev["change_note"].strip() or (snapshot.get("summary") or "")[:120].strip()
+                note = sanitize_platform_ids(note)
+                at = rev["occurred_at"] or row["first_at"] or row["last_at"] or rev["created_at"]
+                if not note or (at, note) in seen:
+                    continue
+                seen.add((at, note))
+                names = snapshot.get("conv_names")
+                entries.append(
+                    {
+                        "at": at,
+                        "note": note,
+                        "conv_name": sanitize_platform_ids(names[0]) if names else None,
+                        "episode_ids": [],
+                        "source": "auto",
+                    }
+                )
+            if entries:
+                timeline = json.dumps(entries, ensure_ascii=False)
+                db.execute("UPDATE wx_events SET timeline_json=? WHERE id=?", (timeline, row["id"]))
+                event = _event({**row, "timeline_json": timeline})
+                _index(db, "wx_events", row["rowid"], _event_text(event))
+
+    def pending_episode_count(self) -> int:
+        self.ensure_event_schema()
+        with self._connect() as db:
+            return db.execute("SELECT count(*) " + _PENDING).fetchone()[0]
 
     @staticmethod
     def _meta(db, key):
@@ -601,7 +643,8 @@ class WeChatArchiveStore:
                     params,
                 )
                 if all_data:
-                    db.execute("DELETE FROM wx_meta WHERE key IN ('last_sync_at','last_error')")
+                    db.execute("""DELETE FROM wx_meta WHERE key IN ('last_sync_at','last_error',
+                               'last_eventize_at','last_consolidate_at','events_since_consolidate')""")
         return targets, {
             "deleted_events": events,
             "deleted_episodes": episodes,

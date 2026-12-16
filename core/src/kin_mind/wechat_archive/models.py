@@ -14,7 +14,8 @@ AdapterKind = Literal["wx4_sqlcipher", "wxr_sqlite", "wx4_dir", "moect_sqlite"]
 # Start a room match only at the beginning of a possible identifier. Retrying
 # every suffix of a long ASCII attachment would make redaction quadratic.
 _PLATFORM_ID = re.compile(
-    r"(?<![0-9A-Za-z_-])[0-9A-Za-z_-]+(?:@|%40)chatroom|wxid_[A-Za-z0-9_-]+",
+    r"(?<![0-9A-Za-z_-])[0-9A-Za-z_-]+(?:@|%40)chatroom|wxid_[A-Za-z0-9_-]*"
+    r"|(?:@|%40)chatroom|platform_key|media_key|key_hex",
     re.IGNORECASE | re.ASCII,
 )
 
@@ -36,6 +37,8 @@ class WeChatSourceConfig(BaseModel):
     media_dir: str | None = None
     key_hex: str | None = Field(default=None, repr=False, exclude=True)
     poll_minutes: int = 5
+    eventize_minutes: int = 30
+    consolidate_minutes: int = 240
     backfill_days: int = 30
     workspace_roots: list[str] = Field(default_factory=list)
 

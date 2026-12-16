@@ -6,6 +6,7 @@
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import {
   activeWish, api, invalidateApi, useApi, useDiary,
+  type MainMemoryEvent, type MainMemoryEventDetail,
   type CreationArtifact, type CreationItem, type Diary, type DiaryEntry, type Dreams, type Explore, type ExploreControls, type Home, type Letters, type Memory, type MemoryTopic, type WindowNotes, type Wish, type WorldSummary,
 } from './api.js'
 import { CalendarView, dayKey, useWeek } from './Calendar.js'
@@ -763,6 +764,7 @@ function Remembered({ memory, onCorrected }: { memory: Memory; onCorrected: () =
 }
 
 function Recall() {
+  const [showEvents, setShowEvents] = useState(false)
   const [query, setQuery] = useState('')
   const [found, setFound] = useState<{ query: string; memories: Memory[] }>()
   const [error, setError] = useState<string>()
@@ -785,8 +787,16 @@ function Recall() {
       })
       .finally(() => { if (seq === reqSeq.current) setBusy(false) })
   }
+  const modes = (
+    <div className="kin-cal-modes" role="group" aria-label="记忆视图">
+      <button type="button" aria-pressed={!showEvents} onClick={() => setShowEvents(false)}>回忆检索</button>
+      <button type="button" aria-pressed={showEvents} onClick={() => setShowEvents(true)}>事件脉络</button>
+    </div>
+  )
+  if (showEvents) return <>{modes}<MemoryEvents /></>
   return (
     <>
+      {modes}
       <div className="kin-search kin-glass">
         <Search size={16} />
         <input value={query} placeholder="问问她记不记得…" aria-label="回忆"
@@ -814,5 +824,178 @@ function Recall() {
       ) : null}
       {!found && !busy && !error ? <Quiet>她记得你们聊过的事。输入一个词、一个人或一段时间试试。</Quiet> : null}
     </>
+  )
+}
+
+function MemoryEvents() {
+  const [query, setQuery] = useState('')
+  const { data, error, reload } = useApi<{ events: MainMemoryEvent[] }>(
+    `api/kin/memories/events?query=${encodeURIComponent(query.trim())}&limit=30`,
+  )
+  const reloadEvents = useRef(reload)
+  useEffect(() => { reloadEvents.current = reload }, [reload])
+  const refresh = () => {
+    invalidateApi('api/kin/memories/events')
+    invalidateApi('api/kin/memories/event?')
+    return reloadEvents.current()
+  }
+  return (
+    <>
+      <div className="kin-search kin-glass">
+        <Search size={16} />
+        <input type="search" value={query} placeholder="搜索 Kin 记下的事件…" aria-label="搜索 Kin 记下的事件"
+          onChange={(e) => setQuery(e.target.value)} />
+      </div>
+      {error ? <StaleBanner label="事件没读出来" error={error} retry={reload} /> : null}
+      {data?.events.length ? (
+        <ul className="kin-memories" style={{ overflowWrap: 'anywhere' }}>
+          {data.events.map((event) => (
+            <MemoryEventRow key={`${event.id}:${event.revision}`} event={event} events={data.events} refresh={refresh} />
+          ))}
+        </ul>
+      ) : !error ? <Quiet>{!data ? '正在翻她记下的事件…' : query.trim() ? '没找到匹配的事件。' : '她还没记下事件。'}</Quiet> : null}
+    </>
+  )
+}
+
+function MemoryEventRow({ event, events, refresh }: {
+  event: MainMemoryEvent; events: MainMemoryEvent[]; refresh: () => Promise<void>
+}) {
+  const [view, setView] = useState<'detail' | 'edit' | 'merge'>()
+  const detail = useApi<{ event: MainMemoryEventDetail }>(
+    view === 'detail' ? `api/kin/memories/event?id=${encodeURIComponent(event.id)}` : undefined,
+  )
+  const expanded = view === 'detail'
+  return (
+    <li className="kin-card">
+      <p className="kin-lane-title">{event.title}</p>
+      <div className="kin-memory-foot">
+        <span className="kin-dim">{day(event.occurred_at)} {clock(event.occurred_at)} · 第 {event.revision} 版</span>
+        {!view || expanded ? (
+          <span className="kin-memory-acts">
+            <button type="button" className="kin-link" aria-expanded={expanded}
+              onClick={() => setView(expanded ? undefined : 'detail')}>{expanded ? '收起' : '展开详情'}</button>
+            <button type="button" className="kin-link" onClick={() => setView('edit')}>编辑</button>
+            {events.length > 1 ? <button type="button" className="kin-link" onClick={() => setView('merge')}>合并到…</button> : null}
+          </span>
+        ) : null}
+      </div>
+      {expanded ? (
+        <>
+          {detail.error ? <StaleBanner label="事件详情没读出来" error={detail.error} retry={detail.reload} /> : null}
+          {detail.data ? <MemoryEventProgress event={detail.data.event} /> : !detail.error ? <Quiet>正在读取事件详情…</Quiet> : null}
+        </>
+      ) : null}
+      {view === 'edit' || view === 'merge' ? (
+        <MemoryEventForm event={event} merge={view === 'merge'} targets={events.filter((item) => item.id !== event.id)}
+          close={() => setView(undefined)} refresh={refresh} />
+      ) : null}
+    </li>
+  )
+}
+
+function MemoryEventProgress({ event }: { event: MainMemoryEventDetail }) {
+  const sections = [
+    ['结论', event.conclusions.map((item) => item.text)],
+    ['待处理', event.pending.map((item) => item.text)],
+    ['更正', event.corrections.map((item) => item.text)],
+    ['尚未厘清', event.unresolved],
+  ] as const
+  return (
+    <div style={{ marginTop: 10 }}>
+      {event.narrative.length ? (
+        <>
+          <p className="kin-dim">时间进展</p>
+          <ol className="kin-list" aria-label="时间进展">
+            {event.narrative.map(({ text, basis }, i) => (
+              <li key={i}>{basis ? <span className="kin-tag">{BASIS[basis] ?? basis}</span> : null}{text}</li>
+            ))}
+          </ol>
+        </>
+      ) : <p>{event.summaryText || event.text || '还没有记录进展。'}</p>}
+      {sections.map(([label, items]) => items.length ? (
+        <div key={label} style={{ marginTop: 8 }}>
+          <p className="kin-dim">{label}</p>
+          {items.map((text, i) => <p key={i}>{text}</p>)}
+        </div>
+      ) : null)}
+    </div>
+  )
+}
+
+function MemoryEventForm({ event, merge, targets, close, refresh }: {
+  event: MainMemoryEvent; merge: boolean; targets: MainMemoryEvent[]; close: () => void; refresh: () => Promise<void>
+}) {
+  const [title, setTitle] = useState(event.title)
+  const [text, setText] = useState(event.text)
+  const [reason, setReason] = useState('')
+  const [targetId, setTargetId] = useState(targets[0]?.id)
+  const [confirming, setConfirming] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string>()
+  const target = targets.find((item) => item.id === targetId)
+  const revise = async () => {
+    if (busy) return
+    const base = { id: event.id, expectedRevision: event.revision, reason: reason.trim() }
+    const change = merge
+      ? { action: 'merge', ...base, targetId: target?.id, targetRevision: target?.revision }
+      : { action: 'correct', ...base, title: title.trim(), ...(text !== undefined ? { text } : {}) }
+    setBusy(true)
+    setError(undefined)
+    try {
+      await api('api/kin/memories/event/revise', change)
+      await refresh()
+      close()
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason))
+      setConfirming(false)
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <form className="kin-channel-form" onSubmit={(e) => {
+      e.preventDefault()
+      if (merge) setConfirming(true)
+      else if (title.trim()) void revise()
+    }}>
+      {merge ? (
+        <label className="kin-inline-form"><span>合并到</span>
+          <select value={targetId} disabled={busy} onChange={(e) => { setTargetId(e.target.value); setConfirming(false) }}>
+            {targets.map((item) => <option key={item.id} value={item.id}>{item.title}</option>)}
+          </select>
+        </label>
+      ) : (
+        <>
+          <label className="kin-inline-form"><span>标题</span>
+            <input required value={title} disabled={busy} onChange={(e) => setTitle(e.target.value)} />
+          </label>
+          <label className="kin-inline-form"><span>内容</span>
+            <textarea className="kin-imp-textarea" rows={3} value={text ?? ''} disabled={busy}
+              onChange={(e) => setText(e.target.value)} />
+          </label>
+        </>
+      )}
+      <label className="kin-inline-form"><span>{merge ? '合并原因' : '修改原因'}</span>
+        <input type="text" placeholder="可选" value={reason} disabled={busy} onChange={(e) => setReason(e.target.value)} />
+      </label>
+      {confirming && target ? (
+        <div className="kin-memory-confirm">
+          <span>将「{event.title}」合并到「{target.title}」？</span>
+          <span className="kin-memory-acts">
+            <button type="button" className="kin-link kin-channel-danger" disabled={busy} onClick={() => void revise()}>确认合并</button>
+            <button type="button" className="kin-link" disabled={busy} onClick={() => setConfirming(false)}>取消</button>
+          </span>
+        </div>
+      ) : (
+        <div className="kin-row-end">
+          <button type="button" className="kin-link" disabled={busy} onClick={close}>取消</button>
+          <button type="submit" className="kin-btn" data-primary="" disabled={busy || (merge ? !target : !title.trim())}>
+            {merge ? '合并' : busy ? '保存中…' : '保存'}
+          </button>
+        </div>
+      )}
+      {error ? <p role="alert" className="kin-error">{error} <button type="button" className="kin-link" onClick={refresh}>刷新事件</button></p> : null}
+    </form>
   )
 }

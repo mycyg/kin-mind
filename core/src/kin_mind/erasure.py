@@ -52,6 +52,7 @@ TEXT_KEYS = frozenset({
     "snippet", "response_excerpt", "citation_title", "semantic_note", "public_text", "remainder_owed",
     "current_activity", "enjoyment", "reply_text", "recall_hint", "topic_key", "rendered",
     # WeChat archive event/message/file free-text fields.
+    "progress_note", "continuity_reason", "latest_progress",
     "change_note", "event_key", "display_name", "conv_name", "sender_name",
     "file_name", "file_path", "local_path", "media_summary",
 })
@@ -60,7 +61,7 @@ TEXT_KEYS = frozenset({
 TEXT_LISTS = frozenset({
     "findings", "open_questions", "advisory", "downstream", "remaining", "step_remaining", "grounds",
     "avoid", "conditions_met", "preconditions", "queries", "bubbles", "topic_tags", "new_interests",
-    "key_decisions", "open_items", "related_files", "participants", "conv_names",
+    "key_decisions", "open_items", "related_files", "participants", "conv_names", "quotes",
 })
 # Keys whose value maps names to words: every word goes, the names stay.
 TEXT_MAPS = frozenset({"traits"})

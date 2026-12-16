@@ -869,29 +869,39 @@ HISTORY_SYSTEM = """你是 Kin，正在对照手头的原始记录，把值得�
 
 HISTORY_SYSTEM += PREVIOUS_ATTEMPT_PROMPT
 
+_EVENT_MEMBER_PROMPT = (
+    "append 或 correct 时，member_ids 里每个成员都需要对应到对方说过的原话（explicit 记录）。"
+    "如果本轮是一段包含多句对话与你回复的延续经过，优先在 memory.notes 里凝练成一条笔记（evidence_ids 覆盖整段相关记录），"
+    "再把这条笔记的 note.key 作为 member_ids 的唯一成员，配一句对方原话填进 quote 追加到原事件——这样既保留完整脉络，也避免把你的回复混进成员校验。"
+    "若直接挂多条对方的原始记录，用 quotes 数组逐条摘录每条记录里的一句原话。引文逐字照录，不改字、不拼接、不加省略号。"
+    "不要把自己的回复或没被 quote / quotes 覆盖的记录直接放进 member_ids。")
+
 # Added to either prompt only when the memory context carries deferred routes (`deferred_routes`,
 # kin_mind.event_deferrals); without them the prompt is exactly what it was. NEEDS 用户甲 OK.
 DEFERRED_ROUTES_PROMPT = (
     "\nmemory_context.pending_deferrals 是之前暂缓、还没确定归属的事件材料，每项最多再请你看两次。"
-    "reason 为 binding-unverified 表示上次的延续判断没有通过宿主核验，target-missing 表示上次指向的事件已不可用，"
-    "assessment-deferred 表示上次是你自己选择暂缓。结合本轮材料重新判断：确认是同一件事，用 memory.event_routes 的 append 或 correct，"
-    "仍要从该项 members 的原文给出 quote 和 identity 判断，event_id 与 expected_revision 见 graph_candidates；"
-    "是一段新的经历就 create；只是相关就 link。member_ids 用该项的记录/来源编号（mem_/src_/graph_，不要填 person:/agent:/group: 身份编号），evidence_ids 引用该项 members 的 id。"
-    "仍不确定就不处理，不为结清而强行归并。")
+    "reason 为 binding-unverified 表示上次的延续核验没通过，target-missing 表示上次指向的事件已不可用，"
+    "assessment-deferred 表示上次是你自己选择暂缓。先结合本轮材料核对 memory_context.graph_candidates，"
+    "确认是同一件事的后续就用 memory.event_routes 的 append 或 correct 续上，别把各阶段拆成零散事件。"
+    "从该项 members 的原文取引文，如实给出 identity 判断，event_id 与 expected_revision 见候选事件。"
+    "只有确认是全新经历才用 create，只是相关就用 link。evidence_ids 引用该项 members 的 id；直接指定成员时只填记录或来源编号（mem_/src_/graph_，不要填 person:/agent:/group: 身份编号）。"
+    + _EVENT_MEMBER_PROMPT +
+    "仍拿不准就先留着，不为结清而硬归并。")
 
 # Added to either prompt only with `event_continuation` (and `event_lifecycle`) on, for an assessment
 # that organises memory: the enrichment's own prompt has no route rules, and neither prompt said
 # where a continuation's prior evidence is. Off, the prompt is exactly what it was. NEEDS 用户甲 OK.
 EVENT_CONTINUATION_PROMPT = (
-    "\nmemory.event_routes 把材料归入事件：一段新的经历用 create 并给出 title；与已有事件只是有关用 link；拿不准用 defer 或不提。"
-    "确认材料就是 memory_context.graph_candidates 中某个事件的延续时用 append（更正旧说法用 correct）："
-    "event_id 与 expected_revision 取该事件的 id 与 revision；member_ids 与 evidence_ids 取延续它的新材料记录/来源编号（mem_/src_/graph_，不要填 person:/agent:/group: 身份编号）；binding 用 sourced_continuation；"
-    "quote 从这些新材料里用户的原话中逐字摘一句，不改字、不拼接、不加省略号；"
-    "identity.decision 为 same_event，并分别如实判断 participants_match、object_match、time_compatible、continuation_supported；"
-    "identity.prior_record_ids 只填该事件 identity_evidence 里的 id，不填事件本身或其他节点的 id。"
-    "same_task 与 same_artifact 只用于宿主已把双方连到同一个任务或作品编号时。"
-    "别光凭标题像就合并，也别因为换了称呼或省了主语就拆开；看人、事、时间对不对得上，对不上就用 create 或 link。"
-    "宿主会核对引文、身份判断和所引旧证据是否确属该事件，任一不符就暂缓归属。")
+    "\n用 memory.event_routes 归入事件时，先核对 memory_context.graph_candidates，判断新材料是不是已有事件的后续推进，别把同一件事的不同阶段拆成多段小事。"
+    "确认是延续就用 append，更正旧说法用 correct；只有确认是全新经历才用 create 并给稳定标题，只是相关用 link，拿不准用 defer 或先不提。"
+    "续写或更正时，event_id 与 expected_revision 取候选事件的 id 与 revision，binding 用 sourced_continuation；"
+    "evidence_ids 填新材料的记录或来源编号（mem_/src_/graph_），member_ids 可用这些编号或本轮笔记的 note.key，不要填 person:/agent:/group: 身份编号。"
+    + _EVENT_MEMBER_PROMPT +
+    "identity.decision 填 same_event，并如实判断 participants_match、object_match、time_compatible、continuation_supported；"
+    "identity.prior_record_ids 只填该候选事件 identity_evidence 里的 id，不填事件本身或其他节点 id。"
+    "same_task 与 same_artifact 只在宿主已把双方连到同一任务或作品编号时使用。"
+    "别光凭标题像就合并，也别因为换了说法或省了主语就拆开；看人、事、时间脉络对不对得上，对不上再 create 或 link。"
+    "宿主会核验引文、身份判断和旧证据归属，任一不符会暂缓归属。")
 
 CALENDAR_CHANGES_PROMPT = (
     "\ncalendar_changes 打理统一日程（每轮最多 6 条，不需要留空）："
@@ -1614,10 +1624,10 @@ WORKSPACE_ACTIVITY_WRITABLE_HINT = (
     "（所有基于小光文件的修改稿、批注、整理笔记或衍生脚本一律写在 Kin 自己的工作区里，绝不覆盖或删除小光原稿；值得长期复用的工作流程可顺手沉淀进技能库。）")
 
 WECHAT_EVENTS_PULSE_PROMPT = (
-    "\nwechat_events_pulse 是小光授权查看的微信工作事件概览，列出标题、进展、待办和相关文件。"
-    "这些消息并非发给 Kin 的，也不放进日常闲聊记忆。可以把 related_files 和 workspace_activity 里的文件对照着看。"
-    "真能帮上忙时，可以发起 exploration_target=\"computer\" 的探索，只读查询微信原文和上下文，"
-    "也可以安排 create 计划准备一份有用的材料。没有值得做的事就安静留白。")
+    "\nwechat_events_pulse 是小光授权你留意的微信工作事件脉络（含标题、最新进展、待办与相关文件）。"
+    "这些不是发给 Kin 的对话，也不会混进日常闲聊主记忆；你可以把其中的 related_files、最新进展和 workspace_activity 里的文件变动对照着看。"
+    "如果发现真能帮小光把关、查证、挑刺或补材料的地方，可以起 exploration_target=\"computer\" 的 explore 愿望去只读细查微信原文和本地文件，"
+    "也可以直接起 create 计划在 Kin 自己的工作区里替她备好有用的简报或核对表；没什么值得插手的就安静跳过，别硬找话聊。")
 
 
 def compact_wechat_pulse(pulse):
@@ -1634,6 +1644,7 @@ def compact_wechat_pulse(pulse):
         return re.sub(r"wxid_|@chatroom", "[已隐藏]", text, flags=re.IGNORECASE)[:limit]
 
     events = []
+    progress = []
     result = {"active_events": events}
 
     def fits():
@@ -1661,6 +1672,7 @@ def compact_wechat_pulse(pulse):
         if not event:
             continue
         events.append(event)
+        progress.append(item.get("latest_progress"))
         # Shorten a long event before giving up its title and lookup id.
         if fits():
             continue
@@ -1681,6 +1693,12 @@ def compact_wechat_pulse(pulse):
         if not event or not fits():
             events.pop()
             break
+    # Reserve space for all events before spending any of it on optional progress.
+    for event, raw in zip(events, progress):
+        if value := clean(raw, 100):
+            event["latest_progress"] = value
+            if not fits():
+                del event["latest_progress"]
     return result if events else None
 
 

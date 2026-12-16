@@ -123,7 +123,18 @@ def _dispatch(config, action, request):
         if action == "wechat-archive-set-tier":
             return archive.set_tier(data_dir, request["conv_id"], request["tier"], request.get("linked_person_id"))
         if action == "wechat-archive-sync":
-            return archive.sync(data_dir, source, engine=engine, limit_episodes=request.get("limit_episodes", 8))
+            return archive.sync(data_dir, source, engine=engine, force_eventize=bool(request.get("force_eventize")),
+                                limit_episodes=request.get("limit_episodes", 12))
+        if action == "wechat-archive-eventize":
+            return archive.eventize(data_dir, source, engine=engine, consolidate=request.get("consolidate"),
+                                    limit_episodes=request.get("limit_episodes", 12))
+        if action == "wechat-archive-event-update":
+            patch = {k: v for k, v in request.items() if k not in {"config", "event_id"}}
+            return archive.update_event(data_dir, request["event_id"], patch, engine=engine, config=source)
+        if action == "wechat-archive-event-merge":
+            patch = {k: v for k, v in request.items() if k not in {"config", "target_event_id", "source_event_ids"}}
+            return archive.merge_events(data_dir, request["target_event_id"], request["source_event_ids"],
+                                        patch=patch, engine=engine, config=source)
         if action == "wechat-archive-backfill":
             return archive.backfill(data_dir, source, request["conv_id"], request["start"], request["end"],
                                     engine=engine, limit_episodes=request.get("limit_episodes", 8))
@@ -1345,7 +1356,7 @@ RESIDENT_ACTIONS = frozenset({
     "sharing-preflight", "share-references", "share-cancel", "deleted-sources",
     # The DSH plugin's per-turn context and its home page reads. The plugin asks for `mode: light`
     # context, which never calls a model, so these stay short like the rest of this set.
-    "ensure-initialized", "memory-context", "state-overview", "autonomous-plans", "graph", "event-thread",
+    "ensure-initialized", "memory-context", "state-overview", "autonomous-plans", "graph", "graph-detail", "graph-revise", "event-thread",
     "persona-save", "work-history", "share-history", "creations", "diary", "diary-reply", "dreams", "explorations", "letters", "letter-read", "seal-letter", "anniversaries", "configure-memory", "memory-config",
     "traits", "trait-revoke",
     # Her chat tools (chat_tools: plans, store reads and writes, no model) and the owner's choices on her page.
@@ -1353,6 +1364,7 @@ RESIDENT_ACTIONS = frozenset({
     "window-notes-list", "explore-controls", "erase-memory",
     "person-impressions-list", "person-impressions-edit",
     "wechat-archive-status", "wechat-archive-discover", "wechat-archive-set-tier", "wechat-archive-query",
+    "wechat-archive-event-update", "wechat-archive-event-merge",
 })
 
 

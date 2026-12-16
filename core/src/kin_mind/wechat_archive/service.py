@@ -19,9 +19,12 @@ from .events import (
     WeChatVectorIndex,
     build_episodes_for_conversation,
     build_pulse,
+    consolidate_events,
     eventize_pending_episodes,
     get_event_detail,
+    merge_events_records,
     search_events,
+    update_event_manual,
 )
 from .models import WeChatSourceConfig, sanitize_platform_ids
 from .multimodal import MultimodalEnricher
@@ -32,9 +35,7 @@ _PRIVATE = {"platform_key", "media_key", "local_id", "shard", "key_hex", "config
 
 def _public(value):
     if isinstance(value, str):
-        return re.sub(
-            r"wxid_|(?:@|%40)chatroom", "[已隐藏]", sanitize_platform_ids(value), flags=re.IGNORECASE
-        )
+        return sanitize_platform_ids(value)
     if isinstance(value, dict):
         return {_public(k): _public(v) for k, v in value.items() if k not in _PRIVATE}
     if isinstance(value, (list, tuple)):
@@ -128,6 +129,7 @@ def status(data_dir, config):
             (SELECT count(*) FROM wx_events WHERE status IN ('ongoing','pending')) events_ongoing,
             (SELECT count(*) FROM wx_file_links) file_links_total""").fetchone()
         )
+    stats["pending_episodes"] = store.pending_episode_count()
     return _public(
         {
             "enabled": enabled,
@@ -135,6 +137,8 @@ def status(data_dir, config):
             "ready": enabled and ready,
             "key_configured": key,
             "last_sync_at": store.meta("last_sync_at"),
+            "last_eventize_at": store.meta("last_eventize_at"),
+            "last_consolidate_at": store.meta("last_consolidate_at"),
             "last_error": store.meta("last_error") or None,
             "stats": stats,
         }
@@ -153,7 +157,7 @@ def set_tier(data_dir, conv_id, tier, linked_person_id=None):
     return _public({"ok": True, "conv_id": conv_id, "tier": tier})
 
 
-def _import(store, adapter, conv_id, options, window):
+def _import(store, adapter, conv_id, options, window, *, now_ts=None):
     key = store.get_platform_key(conv_id)
     cursor = store.get_cursor(conv_id)
     if window:
@@ -167,7 +171,9 @@ def _import(store, adapter, conv_id, options, window):
         return added
     since = _bound(store.history_start(conv_id), options)
     if since is None:
-        since = int(time.time()) - int(options.get("backfill_days", 30)) * 86400
+        since = (
+            int(time.time() if now_ts is None else now_ts) - int(options.get("backfill_days", 30)) * 86400
+        )
     added = 0
     while True:
         messages, updated = adapter.fetch_incremental(key, cursor, since_ts=since, limit=500)
@@ -178,10 +184,91 @@ def _import(store, adapter, conv_id, options, window):
         cursor = updated
 
 
+def _due(last, now, minutes):
+    if not last or minutes == 0:
+        return True
+    return now - datetime.fromisoformat(last.replace("Z", "+00:00")).timestamp() >= minutes * 60
+
+
+def _eventize_archive(
+    store,
+    options,
+    *,
+    engine,
+    limit_episodes,
+    propose_fn,
+    consolidate_fn,
+    now,
+    force,
+    conv_id=None,
+    consolidate=None,
+):
+    minutes = max(0, int(options.get("eventize_minutes", 30)))
+    if not options.get("eventize_enabled", True) or (
+        not force and not _due(store.meta("last_eventize_at"), now, minutes)
+    ):
+        return {
+            "eventize_skipped": True,
+            "events_created": 0,
+            "events_updated": 0,
+            "events_merged": 0,
+            "events_closed": 0,
+            "warnings": [],
+        }
+    vectors = _vectors(store.path.parent, engine, options)
+    result = eventize_pending_episodes(
+        store,
+        engine=engine,
+        limit_episodes=limit_episodes,
+        propose_fn=propose_fn,
+        conv_id=conv_id,
+        vector_index=vectors,
+        only_settled=not force,
+        settle_grace_minutes=minutes,
+        max_batches=2,
+        now_ts=now,
+    )
+    result.update(eventize_skipped=False, events_closed=0)
+    stamp = _iso(now)
+    store.set_meta(last_eventize_at=stamp)
+    automatic = options.get("auto_consolidate", True)
+    if not automatic and not consolidate:
+        return result
+    created = int(store.meta("events_since_consolidate") or 0) + result["events_created"]
+    store.set_meta(events_since_consolidate=str(created))
+    if consolidate is False or (consolidate_fn is None and (engine is None or propose_fn is not None)):
+        return result
+    interval = max(0, int(options.get("consolidate_minutes", 240)))
+    if not (consolidate or created >= 6 or _due(store.meta("last_consolidate_at"), now, interval)):
+        return result
+    if len(search_events(store, status="active", limit=2)) < 2:
+        return result
+    merged = consolidate_events(store, engine=engine, propose_fn=consolidate_fn, vector_index=vectors)
+    result["events_merged"] += merged["events_merged"]
+    result["events_closed"] = merged["events_closed"]
+    result["warnings"].extend(merged["warnings"])
+    if not merged["warnings"]:
+        store.set_meta(last_consolidate_at=stamp, events_since_consolidate="0")
+    return result
+
+
 def _run(
-    data_dir, options, *, engine, limit_episodes, asr_fn, vision_fn, propose_fn, conv_id=None, window=None
+    data_dir,
+    options,
+    *,
+    engine,
+    limit_episodes,
+    asr_fn,
+    vision_fn,
+    propose_fn,
+    conv_id=None,
+    window=None,
+    force_eventize: bool = False,
+    consolidate_fn=None,
+    now_ts=None,
 ):
     store = _archive(data_dir)
+    now = time.time() if now_ts is None else now_ts
     conversations = store.list_conversations()
     if conv_id is not None:
         conversations = [c for c in conversations if c.internal_id == conv_id]
@@ -194,7 +281,7 @@ def _run(
         adapter = _adapter(data_dir, options)
         for conversation in conversations:
             cid = conversation.internal_id
-            added += _import(store, adapter, cid, options, window)
+            added += _import(store, adapter, cid, options, window, now_ts=now)
             if conversation.tier != "memory":
                 continue
             pending = store.pending_media(cid)
@@ -213,22 +300,25 @@ def _run(
             episodes += build_episodes_for_conversation(
                 store,
                 cid,
+                now_ts=now,
                 refresh_message_ids=changed,
                 tz=options.get("timezone") or options.get("tz") or "Asia/Shanghai",
             )
-        result = eventize_pending_episodes(
+        result = _eventize_archive(
             store,
+            options,
             engine=engine,
             limit_episodes=limit_episodes,
             propose_fn=propose_fn,
-            eventize_enabled=options.get("eventize_enabled", True),
+            consolidate_fn=consolidate_fn,
+            now=now,
+            force=force_eventize or window is not None,
             conv_id=conv_id,
-            vector_index=_vectors(data_dir, engine, options),
         )
     except Exception as exc:
         store.set_meta(last_error=f"微信归档处理失败（{type(exc).__name__}）")
         raise
-    stamp = datetime.now(timezone.utc).isoformat()
+    stamp = _iso(now)
     warnings = list(dict.fromkeys([*enricher.warnings, *result.pop("warnings")]))
     store.set_meta(last_sync_at=stamp, last_error="，".join(warnings))
     report = dict(
@@ -246,7 +336,19 @@ def _run(
     return _public(report)
 
 
-def sync(data_dir, config, *, engine=None, limit_episodes=8, asr_fn=None, vision_fn=None, propose_fn=None):
+def sync(
+    data_dir,
+    config,
+    *,
+    engine=None,
+    limit_episodes=8,
+    asr_fn=None,
+    vision_fn=None,
+    propose_fn=None,
+    force_eventize: bool = False,
+    consolidate_fn=None,
+    now_ts=None,
+):
     return _run(
         data_dir,
         _options(config),
@@ -255,6 +357,9 @@ def sync(data_dir, config, *, engine=None, limit_episodes=8, asr_fn=None, vision
         asr_fn=asr_fn,
         vision_fn=vision_fn,
         propose_fn=propose_fn,
+        force_eventize=force_eventize,
+        consolidate_fn=consolidate_fn,
+        now_ts=now_ts,
     )
 
 
@@ -270,6 +375,8 @@ def backfill(
     asr_fn=None,
     vision_fn=None,
     propose_fn=None,
+    consolidate_fn=None,
+    now_ts=None,
 ):
     options = _options(config)
     start_ts, end_ts = _bound(start, options), _bound(end, options, end=True)
@@ -281,11 +388,69 @@ def backfill(
         engine=engine,
         conv_id=conv_id,
         window=(start_ts, end_ts),
+        consolidate_fn=consolidate_fn,
+        now_ts=now_ts,
         limit_episodes=limit_episodes,
         asr_fn=asr_fn,
         vision_fn=vision_fn,
         propose_fn=propose_fn,
     )
+
+
+def eventize(
+    data_dir,
+    config,
+    *,
+    engine=None,
+    consolidate=None,
+    limit_episodes=12,
+    propose_fn=None,
+    consolidate_fn=None,
+):
+    store = _archive(data_dir)
+    result = _eventize_archive(
+        store,
+        _options(config),
+        engine=engine,
+        limit_episodes=limit_episodes,
+        propose_fn=propose_fn,
+        consolidate_fn=consolidate_fn,
+        now=time.time(),
+        force=True,
+        consolidate=consolidate,
+    )
+    return _public({**result, "pulse": build_pulse(store)})
+
+
+def update_event(data_dir, event_id, patch, *, engine=None, config=None):
+    store = _archive(data_dir)
+    event = update_event_manual(
+        store, event_id, patch, vector_index=_vectors(data_dir, engine, _options(config))
+    )
+    return _public({"event": event, "pulse": build_pulse(store)})
+
+
+def merge_events(data_dir, target_event_id, source_event_ids, *, patch=None, engine=None, config=None):
+    store = _archive(data_dir)
+    patch = {} if patch is None else patch
+    if not isinstance(patch, dict) or patch.keys() - {
+        "title",
+        "summary",
+        "status",
+        "key_decisions",
+        "open_items",
+        "related_files",
+        "progress_note",
+    }:
+        raise ValueError("Invalid merge patch")
+    event = merge_events_records(
+        store,
+        target_event_id,
+        source_event_ids,
+        vector_index=_vectors(data_dir, engine, _options(config)),
+        **patch,
+    )
+    return _public({"event": event, "pulse": build_pulse(store)})
 
 
 def _lookup(store, data_dir, request, options, start, end, limit):

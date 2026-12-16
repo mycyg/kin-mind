@@ -48,6 +48,7 @@ class EventRoute(Model):
     evidence_ids: list[str] = Field(min_length=1, max_length=32)
     binding: Literal["same_task", "same_artifact", "explicit_reference", "sourced_continuation", "semantic_candidate"] = "semantic_candidate"
     quote: str = Field(default="", max_length=2000)
+    quotes: list[str] = Field(default_factory=list, max_length=12)
     identity: EventIdentityJudgement | None = None
     reason: str = Field(min_length=1, max_length=1200)
     thread_id: str | None = None
@@ -195,31 +196,42 @@ class EventLifecycle:
             graph = EventGraph(mind)
         self.graph = graph
 
-    def _binding(self, conn, route, target, members, refs, evaluated_refs):
+    def _binding(self, conn, route, target, members, refs, evaluated_refs) -> bool:
+        return self._binding_check(conn, route, target, members, refs, evaluated_refs)[0]
+
+    def _binding_check(self, conn, route, target, members, refs, evaluated_refs) -> tuple[bool, str | None]:
         if route.binding == "semantic_candidate":
-            return False
+            return False, "semantic-only"
         if route.binding in {"explicit_reference", "sourced_continuation"}:
-            if not route.quote:
-                return False
-            quoted = [r for r in refs if r["authority"] == "explicit" and
-                      route.quote in self.engine._get(conn, r["record_id"])["content"]]
+            all_quotes = [q for q in (route.quote, *(route.quotes or ())) if isinstance(q, str) and q]
+            if not all_quotes:
+                return False, "missing-quote"
+            quoted = []
+            for ref in refs:
+                if ref["authority"] == "explicit":
+                    content = self.engine._get(conn, ref["record_id"])["content"]
+                    if any(q in content for q in all_quotes):
+                        quoted.append(ref)
             if not quoted:
-                return False
+                return False, "quote-not-found"
             quoted_sources = {r["source_id"] for r in quoted}
             if any(not (set(member.get("source_ids", [])) & quoted_sources) for member in members):
-                return False
+                return False, "member-unquoted"
             judgement = route.identity
             if not judgement or judgement.decision != "same_event" or not all((
                 judgement.participants_match, judgement.object_match,
                 judgement.time_compatible, judgement.continuation_supported)):
-                return False
+                return False, "identity-incomplete"
             # The model judges continuity from meaning. The host verifies that
             # its cited prior evidence really belongs to this current event.
             prior = self.snapshot(conn, target["id"])["records"]
             versions = {r["record_id"]: r["revision"] for r in evaluated_refs}
-            return bool(judgement.prior_record_ids) and all(
-                rid in prior and versions.get(rid) == prior[rid]["revision"]
-                for rid in judgement.prior_record_ids)
+            if not judgement.prior_record_ids or any(
+                rid not in prior or versions.get(rid) != prior[rid]["revision"]
+                for rid in judgement.prior_record_ids
+            ):
+                return False, "prior-unverified"
+            return True, None
         predicate = "part_of" if route.binding == "same_task" else "about"
         def anchors(identifier):
             identities = {identifier}
@@ -240,7 +252,9 @@ class EventLifecycle:
                     result.add(linked_id)
             return result
         target_anchors = anchors(target["id"])
-        return bool(target_anchors and all(target_anchors & anchors(m["id"]) for m in members))
+        if target_anchors and all(target_anchors & anchors(m["id"]) for m in members):
+            return True, None
+        return False, "anchor-mismatch"
 
     def apply_routes(self, conn, routes, refs, appraisal_id, aliases=None, *, revise=False, items=None):
         """An actual route command ID returns its stored receipt on retry.
@@ -297,8 +311,15 @@ class EventLifecycle:
                                             reason=route.reason, basis="inferred", event_id=appraisal_id)
                     changed[value["id"]] = value["revision"]
                 action = route.action
-                if action in {"append", "correct"} and (not target or not self._binding(conn, route, target, members, evidence, refs)):
-                    action = "defer"
+                reject_reason = None
+                if action in {"append", "correct"}:
+                    if not target:
+                        action = "defer"
+                        reject_reason = "target-missing"
+                    else:
+                        ok, reject_reason = self._binding_check(conn, route, target, members, evidence, refs)
+                        if not ok:
+                            action = "defer"
                 if action == "create":
                     if target or not route.title.strip():
                         raise ValueError("A new event needs its own title and identity")
@@ -348,6 +369,13 @@ class EventLifecycle:
                           "identity_evidence_versions": {r["record_id"]: r["revision"] for r in refs
                               if route.identity and r["record_id"] in route.identity.prior_record_ids},
                           "reason": route.reason, "at": self.mind.clock(), "appraisal_id": appraisal_id}
+                if reject_reason:
+                    result["binding_reject_reason"] = reject_reason
+                    conn.execute(
+                        "INSERT INTO metrics(name,value,created_at,data) VALUES(?,?,?,?)",
+                        ("event_route_binding_rejected", 1, self.mind.clock(),
+                         dumps({"reason": reject_reason, "requested_action": route.action, "member_count": len(members)})),
+                    )
                 # What a replay of this route reads back is what it answers now.
                 result = evidence_refs.as_stored(conn, self.scope.key(), "mind_event_routes", result)
                 conn.execute("INSERT INTO mind_event_routes VALUES(?,?,?,?)", (self.scope.key(), command_id, "", dumps(result)))
@@ -549,7 +577,7 @@ class EventLifecycle:
             ), {"method": "complete-source-projection", "model_requests": 0}
         else:
             summary, receipt = provider.structured("submit_event_digest", EventSummary,
-            "把一个事件和相关证据捋成简短摘要。留清楚是谁、什么时候、说过做过什么，特别是反对、条件、更正、待办和还没确定的事，把用户原话、真实观察和你的推测分开，每条都标对应的 record_ids（注意区分平台送达回执和对方已读）。保留原话里的口吻、昵称、玩笑和情绪细节，直接写发生了什么，不用「用户表示」「双方达成一致」这类公文腔。有依据的更正放进 correction_relations，旧说法写进历史并留好适用条件。写好调用 submit_event_digest 提交就行。",
+            "把这一件事和相关证据按时间脉络理成清晰简短的摘要。narrative 按发生先后分段写明每个关键推进节点的日期与进展变化，不要把多阶段连续经过揉成一句笼统概括。写清是谁、什么时候、说过做过什么，特别是反对、前提条件、更正、待办和还没敲定的事，区分对方原话、真实观察和你的推测，每条都标对应的 record_ids（留意平台送达回执和对方实际已读的区别）。保留原话里的口吻、昵称、玩笑和情绪细节，直接说发生了什么，不用「用户表示」「双方达成一致」这类公文腔。有依据的更正放进 corrections，旧说法连同适用条件留进历史。理好后调用 submit_event_digest 提交。",
             {"scope": self.scope.model_dump(), **body,
              "noncurrent_records": [{"id": r["id"], "status": r["status"]} for r in snapshot["all_records"].values() if r["id"] not in snapshot["records"]],
              "unavailable_record_ids": snapshot["missing"],

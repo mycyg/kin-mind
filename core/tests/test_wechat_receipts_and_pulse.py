@@ -270,6 +270,23 @@ def test_pulse_caps_event_count_and_serialized_tokens_even_for_dense_text():
     assert tokens(dumps({"wechat_events_pulse": shown})) <= 300
 
 
+def test_pulse_sanitizes_latest_progress_and_drops_it_before_any_event_fields():
+    event, = PULSE["active_events"]
+    raw = "已确认 wxid_demo 123@chatroom " + "a" * 110
+    shown = appraisal.compact_wechat_pulse({"active_events": [{**event, "latest_progress": raw}]})
+    progress = shown["active_events"][0]["latest_progress"]
+    assert progress.startswith("已确认") and len(progress) == 100
+    assert "wxid_" not in progress and "@chatroom" not in progress
+
+    first = {**event, "summary": "核对图表及页码", "conv_names": ["编辑", "校对"]}
+    second = {"event_id": "wxev_next", "title": "提交样稿", "summary": "已核对全部图表，等待合并。"}
+    crowded = {"active_events": [{**first, "latest_progress": "🧩" * 78}, second]}
+    assert tokens(dumps({"wechat_events_pulse": crowded})) > 300
+    compact = appraisal.compact_wechat_pulse(crowded)
+    assert compact == {"active_events": [first, second]}
+    assert tokens(dumps({"wechat_events_pulse": compact})) <= 300
+
+
 @pytest.mark.parametrize("stimuli", [(None,), ("idle-review", None), ("wish-review",)])
 def test_ordinary_interaction_even_when_merged_with_idle_review_gets_no_pulse(world, stimuli):
     context = appraise(world, PULSE, *stimuli)

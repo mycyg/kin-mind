@@ -234,6 +234,56 @@ export class BadRequestError extends Error {
   }
 }
 
+interface MemoryEventNode {
+  id: string
+  kind: string
+  state?: string
+  title: string
+  text?: string
+  revision: number
+  occurred_at: string
+  updated_at?: string
+  aliases?: string[]
+  merge_sources?: string[]
+}
+
+const activeEvent = (node: MemoryEventNode) => node?.kind === 'event'
+  && node.state !== 'merged' && node.state !== 'deleted' && node.state !== 'retracted'
+const eventItem = ({ id, title, text, revision, occurred_at, updated_at, aliases }: MemoryEventNode) => ({
+  id, title, text: text ?? '', revision, occurred_at, updated_at,
+  aliases: Array.isArray(aliases) ? aliases.filter((alias) => typeof alias === 'string') : [],
+})
+
+function eventSummary(id: string, raw: unknown) {
+  const parse = (text: string): Record<string, unknown> | undefined => {
+    if (!text.trimStart().startsWith('{')) return
+    try { return JSON.parse(text) } catch { return undefined }
+  }
+  // Core packs one JSON object per line. Only the requested event's text holds its digest.
+  const text = typeof raw === 'string' ? raw.trim() : ''
+  const single = parse(text)
+  const lines = single ? [single] : text.split('\n').map(parse).filter((row) => row !== undefined)
+  const entry = lines.find((row) => row.id === id) ?? lines.find((row) => !row.id)
+  const content = entry?.text ?? entry?.summary
+  const nested = typeof content === 'string' ? parse(content) : undefined
+  const digest = nested ?? entry
+  // A pending digest returns the current records, sometimes followed by a stale digest.
+  const records = lines.filter((row) => typeof row.id === 'string' && row.id.startsWith('mem_'))
+    .map((row) => row.text).filter((line) => typeof line === 'string').join('\n')
+  const plain = typeof content === 'string' && !nested ? content.trim() : lines.length ? records : text
+  const units = (value: unknown) => (Array.isArray(value) ? value : typeof value === 'string' ? [value] : []).flatMap((unit) => {
+    const line = typeof unit === 'string' ? unit : unit?.text
+    if (typeof line !== 'string' || !line.trim()) return []
+    return [{ text: line.trim(), ...(typeof unit?.basis === 'string' ? { basis: unit.basis } : {}) }]
+  })
+  const narrative = units(digest?.narrative)
+  return {
+    summaryText: narrative.map((item) => item.text).join('\n') || plain,
+    narrative, conclusions: units(digest?.conclusions), pending: units(digest?.pending),
+    corrections: units(digest?.corrections), unresolved: units(digest?.unresolved).map((item) => item.text),
+  }
+}
+
 /** Write UTF-8 text atomically via a unique temp file + rename. */
 export function writeAtomic(target: string, content: string, mode?: number) {
   const tmp = `${target}.tmp.${process.pid}.${randomUUID().slice(0, 8)}`
@@ -1092,6 +1142,91 @@ export function apply(ctx: Context, config: Config) {
         }]
       })
       return { topics }
+    },
+  })
+  const eventId = (value: unknown) => {
+    const id = typeof value === 'string' ? value.trim() : ''
+    if (!/^graph_\S+$/.test(id)) throw new BadRequestError('事件编号格式不对')
+    return id
+  }
+  const eventRevision = (value: unknown) => {
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
+      throw new BadRequestError('请指定有效的事件版本')
+    }
+    return value
+  }
+  route('/api/kin/memories/events', {
+    GET: async (request) => {
+      const search = new URL(request.url).searchParams
+      const query = search.get('query')?.trim()
+      const requested = Number(search.get('limit')?.trim() || 30)
+      const limit = Number.isInteger(requested) ? Math.min(60, Math.max(1, requested)) : 30
+      const { nodes } = await mind.call<{ nodes: MemoryEventNode[] }>('graph', {
+        kind: 'event', ...(query ? { query } : {}), limit, hops: 0,
+      })
+      return { events: Array.isArray(nodes) ? nodes.filter(activeEvent).map(eventItem) : [] }
+    },
+  })
+  route('/api/kin/memories/event', {
+    GET: async (request) => {
+      const id = eventId(new URL(request.url).searchParams.get('id'))
+      const [node, thread] = await Promise.all([
+        mind.call<MemoryEventNode>('graph-detail', { identifier: id }),
+        mind.call<{ text?: string; summary_state?: string | null; index?: unknown[] }>(
+          'event-thread', { identifier: id, detail: 'summary', budget: 4000 },
+        ).catch(() => null),
+      ])
+      if (!activeEvent(node)) throw new BadRequestError('没找到这条事件')
+      return { event: {
+        ...eventItem(node), summaryState: thread?.summary_state ?? null,
+        ...eventSummary(id, thread?.text),
+        memberCount: Array.isArray(thread?.index) ? thread.index.length : node.merge_sources?.length ?? 0,
+      } }
+    },
+  })
+  route('/api/kin/memories/event/revise', {
+    POST: async (request) => {
+      const input = await body<{
+        action: 'correct' | 'merge'; id: string; expectedRevision: number
+        title?: string; text?: string; targetId?: string; targetRevision?: number; reason?: string
+      }>(request)
+      const { action } = input
+      if (action !== 'correct' && action !== 'merge') throw new BadRequestError('不支持的事件操作')
+      const id = eventId(input.id)
+      const expectedRevision = eventRevision(input.expectedRevision)
+      if ([input.title, input.text, input.reason].some((value) => value !== undefined && typeof value !== 'string')) {
+        throw new BadRequestError('标题、内容和修改原因需要是文字')
+      }
+      const title = input.title?.trim()
+      const text = input.text?.trim()
+      if (action === 'correct' && !title && !text) throw new BadRequestError('请填写更正后的标题或内容')
+      const target = action === 'merge'
+        ? { target_id: eventId(input.targetId), target_revision: eventRevision(input.targetRevision) }
+        : undefined
+      if (target?.target_id === id) throw new BadRequestError('请选择另一条事件作为合并目标')
+      const cleanReason = input.reason?.trim() || (action === 'correct' ? '更正事件内容' : '合并重复事件')
+      // Validate both events before recording the owner's words. Core checks revisions again on write.
+      const checkEvent = async (identifier: string, revision: number) => {
+        const node = await mind.call<MemoryEventNode>('graph-detail', { identifier })
+        if (!activeEvent(node)) throw new BadRequestError('没找到这条事件')
+        if (node.revision !== revision) throw Object.assign(new Error('事件刚更新过，请刷新后再试'), { status: 409 })
+      }
+      await checkEvent(id, expectedRevision)
+      if (target) await checkEvent(target.target_id, target.target_revision)
+      const ownerNote = target
+        ? `把事件（${id}）并入（${target.target_id}）：${cleanReason}`
+        : `更正事件（${id}）：${[title && '标题改为「' + title + '」', text, input.reason?.trim()].filter(Boolean).join('。')}`
+      const { source_id } = await mind.call<{ source_id: string }>('ingest', {
+        id: 'memory-event-revise:' + randomUUID(), text: ownerNote.slice(0, 600), at: new Date().toISOString(),
+        session: sessions['app']?.sessionId, channel: 'app', recipient_person_id: OWNER,
+        conversation_key: 'app', speaker_person_id: OWNER,
+      })
+      const result = await mind.call('graph-revise', {
+        command_id: 'revise:' + randomUUID(), action, id, expected_revision: expectedRevision,
+        reason: cleanReason, evidence_ids: [source_id],
+        ...(target ?? { changes: { ...(title !== undefined ? { title } : {}), ...(text !== undefined ? { text } : {}) } }),
+      })
+      return { ok: true, result }
     },
   })
   route('/api/kin/memories/action', {

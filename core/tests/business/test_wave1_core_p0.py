@@ -390,11 +390,13 @@ def test_p0_1_schema_guard_all_model_free_text_fields_scrubbed():
         "retire_ids", "trait_refs",
         "conv_id", "episode_ids", "internal_id", "linked_person_id", "msg_id",
         "sender_person_id", "skip_episode_ids",
+        "episode_id", "target_event_id", "source_event_ids",
         # Timestamps & calendar dates/times
         "as_of", "at", "day", "expires_at", "from_day", "last_message_at", "next_review_at",
         "not_after", "not_before",
         "occurred_at", "surface_after", "surface_until", "time", "to_day", "unlock_at",
         "valid_from", "valid_until",
+        "eventize_minutes", "consolidate_minutes",
         # Runtime / provider / technical codes, paths, URLs, and schema metadata
         "agent_version", "category", "code", "config_digest", "executor", "executor_version",
         "kind", "media_key", "media_kind", "shard",

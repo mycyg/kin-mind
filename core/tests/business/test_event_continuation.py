@@ -15,9 +15,9 @@ from kin_mind.adaptive_recall import evidence_excerpt
 from kin_mind.appraisal import EVENT_CONTINUATION_PROMPT, Appraisal, Appraisals, DeepSeek, appraisal_context
 from kin_mind.lifecycle import EventIdentityJudgement, EventLifecycle, EventRoute
 from kin_mind.memory import (CONTINUATION_EVENTS, CONTINUATION_EXCERPT_TOKENS, CONTINUATION_RECORDS, DEFAULTS,
-                             MemoryAssessment, MemoryContinuity)
+                             MemoryAssessment, MemoryContinuity, MemoryNote)
 from kin_mind.model_view import leaks
-from test_deferred_routes import deferrals, root, routed
+from test_deferred_routes import deferrals, metric, root, routed
 from test_derived_erasure import answered, paid
 from test_erasure import settle, texts_everywhere
 
@@ -394,3 +394,84 @@ def test_an_erased_member_leaves_no_words_in_a_frozen_enrichment(setup):
     mind.engine.delete(first)
     settle(mind.engine)
     assert texts_everywhere(mind.engine, MARKER) == set()
+
+
+@pytest.fixture
+def sunrise_update(setup):
+    mind, source, clock = setup
+    memory = configured(mind, event_continuation=True)
+    (event, prior), _ = two_sunrises(memory, source, clock)
+    with memory.engine.db.connect() as conn:
+        revision = memory.graph.get(conn, event)["revision"]
+    owner = root(mind, said(memory, clock, "photo", "七月看日出的照片洗好了", minutes_ago=2))
+    route = EventRoute(key="photos", action="append", event_id=event, expected_revision=revision,
+                       evidence_ids=[owner], binding="sourced_continuation", quote="照片洗好了", reason="日出照片的后续",
+                       identity=EventIdentityJudgement(decision="same_event", **SAME, prior_record_ids=[prior]))
+    return memory, clock, prior, route
+
+
+def test_one_owner_quote_covers_a_note_about_the_whole_exchange(sunrise_update):
+    memory, clock, prior, route = sunrise_update
+    reply = root(memory.mind, said(memory, clock, "reply", "你最喜欢哪张？", kind="assistant-message"))
+    note = MemoryNote(key="prints", title="日出照片", content="照片已经冲印，Kin 问最喜欢哪张。",
+                      evidence_ids=[*route.evidence_ids, reply])
+    route.member_ids = [note.key]
+    route.evidence_ids = note.evidence_ids
+    assessment = MemoryAssessment(notes=[note], event_routes=[route])
+    with memory.engine.db.connect(write=True) as conn:
+        refs = memory.mind._evidence(conn, [prior, *note.evidence_ids])
+        assert memory.apply_assessment(conn, assessment, refs, "photo-note", 0, 30,
+                                       {"model": "synthetic"}, schedule=False) == []
+    [receipt] = routes(memory, "append")
+    assert receipt["state"] == "append" and receipt["event_id"] == route.event_id
+    [note_id] = receipt["member_ids"]
+    with memory.engine.db.connect() as conn:
+        stored = memory.engine._get(conn, note_id)
+    assert stored["content"] == note.content and set(stored["evidence_ids"]) == set(note.evidence_ids)
+    # A generated record's valid_from is its write time, after the fixture's frozen clock.
+    clock[0] += timedelta(minutes=1)
+    assert members(memory, route.event_id) == {prior, note_id, *note.evidence_ids}
+
+
+@pytest.mark.parametrize("stray", [False, True])
+def test_each_direct_owner_turn_needs_a_verbatim_quote(sunrise_update, stray):
+    memory, clock, prior, route = sunrise_update
+    second = root(memory.mind, said(memory, clock, "album", "日出那张放进了相册", minutes_ago=1))
+    route.evidence_ids.append(second)
+    if stray:
+        route.evidence_ids.append(root(memory.mind, said(memory, clock, "other", "午饭吃了面")))
+    route.member_ids = list(route.evidence_ids)
+    route.quotes = [route.quote, "放进了相册"]
+    route.quote = ""
+    assert routed(memory, [route], [prior, *route.evidence_ids], "photo-turns") == []
+    [receipt] = routes(memory, "append")
+    if stray:
+        assert receipt["state"] == "defer" and receipt["binding_reject_reason"] == "member-unquoted"
+        assert members(memory, route.event_id) == {prior}
+        assert metric(memory.mind, "event_route_binding_rejected") == [
+            {"reason": "member-unquoted", "requested_action": "append", "member_count": 3}]
+    else:
+        assert receipt["state"] == "append" and "binding_reject_reason" not in receipt
+        assert members(memory, route.event_id) == {prior, *route.member_ids}
+        assert metric(memory.mind, "event_route_binding_rejected") == []
+
+
+@pytest.mark.parametrize(("change", "reason"), [
+    ({"binding": "semantic_candidate"}, "semantic-only"),
+    ({"quote": "", "quotes": [""]}, "missing-quote"),
+    ({"quote": "照片已经印好了"}, "quote-not-found"),
+    ({"identity": None}, "identity-incomplete"),
+    ({"identity": EventIdentityJudgement(decision="same_event", **SAME)}, "prior-unverified"),
+    ({"binding": "same_artifact"}, "anchor-mismatch"),
+    ({"event_id": None}, "target-missing"),
+])
+def test_rejected_binding_receipt_and_metric_are_recorded_once(sunrise_update, change, reason):
+    memory, _, prior, route = sunrise_update
+    correction = route.model_copy(update={"action": "correct", **change})
+    for _ in range(2):
+        assert routed(memory, [correction], [prior, *route.evidence_ids], "photo-correction") == []
+    [receipt] = routes(memory, "correct")
+    assert receipt["state"] == "defer" and receipt["binding_reject_reason"] == reason
+    assert members(memory, route.event_id) == {prior}
+    assert metric(memory.mind, "event_route_binding_rejected") == [
+        {"reason": reason, "requested_action": "correct", "member_count": 1}]

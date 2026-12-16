@@ -13,7 +13,7 @@ const exec = promisify(execFile)
 const root = resolve(import.meta.dirname, '..')
 const output = mkdtempSync(join(root, '.test-wechat-'))
 const savedKey = process.env.KIN_WECHAT_DB_KEY
-let archive, preset, helpers, watch, explore, create, work, Heartbeat, Mind
+let archive, preset, helpers, watch, explore, create, work, Heartbeat, Mind, timeoutOf
 before(async () => {
   delete process.env.KIN_WECHAT_DB_KEY
   const files = ['wechat-archive/index', 'wechat-archive/preset', 'steward/helpers', 'steward/workspace-watch',
@@ -22,7 +22,7 @@ before(async () => {
     entryPoints: files.map((name) => join(root, 'src', name + '.ts')), outdir: output,
     format: 'esm', platform: 'node', bundle: true, splitting: true, packages: 'external',
   })
-  ;[archive, preset, helpers, watch, explore, create, work, { Heartbeat }, { Mind }] = await Promise.all(
+  ;[archive, preset, helpers, watch, explore, create, work, { Heartbeat }, { Mind, timeoutOf }] = await Promise.all(
     files.map((name) => import(pathToFileURL(join(output, name + '.js')).href)))
 })
 after(() => {
@@ -75,17 +75,24 @@ function fixture(t) {
           case 'wechat-archive-query':
             if (args.op === 'list') return { conversations: args.include_off || state.tier !== 'off' ? conversations : [] }
             if (args.op === 'events') return { events: [event] }
-            if (args.op === 'event_detail') return { event }
+            if (args.op === 'event_detail') return args.event_id === event.event_id ? { event } : {}
             if (args.op === 'thread') return { messages: thread }
             if (args.op === 'search') return { hits: args.query === '空' ? [] : [{ ...thread[0], wxid: 'wxid_test', sender_name: 'wxid_test',
               text: args.query === '长' ? '字'.repeat(26000) : '样张甲' }] }
             if (args.op === 'file_context') return { matches: [{ file: { conv_id: conv, msg_id: 'm2', file_name: '稿件.pdf' }, context: thread }] }
+            break
+          case 'wechat-archive-event-update':
+            return { event: { ...event, title: args.title ?? event.title, status: args.status ?? event.status,
+              summary: args.summary ?? event.summary, config: args.config } }
+          case 'wechat-archive-event-merge':
+            return { ...event, event_id: args.target_event_id, title: args.title, status: args.status, config: args.config }
         }
         throw new Error('unexpected call: ' + action)
       },
       async run(action, args) {
         calls.push({ action, args })
         if (action === 'wechat-archive-sync') return { pulse: state.pulse, messages_added: 2 }
+        if (action === 'wechat-archive-eventize') return { pulse: state.pulse, config: args.config }
         if (action === 'wechat-archive-purge') return { purged: true, deleted_messages: 2 }
         if (action === 'wechat-archive-backfill') return { conv_id: conv, messages_added: 1 }
         throw new Error('unexpected run: ' + action)
@@ -95,9 +102,8 @@ function fixture(t) {
   const dispose = () => { for (const cleanup of effects.splice(0).reverse()) cleanup?.() }
   t.after(() => { dispose(); rmSync(dataDir, { recursive: true, force: true }) })
   const service = archive.wechatArchive(host)
-  const request = (name, body) => {
+  const request = (name, body, method = body === undefined ? 'GET' : 'POST') => {
     const url = new URL('/api/kin/wechat-archive/' + name, 'http://localhost')
-    const method = body === undefined ? 'GET' : 'POST'
     return routes.get(url.pathname)[method](new Request(url, { method, body: JSON.stringify(body) }))
   }
   const enable = async () => {
@@ -160,6 +166,113 @@ it('normalizes partial settings, persists privately and never returns the stored
   } finally { delete process.env.KIN_WECHAT_DB_KEY }
 })
 
+it('passes a separate event cadence to Core and only forces eventization on an explicit sync request', async (t) => {
+  const { service, request, enable, calls, lanes } = fixture(t)
+  assert.equal(service.publicConfig().eventizeMinutes, 30)
+  assert.equal((await request('config', { eventizeMinutes: 1 })).config.eventizeMinutes, 10)
+  assert.equal((await request('config', { eventizeMinutes: 300 })).config.eventizeMinutes, 240)
+  await request('config', { eventizeMinutes: 45 })
+  await enable()
+  await lanes.get('wechat-sync').fn()
+  await request('sync', undefined, 'POST')
+  await request('sync', { forceEventize: 'true' })
+  await request('sync', { forceEventize: true })
+  const syncs = calls.filter((call) => call.action === 'wechat-archive-sync')
+  assert.deepEqual(syncs.map(({ args: { config, ...params } }) => {
+    assert.equal(config.eventize_minutes, 45)
+    assert.equal(config.poll_minutes, 5)
+    return params
+  }), [{}, {}, {}, { force_eventize: true }])
+})
+
+it('reads and edits an archive event, forwards only patch fields and invalidates the previous pulse', async (t) => {
+  const { service, request, enable, calls } = fixture(t)
+  await enable()
+  await request('sync', {})
+  const eventId = event.event_id
+  const before = calls.length
+  for (const name of ['event', 'event?eventId=%20']) await assert.rejects(request(name), { status: 400 })
+  for (const patch of [{}, { eventId: ' ' }, { eventId, status: 'closed' }, { eventId, status: null }]) {
+    await assert.rejects(request('event/update', patch), { status: 400 })
+  }
+  assert.equal(calls.length, before)
+  assert.deepEqual(await request('event?eventId=missing'), { event: null })
+  assert.deepEqual(await request('event?eventId=' + eventId), { event })
+  assert.equal(calls.at(-1).args.op, 'event_detail')
+  assert.equal(calls.at(-1).args.event_id, eventId)
+  assert.deepEqual(service.pulseSnapshot(), pulse)
+  const timeline = [{ at: '2026-01-01T12:00:00Z', note: '已校对' }]
+  const edited = await request('event/update', {
+    eventId: ' ' + eventId, title: '校对完成', status: 'resolved', summary: '已核对版次', keyDecisions: ['保留第二版'],
+    openItems: [], relatedFiles: ['样张.pdf'], timeline, addProgress: { note: '已定稿' }, changeNote: '校对结果', all: true,
+  })
+  assert.deepEqual(edited, { ok: true, event: { ...event, title: '校对完成', status: 'resolved', summary: '已核对版次' } })
+  assert.equal(service.pulseSnapshot(), null)
+  assert.equal(calls.at(-1).action, 'wechat-archive-status')
+  assert.equal(calls.at(-2).action, 'wechat-archive-event-update')
+  const { config, ...patch } = calls.at(-2).args
+  assert.equal(config.eventize_minutes, 30)
+  assert.deepEqual(patch, {
+    event_id: eventId, title: '校对完成', status: 'resolved', summary: '已核对版次', key_decisions: ['保留第二版'],
+    open_items: [], related_files: ['样张.pdf'], timeline, add_progress: { note: '已定稿' }, change_note: '校对结果',
+  })
+  await request('event/update', { eventId, addProgress: { note: '已归档' } })
+  const { config: _, ...progress } = calls.at(-2).args
+  assert.deepEqual(progress, { event_id: eventId, add_progress: { note: '已归档' } })
+})
+
+it('rejects invalid merge sources before writing and clears the pulse after a successful merge', async (t) => {
+  const { service, request, enable, calls } = fixture(t)
+  await enable()
+  await request('sync', {})
+  const targetEventId = event.event_id
+  const before = calls.length
+  await assert.rejects(request('event/merge', { targetEventId: ' ', sourceEventIds: ['wxev_2'] }), { status: 400 })
+  for (const sourceEventIds of [undefined, 'wxev_2', [], [' '], ['wxev_2', 3], ['wxev_2', 'wxev_2'], ['wxev_2', ' ' + targetEventId]]) {
+    await assert.rejects(request('event/merge', { targetEventId, sourceEventIds }), { status: 400 })
+  }
+  assert.equal(calls.length, before)
+  assert.deepEqual(service.pulseSnapshot(), pulse)
+  const merged = await request('event/merge', {
+    targetEventId, sourceEventIds: ['wxev_2 ', 'wxev_3'], title: '样张汇总', status: 'ongoing',
+    summary: '两轮校对', progressNote: '合并同一稿件',
+  })
+  assert.deepEqual(merged, {
+    ok: true, event: { ...event, title: '样张汇总', status: 'ongoing' }, mergedIds: ['wxev_2', 'wxev_3'],
+  })
+  assert.equal(service.pulseSnapshot(), null)
+  assert.equal(calls.at(-1).action, 'wechat-archive-status')
+  assert.equal(calls.at(-2).action, 'wechat-archive-event-merge')
+  const { config, ...args } = calls.at(-2).args
+  assert.equal(config.eventize_minutes, 30)
+  assert.deepEqual(args, {
+    target_event_id: targetEventId, source_event_ids: ['wxev_2', 'wxev_3'], title: '样张汇总',
+    status: 'ongoing', summary: '两轮校对', progress_note: '合并同一稿件',
+  })
+})
+
+it('runs manual eventization in a worker and refreshes only the pulse returned by Core', async (t) => {
+  const { service, request, enable, calls, state } = fixture(t)
+  assert.equal(timeoutOf('wechat-archive-eventize'), 360_000)
+  await enable()
+  assert.deepEqual(await request('eventize', undefined, 'POST'), { ok: true, report: { pulse } })
+  assert.equal(calls.at(-1).action, 'wechat-archive-status')
+  assert.equal(calls.at(-2).action, 'wechat-archive-eventize')
+  assert.equal(calls.at(-2).args.consolidate, undefined)
+  assert.equal(calls.at(-2).args.config.eventize_minutes, 30)
+  assert.deepEqual(service.pulseSnapshot(), pulse)
+  state.pulse = undefined
+  await request('eventize', { consolidate: 'true' })
+  assert.equal(calls.at(-2).args.consolidate, undefined)
+  assert.deepEqual(service.pulseSnapshot(), pulse)
+  await request('eventize', { consolidate: false })
+  assert.equal(calls.at(-2).args.consolidate, false)
+  state.pulse = null
+  await request('eventize', { consolidate: true })
+  assert.equal(calls.at(-2).args.consolidate, true)
+  assert.equal(service.pulseSnapshot(), null)
+})
+
 it('isolates bearer grants, filters arguments, rejects writes and records only actual sources', async (t) => {
   const { host, service, enable, calls, request } = fixture(t)
   await enable()
@@ -169,7 +282,9 @@ it('isolates bearer grants, filters arguments, rejects writes and records only a
   assert.notEqual(a.token, b.token)
   assert.equal((await post(a, { op: 'list' }, host.bridge.key)).status, 401)
   assert.equal((await post(a, { op: 'list' }, 'invalid')).status, 401)
-  for (const op of ['purge', 'sync', 'pulse', 'set-tier', 'backfill']) assert.equal((await post(a, { op })).status, 400)
+  for (const op of ['purge', 'sync', 'pulse', 'set-tier', 'backfill', 'event-update', 'event-merge', 'eventize']) {
+    assert.equal((await post(a, { op })).status, 400, op)
+  }
   assert.equal((await fetch(new URL('/v1/messages', a.url), { method: 'POST' })).status, 404)
   assert.equal((await post(a, { op: 'list', include_off: true, config: { enabled: false }, all: true })).status, 200)
   assert.deepEqual(Object.keys(calls.at(-1).args).sort(), ['config', 'op'])

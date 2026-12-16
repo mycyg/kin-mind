@@ -186,6 +186,27 @@ export interface MemoryTopic {
   kind?: string
 }
 
+export interface MainMemoryEvent {
+  id: string
+  title: string
+  text?: string
+  revision: number
+  occurred_at: string
+  updated_at?: string
+  aliases?: string[]
+}
+
+export interface MainMemoryEventDetail extends MainMemoryEvent {
+  summaryState?: string | null
+  summaryText?: string
+  narrative: { text: string; basis?: string }[]
+  conclusions: { text: string }[]
+  pending: { text: string }[]
+  corrections: { text: string }[]
+  unresolved: string[]
+  memberCount?: number
+}
+
 export interface ExploreControls {
   paused: boolean
   directions: string[]
@@ -362,6 +383,7 @@ export interface WeChatArchivePublicConfig {
   mediaDir: string
   hasKey: boolean
   pollMinutes: number
+  eventizeMinutes: number
   backfillDays: number
   eventizeEnabled: boolean
   multimodal: {
@@ -378,6 +400,8 @@ export interface WeChatArchiveStatus {
   ready: boolean
   key_configured: boolean
   last_sync_at: string | null
+  last_eventize_at?: string | null
+  last_consolidate_at?: string | null
   last_error: string | null
   stats: {
     conversations_total: number
@@ -385,6 +409,7 @@ export interface WeChatArchiveStatus {
     conversations_memory: number
     messages_indexed: number
     episodes_total: number
+    pending_episodes?: number
     events_total: number
     events_ongoing: number
     file_links_total: number
@@ -401,19 +426,34 @@ export interface WeChatArchiveConversation {
   message_count: number
 }
 
+export interface WeChatArchiveTimelineEntry {
+  at: string
+  note: string
+  conv_name?: string | null
+  episode_ids?: string[]
+  source?: 'auto' | 'manual' | 'merge'
+}
+
 export interface WeChatArchiveEvent {
   event_id: string
   title: string
   status: 'ongoing' | 'pending' | 'resolved' | 'archived' | string
   summary: string
-  key_decisions: string[]
+  key_decisions?: string[]
   open_items: string[]
   related_files: string[]
-  participants: string[]
-  conv_names: string[]
-  first_at: string
+  participants?: string[]
+  conv_ids?: string[]
+  conv_names?: string[]
+  first_at?: string
   last_at: string
   revision: number
+  timeline?: WeChatArchiveTimelineEntry[]
+}
+
+export interface WeChatArchiveEventDetail extends WeChatArchiveEvent {
+  revisions?: { revision: number; change_note: string; occurred_at: string }[]
+  episodes?: { episode_id: string; conv_name?: string; start_at: string; end_at: string; summary: string; relation?: string }[]
 }
 
 export interface WorkspaceWatchStatus {
