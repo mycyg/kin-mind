@@ -4,7 +4,8 @@
 .kin-energy b { margin-right: 3px; font-size: 18px; color: var(--kin-ink); }
 
 /* 测一下, beside how long a route thinks */
-.kin-route-tools { display: flex; align-items: center; gap: 6px; }
+.kin-route-tools { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.kin-route-tools .kin-effort { max-width: 9.5em; }
 .kin-test {
   height: 28px; padding: 0 11px; border: 0; border-radius: 999px; cursor: pointer; white-space: nowrap;
   background: var(--kin-fill-3); box-shadow: inset 0 1px 0 var(--kin-rim); color: var(--kin-ink-2); font: inherit; font-size: 12px;
@@ -14,15 +15,6 @@
 .kin-test:active { transform: scale(.92); }
 .kin-test:disabled { opacity: .5; cursor: default; transform: none; }
 .kin-route-note[data-ok] { color: color-mix(in srgb, var(--kin-rose) 70%, var(--kin-ink)); }
-/* Where her column is narrow, what a route last did goes under its name. */
-@container kin-right (max-width: 560px) {
-  .kin-route { grid-template-columns: 16px 24px minmax(0, 1fr) auto 28px; row-gap: 0; }
-  .kin-route-note { grid-column: 3 / 5; grid-row: 2; }
-  .kin-route-tools .kin-effort { max-width: 7em; }
-}
-/* On a phone, its controls go under the name too. */
 @container kin-right (max-width: 400px) {
-  .kin-route { grid-template-columns: 16px 24px minmax(0, 1fr) 28px; row-gap: 4px; }
-  .kin-route-tools { grid-column: 3 / 5; grid-row: 2; }
-  .kin-route-note { grid-row: 3; }
+  .kin-route-tools .kin-effort { max-width: 7.5em; }
 }

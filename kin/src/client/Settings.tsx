@@ -28,7 +28,9 @@ const LANES: { lane: Lane; title: string; hint: string; answered: string }[] = [
 ]
 
 // How hard a route thinks before answering. Unset, the chat lane thinks lightly (models.ts).
-const EFFORTS: Record<string, string> = { off: '不想', low: '少想', medium: '想一想', high: '多想', max: '使劲想' }
+const EFFORTS: Record<string, string> = {
+  off: '不想', none: '不想', minimal: '极简', low: '少想', medium: '想一想', high: '多想', xhigh: '极深想', max: '使劲想',
+}
 
 const FEATURES: { key: Feature; title: string; hint: string; defaultOn?: boolean }[] = [
   { key: 'dreams', title: '会做梦', hint: '安静的夜里她也许会做个梦，第二天还记得' },
@@ -711,30 +713,32 @@ function RouteLane({ lane, title, hint, answered, data, catalog, onSaved }: {
                 }}>
                 <span className="kin-grip"><Grip size={14} /></span>
                 <span className="kin-route-n">{index + 1}</span>
-                <span className="kin-route-name">{nameOf(route, catalog)}{route.longInputWaitMs && <small title={`完整请求估算达到 128k token 时，最多等待 ${route.longInputWaitMs / 1000} 秒开始输出；短请求保留原等待时间，可随时取消。`}> · 长输入等待 {route.longInputWaitMs / 1000} 秒</small>}{route.toolInputLimit && <small title="此转发路线携带工具时的实测输入限制；超限会提前转到备用路线。"> · 工具输入上限 {route.toolInputLimit.toLocaleString()}</small>}</span>
-                <span className="kin-route-tools">
-                  <Effort lane={lane} route={route} catalog={catalog}
-                    onChange={(effort) => {
-                      const next = routes.map((r, i) => (i === index ? { ...r, effort } : r))
-                      setRoutes(next)
-                      void save(next)
-                    }} />
-                  <button type="button" className="kin-test" draggable={false} disabled={tests[testKey] === 'testing'}
-                    onMouseDown={(event) => event.stopPropagation()} onClick={() => test(testKey, route)}>测一下</button>
-                  <button type="button" className="kin-link" draggable={false} aria-expanded={editingKey === key}
-                    onMouseDown={(event) => event.stopPropagation()} onClick={() => openAdvanced(key, route)}>参数</button>
-                </span>
-                {(() => {
-                  const tried = tests[testKey]
-                  if (tried) {
-                    const note = tried === 'testing' ? '正在试…' : tried.ok ? `通了 · ${seconds(tried.ms)}` : `没通：${tried.reason ?? ''}`
-                    return <span className="kin-route-note" data-ok={tried !== 'testing' && tried.ok ? '' : undefined}
-                      data-miss={tried !== 'testing' && !tried.ok ? '' : undefined} title={note}>{note}</span>
-                  }
-                  const note = data.last?.answered && same(data.last.answered, route) ? `${answered} · ${ago(data.last.at)}`
-                    : miss ? `上次没接上：${miss.reason}` : index === 0 ? '先找它' : '备用'
-                  return <span className="kin-route-note" data-miss={miss ? '' : undefined} title={note}>{note}</span>
-                })()}
+                <span className="kin-route-name" title={nameOf(route, catalog)}>{nameOf(route, catalog)}{route.longInputWaitMs && <small title={`完整请求估算达到 128k token 时，最多等待 ${route.longInputWaitMs / 1000} 秒开始输出；短请求保留原等待时间，可随时取消。`}> · 长输入等待 {route.longInputWaitMs / 1000} 秒</small>}{route.toolInputLimit && <small title="此转发路线携带工具时的实测输入限制；超限会提前转到备用路线。"> · 工具输入上限 {route.toolInputLimit.toLocaleString()}</small>}</span>
+                <div className="kin-route-meta">
+                  <span className="kin-route-tools">
+                    <Effort lane={lane} route={route} catalog={catalog}
+                      onChange={(effort) => {
+                        const next = routes.map((r, i) => (i === index ? { ...r, effort } : r))
+                        setRoutes(next)
+                        void save(next)
+                      }} />
+                    <button type="button" className="kin-test" draggable={false} disabled={tests[testKey] === 'testing'}
+                      onMouseDown={(event) => event.stopPropagation()} onClick={() => test(testKey, route)}>测一下</button>
+                    <button type="button" className="kin-link" draggable={false} aria-expanded={editingKey === key}
+                      onMouseDown={(event) => event.stopPropagation()} onClick={() => openAdvanced(key, route)}>参数</button>
+                  </span>
+                  {(() => {
+                    const tried = tests[testKey]
+                    if (tried) {
+                      const note = tried === 'testing' ? '正在试…' : tried.ok ? `通了 · ${seconds(tried.ms)}` : `没通：${tried.reason ?? ''}`
+                      return <span className="kin-route-note" data-ok={tried !== 'testing' && tried.ok ? '' : undefined}
+                        data-miss={tried !== 'testing' && !tried.ok ? '' : undefined} title={note}>{note}</span>
+                    }
+                    const note = data.last?.answered && same(data.last.answered, route) ? `${answered} · ${ago(data.last.at)}`
+                      : miss ? `上次没接上：${miss.reason}` : index === 0 ? '先找它' : '备用'
+                    return <span className="kin-route-note" data-miss={miss ? '' : undefined} title={note}>{note}</span>
+                  })()}
+                </div>
                 <button type="button" className="kin-icon-btn" aria-label="去掉这条路线"
                   onClick={() => { const next = routes.filter((_, i) => i !== index); setRoutes(next); void save(next) }}>
                   <Close size={14} />

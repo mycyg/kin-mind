@@ -5,6 +5,12 @@
   - Add metadata-only output shape classification (`describeReplyShape`: `plain_text`, `tag_fragment`, `fenced_json`, `extra_text`, `malformed_json`, `schema_mismatch`, `empty`, `stream_error` plus char/line counts — never retaining raw text or `private_note`), include concrete valid JSON examples (`send` and `silent`) and shape-specific guidance in `replyWithCorrection`, allow up to two same-route repairs on the final/sole route while lifting auto-downgraded `low` chat effort on repair attempts, and log sanitized shape/length diagnostics only.
   - Prefix `INVALID_REPLY_ENVELOPE` messages with `回复格式错误`, deduplicate per-route failure records, avoid cooling a sole chat route on format errors, and report format errors distinctly in `health/checks.ts` (`聊天线回复格式错误` / `聊天线前面的路线回复格式错误`) instead of connectivity/auth outages (`接不上模型`).
 
+## 2026-12-16 — Prevent model route names from truncating in Settings
+
+- **Give model route names their own full-width line and cap effort select width** (`kin/src/client/Settings.tsx`, `kin/src/client/kin.css`, `kin/src/client/talk.css`):
+  - Reflow `.kin-route` into a clean two-row card so `.kin-route-name` spans the full width between the rank badge and remove button (wrapping cleanly with a full-name `title` tooltip instead of collapsing to `Cha...`), while placing `.kin-route-tools` and `.kin-route-note` together on the second row.
+  - Cap `.kin-route-tools .kin-effort` at `9.5em` across all widths and add Chinese effort labels for `none`, `minimal`, and `xhigh` so long provider option labels never stretch the dropdown.
+
 ## 2026-12-16 — WeChat event cadence/continuity/auto-consolidation & Kin main-memory event continuity and UI
 
 - **Decouple WeChat eventization cadence, prevent fragmentation, add timelines & automatic consolidation** (`core/src/kin_mind/wechat_archive/{models,store,events,service,__init__}.py`, `core/src/kin_mind/{host,erasure,appraisal,dsh_executor}.py`, `core/tests/test_wechat_{events,receipts_and_pulse}.py`, `core/tests/business/test_wave1_core_p0.py`):
