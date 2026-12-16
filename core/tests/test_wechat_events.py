@@ -736,6 +736,27 @@ def test_default_bridge_and_structured_provider(tmp_path, source, configured, mo
             tmp_path / "wechat-tmp/simulated.silk", {"asr_endpoint": "http://127.0.0.1:9/v1/kin/asr"}
         )
     assert len(calls) == 3
+    monkeypatch.setattr(
+        httpx.Client,
+        "send",
+        lambda client, request, **kwargs: httpx.Response(
+            200, json={"text": "", "error": f"SILK 解码失败 {PEER}"}, request=request
+        ),
+    )
+    enricher = MultimodalEnricher(mind.engine)
+    store = _memory(tmp_path)
+    adapter = Mock()
+    adapter.extract_voice_blob.return_value = SILK
+    enricher.enrich_messages(
+        store,
+        adapter,
+        GROUP,
+        [_message(99, NOW, "[语音]", kind="voice", duration_sec=3)],
+        tier="memory",
+        config={"asr_endpoint": relay + "/kin/asr"},
+        temp_dir=tmp_path / "wechat-tmp",
+    )
+    assert enricher.warnings == ["voice 处理失败（SILK 解码失败 [已隐藏]）"]
 
 
 def test_wechat_observation_excluded_from_passive_chat_recall(tmp_path):

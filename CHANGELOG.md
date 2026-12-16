@@ -1,3 +1,10 @@
+## 2026-12-16 — Fix SILK v3 Python lookup order and WeChat archive ASR error reporting
+
+- **Try managed Core Python first when decoding WeChat SILK v3 audio** (`kin/src/channels/voice.ts`, `kin/src/channels/index.ts`):
+  - Allow `decodeSilkToWav()` and `hearDeepSeek()` to try multiple candidate Python interpreters (`[host.config.python, accounts.hearing?.python]`) before falling back to `ffmpeg`, so cloud ASR (`hearCloud` / `hearDeepSeek`) does not fail solely because an optional local ASR venv lacks `pilk`.
+- **Surface sanitized WeChat ASR diagnostics instead of opaque `HTTPStatusError`** (`kin/src/wechat-archive/index.ts`, `core/src/kin_mind/wechat_archive/multimodal.py`, `README.md`):
+  - Return redacted `{ text: '', error }` from `/v1/kin/asr` when `hearCloud` fails and render the sanitized reason (or `HTTP <status>`) in archive sync warnings, plus document optional `pilk` installation for SILK v3 decoding in `README.md`.
+
 ## 2026-12-15 — Isolated WeChat work-context archive, eventized memory, and dedicated read-only query interface
 
 - **Pure-Python SQLCipher 4 incremental decryption, adapters, and isolated WeChat archive store** (`core/pyproject.toml`, `core/uv.lock`, `core/src/kin_mind/wechat_archive/{__init__,models,sqlcipher4,adapters,store}.py`, `core/tests/test_wechat_{sqlcipher4,archive}.py`):

@@ -149,12 +149,16 @@ finally:
 export async function decodeSilkToWav(
   inFile: string,
   outWav: string,
-  options: { python?: string; ffmpeg?: string } = {},
+  options: { python?: string | string[]; ffmpeg?: string } = {},
 ): Promise<void> {
   const execAsync = promisify(execFile)
-  const python = options.python === undefined ? 'python3' : options.python.trim()
+  const pythons = options.python === undefined
+    ? ['python3']
+    : (Array.isArray(options.python) ? options.python : [options.python])
+        .map((p) => p.trim())
+        .filter((p, i, arr) => Boolean(p) && arr.indexOf(p) === i)
   let pilkError: string | undefined
-  if (python) {
+  for (const python of pythons) {
     try {
       await execAsync(python, ['-c', SILK_DECODE_PY, inFile, outWav], { timeout: 60_000 })
       if (existsSync(outWav) && statSync(outWav).size > 44) return
@@ -207,7 +211,7 @@ export async function transcodeVoiceToM4a(
 /** Transcribe audio (path or raw bytes) via DeepSeek ASR (`POST /v1/tools/asr`), decoding SILK v3 or converting containers when needed. */
 export async function hearDeepSeek(
   fileOrBytes: string | Buffer,
-  options: { apiKey: string; ffmpeg?: string; python?: string; baseUrl?: string; workDir?: string },
+  options: { apiKey: string; ffmpeg?: string; python?: string | string[]; baseUrl?: string; workDir?: string },
 ): Promise<string | undefined> {
   const raw = typeof fileOrBytes === 'string' ? readFileSync(fileOrBytes) : fileOrBytes
   if (!raw.length) return undefined

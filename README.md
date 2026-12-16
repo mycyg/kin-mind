@@ -245,6 +245,7 @@ dsh plugin --profile <PROFILE_NAME> add <PATH_TO_REPO>/kin
    - Kin 本身**不附带任何逆向抓钥或注入脚本**；请前往参考项目 **[wang2032/wechat-macos-reverse](https://github.com/wang2032/wechat-macos-reverse)**，按照该仓库文档说明提取你本机微信 4.x 账号的 64 位十六进制 SQLCipher 4 主密钥（或者直接用其导出 `export/wechat.db` 配合 `wxr_sqlite` 模式使用）。
    - 拿到密钥后，在 **设置 → 连接 → 微信工作上下文** 粘贴保存即可（也可通过环境变量 `KIN_WECHAT_DB_KEY` 注入）。密钥只以 `0600` 权限保存在本机 `<dataDir>/wechat-archive.json` 中，前端永不回显、不进日志、不进记忆库，原始 `wxid` 与群号也会在进入模型前统一映射并脱敏。
    - 保存后展开 **「会话白名单」→「刷新会话列表」**，只将希望给 Kin 查阅的群聊/联系人设为「按需可查」或「事件化记忆」，点击「立即同步」即生效。
+   - **微信 SILK v3 语音转写（可选）**：微信 4.x 语音条采用腾讯 SILK v3 编码，需先转成 WAV 再提交给 DeepSeek 云端 `/v1/tools/asr`。如需开启语音转写，可在本机虚拟环境按需安装可选解码库 `pilk`（`uv pip install --python core/.venv/bin/python pilk`，GPLv3 许可，未写入本仓库硬依赖）。
 
 > **致谢与开源说明**
 > - 诚挚感谢 **[wang2032/wechat-macos-reverse](https://github.com/wang2032/wechat-macos-reverse)** 对 macOS 微信 4.x 数据库结构与 SQLCipher 4 密钥提取方案的开源研究与清晰文档；

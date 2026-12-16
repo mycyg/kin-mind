@@ -202,8 +202,17 @@ function asrRoute(host: Host) {
     }
     const stat = statSync(file)
     if (!stat.isFile() || stat.size > 8 * 1024 * 1024) throw new BadRequestError('语音文件无效或超过 8 MiB。')
-    const transcript = await host.ctx.get('kinTransports')?.hearCloud?.(file)
-    return { text: transcript ?? '' }
+    try {
+      const transcript = await host.ctx.get('kinTransports')?.hearCloud?.(file)
+      return { text: transcript ?? '' }
+    } catch (error) {
+      const message = String((error as Error)?.message ?? '云端语音转写失败')
+        .replace(/[0-9a-f]{64}/gi, '[已隐藏]')
+        .replace(/wxid_[a-z0-9_-]+|[a-z0-9_-]+(?:@|%40)chatroom/gi, '[微信账号]')
+        .slice(0, 180)
+      host.log('wechat asr: ' + message)
+      return { text: '', error: message }
+    }
   }), 'kin wechat asr')
 }
 

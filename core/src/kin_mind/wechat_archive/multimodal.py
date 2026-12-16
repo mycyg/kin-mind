@@ -250,7 +250,10 @@ class MultimodalEnricher:
                 json={"path": str(path), "cloud_only": True},
             )
             response.raise_for_status()
-            return response.json().get("text")
+            payload = response.json()
+            if payload.get("error"):
+                raise RuntimeError(str(payload["error"]))
+            return payload.get("text")
 
     def _describe(self, profile, data, mime, hint):
         blocks = [
@@ -424,7 +427,12 @@ class MultimodalEnricher:
                 else:
                     continue
             except (OSError, ValueError, RuntimeError, httpx.HTTPError, KeyError) as error:
-                self.warnings.append(f"{msg.kind} 处理失败（{type(error).__name__}）")
+                detail = type(error).__name__
+                if isinstance(error, httpx.HTTPStatusError) and error.response is not None:
+                    detail = f"HTTP {error.response.status_code}"
+                elif isinstance(error, RuntimeError) and str(error).strip():
+                    detail = re.sub(r"[0-9a-fA-F]{64}", "[已隐藏]", sanitize_platform_ids(str(error).strip()))[:160]
+                self.warnings.append(f"{msg.kind} 处理失败（{detail}）")
                 continue
             if msg != original:
                 store.upsert_messages(conv_id, [msg])

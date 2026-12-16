@@ -89,6 +89,7 @@ export function channels(host: Host) {
   const voiceDir = host.file('voice')
   let voice: Voice | undefined
   const ffmpegPath = () => resolveFfmpeg(accounts.voice?.ffmpeg || accounts.hearing?.ffmpeg, [join(host.config.coreSource, '../../runtime/ffmpeg')])
+  const silkPythons = () => [host.config.python, accounts.hearing?.python].filter((p): p is string => Boolean(p?.trim()))
   const localVoiceReady = () => Boolean(
     accounts.voice?.python?.trim() && accounts.voice?.model?.trim()
     && (accounts.voice?.ffmpeg?.trim() || existsSync(ffmpegPath())),
@@ -147,7 +148,7 @@ export function channels(host: Host) {
       const key = await deepseekKey()
       if (!key) return undefined
       return hearDeepSeek(file, {
-        apiKey: key, ffmpeg: ffmpegPath(), python: accounts.hearing?.python || host.config.python,
+        apiKey: key, ffmpeg: ffmpegPath(), python: silkPythons(),
         workDir: host.file('hearing'), baseUrl: process.env.KIN_DEEPSEEK_AUDIO_BASE_URL,
       })
     },
@@ -156,7 +157,7 @@ export function channels(host: Host) {
         const key = await deepseekKey()
         if (key) {
           return hearDeepSeek(file, {
-            apiKey: key, ffmpeg: ffmpegPath(), python: accounts.hearing?.python || host.config.python,
+            apiKey: key, ffmpeg: ffmpegPath(), python: silkPythons(),
             workDir: host.file('hearing'), baseUrl: process.env.KIN_DEEPSEEK_AUDIO_BASE_URL,
           })
         }
@@ -169,7 +170,7 @@ export function channels(host: Host) {
           const dir = host.file('hearing')
           mkdirSync(dir, { recursive: true, mode: 0o700 })
           tmpWav = join(dir, `silk-${process.pid}-${randomUUID().slice(0, 8)}.wav`)
-          await decodeSilkToWav(file, tmpWav, { python: accounts.hearing.python || host.config.python, ffmpeg: ffmpegPath() })
+          await decodeSilkToWav(file, tmpWav, { python: silkPythons(), ffmpeg: ffmpegPath() })
           input = tmpWav
         }
         const { stdout } = await promisify(execFile)(accounts.hearing.python,
@@ -225,7 +226,7 @@ export function channels(host: Host) {
       const key = accounts.voice?.provider !== 'local' ? await deepseekKey() : undefined
       if (key) {
         const text = await hearDeepSeek(bytes, {
-          apiKey: key, ffmpeg: ffmpegPath(), python: accounts.hearing?.python || host.config.python,
+          apiKey: key, ffmpeg: ffmpegPath(), python: silkPythons(),
           workDir: host.file('hearing'), baseUrl: process.env.KIN_DEEPSEEK_AUDIO_BASE_URL,
         }).catch((error: Error) => {
           host.log(`a dictation was not heard (deepseek): ${error.message}`)
@@ -242,7 +243,7 @@ export function channels(host: Host) {
         let heard = file
         if (isSilkV3(bytes)) {
           heard = file + '.wav'
-          await decodeSilkToWav(file, heard, { python: accounts.hearing?.python || host.config.python, ffmpeg: ffmpegPath() })
+          await decodeSilkToWav(file, heard, { python: silkPythons(), ffmpeg: ffmpegPath() })
         } else if (!['OggS', 'RIFF', 'fLaC'].includes(bytes.toString('latin1', 0, 4))) {
           const ffmpeg = ffmpegPath()
           if (!accounts.voice?.ffmpeg?.trim() && !accounts.hearing?.ffmpeg?.trim() && !existsSync(ffmpeg)) throw new Error('录下的声音得先用 ffmpeg 转一下，可还没设 ffmpeg（在设置的「她的声音」里填）')

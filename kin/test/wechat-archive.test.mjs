@@ -352,6 +352,17 @@ it('ASR reuses transports for regular temporary audio and rejects outside links,
   const asr = bridge.get('/v1/kin/asr')
   assert.deepEqual(await asr({ path }), { text: '识别结果' })
   assert.deepEqual(heard, [realpathSync(path)])
+  ctx.kinTransports = {
+    hearCloud: async () => { throw new Error('微信 SILK v3 语音解码失败 wxid_synth_err') },
+  }
+  const errRes = await asr({ path })
+  assert.equal(errRes.text, '')
+  assert.match(errRes.error, /SILK v3/)
+  assert.doesNotMatch(errRes.error, /wxid_/)
+  ctx.kinTransports = {
+    hear: async () => { throw new Error('local ASR must never be called by archive route') },
+    hearCloud: async (name) => { heard.push(name); return '识别结果' },
+  }
   const link = join(folder, 'other.wav')
   symlinkSync(process.execPath, link)
   await assert.rejects(asr({ path: link }))
