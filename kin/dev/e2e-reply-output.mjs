@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path'
 import { BlockAssembler } from '@deepseek-ai/dsh-llm'
 const dir = mkdtempSync(resolve('.reply-regression-'))
 await build({ stdin: { contents: "export * from './reply-output.ts'; export * from './models.ts'", resolveDir: resolve('src') }, outfile: join(dir, 'bundle.mjs'), bundle: true, packages: 'external', format: 'esm', platform: 'node' })
-const { parseReply, replyOutput, KinModel } = await import(join(dir, 'bundle.mjs'))
+const { parseReply, describeReplyShape, replyOutput, KinModel } = await import(join(dir, 'bundle.mjs'))
 let failed = 0
 const check = async (name, test) => { try { await test(); console.log('✓ ' + name) } catch (e) { failed++; console.error('✗ ' + name + '\n' + e.stack) } }
 const envelope = (note = '我有点想笑，先把这份开心留着。', texts = ['来啦。', '一起看看。']) => JSON.stringify({ private_note: note, action: texts.length ? 'send' : 'silent', bubbles: texts.map(text => ({ text })) })
@@ -119,6 +119,84 @@ try {
     assert.ok(!JSON.stringify(requests[1]).includes('Synthetic invalid prose'))
     assert.ok(!JSON.stringify(output).includes('must-not-execute')); assert.equal(notes.length, 1)
     assert.equal(model.last.chat.failed.length, 1); assert.match(model.last.chat.failed[0].reason, /INVALID_REPLY_ENVELOPE/)
+    assert.match(model.last.chat.failed[0].reason, /plain_text/)
+    assert.ok(!model.last.chat.failed[0].reason.includes('Synthetic invalid prose'))
+    const fb = requests[1].messages.at(-1).content[0].text
+    assert.match(fb, /开口说话示例：(\{[^\n]+\})/)
+    assert.match(fb, /已读不回示例：(\{[^\n]+\})/)
+    assert.doesNotThrow(() => parseReply(fb.match(/开口说话示例：(\{[^\n]+\})/)[1]))
+    assert.doesNotThrow(() => parseReply(fb.match(/已读不回示例：(\{[^\n]+\})/)[1]))
+  })
+  await check('single-route plain prose and stray closing tag recover within two repairs while lifting auto-low effort and logging metadata only', async () => {
+    const requests = [], warns = [], notes = []
+    const ctx = {
+      logger: () => ({ warn: (...args) => warns.push(args) }),
+      kin: { scopeOf: () => ({}), mind: { call: async (_action, data) => { notes.push(data); return { state: 'saved' } } } },
+      llm: {
+        resolveModelInfo: async (provider, id) => ({ provider, id, reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] } }),
+        async *stream(request) {
+          requests.push(request)
+          if (requests.length === 1) { yield* text('第一行纯文本回复\n第二行没有花括号\n第三行继续纯文本'); yield stop }
+          else if (requests.length === 2) { yield* text('  </invoke>\n'); yield stop }
+          else { yield* text(envelope('修好了。', ['刚没发出来，现在好了。'])); yield stop }
+        },
+      },
+    }
+    const model = new KinModel(ctx, () => [{ provider: 'deepseek-account', model: 'deepseek-flash' }])
+    model.replyTargets.set('synthetic', { id: 'note:single:1:1', sessionId: 'synthetic' })
+    const output = []
+    for await (const chunk of model.stream({ provider: 'kin', model: 'chat', sessionId: 'synthetic', messages: [] })) output.push(chunk)
+    assert.equal(requests.length, 3)
+    assert.equal(requests[0].reasoningEffort, 'low')
+    assert.equal(requests[1].reasoningEffort, undefined, 'repair attempt lifts auto-downgraded low effort')
+    assert.equal(requests[2].reasoningEffort, undefined)
+    assert.match(requests[1].messages.at(-1).content[0].text, /普通纯文本/)
+    assert.match(requests[2].messages.at(-1).content[0].text, /无效标签片段/)
+    assert.ok(!JSON.stringify(requests).includes('第一行纯文本回复'))
+    assert.ok(!JSON.stringify(requests).includes('</invoke>'))
+    assert.ok(!JSON.stringify(warns).includes('第一行纯文本回复'))
+    assert.ok(!JSON.stringify(warns).includes('</invoke>'))
+    assert.equal(warns.length, 2)
+    assert.equal(warns[0][4], 'plain_text'); assert.equal(warns[1][4], 'tag_fragment')
+    assert.equal(notes.length, 1)
+    assert.equal(output.filter(c => c.type === 'text-delta').map(c => c.text).join(''), '刚没发出来，现在好了。')
+    assert.equal(model.last.chat.answered.model, 'deepseek-flash')
+    assert.equal(model.last.chat.failed.length, 1)
+    assert.equal(describeReplyShape('  </invoke>\n').shape, 'tag_fragment')
+    assert.equal(describeReplyShape('第一行\n第二行\n第三行').shape, 'plain_text')
+  })
+  await check('single-route exhaustion reports format error with zero visible output, deduplicated failure metadata, and no route cooldown', async () => {
+    const calls = []
+    const ctx = {
+      kin: { scopeOf: () => ({}), mind: { call: async () => { throw Error('must not save note on invalid output') } } },
+      llm: {
+        resolveModelInfo: async (provider, id) => ({ provider, id }),
+        async *stream(request) {
+          calls.push(request)
+          if (calls.length === 1) { yield* text('Synthetic plain prose without braces'); yield stop }
+          else if (calls.length === 2) { yield* text('```json\n' + envelope('secret private text', ['public']) + '\n```'); yield stop }
+          else { yield* text('  </invoke>\n'); yield stop }
+        },
+      },
+    }
+    const model = new KinModel(ctx, () => [{ provider: 'deepseek-account', model: 'deepseek-flash', effort: 'off' }])
+    model.replyTargets.set('synthetic', { id: 'note:exhaust:1:1', sessionId: 'synthetic' })
+    const output = []
+    for await (const chunk of model.stream({ provider: 'kin', model: 'chat', sessionId: 'synthetic', messages: [] })) output.push(chunk)
+    assert.equal(calls.length, 3)
+    assert.equal(output.length, 1)
+    assert.equal(output[0].type, 'finish')
+    assert.equal(output[0].reason.kind, 'error')
+    assert.equal(output[0].reason.failure.code, 'INVALID_REPLY_ENVELOPE')
+    assert.match(output[0].reason.failure.message, /^回复格式错误/)
+    assert.ok(!JSON.stringify(output).includes('secret private text'))
+    assert.equal(model.last.chat.answered, null)
+    assert.equal(model.last.chat.failed.length, 1)
+    assert.equal(model.last.chat.failed[0].code, 'INVALID_REPLY_ENVELOPE')
+    assert.match(model.last.chat.failed[0].reason, /tag_fragment, chars=12, lines=1/)
+    assert.ok(!model.last.chat.failed[0].reason.includes('</invoke>'))
+    assert.ok(!model.last.chat.failed[0].reason.includes('secret private text'))
+    assert.equal(model.cooling.size, 0, 'single-route format exhaustion must not cool the sole route')
   })
   await check('KIN fails over invalid output before exposure but never regenerates after a storage failure', async () => {
     for (const failSave of [false, true]) {

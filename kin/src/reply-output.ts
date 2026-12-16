@@ -22,18 +22,67 @@ export const REPLY_SCHEMA = {
 
 export interface ReplyTarget { id: string; sessionId: string; inputId?: string; sourceIds?: string[] }
 export interface ReplyEnvelope { private_note: string; action: 'send' | 'silent'; bubbles: { text: string }[] }
-const invalid = (reason: string): never => { throw LlmError.fromFailure({ message: '公开回复封套无效：' + reason, code: 'INVALID_REPLY_ENVELOPE' }) }
+export type ReplyShape =
+  | 'empty'
+  | 'tag_fragment'
+  | 'fenced_json'
+  | 'plain_text'
+  | 'extra_text'
+  | 'malformed_json'
+  | 'schema_mismatch'
+  | 'stream_error'
+
+export interface ReplyRejectDiagnostic {
+  reason: string
+  shape: ReplyShape
+  chars: number
+  lines: number
+}
+
+const DIAGNOSTICS = new WeakMap<object, ReplyRejectDiagnostic>()
+const TAG_FRAGMENT_RE = /^(?:<\/?[a-zA-Z][\w:.-]*(?:\s[^<>]*)?\/?>\s*)+$/
+
+/** Structural metadata only (shape, char/line counts) — never retains raw model text or private notes. */
+export function describeReplyShape(raw: string): Omit<ReplyRejectDiagnostic, 'reason'> {
+  const chars = raw.length
+  const trimmed = raw.trim()
+  const lines = trimmed ? trimmed.split(/\r?\n/).filter(line => line.trim()).length : 0
+  if (!trimmed) return { shape: 'empty', chars, lines }
+  if (TAG_FRAGMENT_RE.test(trimmed)) return { shape: 'tag_fragment', chars, lines }
+  if (/^```/.test(trimmed)) return { shape: 'fenced_json', chars, lines }
+  if (!trimmed.includes('{') && !trimmed.includes('}')) return { shape: 'plain_text', chars, lines }
+  let parsed = false
+  try { JSON.parse(trimmed); parsed = true } catch {}
+  if (parsed) return { shape: 'schema_mismatch', chars, lines }
+  if (!trimmed.startsWith('{')) return { shape: 'extra_text', chars, lines }
+  const lastBrace = trimmed.lastIndexOf('}')
+  if (lastBrace > 0 && lastBrace < trimmed.length - 1) {
+    try { JSON.parse(trimmed.slice(0, lastBrace + 1)); return { shape: 'extra_text', chars, lines } } catch {}
+  }
+  return { shape: 'malformed_json', chars, lines }
+}
+
+export function replyRejectDiagnostic(error: unknown): ReplyRejectDiagnostic | undefined {
+  return error && typeof error === 'object' ? DIAGNOSTICS.get(error) : undefined
+}
+
+const invalid = (reason: string, meta?: Omit<ReplyRejectDiagnostic, 'reason'>): never => {
+  const message = '回复格式错误（公开回复封套无效）：' + reason
+  const error = LlmError.fromFailure({ message, code: 'INVALID_REPLY_ENVELOPE' })
+  DIAGNOSTICS.set(error, { reason, ...(meta ?? { shape: 'stream_error', chars: 0, lines: 0 }) })
+  throw error
+}
 
 export function parseReply(text: string): ReplyEnvelope {
   let value: unknown
-  try { value = JSON.parse(text) } catch { return invalid('必须是完整 JSON，且没有额外文字') }
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return invalid('需要一个对象')
+  try { value = JSON.parse(text) } catch { return invalid('必须是完整 JSON，且没有额外文字', describeReplyShape(text)) }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return invalid('需要一个对象', describeReplyShape(text))
   const v = value as Record<string, unknown>
-  if (Object.keys(v).length !== 3 || !['private_note', 'action', 'bubbles'].every(k => Object.hasOwn(v, k))) return invalid('字段不匹配')
-  if (typeof v.private_note !== 'string' || v.private_note.length > 4000) return invalid('札记须为不超过 4000 字符的字符串')
-  if (!Array.isArray(v.bubbles) || v.bubbles.length > 64 || !v.bubbles.every(b => b && typeof b === 'object' && !Array.isArray(b) && Object.keys(b).length === 1 && Object.hasOwn(b, 'text') && typeof b.text === 'string' && b.text.trim())) return invalid('每个气泡须为只有非空 text 字符串的对象')
+  if (Object.keys(v).length !== 3 || !['private_note', 'action', 'bubbles'].every(k => Object.hasOwn(v, k))) return invalid('字段不匹配', describeReplyShape(text))
+  if (typeof v.private_note !== 'string' || v.private_note.length > 4000) return invalid('札记须为不超过 4000 字符的字符串', describeReplyShape(text))
+  if (!Array.isArray(v.bubbles) || v.bubbles.length > 64 || !v.bubbles.every(b => b && typeof b === 'object' && !Array.isArray(b) && Object.keys(b).length === 1 && Object.hasOwn(b, 'text') && typeof b.text === 'string' && b.text.trim())) return invalid('每个气泡须为只有非空 text 字符串的对象', describeReplyShape(text))
   if (v.action === 'send' && v.bubbles.length || v.action === 'silent' && !v.bubbles.length) return v as unknown as ReplyEnvelope
-  return invalid('send 须有气泡，silent 须为空数组')
+  return invalid('send 须有气泡，silent 须为空数组', describeReplyShape(text))
 }
 
 function chunkBytes(chunk: StreamChunk): number {
@@ -84,7 +133,7 @@ export async function* replyOutput(source: AsyncIterable<StreamChunk>, options: 
   const replay = assembled.replayState
   if (terminal.replayState && (!replay || replay.blocks?.length !== blocks.length)) return invalid('原生回放元数据与输出块不匹配')
   const raw = blocks.filter(b => b.type === 'text').map(b => b.text).join('')
-  const envelope = raw.trim() ? parseReply(raw) : calls.length ? undefined : invalid('缺少回复封套')
+  const envelope = raw.trim() ? parseReply(raw) : calls.length ? undefined : invalid('缺少回复封套', { shape: 'empty', chars: raw.length, lines: 0 })
   const publicText = envelope?.bubbles.map(b => b.text).join('\n\n') ?? ''
   if (options.signal?.aborted) throw new LlmError('回复已取消，未公开输出', 'ABORTED')
   const hasNote = Boolean(envelope?.private_note.trim())
@@ -120,23 +169,42 @@ export async function* replyOutput(source: AsyncIterable<StreamChunk>, options: 
   yield replayState ? { ...terminal, replayState } : terminal
 }
 
-/** One same-route format repair, with no rejected text or calls added to conversation history. */
+const SHAPE_HINT: Record<ReplyShape, string> = {
+  plain_text: '刚才直接输出了普通纯文本，没有用 JSON 封套包裹。',
+  tag_fragment: '刚才只输出了无效标签片段，没有有效 JSON 封套。',
+  fenced_json: '刚才带了 Markdown 代码块围栏（```），请去掉围栏，直接从 { 开始、以 } 结束。',
+  extra_text: '刚才在 JSON 对象外夹带了额外文字，请只输出唯一一个 JSON 对象本身。',
+  malformed_json: '刚才的 JSON 语法不完整或有多余字符，请重新输出完整合法的 JSON 对象。',
+  schema_mismatch: '刚才的 JSON 字段或取值不符合要求（必须恰好包含 private_note、action、bubbles 三个字段）。',
+  empty: '刚才没有输出回复内容。',
+  stream_error: '刚才这一步输出没有完整收尾。',
+}
+
+/** Bounded same-route format repair, with no rejected text or calls added to conversation history. */
 export async function* replyWithCorrection(
-  source: (feedback?: string) => AsyncIterable<StreamChunk>,
-  options: Parameters<typeof replyOutput>[1] & { rejected(message: string): void },
+  source: (feedback?: string, attempt?: number) => AsyncIterable<StreamChunk>,
+  options: Parameters<typeof replyOutput>[1] & {
+    maxRetries?: number
+    rejected(message: string, diagnostic: ReplyRejectDiagnostic): void
+  },
 ): AsyncIterable<StreamChunk> {
+  const maxRetries = Math.max(0, options.maxRetries ?? 1)
   let feedback: string | undefined
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try { yield* replyOutput(source(feedback), options); return }
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try { yield* replyOutput(source(feedback, attempt), options); return }
     catch (error) {
       if (options.signal?.aborted || (error as { code?: string }).code !== 'INVALID_REPLY_ENVELOPE') throw error
       const message = (error as Error).message
-      options.rejected(message)
-      if (attempt) throw error
+      const diagnostic = replyRejectDiagnostic(error) ?? { reason: message, shape: 'stream_error', chars: 0, lines: 0 }
+      options.rejected(message, diagnostic)
+      if (attempt >= maxRetries) throw error
       feedback = '刚才这段没发出去（' + message
-        + '），也没有保存札记或跑任何工具。请只把这一步重说一遍，照原来的 {"private_note","action","bubbles"} 格式交一个完整 JSON：'
-        + 'bubbles 每项是 {"text":"公开正文"}，action 为 send 时 bubbles 不能为空（private_note 没特别想记的可以留空 ""）。不要重做历史中已经完成的工具。'
-        + '也不用解释这次出错，JSON 外面别加字；还要调工具就直接调。'
+        + '），也没有保存札记或跑任何工具。' + SHAPE_HINT[diagnostic.shape]
+        + '请只把这一步重说一遍，直接输出唯一一个合法 JSON 对象（不要代码块围栏，不要在 JSON 前后加任何文字）。\n'
+        + '开口说话示例：{"private_note":"","action":"send","bubbles":[{"text":"我想对对方说的话"}]}\n'
+        + '已读不回示例：{"private_note":"","action":"silent","bubbles":[]}\n'
+        + '要求：恰好包含 private_note、action、bubbles 三个字段；bubbles 每项只能是 {"text":"非空正文"}；action 为 "send" 时 bubbles 不能为空，为 "silent" 时必须为空数组；'
+        + 'private_note 没特别想记的可以留空 ""。不要重做历史中已经完成的工具，也不要解释这次出错；还要调工具就直接调。'
     }
   }
 }

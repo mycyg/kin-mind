@@ -1,3 +1,10 @@
+## 2026-12-16 — Harden chat reply-envelope recovery, diagnostics, and health reporting
+
+- **Strengthen reply-envelope prompt placement, format repair retries, and metadata-only diagnostics** (`kin/src/preset.ts`, `kin/src/reply-output.ts`, `kin/src/models.ts`, `kin/src/health/checks.ts`, `kin/dev/e2e-reply-output.mjs`, `kin/test/reply-envelope.test.mjs`):
+  - Move `kin-reply-envelope` system prompt section from `TOOL_SUBAGENT` to `STRUCTURED_OUTPUT` so the JSON output contract sits at the end of the system prompt alongside DSH structured-output instructions.
+  - Add metadata-only output shape classification (`describeReplyShape`: `plain_text`, `tag_fragment`, `fenced_json`, `extra_text`, `malformed_json`, `schema_mismatch`, `empty`, `stream_error` plus char/line counts — never retaining raw text or `private_note`), include concrete valid JSON examples (`send` and `silent`) and shape-specific guidance in `replyWithCorrection`, allow up to two same-route repairs on the final/sole route while lifting auto-downgraded `low` chat effort on repair attempts, and log sanitized shape/length diagnostics only.
+  - Prefix `INVALID_REPLY_ENVELOPE` messages with `回复格式错误`, deduplicate per-route failure records, avoid cooling a sole chat route on format errors, and report format errors distinctly in `health/checks.ts` (`聊天线回复格式错误` / `聊天线前面的路线回复格式错误`) instead of connectivity/auth outages (`接不上模型`).
+
 ## 2026-12-16 — WeChat event cadence/continuity/auto-consolidation & Kin main-memory event continuity and UI
 
 - **Decouple WeChat eventization cadence, prevent fragmentation, add timelines & automatic consolidation** (`core/src/kin_mind/wechat_archive/{models,store,events,service,__init__}.py`, `core/src/kin_mind/{host,erasure,appraisal,dsh_executor}.py`, `core/tests/test_wechat_{events,receipts_and_pulse}.py`, `core/tests/business/test_wave1_core_p0.py`):

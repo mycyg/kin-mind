@@ -48,7 +48,7 @@ export interface Route {
 export interface LastCall {
   at: string
   answered: Route | null
-  failed: { route: Route; reason: string }[]
+  failed: { route: Route; reason: string; code?: string }[]
 }
 
 const laneOf = (model: string): Lane => (model === 'task' ? 'task' : 'chat')
@@ -271,6 +271,8 @@ export class KinModel extends LlmAdapter {
       let answering = false
       let acceptedEmpty = false
       let finished = false
+      let envelopeRejections = 0
+      let lastEnvelopeReason: string | undefined
       failure = undefined
       // A model's own facts that never come are not waited on past a stop or this route's patience.
       const effort = await Promise.race([
@@ -293,19 +295,29 @@ export class KinModel extends LlmAdapter {
       try {
         const info = await this.ctx.llm.resolveModelInfo?.(route.provider, route.model, attempt.signal)
         const maxTokens = Math.min(options.maxTokens ?? OUTPUT_BUDGET, info?.defaultMaxTokens ?? OUTPUT_BUDGET)
-        const source = (feedback?: string) => {
+        const source = (feedback?: string, retryAttempt = 0) => {
           if (feedback) {
             clearTimeout(timer)
             timedOut = undefined
             timer = setTimeout(() => { timedOut = 'first'; stop() }, patience)
           }
+          // Unset chat routes auto-downgrade to `low` effort for speed; lift that auto-downgrade on format repairs.
+          const attemptEffort = retryAttempt > 0 && !route.effort ? undefined : effort
           return modelOutput(observe(this.ctx.llm.stream(modelRequest({
             ...options, messages: feedback ? [...messages, { role: 'user', content: [{ type: 'text', text: feedback }] }] : messages, maxTokens, provider: route.provider, model: route.model, signal: attempt.signal,
-            reasoningEffort: effort ? ReasoningEffortId(effort) : undefined,
+            reasoningEffort: attemptEffort ? ReasoningEffortId(attemptEffort) : undefined,
           }, route))), { keepUnclosedThought: lane === 'task' })
         }
         const output = target ? replyWithCorrection(source, {
-          rejected: reason => { failed.push({ route, reason: 'INVALID_REPLY_ENVELOPE: ' + reason }) },
+          maxRetries: index < order.length - 1 ? 1 : 2,
+          rejected: (reason, diagnostic) => {
+            envelopeRejections++
+            lastEnvelopeReason = `INVALID_REPLY_ENVELOPE (${diagnostic.shape}, chars=${diagnostic.chars}, lines=${diagnostic.lines}): ${reason}`
+            this.ctx.logger?.('kin')?.warn(
+              'chat reply envelope rejected on %s/%s (attempt=%d shape=%s chars=%d lines=%d): %s',
+              route.provider, route.model, envelopeRejections, diagnostic.shape, diagnostic.chars, diagnostic.lines, diagnostic.reason,
+            )
+          },
           signal: attempt.signal, accepted: (empty, hasNote, noteText = '') => {
             acceptedEmpty = empty
             this.recordStepNote(target.id, hasNote)
@@ -389,6 +401,7 @@ export class KinModel extends LlmAdapter {
       }
       if (!failure) {
         this.cooling.delete(key(route))
+        if (lastEnvelopeReason) failed.push({ route, reason: lastEnvelopeReason, code: 'INVALID_REPLY_ENVELOPE' })
         // Only routes configured ahead of the answering route count as earlier routes that failed;
         // backup routes behind a healthy primary must never trigger false fallback alerts.
         const configuredIndex = routes.indexOf(route)
@@ -400,10 +413,12 @@ export class KinModel extends LlmAdapter {
         this.last[lane] = { at: new Date().toISOString(), answered: route, failed: [...failed, ...restingEarlier] }
         return
       }
+      const isEnvelopeError = failure.code === 'INVALID_REPLY_ENVELOPE'
       const reason = timedOut === 'first' ? `${patience / 1000} 秒未收到首个 token（含思考）`
-        : timedOut === 'idle' ? '120 秒未收到后续输出' : describe(failure)
-      this.cooling.set(key(route), { until: Date.now() + COOL_MS, reason })
-      failed.push({ route, reason })
+        : timedOut === 'idle' ? '120 秒未收到后续输出'
+          : isEnvelopeError && lastEnvelopeReason ? lastEnvelopeReason : describe(failure)
+      if (!isEnvelopeError || routes.length > 1) this.cooling.set(key(route), { until: Date.now() + COOL_MS, reason })
+      failed.push({ route, reason, ...(isEnvelopeError ? { code: 'INVALID_REPLY_ENVELOPE' } : {}) })
     }
     this.last[lane] = { at: new Date().toISOString(), answered: null, failed }
     yield {

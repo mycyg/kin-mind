@@ -189,7 +189,7 @@ export function apply(ctx: Context) {
   ctx.effect(() => ctx.systemPrompt.section({ name: 'kin-presence', order: ctx.systemPrompt.getSectionOrder('TOOL_SUBAGENT'), text: PRESENCE }),
     'kin presence guide')
 
-  ctx.effect(() => ctx.systemPrompt.section({ name: 'kin-reply-envelope', order: ctx.systemPrompt.getSectionOrder('TOOL_SUBAGENT'), text: REPLY_INSTRUCTION }), 'kin reply envelope')
+  ctx.effect(() => ctx.systemPrompt.section({ name: 'kin-reply-envelope', order: ctx.systemPrompt.getSectionOrder('STRUCTURED_OUTPUT'), text: REPLY_INSTRUCTION }), 'kin reply envelope')
   ctx.on('agent/request', async ({ agent, turn, step }, next) => {
     const request = await next()
     const input = heard(agent, ctx.get('attachments')).at(-1)

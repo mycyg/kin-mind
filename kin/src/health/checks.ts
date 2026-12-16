@@ -210,7 +210,22 @@ function models(model: KinModel): Finding[] {
     if (last.answered && last.failed.every((miss) => miss.route.provider === last.answered!.provider && miss.route.model === last.answered!.model)) return []
     const name = lane === 'chat' ? '聊天线' : '做事线'
     const misses = last.failed.map((miss) => `${say(miss.route)}：${miss.reason}`).join('；')
-    if (!last.answered) return [{ key: 'model:' + lane, level: 'error', title: `${name}接不上模型`, detail: misses, todo: ROUTE_TODO }]
+    const formatOnly = last.failed.every((miss) => miss.code === 'INVALID_REPLY_ENVELOPE' || miss.reason.startsWith('INVALID_REPLY_ENVELOPE'))
+    if (!last.answered) {
+      if (formatOnly) {
+        return [{
+          key: 'model:' + lane, level: 'error', title: `${name}回复格式错误`, detail: misses,
+          todo: '模型是连通的，但没有按要求交出合法回复封套；可重试一次、排查第三方上下文改写插件，或在设置的「她用的模型」里调高推理力度或加一条备用路线',
+        }]
+      }
+      return [{ key: 'model:' + lane, level: 'error', title: `${name}接不上模型`, detail: misses, todo: ROUTE_TODO }]
+    }
+    if (formatOnly) {
+      return [{
+        key: 'model:' + lane, level: 'warn', title: `${name}前面的路线回复格式错误`, detail: `换到 ${say(last.answered)} 才恢复。${misses}`,
+        todo: '可在设置的「她用的模型」里调整顺序，或排查前面的模型与上下文插件',
+      }]
+    }
     return [{
       key: 'model:' + lane, level: 'warn', title: `${name}前面的路线不通`, detail: `换到 ${say(last.answered)} 才接上。${misses}`,
       todo: '设置的「她用的模型」里可以调整顺序',
