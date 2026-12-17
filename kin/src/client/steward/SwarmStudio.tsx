@@ -264,7 +264,8 @@ function Launch({ session, config, hidden, recent, onLaunch, openSettings, warmt
   const [picking, setPicking] = useState(false)
   const enabled = config?.specialists.filter(p => p.enabled) ?? []
   const selected = enabled.filter(p => !members || members.includes(p.id))
-  const sensitive = !!query.trim() || !!extractClientKinRefs(task + ' ' + label).length
+  const wechatQuery = query.trim() || undefined
+  const sensitive = !!extractClientKinRefs(task + ' ' + label).length || (!!wechatQuery && config?.wechatBrokerMode !== 'brokered')
   const canTree = !!(folder && git && config?.enableGitWorktrees && !sensitive)
   const invalid = !!config && !sensitive && (!selected.length || (!!members && members.length !== selected.length))
   const disabled = busy || picking || probing || !config?.swarmEnabled || !task.trim() || invalid
@@ -289,7 +290,7 @@ function Launch({ session, config, hidden, recent, onLaunch, openSettings, warmt
   const launch = async () => {
     if (disabled) return
     const payload = { task: task.trim(), label: label.trim() || undefined, ...(folder ? { folder } : { scratch: true }),
-      allowedSpecialists: sensitive ? undefined : members, enableWorktrees: canTree && trees, wechatQuery: query.trim() || undefined }
+      allowedSpecialists: sensitive ? undefined : members, enableWorktrees: canTree && trees, wechatQuery }
     const body = JSON.stringify(payload)
     if (attempt.current?.body !== body) attempt.current = { body, requestId: crypto.randomUUID() }
     setBusy(true)
@@ -364,6 +365,9 @@ function Launch({ session, config, hidden, recent, onLaunch, openSettings, warmt
         {!canTree && !sensitive && <span>{!config?.enableGitWorktrees ? '需在模型与权限中开启' : '请选择 Git 仓库'}</span>}
         <input className="ks-input" placeholder="微信检索（可选）" aria-label="微信检索" value={query} onChange={e => setQuery(e.target.value)} />
       </div>}
+      {wechatQuery && !sensitive && <p className="kin-dim" role="status">
+        总指挥 Kin 将在过程中只读查阅微信工作上下文，把提炼后的结论与澄清告知小弟（原聊天库对外部专家不可见）。
+      </p>}
       {sensitive ? <p className="ks-notice">隐私隔离模式：仅本地可撤回执行器，停用外部 CLI 与 Worktree</p>
         : invalid ? <p role="alert">请选择可用专家</p>
         : selected.length === 1 && selected[0].backend === 'kin-ephemeral' && <p className="ks-notice">仅使用本地临时执行器，不支持自动独立终审。</p>}
@@ -400,13 +404,13 @@ function Room({ item, config, warmth, positions, session, error }: {
   item: WorkItem; config?: OrchestratorConfigData; warmth: number; positions: Map<string, Position>
   session: StudioSession; error?: string
 }) {
-  const { id, generation = 1, files = [] } = item
+  const { id, generation = 1, files = [], stagedInputs = [] } = item
   const approval = firstApproval(item)
   const withdrawn = item.label === '（内容已撤回）'
   const room = useApi<WorkRoomResponse>(item.swarm && !withdrawn ? 'api/kin/work/room?id=' + encodeURIComponent(id) : undefined, 4_000)
   const messages = !withdrawn && room.data?.workId === id ? room.data.messages : []
   const { resolve } = useSensitiveRefs([item.labelRef, item.label, item.progress, item.resultRef, item.result, approval?.summary,
-    approval?.reason, approval?.detail, ...messages.flatMap(m => [m.message, m.approval?.reason])])
+    approval?.reason, approval?.detail, ...messages.flatMap(m => [m.message, m.approval?.action, m.approval?.reason])])
   const [stopping, setStopping] = useState<number>()
   const [stopError, setStopError] = useState<string>()
   const [details, setDetails] = useState(false)
@@ -448,7 +452,8 @@ function Room({ item, config, warmth, positions, session, error }: {
             <SpecialistLogo {...p} size={22} />
           </span>)}
         </div>}
-        <span className="ks-cut">{folder} · 第 {generation} 轮{active.length ? ' · ' + active.map(a => a.title).join('、') : ''}</span>
+        <span className="ks-cut">{folder} · 第 {generation} 轮{active.length ? ' · ' + active.map(a => a.title).join('、') : ''}
+          {stagedInputs.length > 0 && ` · 已投喂 ${stagedInputs.length} 份资料`}</span>
         {(room.error || error || stopError) && <button className="ks-btn ks-danger" title={stopError || room.error || error}
           onClick={() => { setStopError(undefined); reload() }}>{stopError ? '叫停失败' : '刷新中断'}，重试刷新</button>}
       </div>
@@ -460,6 +465,12 @@ function Room({ item, config, warmth, positions, session, error }: {
       {item.tainted ? <p>隐私隔离模式</p> : item.swarm && <p>允许参与 · {allowed.map(p => expertName(p.id, allowed)).join('、') || '暂无'}</p>}
       <p>正在执行 · {active.map(a => a.title).join('、') || '暂无'}</p>
       <p>已发言 · {item.spokenSpecialists?.map(nameOf).join('、') || '暂无'}</p>
+      {stagedInputs.length > 0 && <section>
+        <strong>已投喂只读材料 · {stagedInputs.length} 个</strong>
+        <ul>{stagedInputs.map(({ name, bytes, note }, index) => (
+          <li key={index}>{name} <small className="kin-dim">{formatSize(bytes) || '0 B'}{note && ' · ' + note}</small></li>
+        ))}</ul>
+      </section>}
       <button className="ks-btn ks-primary" onClick={() => { reload(); setDetails(false) }}>刷新</button>
     </Dialog>}
     <Feed id={id} profiles={config?.specialists ?? []} positions={positions} messages={messages} resolve={resolve} warmth={warmth}>
@@ -582,8 +593,10 @@ function Feed({ id, profiles, messages, positions, resolve, warmth, children }: 
               {[event, ...rest].map(m => <p key={m.seq} data-seq={m.seq}>{nameOf(m.specialistId)} · {resolve(m.message)}</p>)}
             </details> : receipt && text !== '（内容已撤回）' ? (
               <div className="ks-action" data-seq={event.seq}>
-                {receipt.reviewer === 'kin-approver' ? 'Kin' : '你'}已{receipt.decision === 'allow' ? '允许' : '拒绝'}
+                {receipt.reviewer === 'kin-approver' ? 'Kin' : '你'}
+                {receipt.decision === 'allow' ? '已允许' : receipt.decision === 'deny' ? '已拒绝' : '已转交人工确认'}
                 {receipt.targetSpecialistId && ' ' + nameOf(receipt.targetSpecialistId)}
+                {receipt.action && `（${resolve(receipt.action)}）`}
                 {receipt.reason && <small>{resolve(receipt.reason)}</small>}
               </div>
             ) : event.kind === 'status' ? <div className="ks-action" data-seq={event.seq}>{name} · {text}</div> : (

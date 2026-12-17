@@ -403,6 +403,10 @@ export function OrchestratorSettings({ editor, draft: controlled, onDraftChange 
         typeof updated.externalWorkRoot === 'string' && typeof updated.orchestrationPrinciple === 'string' &&
         !!updated.backendSlots && typeof updated.backendSlots === 'object' &&
         BACKENDS.every(name => typeof updated.backendSlots[name] === 'number') &&
+        (updated.kinHostReadAccess ?? 'off') === (data.kinHostReadAccess ?? 'off') &&
+        (updated.wechatBrokerMode ?? 'strict') === (data.wechatBrokerMode ?? 'strict') &&
+        (updated.kinApprovalPolicy ?? 'off') === (data.kinApprovalPolicy ?? 'off') &&
+        (updated.kinMasterMemoryRecall ?? false) === (data.kinMasterMemoryRecall ?? false) &&
         (expectedConfigVersion === undefined ||
           (typeof updated.configVersion === 'number' && Number.isSafeInteger(updated.configVersion) && updated.configVersion > expectedConfigVersion))
       if (!validReceipt) throw new Error('未收到完整的配置保存回执，请重试。')
@@ -471,6 +475,38 @@ export function OrchestratorSettings({ editor, draft: controlled, onDraftChange 
               <label className="kin-swarm-wide">调度总原则
                 <textarea rows={3} value={data.orchestrationPrinciple} onChange={e => change({ orchestrationPrinciple: e.target.value })} />
               </label>
+            </div>
+            <div className="kin-swarm-section">
+              <div className="kin-swarm-bar"><strong>总指挥 Kin 专属权限</strong></div>
+              <p className="kin-dim">仅总指挥 Kin 本人可用，外部 CLI 专家始终受限于当前沙箱与只读投喂区。</p>
+              <div className="kin-swarm-grid">
+                <label>全盘寻文件与沙箱投喂
+                  <select aria-label="全盘寻文件与沙箱投喂" value={data.kinHostReadAccess ?? 'off'}
+                    onChange={e => change({ kinHostReadAccess: e.target.value as Config['kinHostReadAccess'] })}>
+                    <option value="off">关闭（仅限当前工作区）</option>
+                    <option value="workspace-watch">仅白名单目录（只读复制进沙箱）</option>
+                    <option value="full-home">全盘只读（自动跳过密钥与凭据，按需投喂）</option>
+                  </select>
+                </label>
+                <label>微信工作上下文协作
+                  <select aria-label="微信工作上下文协作" value={data.wechatBrokerMode ?? 'strict'}
+                    onChange={e => change({ wechatBrokerMode: e.target.value as Config['wechatBrokerMode'] })}>
+                    <option value="strict">严格隔离（查微信时停用外部 CLI）</option>
+                    <option value="brokered">总指挥消化转述（Kin 查完把结论告知小弟）</option>
+                  </select>
+                </label>
+                <label className="kin-swarm-wide">Kin 代理审批
+                  <select aria-label="Kin 代理审批" value={data.kinApprovalPolicy ?? 'off'}
+                    onChange={e => change({ kinApprovalPolicy: e.target.value as Config['kinApprovalPolicy'] })}>
+                    <option value="off">关闭（人工审批均由小光确认）</option>
+                    <option value="safe-auto">常规代批，高危问我（留群聊审计记录）</option>
+                    <option value="commander-full">总指挥全权代批（仍守硬边界）</option>
+                  </select>
+                </label>
+              </div>
+              <Switch label="总指挥主记忆回想" checked={data.kinMasterMemoryRecall ?? false}
+                change={kinMasterMemoryRecall => change({ kinMasterMemoryRecall })}
+                hint="允许总指挥 Kin 在拆任务与协调时只读回想长期记忆（绝不暴露给外部 CLI）。" />
             </div>
             <details className="kin-swarm-section">
               <summary>并发与预算</summary>

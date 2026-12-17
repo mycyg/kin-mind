@@ -74,7 +74,8 @@ const eventSchema = z.strictObject({
   runId: internalId, specialistId: internalId, source_seq: z.number().int().positive().optional(),
   target: internalId.optional(), artifact_ids: z.array(internalId), message: z.string(),
   approval: z.strictObject({
-    reviewer: z.enum(['kin-approver', 'human']), decision: z.enum(['allow', 'deny']),
+    reviewer: z.enum(['kin-approver', 'human']), decision: z.enum(['allow', 'deny', 'escalate']),
+    action: z.string().optional(),
     targetSpecialistId: internalId.optional(), reason: z.string().optional(),
   }).optional(),
   chain: z.array(internalId), kind: z.enum(['speech', 'relay', 'status']),

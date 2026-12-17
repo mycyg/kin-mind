@@ -461,6 +461,47 @@ const directory = { models: {
   'claude-cli': [{ id: 'limited', efforts: ['low'] }],
 } }
 const fail = (status = 503) => Response.json({ error: 'fixture-offline' }, { status })
+test('OrchestratorSettings saves all four commander permissions and reads back the new version', async t => {
+  let saved = { ...swarm, configVersion: 1 }
+  const f = fixture(t, { [config]: ({ body }) => body ? (saved = { ...body, configVersion: 2 }) : saved, [models]: directory })
+  await f.mount(ui.OrchestratorSettings)
+  assert.match(text(f.tree), /总指挥 Kin 专属权限/)
+  const fields = [
+    ['全盘寻文件与沙箱投喂', 'kinHostReadAccess', 'off', 'full-home'],
+    ['微信工作上下文协作', 'wechatBrokerMode', 'strict', 'brokered'],
+    ['Kin 代理审批', 'kinApprovalPolicy', 'off', 'safe-auto'],
+  ]
+  for (const [name, , initial, next] of fields) {
+    const select = label(f.tree, name)
+    assert.equal(select.props.value, initial)
+    assert.ok(tags(select, 'option').some(option => option.props.value === next))
+    await f.change(select, next)
+  }
+  const recall = () => label(f.tree, '总指挥主记忆回想')
+  assert.equal(recall().props['aria-checked'], false)
+  await f.click(recall())
+  await f.fire(tag(f.tree, 'form'), 'onSubmit')
+  const payload = f.post(config)
+  assert.equal(payload.expectedConfigVersion, 1)
+  assert.equal(payload.kinMasterMemoryRecall, true)
+  assert.match(text(f.tree), /蜂群配置已保存/)
+  assert.equal(recall().props['aria-checked'], true)
+  for (const [name, key, , next] of fields) {
+    assert.equal(payload[key], next)
+    assert.equal(label(f.tree, name).props.value, next)
+  }
+})
+
+test('a save receipt missing an enabled commander permission retains the draft', async t => {
+  const f = fixture(t, { [config]: swarm, [models]: directory })
+  await f.mount(ui.OrchestratorSettings)
+  await f.change(label(f.tree, 'Kin 代理审批'), 'safe-auto')
+  await f.fire(tag(f.tree, 'form'), 'onSubmit')
+  assert.match(text(cls(f.tree, 'kin-error')), /保存回执/)
+  assert.equal(label(f.tree, 'Kin 代理审批').props.value, 'safe-auto')
+  assert.match(text(f.tree), /有未保存的更改/)
+})
+
 test('standalone expert form survives failed passive GET, refresh preserves custom model and #37d summary', async t => {
   const f = fixture(t, { [config]: swarm, [models]: () => fail(), [models + '/refresh']: directory })
   await f.mount(ui.OrchestratorSettings)
@@ -721,6 +762,58 @@ test('scratch launch explicitly isolates WeChat searches and omits external memb
   assert.equal(payload.enableWorktrees, false)
   assert.equal(payload.allowedSpecialists, undefined)
   assert.ok(payload.requestId)
+})
+
+test('brokered WeChat keeps selected CLI specialists and Worktree unless a Kin reference is present', async t => {
+  const f = fixture(t, {
+    [config]: { ...team, wechatBrokerMode: 'brokered' }, [work]: page([]),
+    [pick]: { mode: 'native', path: project, isGitRepo: true }, [launch]: () => fail(),
+  })
+  await f.mount(ui.SwarmStudio)
+  await f.change(label(f.tree, '任务描述'), '整理样例')
+  await f.click('选择项目')
+  await f.click(label(f.tree, '高级选项'))
+  const checkbox = () => tag(tag(cls(f.tree, 'ks-advanced'), 'label'), 'input')
+  const roster = () => cls(f.tree, 'ks-roster')
+  await f.click(one(tags(roster(), 'button').filter(n => n.props['aria-haspopup'] === 'dialog'), 'members'))
+  await f.change(tag(classes(label(f.tree, '参与专家'), 'ks-member')[2], 'input'), { checked: false })
+  await f.click('完成')
+  await f.change(label(f.tree, '微信检索'), ' 样例关键词 ')
+  assert.match(text(roster()), /Neon.*Astra/)
+  assert.match(text(f.tree), /总指挥 Kin 将在过程中只读查阅微信工作上下文/)
+  assert.doesNotMatch(text(f.tree), /隐私隔离模式/)
+  assert.ok(!checkbox().props.disabled && checkbox().props.checked)
+  // A failed launch keeps the same draft available for the isolated retry.
+  await f.click(startButton(f))
+  const payload = f.post(launch)
+  assert.deepEqual(payload.allowedSpecialists, ['neon', 'astra'])
+  assert.equal(payload.enableWorktrees, true)
+  assert.equal(payload.wechatQuery, '样例关键词')
+  await f.change(label(f.tree, '短标题'), '样例 @kin-ref:sample_1')
+  assert.match(text(f.tree), /隐私隔离模式/)
+  assert.doesNotMatch(text(f.tree), /总指挥 Kin 将在过程中/)
+  assert.equal(tags(roster(), 'button').length, 0)
+  assert.ok(checkbox().props.disabled && !checkbox().props.checked)
+  await f.click(startButton(f))
+  const isolated = f.requests(launch, 'POST').at(-1).body
+  assert.equal(isolated.allowedSpecialists, undefined)
+  assert.equal(isolated.enableWorktrees, false)
+})
+
+test('room shows staged read-only inputs and an escalated approval with its action and reason', async t => {
+  const item = { ...task, stagedInputs: [
+    { name: 'sample.csv', bytes: 2048, note: '汇总数据' }, { name: 'guide.txt', bytes: 64 },
+  ] }
+  const f = await studio(t, item, [{
+    seq: 1, generation: 2, runId: 'r', specialistId: 'kin-approver', kind: 'status', message: '审批记录',
+    approval: { reviewer: 'kin-approver', decision: 'escalate', targetSpecialistId: 'neon', action: '发布', reason: '需要本人确认' },
+  }])
+  assert.match(text(cls(cls(f.tree, 'ks-head'), 'ks-cut')), /第 2 轮 · 已投喂 2 份资料/)
+  assert.equal(text(cls(f.tree, 'ks-action')), 'Kin已转交人工确认 Neon（发布）需要本人确认')
+  await f.click(label(f.tree, '任务详情与刷新'))
+  const details = label(f.tree, '任务详情')
+  assert.match(text(details), /已投喂只读材料 · 2 个/)
+  assert.deepEqual(tags(details, 'li').map(text), ['sample.csv 2 KB · 汇总数据', 'guide.txt 64 B'])
 })
 
 test('only current activeRuns show independent review, then actual gate verdicts replace it', async t => {

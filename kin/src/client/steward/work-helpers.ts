@@ -31,6 +31,7 @@ export interface WorkItem {
   result?: string
   progress?: string
   files?: WorkFile[]
+  stagedInputs?: Array<{ name: string; bytes: number; note?: string; stagedAt?: string }>
   waiting?: WaitingApproval[]
   pendingApproval?: WorkApproval | null
   crew?: {

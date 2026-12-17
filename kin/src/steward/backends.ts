@@ -171,8 +171,11 @@ export async function confine(sandbox: Sandbox, argv: string[], boundary: Execut
     ...(backend === 'agy-cli' || backend === 'claude-cli' ? [] : ['Library/Keychains'])]
   for (const name of credentialDirs)
     reads += denyRead(join(home, name))
-  const denyGit = ' (deny file-write* (subpath ' + JSON.stringify(join(workspaceRoot, '.git')) + '))'
-  return ['/usr/bin/sandbox-exec', '-p', profile + scratchRule + reads + denyGit, '--', ...argv]
+  const readOnly = new Set((boundary.readOnlyRoots ?? []).map(canonicalPath).filter(root => !inside(workspaceRoot, root)))
+  if (boundary.inputsDir) readOnly.add(canonicalPath(boundary.inputsDir))
+  readOnly.add(join(workspaceRoot, '.git'))
+  const denyWrites = [...readOnly].map(root => ' (deny file-write* (subpath ' + JSON.stringify(root) + '))').join('')
+  return ['/usr/bin/sandbox-exec', '-p', profile + scratchRule + reads + denyWrites, '--', ...argv]
 }
 
 const processSchema = z.strictObject({

@@ -564,8 +564,10 @@ export class WorktreeManager {
     const r = this.get(runId)
     requireThat(r.state === 'active' && !base.tainted && !base.requireErasableStorage, 'unsupported')
     this.verify(r)
+    const inputs = base.inputsDir ? [canonicalPath(base.inputsDir)] : []
     return { ...base, workspaceRoot: r.wtDir, lockRoot: r.wtDir, dataDir: this.data,
-      readableRoots: [r.wtDir], writableRoots: [r.wtDir], blockedDirs: [...base.blockedDirs ?? [], join(r.wtDir, '.git')],
+      readableRoots: [r.wtDir, ...inputs], readOnlyRoots: [...base.readOnlyRoots ?? [], ...inputs],
+      writableRoots: [r.wtDir], blockedDirs: [...base.blockedDirs ?? [], join(r.wtDir, '.git')],
       protectedRoots: [r.canonicalRepoRoot, r.gitCommonDir, this.data, ...base.protectedRoots ?? [],
         ...this.list().filter(w => w.runId !== runId).map(w => w.wtDir)] }
   }

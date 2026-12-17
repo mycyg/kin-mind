@@ -61,6 +61,7 @@ export function apply(ctx: Context) {
       title: { type: 'string', required: true, description: '这件活的简短名字，几个字' },
       folder: { type: 'string', required: true, description: '在哪个文件夹里做，小光给的绝对路径' },
       task: { type: 'string', required: true, description: '交代给帮手的完整任务：要做什么、做到什么样、要注意什么' },
+      seed_files: { type: 'array', items: { type: 'string' }, description: '蜂群开始前交给专家的只读材料，填写最多 16 个授权本机文件路径' },
       wechat_query: { type: 'string', description: '需要参考小光的微信记录时，给出关联的项目名、文件名或关键词' },
       swarm: { type: 'boolean', description: '启用蜂群时可由主调度按任务选择专家，填 false 使用经典帮手。与带队互斥。' },
       team: { type: 'boolean', description: '这件活值得几个帮手分头并行做时填 true：这个帮手当队长，在同一个文件夹里叫队友、分工、汇总；一个帮手做得完的不用填' },
@@ -69,7 +70,7 @@ export function apply(ctx: Context) {
     async execute(args, exec) {
       const team = args.team === true
       const agent = exec.agent!
-      const work = await steward.delegate({ session: agent.session.id, label: args.title, task: args.task, folder: args.folder, team, swarm: args.swarm, wechatQuery: args.wechat_query })
+      const work = await steward.delegate({ session: agent.session.id, label: args.title, task: args.task, folder: args.folder, team, swarm: args.swarm, wechatQuery: args.wechat_query, seedFiles: args.seed_files })
       if (spokeOnlyAsyncHandoff(agent)) exec.concludeTurn()
       return `交给帮手了（帮手 ${work.id}，在 ${work.folder}）。`
         + (work.team ? '它带队，会自己叫队友分头做。' : team ? '这个 DSH 里帮手队没起来，这件活由它一个人做。' : '')
@@ -82,6 +83,7 @@ export function apply(ctx: Context) {
     parameters: {
       title: { type: 'string', required: true, description: '这件活的简短名字，几个字' },
       task: { type: 'string', required: true, description: '交代给后台帮手的完整任务（包括背景、对方原话要点和想要什么结果；它看不到对话历史）' },
+      seed_files: { type: 'array', items: { type: 'string' }, description: '蜂群开始前交给专家的只读材料，填写最多 16 个授权本机文件路径' },
       wechat_query: { type: 'string', description: '需要参考小光的微信记录时，给出关联的项目名、文件名或关键词' },
       swarm: { type: 'boolean', description: '启用蜂群时可由主调度按任务选择专家，填 false 使用经典帮手。与带队互斥。' },
       team: { type: 'boolean', description: '适合拆成多路并行查证或起草时填 true' },
@@ -90,7 +92,7 @@ export function apply(ctx: Context) {
     async execute(args, exec) {
       const team = args.team === true
       const agent = exec.agent!
-      const work = await steward.background({ session: agent.session.id, label: args.title, task: args.task, team, swarm: args.swarm, wechatQuery: args.wechat_query })
+      const work = await steward.background({ session: agent.session.id, label: args.title, task: args.task, team, swarm: args.swarm, wechatQuery: args.wechat_query, seedFiles: args.seed_files })
       if (spokeOnlyAsyncHandoff(agent)) exec.concludeTurn()
       return `交给后台异步去查了（帮手 ${work.id}），做完会把结果送回这段对话。`
     },

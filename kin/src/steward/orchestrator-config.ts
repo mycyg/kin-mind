@@ -37,6 +37,10 @@ const profiles: SpecialistProfile[] = [
 const count = z.number().int().positive()
 export const OrchestratorConfig = z.strictObject({
   swarmEnabled: z.boolean().default(false), enableGitWorktrees: z.boolean().default(true),
+  kinHostReadAccess: z.enum(['off', 'workspace-watch', 'full-home']).default('off'),
+  wechatBrokerMode: z.enum(['strict', 'brokered']).default('strict'),
+  kinApprovalPolicy: z.enum(['off', 'safe-auto', 'commander-full']).default('off'),
+  kinMasterMemoryRecall: z.boolean().default(false),
   maxWorktreesPerWork: count.max(6).default(3), applyToCreation: z.boolean().default(false),
   externalWorkRoot: z.string().min(1).refine(path => {
     if (!isAbsolute(path) && !path.startsWith('~/')) return false
@@ -55,6 +59,9 @@ export const OrchestratorConfig = z.strictObject({
     toolInputLimit: count.optional(), longInputWaitMs: count.optional() })).prefault([]),
 })
 export type OrchestratorConfig = z.infer<typeof OrchestratorConfig>
+export type KinHostReadAccess = OrchestratorConfig['kinHostReadAccess']
+export type WechatBrokerMode = OrchestratorConfig['wechatBrokerMode']
+export type KinApprovalPolicy = OrchestratorConfig['kinApprovalPolicy']
 const storedConfig = OrchestratorConfig.extend({
   specialists: z.array(SpecialistProfile.extend({ id: internalId })).prefault(profiles),
 })

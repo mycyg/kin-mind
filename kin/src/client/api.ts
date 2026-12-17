@@ -108,6 +108,10 @@ export interface SpecialistProfile {
 }
 export interface OrchestratorConfigData {
   configVersion?: number
+  kinHostReadAccess?: 'off' | 'workspace-watch' | 'full-home'
+  wechatBrokerMode?: 'strict' | 'brokered'
+  kinApprovalPolicy?: 'off' | 'safe-auto' | 'commander-full'
+  kinMasterMemoryRecall?: boolean
   swarmEnabled: boolean
   enableGitWorktrees: boolean
   maxWorktreesPerWork: number
@@ -142,7 +146,8 @@ export interface SpecialistTestResult {
 }
 export interface WorkRoomApprovalMeta {
   reviewer: 'kin-approver' | 'human'
-  decision: 'allow' | 'deny'
+  decision: 'allow' | 'deny' | 'escalate'
+  action?: string
   targetSpecialistId?: string
   reason?: string
 }
