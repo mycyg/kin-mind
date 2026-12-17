@@ -4,12 +4,13 @@
  * (explore.ts, create.ts, through helpers.ts). Her page shows both and can stop them, and holds how far
  * her helpers may go (permission.ts).
  */
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs'
 import { extname, join, resolve, sep } from 'node:path'
 import { BadRequestError, type Host } from '../index.js'
-import { creating } from './create.js'
+import { creating, recoverCreationManifests } from './create.js'
 import { exploring } from './explore.js'
 import { helpers } from './helpers.js'
+import { createOrchestrator } from './orchestrator.js'
 import { permission } from './permission.js'
 import { skills } from './skills.js'
 import { work } from './work.js'
@@ -24,11 +25,15 @@ const OUTING_FILE_TYPES: Record<string, string> = {
 export function steward(host: Host) {
   const permit = permission(host)
   const skillLib = skills(host)
-  work(host, permit, skillLib.dir)
+  const orch = createOrchestrator(host)
+  orch.registerRoutes(host)
+  host.setSwarmRecoveryReady(orch.recover().then(() => recoverCreationManifests(host)))
+  host.onForgot(ids => orch.forgot(ids))
+  work(host, permit, skillLib.dir, orch)
   const run = helpers(host, permit)
   const outings = {
     exploration: exploring(host, run, skillLib.dir),
-    creation: creating(host, run, skillLib.dir),
+    creation: creating(host, run, skillLib.dir, orch),
   }
 
   // 出门 and 心愿: what she is out exploring or making right now, what came of the last one, and a stop.
@@ -47,6 +52,7 @@ export function steward(host: Host) {
   })
   host.route('/api/kin/outing/file', {
     GET: async (request) => {
+      await host.swarmRecoveryReady()
       const params = new URL(request.url).searchParams
       const folderParam = (params.get('folder') ?? '').trim()
       const rel = (params.get('file') ?? '').trim()
@@ -59,7 +65,8 @@ export function steward(host: Host) {
       }
       const rootReal = realpathSync(creationsRoot)
       const folderReal = realpathSync(baseFolder)
-      if (folderReal !== rootReal && !folderReal.startsWith(rootReal + sep)) {
+      if (lstatSync(baseFolder).isSymbolicLink() ||
+          (folderReal !== rootReal && !folderReal.startsWith(rootReal + sep))) {
         throw new BadRequestError('目录不在创作工作区内')
       }
       let target: string
@@ -68,9 +75,18 @@ export function steward(host: Host) {
       } catch {
         throw new BadRequestError('找不到产物文件')
       }
-      if (!target.startsWith(folderReal + sep)) throw new BadRequestError('路径越界')
-      const st = statSync(target)
-      if (!st.isFile() || st.size > 16 * 1024 * 1024) throw new BadRequestError('文件不可预览')
+      if (target !== resolve(folderReal, rel) || !target.startsWith(folderReal + sep)) throw new BadRequestError('路径越界')
+      if (target.split(sep).some(part => part.toLowerCase() === '.kin-sensitive')) {
+        const dir = host.sensitiveRefs.listSensitiveCreationEntries().find(d => target.startsWith(d.dirPath + sep))
+        if (!dir) throw new BadRequestError('产物已撤回')
+        const file = dir.files[target.slice(dir.dirPath.length + 1)]
+        const live = new Set(host.sensitiveRefs.trackedSources())
+        if (!file || file.absPath !== target || !file.sourceIds.length ||
+            file.sourceIds.some(id => !live.has(id) || host.model.erased.has(id) || !dir.dirSourceIds.includes(id)))
+          throw new BadRequestError('产物已撤回')
+      }
+      const st = lstatSync(target)
+      if (!st.isFile() || st.nlink !== 1 || st.size > 16 * 1024 * 1024) throw new BadRequestError('文件不可预览')
       const ext = extname(target).toLowerCase()
       const headers: Record<string, string> = {
         'content-type': OUTING_FILE_TYPES[ext] ?? 'application/octet-stream',

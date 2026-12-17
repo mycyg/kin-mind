@@ -4,7 +4,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { WeChatArchiveService } from './index.js'
 
 export const name = 'kin-wechat-archive'
-export const inject = ['kinWechatArchive', 'tools', 'systemPrompt']
+export const inject = ['kin', 'kinWechatArchive', 'tools', 'systemPrompt']
 
 const limit = { type: 'integer', description: '最多返回多少条' } as const
 const range = {
@@ -22,7 +22,25 @@ export function apply(ctx: Context) {
   const visible = () => archive.isEnabled() && archive.hasAuthorizedConversations()
   const read = async (params: Parameters<WeChatArchiveService['query']>[0]) => {
     if (!visible()) throw new Error('暂时没有可查询的微信会话。')
-    return JSON.stringify(await archive.query(params))
+    const { source_ids, observations, ...result } = await archive.query({ ...params, record_observation: true })
+    const store = ctx.kin?.sensitiveRefs
+    if (!store) return JSON.stringify(result)
+    const sources: string[] = Array.isArray(source_ids) ? source_ids.filter(id => typeof id === 'string' && id.startsWith('src_')) : []
+    if (!sources.length) {
+      if (Object.values(result).some(value => Array.isArray(value) ? value.length : value && typeof value === 'object')) throw new Error('微信查询未登记来源。')
+      return JSON.stringify(result)
+    }
+    // Store separate hits separately. Only a joint event or an unscoped result depends on the whole set.
+    const protect = (row: Record<string, unknown> | null) => {
+      const targets = [row?.conv_id, row?.event_id, row?.conv_ids, row?.event_ids].flat().filter(Boolean)
+      const matched = (observations ?? []).filter((o: { targets: string[] }) =>
+        targets.length && targets.length === o.targets.length && targets.every(id => o.targets.includes(id as string)))
+        .map((o: { source_id: string }) => o.source_id)
+      return store.put(JSON.stringify(row), matched.length ? matched : sources, 'wechat-row')
+    }
+    if (sources.length === 1) return store.put(JSON.stringify(result), sources, 'wechat')
+    return JSON.stringify(Object.fromEntries(Object.entries(result).map(([name, value]) => [name,
+      Array.isArray(value) ? value.map(protect) : typeof value === 'boolean' ? value : protect(value)])))
   }
   const tools = [
     defineTool({

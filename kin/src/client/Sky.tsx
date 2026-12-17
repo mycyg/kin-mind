@@ -1,10 +1,39 @@
-/**
- * The sky behind her page: soft painted light in her colours, warmer toward peach when her mood is
- * bright, drifting slowly. Dawn in DSH's light theme, night with a few stars in its dark one.
- */
-import type { CSSProperties } from 'react'
+import { useEffect, useState, type CSSProperties } from 'react'
 
-export function Sky({ warmth }: { warmth: number }) {
+export function Sky({ warmth, wallpaperUrl, wallpaperDisplay }: {
+  warmth: number
+  wallpaperUrl?: string | null
+  wallpaperDisplay?: { blur: number; scrim: number; position: string }
+}) {
+  const [decoded, setDecoded] = useState<string | null>(null)
+  useEffect(() => {
+    if (!wallpaperUrl || typeof Image === 'undefined') {
+      setDecoded(null)
+      return
+    }
+    let active = true
+    const image = new Image()
+    const ready = typeof image.decode === 'function' ? null : new Promise<void>((resolve, reject) => {
+      image.onload = () => resolve()
+      image.onerror = reject
+    })
+    image.src = wallpaperUrl
+    void (ready ?? image.decode()).then(
+      () => { if (active) setDecoded(wallpaperUrl) },
+      () => { if (active) setDecoded(null) },
+    )
+    return () => { active = false }
+  }, [wallpaperUrl])
+
+  if (wallpaperUrl && decoded) {
+    const { blur, scrim, position } = wallpaperDisplay ?? { blur: 0, scrim: 45, position: 'center' }
+    return <>
+      <div className="kin-wallpaper" aria-hidden="true" style={{
+        backgroundImage: `url("${decoded}")`, backgroundPosition: position, '--kin-wp-blur': blur + 'px',
+      } as CSSProperties} />
+      <div className="kin-wallpaper-scrim" aria-hidden="true" style={{ opacity: scrim / 100 }} />
+    </>
+  }
   return (
     <div className="kin-sky" style={{ '--kin-warmth': Math.round(warmth * 100) + '%' } as CSSProperties} aria-hidden="true">
       <i data-glow="1" />

@@ -82,6 +82,7 @@ export class Heartbeat {
   private dailyRetryAt = 0
   private dailyWaitingForAppraisal = false
   private startFailures = 0
+  private starting?: Promise<void>
 
   constructor(
     private readonly mind: Mind,
@@ -99,23 +100,30 @@ export class Heartbeat {
     /** Optional cached read-only external bridge snapshot for idle-review awareness. */
     private readonly externalSnapshot?: () => Promise<Record<string, unknown> | null>,
     private readonly wechatPulseSnapshot?: () => Record<string, unknown> | null,
+    private readonly beforeRecover?: () => Promise<void>,
   ) {}
 
   /**
    * After start-up recovery: what a previous run left half done is settled before anything new runs. A recovery
    * that fails is tried again, a minute later and then up to ten apart: her minute must not stay stopped for it.
    */
-  async start(beforeMinute?: () => Promise<void>) {
+  start(beforeMinute?: () => Promise<void>): Promise<void> {
+    return this.starting ??= this.recover(beforeMinute).finally(() => { this.starting = undefined })
+  }
+
+  private async recover(beforeMinute?: () => Promise<void>) {
     if (this.closed || this.timer) return
     clearTimeout(this.retry)
     this.retry = undefined
     try {
+      await this.beforeRecover?.()
+      if (this.closed) return
       await this.mind.run('recover')
       await this.mind.run('plan-recover', { workers_stopped: true })
     } catch (error) {
       this.note('review', { state: 'failed', reason: 'start-up recovery: ' + (error as Error).message })
       const wait = Math.min(2 ** this.startFailures++, 10) * MINUTE * this.pace
-      if (!this.closed) (this.retry = setTimeout(() => void this.start().catch((again: Error) => this.log(`heartbeat did not start: ${again.message}`)), wait)).unref()
+      if (!this.closed) (this.retry = setTimeout(() => void this.start(beforeMinute).catch((again: Error) => this.log(`heartbeat did not start: ${again.message}`)), wait)).unref()
       throw error
     }
     if (this.closed || this.timer) return
@@ -162,13 +170,10 @@ export class Heartbeat {
   }
 
   /** Ensure the worker and minute beat are active after a thaw once startup finishes. */
-  ensureBeating() {
+  async ensureBeating() {
     if (this.closed || this.paused) return
     if (!this.timer) {
-      this.mind.keepWorker()
-      this.timer = setInterval(() => this.minute(), MINUTE * this.pace)
-      this.timer.unref()
-      this.minute()
+      if (!this.retry) await this.start().catch((error: Error) => this.log('heartbeat did not start: ' + error.message))
       return
     }
     if (!this.lastMinute) {

@@ -139,7 +139,15 @@ def _dispatch(config, action, request):
             return archive.backfill(data_dir, source, request["conv_id"], request["start"], request["end"],
                                     engine=engine, limit_episodes=request.get("limit_episodes", 8))
         if action == "wechat-archive-query":
-            return archive.query(data_dir, {**request, "config": source}, engine=engine)
+            result = archive.query(data_dir, {**request, "config": source}, engine=engine)
+            if request.get("record_observation") is not True:
+                return result
+            return {**result, **archive.observe(engine, Scope.model_validate(config["scope"]), result,
+                                                session=request.get("run_id") or "host")}
+        if action == "wechat-archive-observe":
+            observation = request.get("observation", request)
+            return archive.observe(engine, Scope.model_validate(config["scope"]), observation,
+                                   session=request.get("run_id") or "host")
         if action == "wechat-archive-purge":
             return archive.purge(data_dir, engine=engine, scope=Scope.model_validate(config["scope"]),
                                  conv_id=request.get("conv_id"), event_id=request.get("event_id"),
@@ -292,12 +300,16 @@ def _dispatch(config, action, request):
             # The host's static reason for stopping goes into the plan's receipt, so Kin sees why
             # a step stopped instead of one generic phrase (K2-02). Never free text.
             scope_ctx, req = _plan_run_scope()
-            reason = req.get("reason")
+            reason = req.get("reason") or req.get("waiting_reason")
             if not isinstance(reason, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,79}", reason):
                 reason = "executor-stopped-before-settlement"
             with scope_ctx:
-                return plans.settle(req["run_id"], req["owner"], req["fence"], state="interrupted",
-                    result={"checkpoint_retained": True, "reason": reason})
+                from .plans import review_interruption
+                result = {"checkpoint_retained": True, "reason": reason,
+                          "runtime_source_ids": req.get("runtime_source_ids", [])}
+                if req.get("resumable_review") is True and reason == "completion-review-unavailable":
+                    result.update(review_interruption(req, reason))
+                return plans.settle(req["run_id"], req["owner"], req["fence"], state="interrupted", result=result)
         if action == "plan-result":
             from .creation import accept_result
             scope_ctx, req = _plan_run_scope()
@@ -306,7 +318,7 @@ def _dispatch(config, action, request):
         if action == "plan-claim":
             from . import recipient
             from .companions import person_a
-            from .decision_context import execution_brief
+            from .decision_context import claim_provenance, execution_brief
             from .erasure import tombstone_mark
             with mind.engine.db.connect() as conn:
                 # Before the claim reads the plan: what was deleted before it, the run never has the
@@ -321,7 +333,15 @@ def _dispatch(config, action, request):
                         evidence_ids=[r["record_id"] for r in result["run"]["decision"]["evidence"]],
                         plan=result["plan"], step=result["step"], shown=shown, since=mark)
                     # What the brief showed is what the run's result is checked against when stored (CR5-MM-02).
-                    plans.note_shown(result["run"]["id"], shown, mark)
+                    provenance = claim_provenance(mind, result, shown)
+                    result["provenance"] = provenance
+                    run = result["run"]
+                    if provenance.get("anomalous_required_evidence"):
+                        reason = "creation-anomalous-dependency"
+                        plans.settle(run["id"], run["owner"], run["fence"], state="interrupted",
+                                     result={"reason": reason, "verified": False})
+                        return {"state": "interrupted", "reason": reason, "run_id": run["id"], "provenance": provenance}
+                    plans.note_shown(run["id"], shown, mark, source_ids=provenance["input_source_ids"])
             return result
         if action == "procedure-memory":
             return Procedures(mind).read(**request)
@@ -1363,7 +1383,7 @@ RESIDENT_ACTIONS = frozenset({
     "chat-tools", "chat-tool", "owner-habit", "compact-db", "concern-archive",
     "window-notes-list", "explore-controls", "erase-memory",
     "person-impressions-list", "person-impressions-edit",
-    "wechat-archive-status", "wechat-archive-discover", "wechat-archive-set-tier", "wechat-archive-query",
+    "wechat-archive-status", "wechat-archive-discover", "wechat-archive-set-tier", "wechat-archive-query", "wechat-archive-observe",
     "wechat-archive-event-update", "wechat-archive-event-merge",
 })
 

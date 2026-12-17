@@ -55,13 +55,13 @@ export const DEFAULT_WORKSPACE_WATCH: WorkspaceWatchConfig = {
 export const WORKSPACE_WATCH_FILE = 'explore-workspace.json'
 
 const SKIP_DIRS = new Set([
-  '.git', 'node_modules', '.venv', 'venv', '__pycache__', '.pytest_cache', '.mypy_cache',
+  '.git', '.kin-sensitive', 'swarm-state', '.kin-context', 'node_modules', '.venv', 'venv', '__pycache__', '.pytest_cache', '.mypy_cache',
   'dist', 'build', '.next', '.nuxt', '.turbo', '.cache', 'Cache', 'cache', 'Caches',
   'temp', 'tmp', 'Temp', 'db_storage', 'wechat-shadow', 'wechat-vectors', 'wechat-tmp', 'Thumb', 'thumb', 'avatar', 'Avatar', 'video', 'Video',
   '.Trash', 'DerivedData', 'Pods', 'target', '.gradle',
 ])
 
-const SENSITIVE_SEGMENTS = new Set(['db_storage', 'wechat-shadow', 'wechat-vectors', 'wechat-tmp', '.ssh', '.gnupg', '.aws', '.kube', 'Keychains'])
+const SENSITIVE_SEGMENTS = new Set(['.kin-sensitive', 'swarm-state', '.kin-context', 'db_storage', 'wechat-shadow', 'wechat-vectors', 'wechat-tmp', '.ssh', '.gnupg', '.aws', '.kube', 'keychains'])
 
 const SENSITIVE_FILE_RE = /^(?:\.env(?:\..+)?|\.DS_Store|id_(?:rsa|ed25519|ecdsa|dsa).*|kin-bridge\.env|mind-config\.json|mcp-bridges\.json|wechat-archive\.json(?:\..*)?|wechat-archive\.sqlite3?(?:-wal|-shm)?|\.kin-wechat-cli\.mjs|channels\.json|models\.json|credentials\.env|.*\.pem|.*\.key|.*\.p12|.*\.pfx|.*\.kdbx|.*\.db(?:-wal|-shm)?|.*\.sqlite3?(?:-wal|-shm)?|.*\.dat|.*(?:secret|token|credential|password|passwd|private[_-]?key).*)$/i
 
@@ -98,32 +98,32 @@ export function isSensitiveFilename(name: string): boolean {
   return SENSITIVE_FILE_RE.test(name)
 }
 
+export function hasSensitiveSegment(path: string): boolean {
+  return path.toLowerCase().split(sep).includes('.kin-sensitive')
+}
+
 function insideRoot(candidate: string, root: string): boolean {
   return candidate === root || candidate.startsWith(root + sep)
 }
 
 /** Resolve an existing path or walk up to its nearest existing ancestor so new files/subdirs stay symlink-safe. */
 function resolveNearestRealpath(expanded: string): string | null {
-  try {
-    return realpathSync(expanded)
-  } catch {
-    const suffix: string[] = []
-    let cursor = expanded
-    while (true) {
-      const parent = dirname(cursor)
-      if (parent === cursor) return null
-      suffix.unshift(basename(cursor))
-      cursor = parent
-      try {
-        return join(realpathSync(cursor), ...suffix)
-      } catch {
-        // Keep walking up until we find an existing ancestor
-      }
-    }
+  const suffix: string[] = []
+  let cursor = expanded
+  while (true) {
+    try {
+      if (lstatSync(cursor, { throwIfNoEntry: false })) return join(realpathSync(cursor), ...suffix)
+    } catch { return null } // EPERM and dangling symlinks are not prospective files.
+    const parent = dirname(cursor)
+    if (parent === cursor) return null
+    suffix.unshift(basename(cursor))
+    cursor = parent
   }
 }
 
 export interface SafePathOptions {
+  /** Only the current managed creation workspace may opt in to sensitive reads. */
+  allowKinSensitiveUnder?: string
   /** Directories explicitly off-limits even if nested under an allowed root (e.g. Kin's own dataDir). */
   blockedDirs?: readonly string[]
   /** Subdirectories exempted from `blockedDirs` (e.g. the helper's own temporary exploration cwd). */
@@ -147,21 +147,32 @@ export function isSafeReadablePath(
     return { ok: false, reason: 'relative-path-not-allowed' }
   }
   const realRoots: string[] = []
+  let unavailable = false
   for (const r of allowedRoots) {
     try {
       const rr = realpathSync(expandRootPath(r))
       realRoots.push(rr)
-    } catch { /* skip missing/unreadable root */ }
+    } catch { if (insideRoot(expanded, expandRootPath(r))) unavailable = true }
   }
-  if (!realRoots.length) {
-    return { ok: false, reason: 'no-readable-roots' }
+  if (unavailable || !realRoots.length) {
+    return { ok: false, reason: allowedRoots.length ? 'unreadable' : 'no-readable-roots' }
   }
   const realTarget = resolveNearestRealpath(expanded)
   if (!realTarget) {
-    return { ok: false, reason: 'path-unresolvable' }
+    return { ok: false, reason: 'unreadable' }
   }
-  if (realTarget.split(sep).some((part) => SENSITIVE_SEGMENTS.has(part))) {
+  const segments = [expanded, realTarget].flatMap(p => p.toLowerCase().split(sep))
+  if (segments.some(part => part !== '.kin-sensitive' && SENSITIVE_SEGMENTS.has(part))) {
     return { ok: false, reason: 'sensitive-directory-blocked' }
+  }
+  if (segments.includes('.kin-sensitive')) {
+    const allowed = options.allowKinSensitiveUnder && expandRootPath(options.allowKinSensitiveUnder)
+    const realAllowed = allowed && resolveNearestRealpath(allowed)
+    if (!allowed || !realAllowed || !hasSensitiveSegment(realAllowed) ||
+        !insideRoot(realTarget, realAllowed) || hasSensitiveSegment(relative(realAllowed, realTarget)) ||
+        !insideRoot(expanded, allowed) || hasSensitiveSegment(relative(allowed, expanded))) {
+      return { ok: false, reason: 'sensitive-directory-blocked' }
+    }
   }
   const matchedRoot = realRoots.find((root) => insideRoot(realTarget, root))
   if (!matchedRoot) {
@@ -214,7 +225,7 @@ function collectGitCommits(dir: string, repoLabel: string, windowHours: number):
  */
 export function scanWorkspaceActivity(
   config: WorkspaceWatchConfig,
-  options: { nowMs?: number; maxFiles?: number; maxCommits?: number; maxEntriesPerRoot?: number; maxDepth?: number } = {},
+  options: { blockedDirs?: readonly string[]; nowMs?: number; maxFiles?: number; maxCommits?: number; maxEntriesPerRoot?: number; maxDepth?: number } = {},
 ): WorkspaceActivity | null {
   if (!config.enabled || !config.roots.length) return null
   const nowMs = options.nowMs ?? Date.now()
@@ -235,7 +246,8 @@ export function scanWorkspaceActivity(
     let realRoot: string
     try {
       realRoot = realpathSync(expanded)
-      if (realRoot.split(sep).some((part) => SENSITIVE_SEGMENTS.has(part))) continue
+      if (options.blockedDirs?.some(dir => insideRoot(realRoot, dir))) continue
+      if ([expanded, realRoot].flatMap(p => p.split(sep)).some((part) => SENSITIVE_SEGMENTS.has(part.toLowerCase()))) continue
       // Verify directory readability upfront (catches macOS TCC EPERM cleanly).
       readdirSync(realRoot)
     } catch {
@@ -265,9 +277,9 @@ export function scanWorkspaceActivity(
         visited++
         const name = entry.name
         if (!name || name.startsWith('.')) continue
-        if (SENSITIVE_SEGMENTS.has(name)) continue
+        if (SENSITIVE_SEGMENTS.has(name.toLowerCase())) continue
         const full = join(current.dir, name)
-        if (entry.isSymbolicLink()) continue
+        if (entry.isSymbolicLink() || options.blockedDirs?.some(dir => insideRoot(full, dir))) continue
         if (entry.isDirectory()) {
           if (SKIP_DIRS.has(name)) continue
           if (current.depth === 0 && !gitChecked.has(full)) {
@@ -286,7 +298,7 @@ export function scanWorkspaceActivity(
         let st
         try {
           st = lstatSync(full)
-          if (!st.isFile() || st.size > 50 * 1024 * 1024) continue
+          if (!st.isFile() || st.nlink !== 1 || st.size > 50 * 1024 * 1024) continue
         } catch {
           continue
         }
@@ -313,7 +325,7 @@ export function scanWorkspaceActivity(
     ...(config.allowWrite ? { writable: true } : {}),
     recent_files: files.slice(0, maxFiles).map(({ mtimeMs: _m, ...rest }) => rest),
     recent_commits: commits.slice(0, maxCommits),
-    ...(unreadableRoots.length ? { unreadable_roots: unreadableRoots } : {}),
+    unreadable_roots: unreadableRoots,
   }
 }
 

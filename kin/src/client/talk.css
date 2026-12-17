@@ -9,12 +9,12 @@
 .kin-test {
   height: 28px; padding: 0 11px; border: 0; border-radius: 999px; cursor: pointer; white-space: nowrap;
   background: var(--kin-fill-3); box-shadow: inset 0 1px 0 var(--kin-rim); color: var(--kin-ink-2); font: inherit; font-size: 12px;
-  transition: transform .45s var(--kin-spring), color .2s;
+  transition: transform 140ms var(--kin-ease-out), color .2s;
 }
-.kin-test:hover { color: var(--kin-ink); }
-.kin-test:active { transform: scale(.92); }
+@media (hover: hover) and (pointer: fine) { .kin-test:hover { color: var(--kin-ink); } }
+.kin-test:active { transform: scale(.97); transition-duration: 100ms; }
 .kin-test:disabled { opacity: .5; cursor: default; transform: none; }
-.kin-route-note[data-ok] { color: color-mix(in srgb, var(--kin-rose) 70%, var(--kin-ink)); }
+.kin-route-note[data-ok] { color: var(--kin-success); }
 @container kin-right (max-width: 400px) {
   .kin-route-tools .kin-effort { max-width: 7.5em; }
 }

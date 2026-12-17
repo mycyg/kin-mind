@@ -25,6 +25,7 @@ import { keepVoiceFile } from '../channels/voice.js'
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { Address, Inbound, Part, Transport } from '../channels/transport.js'
 import type { Conversation, Host } from '../index.js'
+import { isKinRef, KIN_REF_PREFIX } from '../sensitive-refs.js'
 import { PART_WORDS, type Deliveries, type Delivery } from './deliveries.js'
 import { isGroup, nameOf, OWNER, placeOf, type People } from './people.js'
 import { assertReceiptSurfaceReady, ReceiptSurfaceNotReadyError } from './session-head.js'
@@ -126,7 +127,8 @@ export class Conversations {
     this.forwarded = host.load<Record<string, number>>('forwarded.json', {})
     // Once her mind is up: what was waiting for its quiet when she last stopped goes, what had arrived and was
     // not taken in is, and words that went out as she wrote and are in no message of hers are told to her.
-    void host.ready.then(() => {
+    void host.ready.then(async () => {
+      await host.swarmRecoveryReady?.()
       for (const key of Object.keys(this.inbox.bursts)) this.schedule(key, MENTION_MS)
       for (const message of [...this.inbox.arriving]) this.receive(message)
       return this.recover()
@@ -444,6 +446,8 @@ export class Conversations {
     const writing = this.writing.get(session.id)
     const found = this.channelConversation(session.id)
     if (frame.type !== 'chunk' || frame.chunk.type !== 'text-delta' || writing?.attempt !== frame.attemptId || !found) return
+    // Sensitive answers arrive as complete handles. Forward their bubbles once, at commit.
+    if (frame.chunk.text.includes(KIN_REF_PREFIX) || this.host.model?.sensitiveSourceIds?.get(session.id)?.size) return
     writing.blocks.set(frame.chunk.index, (writing.blocks.get(frame.chunk.index) ?? '') + frame.chunk.text)
     const text = [...writing.blocks].sort(([a], [b]) => a - b).map(([, block]) => answerText(block)).join('\n\n')
     // The last piece may still be growing.
@@ -498,7 +502,15 @@ export class Conversations {
       const text = event?.type === 'assistant/message' ? textOf(event.data.message.content) : ''
       if (event?.type !== 'assistant/message' || !text) continue
       const { turn, step } = event.data
-      const parts = partsOf(text)
+      const parts = partsOf(text).flatMap(part => {
+        if (!('text' in part) || !isKinRef(part.text)) return [part]
+        const store = this.host.sensitiveRefs
+        const resolved = store.resolveText(part.text)
+        if (resolved.hadErased) return []
+        const bubbles = partsOf(resolved.text)
+        if (bubbles.length <= 1) return [part]
+        return bubbles.map(bubble => ({ text: store.put(wordsIn(bubble), resolved.hydratedSourceIds, 'reply') }))
+      })
       const live = this.deliveries().written(session.id, turn, step)
       let same = 0
       while (live && same < live.parts.length && same < parts.length && wordsIn(live.parts[same]!) === wordsIn(parts[same]!)) same++
@@ -518,7 +530,9 @@ export class Conversations {
       const { kind, notBefore } = this.replyKind(key, startedBy(session, seq))
       this.go(session, key, this.deliveries().open({
         id: `reply:${session.id}:${seq}`, kind, key, recipient: conversation.recipient ?? OWNER,
-        transport: conversation.channel, to: conversation.address!, parts: parts.slice(same), ...(notBefore ? { notBefore } : {}),
+        transport: conversation.channel, to: conversation.address!, parts: parts.slice(same),
+        ...(this.host.model?.sensitiveSourceIds?.has(session.id)
+          ? { sensitiveSourceIds: [...this.host.model.sensitiveSourceIds.get(session.id)!] } : {}), ...(notBefore ? { notBefore } : {}),
       }))
     }
     this.forwarded[session.id] = end
@@ -641,7 +655,10 @@ export class Conversations {
       let note = '你主动发给小光的消息'
       let media: { kind: 'image' | 'voice'; file: string } | undefined
       if ('text' in part) {
-        text = part.text
+        // The desktop transport appends a durable kin-said message. Keep its original handle.
+        const split = id.lastIndexOf(':')
+        const saved = this.deliveries().get(id.slice(0, split))?.parts[Number(id.slice(split + 1))]
+        text = saved && 'text' in saved ? saved.text : part.text
       } else {
         const mediaKind = part.kind === 'image' || part.kind === 'voice' ? part.kind : undefined
         const resolvedFile = resolve(part.file)

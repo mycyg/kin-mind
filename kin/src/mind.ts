@@ -201,7 +201,8 @@ export class Mind {
   }
 
   /** An action that may call a model, in a process of its own; it ends when the action does or its time is up. */
-  run<T = any>(action: string, args: object = {}, timeoutMs = timeoutOf(action)): Promise<T> {
+  run<T = any>(action: string, args: object = {}, timeoutMs = timeoutOf(action), signal?: AbortSignal): Promise<T> {
+    if (signal?.aborted) return Promise.reject(signal.reason)
     const child = spawn(this.options.python, ['-m', 'kin_mind.host', '--config', this.configFile, action], {
       env: this.env(), stdio: ['pipe', 'pipe', 'pipe'],
     })
@@ -213,12 +214,20 @@ export class Mind {
     return new Promise<T>((resolve, reject) => {
       let late = false
       const timer = setTimeout(() => { late = true; end(child) }, timeoutMs)
+      const abort = () => {
+        clearTimeout(timer)
+        child.kill('SIGKILL')
+        reject(signal!.reason)
+      }
+      signal?.addEventListener('abort', abort, { once: true })
       child.on('error', (error) => {
+        signal?.removeEventListener('abort', abort)
         clearTimeout(timer)
         this.workers.delete(child)
         reject(new MindError(action, { code: 'cannot start: ' + error.message }))
       })
-      child.on('close', (code, signal) => {
+      child.on('close', (code, exitSignal) => {
+        signal?.removeEventListener('abort', abort)
         clearTimeout(timer)
         this.workers.delete(child)
         if (late) return reject(new MindError(action, { code: 'timeout' }))
@@ -227,7 +236,7 @@ export class Mind {
           // The answer is the last line; whatever the action printed before it is not.
           result = JSON.parse(out.trim().split('\n').pop() ?? '')
         } catch {
-          return reject(new MindError(action, { code: `exited (${signal ?? code})` }))
+          return reject(new MindError(action, { code: `exited (${exitSignal ?? code})` }))
         }
         if (typeof result?.error === 'string' && typeof result.kind === 'string') return reject(new MindError(action, result))
         resolve(result)

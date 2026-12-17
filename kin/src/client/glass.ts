@@ -2,17 +2,20 @@
 import { useEffect, useLayoutEffect, useState, type RefObject } from 'react'
 import { flushSync } from 'react-dom'
 
-/** Every glass surface under `root` lights up where the pointer is (`--kin-px`, `--kin-py`). */
+/** Only decorative surfaces under `root` follow the pointer (`--kin-px`, `--kin-py`). */
 export function useSheen(root: RefObject<HTMLElement | null>) {
   useEffect(() => {
     const element = root.current
     if (!element) return
+    const pointer = typeof matchMedia === 'function'
+      ? matchMedia('(hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference)')
+      : null
     let frame = 0
     const move = (event: PointerEvent) => {
+      const glass = (event.target as Element | null)?.closest?.<HTMLElement>('[data-sheen]')
+      if (!pointer?.matches || event.pointerType === 'touch' || !glass || glass.closest('.kin-studio, .kin-settings')) return
       cancelAnimationFrame(frame)
       frame = requestAnimationFrame(() => {
-        const glass = (event.target as Element | null)?.closest?.<HTMLElement>('.kin-glass, .kin-card, .kin-tile')
-        if (!glass) return
         const box = glass.getBoundingClientRect()
         glass.style.setProperty('--kin-px', `${event.clientX - box.left}px`)
         glass.style.setProperty('--kin-py', `${event.clientY - box.top}px`)
@@ -28,8 +31,9 @@ export function useSheen(root: RefObject<HTMLElement | null>) {
 
 type Transitioning = Document & { startViewTransition?: (update: () => void) => unknown }
 
-/** A change of view that morphs where the browser can (named elements glide, the rest crossfades) and simply happens elsewhere. */
-export function glide(change: () => void) {
+/** Only spatial changes, such as opening a World tile, opt in to shared-element transitions. */
+export function glide(change: () => void, spatial = false) {
+  if (!spatial) return change()
   const start = (document as Transitioning).startViewTransition
   if (!start || matchMedia('(prefers-reduced-motion: reduce)').matches) return change()
   start.call(document, () => flushSync(change))

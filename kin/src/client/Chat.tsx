@@ -12,8 +12,8 @@ import type { PromptContentPart } from '@deepseek-ai/dsh-api-session-controller/
 import type { FileAttachmentRef, ImageAttachmentLimits, ImageAttachmentRef, ImageMediaType } from '@deepseek-ai/dsh-attachment/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { answerText } from '../model-output.js'
-import { useApi, type ElsewhereTurn } from './api.js'
-import { ArrowDown, Check, ChevronDown, Close, Copy, Headphones, Heart, Helper, Pause, Play, Stop } from './icons.js'
+import { extractClientKinRefs, replaceSensitiveRefs, useApi, useSensitiveRefs, type ElsewhereTurn } from './api.js'
+import { ArrowDown, Check, ChevronDown, Close, Copy, Expand, Headphones, Heart, Helper, Pause, Play, Stop } from './icons.js'
 import { Orb } from './Orb.js'
 import { copyText, RichText } from './RichText.js'
 import { clock, day } from './time.js'
@@ -34,8 +34,8 @@ interface Seed { text: string; id: number }
 type Item =
   | { kind: 'day'; key: string; label: string }
   | { kind: 'me'; key: string; text: string; at: number; pictures: Shot[]; files: { name: string; bytes: number }[]; pending?: boolean; via?: string }
-  | { kind: 'kin'; key: string; text: string; at: number; live?: boolean; media?: { kind: 'image' | 'voice'; file: string } }
-  | { kind: 'act'; key: string; text: string; at: number }
+  | { kind: 'kin'; key: string; seq: number; text: string; at: number; live?: boolean; sensitive?: boolean; resolving?: boolean; media?: { kind: 'image' | 'voice'; file: string } }
+  | { kind: 'act'; key: string; name: string; arguments: string; at: number }
 
 type DisplayRow =
   | { kind: 'day'; key: string; label: string }
@@ -44,7 +44,7 @@ type DisplayRow =
   | { kind: 'me'; key: string; text: string; at: number; pictures: Shot[]; files: { name: string; bytes: number }[]; pending?: boolean; via?: string; first: boolean }
   | { kind: 'kin'; key: string; text: string; at: number; live?: boolean; media?: { kind: 'image' | 'voice'; file: string }; first: boolean }
 
-function groupRows(items: Item[]): DisplayRow[] {
+function groupRows(items: Item[], resolved: Readonly<Record<string, string>>): DisplayRow[] {
   const rows: DisplayRow[] = []
   let i = 0
   while (i < items.length) {
@@ -58,7 +58,7 @@ function groupRows(items: Item[]): DisplayRow[] {
       const acts: { key: string; text: string; at: number }[] = []
       while (i < items.length && items[i]!.kind === 'act') {
         const cur = items[i] as Extract<Item, { kind: 'act' }>
-        acts.push({ key: cur.key, text: cur.text, at: cur.at })
+        acts.push({ key: cur.key, text: actOf(cur.name, cur.arguments, resolved), at: cur.at })
         i++
       }
       if (acts.length >= 2) rows.push({ kind: 'act-group', key: 'ag:' + acts[0]!.key, acts })
@@ -136,14 +136,38 @@ export function createChat(ctx: Context) {
     return binding
   }
 
-  return function Chat({ sessionId, warmth, seed, onSpeakingChange }: {
+  return function Chat({ sessionId, warmth, seed, onSpeakingChange, mode, visible = mode !== 'hidden', onUnreadChange,
+    onExpandFull, onCloseDrawer, backToLabel, onBackFromFull, status, speaking }: {
+    visible?: boolean
+    mode?: 'hidden' | 'drawer' | 'full'
+    onUnreadChange?: (count: number) => void
+    onExpandFull?: () => void
+    onCloseDrawer?: () => void
+    backToLabel?: string
+    onBackFromFull?: () => void
+    status?: string
+    speaking?: boolean
     sessionId: string | undefined; warmth: number; seed?: Seed; onSpeakingChange?: (speaking: boolean) => void
   }) {
     const binding = useBinding(sessionId)
     const events = useObservable(binding?.eventSource as Observable<EventWindow> | undefined)
     const session = useObservable(binding?.session as Observable<SessionView> | undefined)
-    const items = useMemo(() => assemble(events?.entries ?? [], session?.pendingSubmissions ?? []), [events, session?.pendingSubmissions])
-    const rows = useMemo(() => groupRows(items), [items])
+    const rawItems = useMemo(() => assemble(events?.entries ?? [], session?.pendingSubmissions ?? []), [events, session?.pendingSubmissions])
+    const elsewhere = useApi<{ turns: ElsewhereTurn[] }>('api/kin/elsewhere', 30_000)
+    const { resolved, resolve } = useSensitiveRefs([
+      ...rawItems.map(item => item.kind === 'act' ? item.arguments : item.kind === 'day' ? undefined : item.text),
+      ...(elsewhere.data?.turns ?? []).map(turn => turn.text),
+    ])
+    const items = useMemo(() => rawItems.map((item): Item => {
+      if (item.kind === 'act' || item.kind === 'day') return item
+      const refs = extractClientKinRefs(item.text)
+      if (!refs.length) return item
+      const text = resolve(item.text)
+      return item.kind === 'kin'
+        ? { ...item, text, sensitive: true, resolving: refs.some(ref => !(ref in resolved)) }
+        : { ...item, text }
+    }), [rawItems, resolved, resolve])
+    const rows = useMemo(() => groupRows(items, resolved), [items, resolved])
     const running = session?.running ?? false
     const typing = running && items.at(-1)?.kind !== 'kin'
 
@@ -153,12 +177,18 @@ export function createChat(ctx: Context) {
     const [viewing, setViewing] = useState<Viewing>()
     const [atBottom, setAtBottom] = useState(true)
     const [unreadCount, setUnreadCount] = useState(0)
+    useEffect(() => { onUnreadChange?.(unreadCount) }, [unreadCount, onUnreadChange])
     const [expandedActs, setExpandedActs] = useState<Record<string, boolean>>({})
     const [elsewhereOpen, setElsewhereOpen] = useState(false)
     // The microphone shows only where her host can write out what is said (channels/index.ts).
-    const hearing = useApi<{ hearing: boolean }>('api/kin/hear').data?.hearing ?? false
-    const elsewhere = useApi<{ turns: ElsewhereTurn[] }>('api/kin/elsewhere', 30_000)
-    const elsewhereTurns = elsewhere.data?.turns ?? []
+    const hear = useApi<{ hearing: boolean }>('api/kin/hear')
+    const hearing = hear.data?.hearing ?? false
+    useEffect(() => {
+      const refresh = () => void hear.reload()
+      window.addEventListener('kin-voice-config', refresh)
+      return () => window.removeEventListener('kin-voice-config', refresh)
+    }, [hear.reload])
+    const elsewhereTurns = useMemo(() => (elsewhere.data?.turns ?? []).map(turn => ({ ...turn, text: resolve(turn.text) })), [elsewhere.data, resolve])
     // A file still on its way to the host holds the message back.
     const waiting = drafts.some((draft) => draft.kind === 'file' && !draft.staged)
     // Read without `inject`, so the chat still opens where the service is not mounted: pictures only then.
@@ -195,12 +225,21 @@ export function createChat(ctx: Context) {
     }, [sessionId])
 
     const list = useRef<HTMLDivElement>(null)
+    const stream = useRef<HTMLDivElement>(null)
     const pinned = useRef(true)
     const scrollingToBottom = useRef(false)
+    const syncBottom = (element: HTMLDivElement) => {
+      const near = element.scrollHeight - element.scrollTop - element.clientHeight < 64
+      if (scrollingToBottom.current && !near) return
+      scrollingToBottom.current = false
+      pinned.current = near
+      setAtBottom(near)
+      if (near) setUnreadCount(0)
+    }
     const olderAnchor = useRef<{ distFromBottom: number; firstKey?: string; loading: boolean } | null>(null)
     useLayoutEffect(() => {
       const element = list.current
-      if (!element) return
+      if (!visible || !element) return
       if (olderAnchor.current) {
         const { distFromBottom, firstKey, loading } = olderAnchor.current
         if (items[0]?.key !== firstKey) {
@@ -212,7 +251,22 @@ export function createChat(ctx: Context) {
       } else if (pinned.current) {
         element.scrollTop = element.scrollHeight
       }
-    }, [items, typing, drafts.length])
+      syncBottom(element)
+    }, [items, typing, drafts.length, visible, mode])
+    useLayoutEffect(() => {
+      const element = list.current
+      if (!visible || !element || !stream.current || typeof ResizeObserver === 'undefined') return
+      const observer = new ResizeObserver(() => {
+        if (pinned.current && !scrollingToBottom.current) element.scrollTop = element.scrollHeight
+        syncBottom(element)
+      })
+      observer.observe(element)
+      observer.observe(stream.current)
+      return () => observer.disconnect()
+    }, [visible])
+    useEffect(() => {
+      if (visible && pinned.current) setUnreadCount(0)
+    }, [visible])
 
     const loadOlder = () => {
       if (!list.current || !binding) return
@@ -282,10 +336,18 @@ export function createChat(ctx: Context) {
       if (!binding || waiting || !(text.trim() || drafts.length)) return false
       pinned.current = true
       setAtBottom(true)
-      setUnreadCount(0)
+      if (visible) setUnreadCount(0)
       const going = drafts
-      const goingImageUrls = going.flatMap((d) => (d.kind === 'image' ? [d.url] : []))
       setDrafts([])
+      return submit(text, going, () => {
+        setDrafts(now => [...going, ...now])
+        refused?.()
+      })
+    }
+
+    const submit = (text: string, going: Draft[], onFailure?: () => void): boolean => {
+      if (!binding || (!going.length && !text.trim())) return false
+      const goingImageUrls = going.flatMap((d) => (d.kind === 'image' ? [d.url] : []))
       setNotice(undefined)
       // While she is busy, what is said reaches her at her next step instead of waiting for the whole turn.
       const mode = running ? 'steer' : 'queue'
@@ -294,8 +356,7 @@ export function createChat(ctx: Context) {
       const restore = () => {
         if (restored) return
         restored = true
-        setDrafts((now) => [...going, ...now])
-        refused?.()
+        onFailure?.()
       }
       const handle = session.beginSubmission({
         mode, text,
@@ -337,40 +398,67 @@ export function createChat(ctx: Context) {
     const refusal = session?.promptError?.error
 
     // Unfocused desktop notification and scrolled-up unread count when a new committed message from KIN arrives.
-    const seenKinRef = useRef<string | null>(null)
+    const seenKinRef = useRef(-1)
     const readySessionRef = useRef<string | undefined>(undefined)
-    useEffect(() => { readySessionRef.current = undefined; seenKinRef.current = null }, [sessionId])
+    useEffect(() => { readySessionRef.current = undefined; seenKinRef.current = -1 }, [sessionId])
     const latestCommittedKin = useMemo(
       () => [...items].reverse().find((it): it is Extract<Item, { kind: 'kin' }> => it.kind === 'kin' && !it.live && Boolean(it.text.trim())),
       [items],
     )
     useEffect(() => {
       if (!ready || !sessionId) return
+      const sequence = latestCommittedKin ? latestCommittedKin.seq : -1
       if (readySessionRef.current !== sessionId) {
         readySessionRef.current = sessionId
-        seenKinRef.current = latestCommittedKin?.key ?? '__empty__'
+        seenKinRef.current = sequence
         return
       }
-      if (!latestCommittedKin || latestCommittedKin.key === seenKinRef.current) return
-      seenKinRef.current = latestCommittedKin.key
-      if (!pinned.current) setUnreadCount((n) => n + 1)
+      if (!latestCommittedKin || sequence <= seenKinRef.current) return
+      const previous = seenKinRef.current
+      seenKinRef.current = sequence
+      if (!visible || !pinned.current) {
+        // A reconnect may deliver several events, each containing multiple text blocks.
+        const added = new Set<number>()
+        for (const item of items) {
+          if (item.kind !== 'kin' || item.live || !item.text.trim()) continue
+          if (item.seq > previous) added.add(item.seq)
+        }
+        setUnreadCount(n => n + added.size)
+      }
       let muted = false
       try { muted = typeof localStorage !== 'undefined' && localStorage.getItem('kin:desktop-notify-muted') === '1' } catch { /* ignore */ }
       if (!muted && (document.hidden || !document.hasFocus()) && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
-        const note = new Notification('KIN', { body: latestCommittedKin.text.slice(0, 140), tag: 'kin-chat' })
+        const note = new Notification('KIN', { body: latestCommittedKin.sensitive ? '有一条新消息' : latestCommittedKin.text.slice(0, 140), tag: 'kin-chat' })
         note.onclick = () => { window.focus(); note.close() }
       }
-    }, [ready, sessionId, latestCommittedKin?.key])
+    }, [ready, sessionId, latestCommittedKin?.key, visible])
 
     const latestKinKey = latestCommittedKin?.key
-    const latestKinText = latestCommittedKin?.text
+    const latestKinText = latestCommittedKin?.resolving ? undefined : latestCommittedKin?.text
     const elsewhereChannels = useMemo(
       () => [...new Set(elsewhereTurns.map((t) => CHANNELS[t.channel.split(':')[0]!] ?? t.channel))].join(' / '),
       [elsewhereTurns],
     )
 
     return (
-      <div className="kin-chat" onDragEnter={(event) => { if (binding && event.dataTransfer.types.includes('Files')) setDropping(true) }}>
+      <div className="kin-chat" data-mode={mode} onKeyDown={event => {
+        if (event.key === 'Escape' && elsewhereOpen) {
+          event.stopPropagation()
+          setElsewhereOpen(false)
+        }
+      }} onDragEnter={(event) => { if (binding && event.dataTransfer.types.includes('Files')) setDropping(true) }}>
+        {mode ? (
+          <header className="kin-chat-head">
+            <Orb size={38} warmth={warmth} speaking={speaking} />
+            <div className="kin-who"><strong>KIN</strong><span>{status}</span></div>
+            {mode === 'drawer' ? <>
+              <button type="button" className="kin-icon-btn" aria-label="展开全屏" title="展开全屏" onClick={onExpandFull}><Expand size={18} /></button>
+              <button type="button" className="kin-icon-btn" aria-label="关闭聊天" onClick={onCloseDrawer}><Close size={18} /></button>
+            </> : mode === 'full' && backToLabel ? (
+              <button type="button" className="kin-btn" onClick={onBackFromFull}>← {backToLabel}</button>
+            ) : null}
+          </header>
+        ) : null}
         {elsewhereTurns.length || hearing ? (
           <div className="kin-chat-bar">
             {elsewhereTurns.length ? (
@@ -384,7 +472,7 @@ export function createChat(ctx: Context) {
             {hearing ? (
               <VoiceCompanion ready={Boolean(ready)} running={running} latestKinKey={latestKinKey} latestKinText={latestKinText}
                 lastAgentError={session?.lastAgentError}
-                onSend={(text, refused) => send(text, refused)} onSpeakingChange={onSpeakingChange} onNotice={setNotice} />
+                onSend={(text, refused) => submit(text, [], refused)} onSpeakingChange={onSpeakingChange} onNotice={setNotice} />
             ) : null}
           </div>
         ) : null}
@@ -405,87 +493,77 @@ export function createChat(ctx: Context) {
             onWheel={() => { scrollingToBottom.current = false }}
             onTouchStart={() => { scrollingToBottom.current = false }}
             onScroll={(event) => {
-              const element = event.currentTarget
-              const dist = element.scrollHeight - element.scrollTop - element.clientHeight
-              if (scrollingToBottom.current) {
-                if (dist < 40) {
-                  scrollingToBottom.current = false
-                  pinned.current = true
-                  setAtBottom(true)
-                  setUnreadCount(0)
-                }
-                return
-              }
-              const nearBottom = dist < 80
-              pinned.current = nearBottom
-              setAtBottom(dist < 120)
-              if (nearBottom) setUnreadCount(0)
+              if (!visible) return
+              syncBottom(event.currentTarget)
             }}>
-            {events?.hasMore ? (
-              <button type="button" className="kin-older" onClick={loadOlder} disabled={session?.loadingOlder}>
-                {session?.loadingOlder ? '在翻以前的聊天…' : '看看更早的聊天'}
-              </button>
-            ) : null}
-            {ready && items.length === 0 ? <Hello warmth={warmth} onPick={send} /> : null}
-            {!ready ? (session?.openState === 'error'
-              ? <div className="kin-chat-wait">聊天记录没打开，稍后再试试</div>
-              : (
-                <div className="kin-chat-skeletons" aria-label="正在打开和她的聊天">
-                  <span className="kin-skel-bubble" data-from="kin" style={{ width: '58%' }} />
-                  <span className="kin-skel-bubble" data-from="me" style={{ width: '42%' }} />
-                  <span className="kin-skel-bubble" data-from="kin" style={{ width: '68%' }} />
-                  <span className="kin-skel-bubble" data-from="me" style={{ width: '36%' }} />
-                </div>
-              )) : null}
-            {rows.map((row) => {
-              if (row.kind === 'day') return <div key={row.key} className="kin-day"><span>{row.label}</span></div>
-              if (row.kind === 'act') {
-                return <div key={row.key} className="kin-act"><Helper size={14} /><span>{row.text}</span></div>
-              }
-              if (row.kind === 'act-group') {
-                const open = Boolean(expandedActs[row.key])
-                const latest = row.acts.at(-1)!
+            <div className="kin-chat-stream" ref={stream}>
+              {events?.hasMore ? (
+                <button type="button" className="kin-older" onClick={loadOlder} disabled={session?.loadingOlder}>
+                  {session?.loadingOlder ? '在翻以前的聊天…' : '看看更早的聊天'}
+                </button>
+              ) : null}
+              {ready && items.length === 0 ? <Hello warmth={warmth} onPick={send} /> : null}
+              {!ready ? (session?.openState === 'error'
+                ? <div className="kin-chat-wait">聊天记录没打开，稍后再试试</div>
+                : (
+                  <div className="kin-chat-skeletons" aria-label="正在打开和她的聊天">
+                    <span className="kin-skel-bubble" data-from="kin" style={{ width: '58%' }} />
+                    <span className="kin-skel-bubble" data-from="me" style={{ width: '42%' }} />
+                    <span className="kin-skel-bubble" data-from="kin" style={{ width: '68%' }} />
+                    <span className="kin-skel-bubble" data-from="me" style={{ width: '36%' }} />
+                  </div>
+                )) : null}
+              {rows.map((row) => {
+                if (row.kind === 'day') return <div key={row.key} className="kin-day"><span>{row.label}</span></div>
+                if (row.kind === 'act') {
+                  return <div key={row.key} className="kin-act"><Helper size={14} /><span>{row.text}</span></div>
+                }
+                if (row.kind === 'act-group') {
+                  const open = Boolean(expandedActs[row.key])
+                  const latest = row.acts.at(-1)!
+                  return (
+                    <div key={row.key} className="kin-act-group">
+                      <button type="button" className="kin-act-toggle" aria-expanded={open}
+                        onClick={() => setExpandedActs((now) => ({ ...now, [row.key]: !now[row.key] }))}>
+                        <Helper size={14} />
+                        <span>做了 {row.acts.length} 件事 · {latest.text}</span>
+                        <ChevronDown size={12} className={open ? 'kin-rot' : undefined} />
+                      </button>
+                      {open ? (
+                        <div className="kin-act-sublist">
+                          {row.acts.map((act) => <div key={act.key} className="kin-act"><span>{act.text}</span></div>)}
+                        </div>
+                      ) : null}
+                    </div>
+                  )
+                }
+                const attached = row.kind === 'me' && row.pictures.length + row.files.length > 0
+                const canCopy = Boolean(row.text.trim()) && !(row.kind === 'kin' && row.live)
                 return (
-                  <div key={row.key} className="kin-act-group">
-                    <button type="button" className="kin-act-toggle" aria-expanded={open}
-                      onClick={() => setExpandedActs((now) => ({ ...now, [row.key]: !now[row.key] }))}>
-                      <Helper size={14} />
-                      <span>做了 {row.acts.length} 件事 · {latest.text}</span>
-                      <ChevronDown size={12} className={open ? 'kin-rot' : undefined} />
-                    </button>
-                    {open ? (
-                      <div className="kin-act-sublist">
-                        {row.acts.map((act) => <div key={act.key} className="kin-act"><span>{act.text}</span></div>)}
-                      </div>
-                    ) : null}
+                  <div key={row.key} className="kin-msg" data-from={row.kind} data-first={row.first ? '' : undefined}
+                    data-pending={row.kind === 'me' && row.pending ? '' : undefined}>
+                    {row.kind === 'kin' ? (row.first ? <Orb size={28} warmth={warmth} /> : <span className="kin-msg-gap" />) : null}
+                    <div className="kin-bubble" title={clock(row.at)} data-attached={attached ? '' : undefined}>
+                      {row.kind === 'me' && row.via ? <span className="kin-via">{row.via}</span> : null}
+                      {row.kind === 'me' && attached ? <Attached pictures={row.pictures} files={row.files} text={row.text} session={binding?.session} onView={setViewing} />
+                        : row.kind === 'kin' && row.media ? <Media {...row.media} words={row.text} onView={setViewing} /> : <RichText text={row.text} />}
+                    </div>
+                    <span className="kin-msg-meta">
+                      {row.kind === 'me' && row.pending ? <span role="status">发送中…</span> : null}
+                      {canCopy ? <CopyMsgBtn text={row.text} /> : null}
+                      <time className="kin-msg-time">{clock(row.at)}</time>
+                    </span>
                   </div>
                 )
-              }
-              const attached = row.kind === 'me' && row.pictures.length + row.files.length > 0
-              const canCopy = Boolean(row.text.trim()) && !(row.kind === 'kin' && row.live)
-              return (
-                <div key={row.key} className="kin-msg" data-from={row.kind} data-first={row.first ? '' : undefined}
-                  data-pending={row.kind === 'me' && row.pending ? '' : undefined}>
-                  {row.kind === 'kin' ? (row.first ? <Orb size={28} warmth={warmth} /> : <span className="kin-msg-gap" />) : null}
-                  <div className="kin-bubble" title={clock(row.at)} data-attached={attached ? '' : undefined}>
-                    {row.kind === 'me' && row.via ? <span className="kin-via">{row.via}</span> : null}
-                    {row.kind === 'me' && attached ? <Attached pictures={row.pictures} files={row.files} text={row.text} session={binding?.session} onView={setViewing} />
-                      : row.kind === 'kin' && row.media ? <Media {...row.media} words={row.text} onView={setViewing} /> : <RichText text={row.text} />}
-                  </div>
-                  <span className="kin-msg-meta">
-                    {canCopy ? <CopyMsgBtn text={row.text} /> : null}
-                    <time className="kin-msg-time">{clock(row.at)}</time>
-                  </span>
+              })}
+              {typing ? (
+                <div className="kin-msg" data-from="kin" data-first="">
+                  <Orb size={28} warmth={warmth} />
+                  <div className="kin-bubble kin-typing" aria-label="KIN 正在想"><i /><i /><i /></div>
                 </div>
-              )
-            })}
-            {typing ? (
-              <div className="kin-msg" data-from="kin" data-first="">
-                <Orb size={28} warmth={warmth} />
-                <div className="kin-bubble kin-typing" aria-label="KIN 正在想"><i /><i /><i /></div>
-              </div>
-            ) : null}
-            {!running && session?.lastAgentError ? <div className="kin-chat-error">她刚才没能说出来：{session.lastAgentError}</div> : null}
+              ) : null}
+              {!running && session?.lastAgentError ? <div className="kin-chat-error">她刚才没能说出来：{session.lastAgentError}</div> : null}
+            </div>
           </div>
           {!atBottom && items.length > 0 ? (
             <button type="button" className="kin-to-bottom kin-glass" onClick={() => {
@@ -493,13 +571,14 @@ export function createChat(ctx: Context) {
               scrollingToBottom.current = true
               setAtBottom(true)
               setUnreadCount(0)
-              list.current?.scrollTo({ top: list.current.scrollHeight, behavior: 'smooth' })
+              const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches
+              list.current?.scrollTo({ top: list.current.scrollHeight, behavior: reduced ? 'auto' : 'smooth' })
             }}>
               <ArrowDown size={14} /> {unreadCount > 0 ? `${unreadCount} 条新消息` : '回到底部'}
             </button>
           ) : null}
         </div>
-        <Composer running={running} drafts={drafts} waiting={waiting} picturesOnly={!upload} hearing={hearing} seed={seed}
+        <Composer visible={visible} running={running} drafts={drafts} waiting={waiting} picturesOnly={!upload} hearing={hearing} seed={seed}
           onAttach={attach} onDiscard={discard} onSend={send} onStop={() => void binding?.session.cancel()} onNotice={setNotice}
           error={notice ?? (refusal ? `没发出去：${REFUSED[refusal.details?.reason ?? ''] ?? refusal.message}` : undefined)} />
         {dropping ? (
@@ -550,13 +629,16 @@ function CopyMsgBtn({ text }: { text: string }) {
   )
 }
 
-function Composer({ running, drafts, waiting, picturesOnly, hearing, seed, onAttach, onDiscard, onSend, onStop, onNotice, error }: {
-  running: boolean; drafts: Draft[]; waiting: boolean; picturesOnly: boolean; hearing: boolean; seed?: Seed
+function Composer({ visible, running, drafts, waiting, picturesOnly, hearing, seed, onAttach, onDiscard, onSend, onStop, onNotice, error }: {
+  visible: boolean; running: boolean; drafts: Draft[]; waiting: boolean; picturesOnly: boolean; hearing: boolean; seed?: Seed
   onAttach: (files: File[]) => void; onDiscard: (draft: Draft) => void
   onSend: (text: string, refused: () => void) => boolean; onStop: () => void; onNotice: (notice?: string) => void; error?: string
 }) {
   const [text, setText] = useState('')
   const box = useRef<HTMLTextAreaElement>(null)
+  const canFocus = useRef(visible)
+  canFocus.current = visible
+  const usedSeed = useRef<number>()
   const picker = useRef<HTMLInputElement>(null)
   // Auto-grow fallback where CSS `field-sizing: content` is unsupported (Safari/Firefox).
   useLayoutEffect(() => {
@@ -564,21 +646,22 @@ function Composer({ running, drafts, waiting, picturesOnly, hearing, seed, onAtt
     if (!el || (typeof CSS !== 'undefined' && CSS.supports?.('field-sizing', 'content'))) return
     el.style.height = 'auto'
     el.style.height = Math.min(160, el.scrollHeight) + 'px'
-  }, [text])
+  }, [text, visible])
   // Words put in from elsewhere go onto the box at once too, so the caret has its place before React renders them.
   const place = (next: string, caret: number) => {
     setText(next)
     const area = box.current!
     area.value = next
-    area.focus()
+    if (canFocus.current) area.focus()
     area.setSelectionRange(caret, caret)
   }
   // Her page's seed starts the message; what was already written moves down a line rather than being lost.
   useEffect(() => {
-    if (!seed) return
+    if (!seed || seed.id === usedSeed.current || !visible) return
+    usedSeed.current = seed.id
     const now = box.current!.value
     place(now.trim() ? `${seed.text}\n${now}` : seed.text, seed.text.length)
-  }, [seed?.id])
+  }, [seed?.id, visible])
   // What the microphone heard joins the end (a space only between Latin words), for a look before it is sent.
   const heard = (words: string) => {
     const now = box.current!.value
@@ -888,7 +971,7 @@ function assemble(entries: readonly SessionEventLikeEntry[], pending: readonly P
       const live = streaming.get(attemptId)
       if (live) live.text += chunk.text
       else {
-        const item = { kind: 'kin' as const, key: 'live:' + attemptId, text: chunk.text, at, live: true }
+        const item = { kind: 'kin' as const, seq: -1, key: 'live:' + attemptId, text: chunk.text, at, live: true }
         streaming.set(attemptId, item)
         add(item)
       }
@@ -898,7 +981,7 @@ function assemble(entries: readonly SessionEventLikeEntry[], pending: readonly P
     if (event.type === 'user/message') {
       const source = event.data.source as { kind: string; rpcId?: string; channel?: string; text?: string; media?: { kind: 'image' | 'voice'; file: string } }
       // What she sent on her own, told to this conversation, and her stickers and voice messages here: hers.
-      if (source.kind === 'kin-said' && source.text) add({ kind: 'kin', key: 'e' + event.seq, text: source.text, at, media: source.media })
+      if (source.kind === 'kin-said' && source.text) add({ kind: 'kin', seq: event.seq, key: 'e' + event.seq, text: source.text, at, media: source.media })
       if (source.kind !== 'user' && source.kind !== 'kin-channel') continue
       const content = event.data.content
       const text = textOf(content)
@@ -914,8 +997,8 @@ function assemble(entries: readonly SessionEventLikeEntry[], pending: readonly P
     } else if (event.type === 'assistant/message') {
       event.data.message.content.forEach((block, index) => {
         const key = `e${event.seq}:${index}`
-        if (block.type === 'text' && answerText(block.text).trim()) add({ kind: 'kin', key, text: answerText(block.text).trim(), at })
-        else if (block.type === 'tool-call') add({ kind: 'act', key, text: actOf(block.name, block.arguments), at })
+        if (block.type === 'text' && answerText(block.text).trim()) add({ kind: 'kin', seq: event.seq, key, text: answerText(block.text).trim(), at })
+        else if (block.type === 'tool-call') add({ kind: 'act', key, name: block.name, arguments: block.arguments, at })
       })
     }
   }
@@ -927,6 +1010,15 @@ function assemble(entries: readonly SessionEventLikeEntry[], pending: readonly P
       pictures: submission.attachments.flatMap((it) => (it.type === 'image' ? [{ url: it.value.previewUrl, width: it.value.width, height: it.value.height }] : [])),
       files: submission.attachments.flatMap((it) => (it.type === 'file' ? [it.value] : [])),
     })
+  }
+  // Deltas can split the prefix or the id. The host issues 32 hex digits per id.
+  for (const live of streaming.values()) {
+    const start = live.text.lastIndexOf('@')
+    if (start < 0) continue
+    const tail = live.text.slice(start)
+    if ('@kin-ref:'.startsWith(tail) || /^@kin-ref:[A-Za-z0-9_-]{1,31}$/.test(tail)) {
+      live.text = live.text.slice(0, start)
+    }
   }
   return items
 }
@@ -1406,11 +1498,12 @@ function textOf(content: readonly { type: string; text?: string }[]): string {
 }
 
 /** A tool call as one line of what she did. */
-export function actOf(name: string, raw: string): string {
+export function actOf(name: string, raw: string, resolvedRefs?: Readonly<Record<string, string>>): string {
   let args: Record<string, unknown> = {}
   try { args = JSON.parse(raw) } catch { /* a call cut short keeps its name */ }
   const said = (...keys: string[]) => {
-    const value = keys.map((key) => args[key]).find((v) => typeof v === 'string' && v.trim()) as string | undefined
+    const arg = keys.map((key) => args[key]).find((v) => typeof v === 'string' && v.trim()) as string | undefined
+    const value = arg && replaceSensitiveRefs(arg, resolvedRefs ?? {}, '…')
     return value ? '：' + (value.length > 36 ? value.slice(0, 36) + '…' : value) : ''
   }
   // Core's managing tools carry what they do in their request.
@@ -1457,7 +1550,7 @@ export function actOf(name: string, raw: string): string {
     case 'kin_voice': return '用语音说' + said('text')
     case 'kin_sticker': return '发了个表情' + said('meaning')
     case 'kin_sticker_save': return '收了一张表情包' + said('description')
-    case 'kin_conversations': return args.who ? '看了看和' + args.who + '的对话' : '看了看别处的对话'
+    case 'kin_conversations': return args.who ? '看了看和' + replaceSensitiveRefs(String(args.who), resolvedRefs ?? {}, '…') + '的对话' : '看了看别处的对话'
     case 'kin_reply': return args.choice === 'later' ? '想晚点再回' : args.choice === 'merge' ? '等你下一句一起回' : '这次先不回'
     case 'kin_note': return '在心里记了一笔'
     case 'report_private_moment': return '记下了此刻的心动'

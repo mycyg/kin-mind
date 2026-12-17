@@ -2,14 +2,27 @@
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionSeq, type Session } from '@deepseek-ai/dsh-session'
 import type {} from './preset.js'
+import type { SensitiveRefStore } from './sensitive-refs.js'
 
-export interface PrivateNote { id: string; at: string; text: string; evidence_ids?: string[] }
+export interface PrivateNote {
+  id: string; at: string; text: string; evidence_ids?: string[]; source_ids?: string[]; rests_on?: string[]
+}
+
+export function noteSources(note: PrivateNote) {
+  return [...new Set([...(note.source_ids ?? []), ...(note.rests_on ?? []), ...(note.evidence_ids ?? [])])]
+}
+
+export function noteText(note: PrivateNote, store?: SensitiveRefStore) {
+  const deps = noteSources(note)
+  return store?.isSensitive(deps) ? store.put(note.text, deps, 'private-note') : note.text
+}
 export const toolNoteId = (stepId: string, call: string) => `${stepId}:tool:${call}`
 
 export async function replyNoteContext(
   session: Session,
   read: (id: string) => Promise<{ notes: PrivateNote[] }>,
   knownStepNote?: (stepId: string) => boolean | undefined,
+  store?: SensitiveRefStore,
 ) {
   const seen = new Set<string>()
   const toolIds: string[] = []
@@ -51,11 +64,11 @@ export async function replyNoteContext(
   // A failed read propagates before the new step starts, so pending notes cannot be skipped.
   const notes = (await Promise.all(missing.map(read))).flatMap(answer => answer.notes)
   if (!notes.length) return undefined
-  const rests = new Set(notes.flatMap(note => note.evidence_ids ?? []))
+  const rests = new Set(notes.flatMap(noteSources))
   const text = '刚才心里记的（自己的心绪）：\n'
-    + notes.map(note => `[${note.at}] ${note.text}`).join('\n')
+    + notes.map(note => `[${note.at}] ${noteText(note, store)}`).join('\n')
   return createUserMessage({ content: [{ type: 'text', text }], source: {
-    kind: 'kin-context', form: 'snapshot', sections: [], noteIds: notes.map(note => note.id),
+    kind: 'kin-context', form: 'snapshot', sections: [{ name: 'private-notes', text }], noteIds: notes.map(note => note.id),
     ...(rests.size ? { rests: [...rests] } : {}),
   } })
 }

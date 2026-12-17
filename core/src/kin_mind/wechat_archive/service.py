@@ -565,7 +565,55 @@ def query(data_dir, request, *, engine=None):
     return _public(result)
 
 
+def observe(engine, scope, result, *, session="host"):
+    """Keep separate observations for independent conversations, including every search hit."""
+    from uuid import uuid4
+    from eventmem.core.db import dumps
+    from eventmem.core.models import SourceInput
+
+    groups = {}
+
+    def collect(item, inherited=()):
+        if isinstance(item, list):
+            for child in item:
+                collect(child, inherited)
+        elif isinstance(item, dict):
+            keys = set(inherited)
+            for field in ("conv_id", "event_id", "conv_ids", "event_ids"):
+                value = item.get(field)
+                keys.update(i for i in (value if isinstance(value, list) else [value]) if isinstance(i, str) and i)
+            children = {k: v for k, v in item.items() if isinstance(v, (list, dict))
+                        and k in {"messages", "hits", "matches", "events", "conversations", "active_events",
+                                  "pulse", "event", "results", "items", "observations", "result"}}
+            if children:
+                for child in children.values():
+                    collect(child, keys)
+            elif item:
+                # A joint event stays joint. Never put a mixed query body in a single-chat source.
+                groups.setdefault(tuple(sorted(keys)), []).append(item)
+
+    public = _public(result)
+    if isinstance(public, dict) and public.get("conv_ids") and not public.get("event_id"):
+        # A host observing several conversations at once may send only their locators.
+        # No one of those independent sources may contain a joint excerpt.
+        for cid in dict.fromkeys(public["conv_ids"]):
+            collect({"conv_id": cid})
+    else:
+        collect(public)
+    observations = []
+    for targets, entries in groups.items():
+        observed = engine.receive(SourceInput(namespace="kin-wechat-observation", key=uuid4().hex,
+            scope=scope, session=session, authority="document", kind="observation", extract=False,
+            text=dumps(entries), metadata={"host_event": "wechat-observation", "actor": "agent:kin",
+                "speaker_person_id": "agent:kin", "knowledge_basis": "external_source", "targets": targets}))
+        observations.append({"source_id": observed["id"], "targets": list(targets),
+                             **({"conv_id": targets[0]} if len(targets) == 1 and targets[0].startswith("wxconv_") else {})})
+    return {"source_ids": [o["source_id"] for o in observations], "observations": observations}
+
+
 def _erase_observations(engine, scope, targets, all_data):
+    from eventmem.core.maintenance import erase_set
+
     scope_key = Scope.model_validate(scope).key()
     with engine.db.connect() as db:
         sources = db.execute(
@@ -579,14 +627,21 @@ def _erase_observations(engine, scope, targets, all_data):
             ids.append(row["id"])
             continue
         metadata = json.loads(row["data"]).get("metadata", {})
+        if "targets" in metadata and metadata["targets"]:
+            if targets.intersection(metadata["targets"]):
+                ids.append(row["id"])
+            continue
         content = json.dumps(metadata, ensure_ascii=False)
         if row["blob"]:
             content += "\n" + (engine.db.blobs / row["blob"]).read_text(errors="replace")
         if targets.intersection(re.findall(r"(?<![A-Za-z0-9_])wx(?:conv|ev)_[A-Za-z0-9_-]+", content)):
             ids.append(row["id"])
+    deleted = set()
     for source_id in ids:
+        with engine.db.connect() as conn:
+            deleted.update(erase_set(conn, source_id)[1])
         engine.delete(source_id)
-    return len(ids)
+    return len(ids), sorted(deleted)
 
 
 def purge(data_dir, *, engine=None, scope=None, conv_id=None, event_id=None, all_data=False):
@@ -603,7 +658,7 @@ def purge(data_dir, *, engine=None, scope=None, conv_id=None, event_id=None, all
             shutil.rmtree(shadow)
     if conv_id:
         targets.add(conv_id)
-    observations = 0
+    observations, deleted = 0, []
     if engine is not None and scope is not None:
-        observations = _erase_observations(engine, scope, targets, all_data)
-    return _public({"purged": True, **report, "deleted_observations": observations})
+        observations, deleted = _erase_observations(engine, scope, targets, all_data)
+    return _public({"purged": True, **report, "deleted_observations": observations, "deleted_source_ids": deleted})

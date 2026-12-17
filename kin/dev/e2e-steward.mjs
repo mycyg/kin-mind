@@ -81,7 +81,7 @@ const checks = {
   'the worker ran on her task lane': report.workerLanes.length > 0 && report.workerLanes.every((model) => model === 'scripted'),
   'its result came back to the conversation that asked, and she told it': typeof report.toldOwner === 'string' && report.toldOwner.includes('整理'),
   'the result joined her memory': typeof report.workInMemory === 'string',
-  'a friend’s worker result retains its recipient and source conversation': report.friendWork?.state === 'done' && report.taskEvents.some((event) => event.task_id === report.friendWork.id && event.recipient_person_id === 'person:friend' && event.conversation_key === 'app:friend'),
+  'a friend’s worker result retains its recipient and source conversation': report.friendWork?.state === 'done' && report.taskEvents.some((event) => event.work_id === report.friendWork.id && event.task_id === `${report.friendWork.id}:g1` && event.recipient_person_id === 'person:friend' && event.conversation_key === 'app:friend'),
   'the worker runs with the owner\'s 帮手的权限 (Auto, as chosen)': report.workerPreset === 'auto',
   'under Auto, a subagent she called wrote in the owner\'s folder, its step reviewed first': report.note?.includes('周五') && report.reviews.some((review) => review.note),
   'work a restart cut off is marked, not lost': report.reconciled === 'interrupted',

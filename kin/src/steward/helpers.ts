@@ -4,17 +4,20 @@
  * owner's chats list only the work the owner asked for, and DSH shows them like any delegated work. The
  * result comes back to the caller here, never as a notice into a conversation.
  */
+import { randomUUID } from 'node:crypto'
 import { rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, isAbsolute, join, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type {} from '@deepseek-ai/dsh-subagent'
-import type {} from '@deepseek-ai/dsh-tools'
-import type { Session, SessionId } from '@deepseek-ai/dsh-session'
-import type { ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
+import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
+import { SessionId, type Session } from '@deepseek-ai/dsh-session'
+import { defineTool, type ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
 import type { Host } from '../index.js'
 import type { WeChatAccess, WeChatReadReceipt } from '../wechat-archive/index.js'
 import { PROVIDER } from '../models.js'
+import { applySwarmPermission, cordisService, preExecuteWorkCommand, withToolsService } from './backends.js'
+import { filterSystemPromptSections, guardedPath, validateReadImagePath, workSearchFiles, type ExecutionBoundary } from './workspace.js'
 import type { Permit } from './permission.js'
 import { expandRootPath, isSafeReadablePath } from './workspace-watch.js'
 
@@ -114,6 +117,14 @@ export interface HelperTask {
   timeoutMs: number
   signal: AbortSignal
   outputSchema?: ObjectJsonSchema
+  artifactBounds?: { min: number; max: number }
+  swarmBoundary?: ExecutionBoundary
+  agentPreset?: string
+  model?: string
+  allowedTools?: readonly string[]
+  onToolResult?: (exec: { name: string; callId: string; arguments: unknown }, result: unknown) => void
+  requestWechat?: (query: string) => void
+  specialist?: (id: string, task: string, signal: AbortSignal, session: string) => Promise<string>
   wechatAccess?: Omit<WeChatAccess, 'revoke'>
   /** Whitelisted local workspace exploration roots with host-enforced read-only path containment. */
   readOnlyRoots?: readonly string[]
@@ -178,6 +189,15 @@ export async function runWithWechat(host: Host, run: Helpers, task: HelperTask):
   }
 }
 
+// DSH rc.2 rejects array bounds at activation. Enforce them in pre-execute before
+// structured_output captures the result, and pass only the native schema subset to DSH.
+function nativeOutputSchema(schema: ObjectJsonSchema) {
+  const artifacts = schema.properties?.artifacts
+  if (!artifacts || !('minItems' in artifacts || 'maxItems' in artifacts)) return schema
+  const { minItems, maxItems, ...items } = artifacts as typeof artifacts & { minItems?: number; maxItems?: number }
+  return { ...schema, properties: { ...schema.properties, artifacts: items } }
+}
+
 export function helpers(host: Host, permit: Permit): Helpers {
   const { ctx } = host
   const reads = new Map<string, Read[]>()
@@ -191,11 +211,110 @@ export function helpers(host: Host, permit: Permit): Helpers {
     allowWrite: boolean
     allowBash: boolean
   }>()
-  let own: string | undefined
+  const ownParents = new Set<string>()
+  const swarmParents = new Set<string>()
+  const tasks = new Map<string, HelperTask>()
+  const swarmCreationBoundaries = new Map<string, ExecutionBoundary>()
+  const pendingSwarmChildren = new Map<string, { boundary: ExecutionBoundary; allowedTools?: ReadonlySet<string> }>()
+  const skillGrants = new Map<string, () => void>()
+  const registry = new AgentToolRegistry()
+  const output = { schema: { type: 'string' as const }, render: (_: unknown, text: string) => [{ type: 'text' as const, text }] }
+  registry.register(defineTool({
+    name: 'creation_specialist', description: '请指定的内部专家独立分析或核对创作任务。',
+    parameters: { id: { type: 'string', required: true }, task: { type: 'string', required: true } }, output,
+    async execute({ id, task }, exec) {
+      const invoke = exec.agent && tasks.get(exec.agent.session.id)?.specialist
+      if (!invoke) throw Error('unsupported')
+      return invoke(id, task, exec.signal, exec.agent!.session.id)
+    },
+  }))
+  withToolsService(ctx, tools => tools.include(registry))
 
-  /** Resolve a helper session or any descendant subagent session back to the top-level helper under `own`. */
+  function secure(session: Session) {
+    applySwarmPermission(ctx, session, 'workspace-write')
+    if (cordisService(ctx, 'sandboxPolicy')?.overrideOf(session) !== 'workspace-write' || cordisService(ctx, 'approval')?.overrideOf(session) !== 'ask')
+      throw Error('swarm-permission-unavailable')
+  }
+
+  ctx.on('agent/disposed', ({ agent }) => {
+    ownParents.delete(agent.session.id)
+    swarmParents.delete(agent.session.id)
+  })
+  ctx.on('agent/created', ({ agent }) => {
+    const { id, header } = agent.session
+    const pending = pendingSwarmChildren.get(id)
+    const task = tasks.get(id)
+    const agentPresets = cordisService(ctx, 'agentPresets')
+    const agentTools = cordisService(agent.ctx, 'tools')
+    if (!pending) {
+      if (header.parentSession && (header.agentPreset === 'kin-swarm-master' || swarmParents.has(header.parentSession) ||
+          (swarmCreationBoundaries.has(header.parentSession) && agentPresets?.composedPreset(agent.ctx) !== 'kin-swarm-isolated')))
+        throw Error('unbound-swarm-child')
+      if (task?.allowedTools && agentTools) {
+        const allow = new Set([...task.allowedTools, 'structured_output'])
+        agentTools.restrict({ deny: agentTools.getAll(agent).map(t => t.name).filter(n => !allow.has(n)) })
+      }
+      return undefined
+    }
+    if (!task || !header.parentSession || !swarmParents.has(header.parentSession) ||
+        agentPresets?.composedPreset(agent.ctx) !== 'kin-swarm-master') throw Error('unsupported')
+    secure(agent.session)
+    task.signal.throwIfAborted()
+    const skills = join(pending.boundary.dataDir, 'KIN', 'skills')
+    if (pending.boundary.writableRoots.includes(skills)) {
+      const policy = cordisService(agent.ctx, 'sandboxPolicy')
+      if (!policy) throw Error('swarm-permission-unavailable')
+      const revoke = policy.registerWritableRoot(agent.session, skills)
+      task.signal.addEventListener('abort', revoke, { once: true })
+      skillGrants.set(id, () => {
+        task.signal.removeEventListener('abort', revoke)
+        if (!task.signal.aborted) revoke()
+      })
+    }
+    if (!agentTools) throw Error('swarm-tool-unavailable')
+    const tools = agentTools
+    const allowed = new Set(pending.allowedTools)
+    // These scoped definitions shadow Work's tools. The creator has no Work session binding.
+    if (allowed.has('work_search_files')) tools.register(defineTool({
+      name: 'work_search_files', description: '在可读目录按 glob 或文字搜索。',
+      parameters: { path: { type: 'string' }, glob: { type: 'string' }, grep: { type: 'string' } }, output,
+      async execute(args, exec) { return JSON.stringify(workSearchFiles(args, pending.boundary, exec.signal)) },
+    }))
+    if (allowed.has('work_read_wechat_context')) tools.register(defineTool({
+      name: 'work_read_wechat_context', description: '切换到可撤回的创作环境，查询微信记录。',
+      parameters: { query: { type: 'string', required: true } }, output,
+      async execute({ query }) {
+        if (!task.requestWechat) throw Error('unsupported')
+        task.requestWechat(query)
+        return '切换创作环境'
+      },
+    }))
+    // Only inherited names are legal in restrict.allow. structured_output belongs to the child.
+    if (allowed.has('read_image') && !tools.get('read_image', agent)) {
+      // DSH omits image reads when no attachment store is mounted.
+      allowed.delete('read_image')
+      task.allowedTools = [...allowed]
+    }
+    const names = registry.getAll().map(tool => tool.name).filter(name => allowed.has(name))
+    registry.set(agent, names)
+    tools.restrict({ allow: [...allowed].filter(name => !['structured_output', 'work_search_files', 'work_read_wechat_context'].includes(name)) })
+    for (const name of allowed) {
+      if (!tools.get(name, agent)) throw Error('swarm-tool-unavailable')
+    }
+    pendingSwarmChildren.delete(id)
+    return undefined
+  })
+
+  ctx.on('system-prompt/assemble', async (_, { session }, next) => {
+    const prompt = await next()
+    return session && swarmCreationBoundaries.has(session.id)
+      ? filterSystemPromptSections(prompt, ['harness:identity', 'deployment:persona-prefix', 'tool:structured_output'])
+      : prompt
+  }, { prepend: true })
+
+  /** Resolve a helper session or any descendant subagent session back to the top-level helper under either own parent. */
   const helperRootOf = (session: Session | undefined): string | undefined => {
-    if (!session || !own) return undefined
+    if (!session) return undefined
     let cur: string | undefined = session.id
     const seen = new Set<string>()
     while (cur && !seen.has(cur)) {
@@ -204,7 +323,7 @@ export function helpers(host: Host, permit: Permit): Helpers {
       const parentId: string | undefined = cur === session.id
         ? session.header.parentSession
         : ctx.get('agents')?.get(cur as SessionId)?.session.header.parentSession
-      if (parentId === own) return cur
+      if (parentId && ownParents.has(parentId)) return cur
       cur = parentId
     }
     return undefined
@@ -213,6 +332,49 @@ export function helpers(host: Host, permit: Permit): Helpers {
   // Enforce tool & path boundaries for scoped helpers (read owner roots, write only own workspace/skills, safe bash).
   ctx.on('tools/pre-execute', async (exec, next) => {
     const helperId = helperRootOf(exec.agent?.session)
+    if (helperId && exec.name === 'structured_output') {
+      const task = tasks.get(helperId)
+      const schema = task?.outputSchema?.properties?.artifacts as { minItems?: number; maxItems?: number } | undefined
+      const min = Math.max(task?.artifactBounds?.min ?? 0, schema?.minItems ?? 0)
+      const max = Math.min(task?.artifactBounds?.max ?? Infinity, schema?.maxItems ?? Infinity)
+      const items = (exec.arguments as { artifacts?: unknown })?.artifacts
+      if (Array.isArray(items) ? items.length < min || items.length > max : task?.artifactBounds)
+        return { kind: 'deny', reason: 'invalid-artifact-count' }
+    }
+    const boundary = helperId && swarmCreationBoundaries.get(helperId)
+    if (helperId && boundary) {
+      const task = tasks.get(helperId)!
+      const deny = (reason: string) => ({ kind: 'deny' as const, reason })
+      if (exec.agent?.session.id !== helperId) {
+        // The orchestrator binds and guards its own isolated, read-only specialists.
+        if (exec.agent && cordisService(ctx, 'agentPresets')?.composedPreset(exec.agent.ctx) === 'kin-swarm-isolated' &&
+            !task.signal.aborted && ['read', 'read_image', 'work_search_files'].includes(exec.name)) return next()
+        return deny('unbound-swarm-child')
+      }
+      if (pendingSwarmChildren.has(helperId) ||
+          task.signal.aborted || boundary.tainted || boundary.requireErasableStorage) return deny('unbound-swarm-child')
+      if (exec.name === 'work_exec_command') {
+        const refusal = preExecuteWorkCommand(boundary)
+        if (refusal) return refusal
+      }
+      if (exec.name === 'bash' || !task.allowedTools!.includes(exec.name)) return deny('unsupported')
+      const args = exec.arguments as { file_path?: string; path?: string; sandbox_permissions?: string }
+      if (args?.sandbox_permissions && args.sandbox_permissions !== 'workspace-write') return deny('unsupported')
+      try {
+        if (EXPLICIT_PATH_TOOLS.has(exec.name)) {
+          const path = args.file_path ?? args.path
+          if (!path || path.startsWith('~') || path !== path.trim()) return deny('invalid-path')
+          if (exec.name === 'read_image') validateReadImagePath({ file_path: args.file_path! }, boundary)
+          else guardedPath(boundary, path, WRITE_PATH_TOOLS.has(exec.name))
+        } else if (exec.name === 'work_search_files') guardedPath(boundary, args.path ?? '.')
+      } catch (error) { return deny((error as Error).message) }
+      return next()
+    }
+    if (exec.agent?.session.header.parentSession && swarmParents.has(exec.agent.session.header.parentSession))
+      return { kind: 'deny', reason: 'unbound-swarm-child' }
+    const allowed = helperId && tasks.get(helperId)?.allowedTools
+    if (allowed && exec.name !== 'structured_output' && !allowed.includes(exec.name))
+      return { kind: 'deny', reason: 'unsupported' }
     const scope = helperId ? workspaceScopes.get(helperId) : undefined
     if (!scope) return next()
     const baseAllowed = scope.allowWrite ? READ_WRITE_WORKSPACE_TOOLS : READ_ONLY_WORKSPACE_TOOLS
@@ -272,6 +434,8 @@ export function helpers(host: Host, permit: Permit): Helpers {
   ctx.on('tools/result', (exec, result) => {
     const helperId = helperRootOf(exec.agent?.session)
     if (!helperId) return
+    tasks.get(helperId)?.onToolResult?.(exec, result)
+    if (swarmCreationBoundaries.has(helperId)) return
     if (exec.name === 'web_fetch') {
       const value = result.isError ? undefined : result.value as { url?: string; statusCode?: number; truncated?: boolean }
       const list = reads.get(helperId) ?? []
@@ -319,61 +483,107 @@ export function helpers(host: Host, permit: Permit): Helpers {
     }
   })
 
-  return async ({ label, prompt, cwd, timeoutMs, signal, outputSchema, readOnlyRoots, writableDirs, allowBash, workspaceWritable, onStarted, wechatAccess }) => {
-    const conversation = await host.conversation('own-helper', { channel: 'own', title: 'KIN 自己的事：出门和创作' })
-    own = conversation.sessionId
+  return async (task) => {
+    const { label, prompt, cwd, timeoutMs, signal, outputSchema, readOnlyRoots, writableDirs, allowBash,
+      workspaceWritable, onStarted, wechatAccess, swarmBoundary } = task
+    signal.throwIfAborted()
+    const conversation = swarmBoundary
+      ? await host.conversation('own-swarm-creator', { channel: 'own', title: 'KIN 自己的事：蜂群创作' })
+      : await host.conversation('own-helper', { channel: 'own', title: 'KIN 自己的事：出门和创作' })
+    const own = conversation.sessionId
     const resolved = await ctx.get('sessionController')!.resolveAgent(own as SessionId)
     if (!('agent' in resolved)) throw new Error('her own conversation is not available: ' + resolved.error.code)
     const parent = resolved.agent
+    ownParents.add(own)
     const hasReadOnlyRoots = Array.isArray(readOnlyRoots) && readOnlyRoots.length > 0
     const hasWritableDirs = Array.isArray(writableDirs) && writableDirs.length > 0
     const isScoped = hasReadOnlyRoots || hasWritableDirs || allowBash === true
-    // Scoped work/exploration/creation helpers run with full DSH tool access (same tier as steward workers)
-    // while `tools/pre-execute` above deterministically enforces read-only owner roots and own-workspace writes.
-    permit(parent.session, isScoped ? 'danger-full-access' : 'workspace-write')
-    const activation = await ctx.get('subagents')!.startActivation({
-      provider: 'spawn', label, signal, delivery: 'caller',
-      prompt: [{ type: 'text', text: prompt }], parent, cwd, agentPreset: WORKER_PRESET,
-      agentOptions: { provider: PROVIDER, model: 'task' }, ...(outputSchema ? { outputSchema } : {}),
-    })
-    const session = activation.childId as string
-    activeHelpers.add(session)
-    if (isScoped) {
-      const explicitWriteRoots = hasWritableDirs
-        ? [...new Set([...writableDirs!, cwd])]
-        : workspaceWritable === true ? [...new Set([...(readOnlyRoots ?? []), cwd])] : []
-      const allReadRoots = [...new Set([...(readOnlyRoots ?? []), ...explicitWriteRoots, cwd])]
-      workspaceScopes.set(session, {
-        readRoots: allReadRoots,
-        readOnlyRoots: [...new Set(readOnlyRoots ?? [])],
-        writeRoots: explicitWriteRoots,
-        cwd,
-        allowWrite: explicitWriteRoots.length > 0,
-        allowBash: allowBash === true,
-      })
+    if (swarmBoundary) {
+      swarmParents.add(own)
+      secure(parent.session)
+      if (swarmBoundary.tainted || swarmBoundary.requireErasableStorage) throw Error('managed-output-required')
+      const preset = await ctx.get('agentPresets')?.resolve('kin-swarm-master')
+      if (preset?.id !== 'kin-swarm-master' || preset.broken) throw Error('unsupported')
+    } else permit(parent.session, isScoped ? 'danger-full-access' : 'workspace-write')
+    const childId = swarmBoundary || task.allowedTools || task.onToolResult ? SessionId(randomUUID()) : undefined
+    const bind = (session: string) => {
+      activeHelpers.add(session)
+      if (swarmBoundary) {
+        const allowedTools = new Set(task.allowedTools ?? ['read', 'read_image', 'write', 'edit', 'work_search_files'])
+        if (outputSchema) allowedTools.add('structured_output')
+        pendingSwarmChildren.set(session, { boundary: swarmBoundary, allowedTools })
+        swarmCreationBoundaries.set(session, swarmBoundary)
+        tasks.set(session, { ...task, allowedTools: [...allowedTools] })
+        return
+      }
+      tasks.set(session, task)
+      if (isScoped) {
+        const explicitWriteRoots = hasWritableDirs
+          ? [...new Set([...writableDirs!, cwd])]
+          : workspaceWritable === true ? [...new Set([...(readOnlyRoots ?? []), cwd])] : []
+        const allReadRoots = [...new Set([...(readOnlyRoots ?? []), ...explicitWriteRoots, cwd])]
+        workspaceScopes.set(session, {
+          readRoots: allReadRoots,
+          readOnlyRoots: [...new Set(readOnlyRoots ?? [])],
+          writeRoots: explicitWriteRoots,
+          cwd,
+          allowWrite: explicitWriteRoots.length > 0,
+          allowBash: allowBash === true,
+        })
+      }
     }
-    onStarted?.(session)
-    let late = false
-    const stop = () => void activation.dispose().catch(() => {})
-    const timer = setTimeout(() => { late = true; stop() }, timeoutMs)
-    signal.addEventListener('abort', stop, { once: true })
-    if (signal.aborted) stop()
+    let session: string | undefined = childId
+    if (childId) bind(childId)
+    let disposal: Promise<void> | undefined
     try {
-      const result = await activation.result
-      return {
-        state: result.stopReason === 'completed' ? 'complete' : late ? 'timed-out' : result.stopReason,
-        text: textOf(result.output), structured: result.structured, diagnostic: result.diagnostic, session,
-        reads: reads.get(session) ?? [],
-        fileReads: fileReads.get(session) ?? [],
-        wechatReads: wechatAccess?.receipts() ?? [],
+      signal.throwIfAborted()
+      const activation = await ctx.get('subagents')!.startActivation({
+        ...(childId ? { childId } : {}), provider: 'spawn', label, signal, delivery: 'caller',
+        prompt: [{ type: 'text', text: prompt }], parent, cwd,
+        agentPreset: swarmBoundary ? 'kin-swarm-master' : task.agentPreset ?? WORKER_PRESET,
+        agentOptions: { provider: PROVIDER, model: task.model ?? 'task' }, ...(outputSchema ? { outputSchema: nativeOutputSchema(outputSchema) } : {}),
+      })
+      if (childId && (activation.childId !== childId || pendingSwarmChildren.has(childId))) {
+        await activation.dispose()
+        throw Error('unbound-swarm-child')
+      }
+      session = activation.childId
+      if (!childId) bind(session)
+      let late = false
+      const stop = () => {
+        disposal ??= activation.dispose()
+        void disposal.catch(error => host.log('helper disposal: ' + String(error)))
+      }
+      const timer = setTimeout(() => { late = true; stop() }, timeoutMs)
+      signal.addEventListener('abort', stop, { once: true })
+      if (signal.aborted) stop()
+      try {
+        onStarted?.(session)
+        const result = await activation.result
+        return {
+          state: result.stopReason === 'completed' ? 'complete' : late ? 'timed-out' : result.stopReason,
+          text: textOf(result.output), structured: result.structured, diagnostic: result.diagnostic, session,
+          reads: reads.get(session) ?? [],
+          fileReads: fileReads.get(session) ?? [],
+          wechatReads: wechatAccess?.receipts() ?? [],
+        }
+      } finally {
+        clearTimeout(timer)
+        signal.removeEventListener('abort', stop)
+        if (disposal) await disposal.catch(cause => { throw Error('helper-drain-failed', { cause }) })
       }
     } finally {
-      clearTimeout(timer)
-      signal.removeEventListener('abort', stop)
-      activeHelpers.delete(session)
-      workspaceScopes.delete(session)
-      reads.delete(session)
-      fileReads.delete(session)
+      if (session) {
+        skillGrants.get(session)?.()
+        skillGrants.delete(session)
+        activeHelpers.delete(session)
+        tasks.delete(session)
+        pendingSwarmChildren.delete(session)
+        swarmCreationBoundaries.delete(session)
+        workspaceScopes.delete(session)
+        reads.delete(session)
+        fileReads.delete(session)
+      }
     }
   }
 }

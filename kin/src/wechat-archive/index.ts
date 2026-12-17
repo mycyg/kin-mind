@@ -169,10 +169,15 @@ function readServer(host: Host, query: WeChatArchiveService['query']) {
       }
       const params = readParams(JSON.parse(Buffer.concat(chunks).toString('utf8')))
       if (!grants.has(grant)) return send(401, { error: '微信查询已结束。' })
-      const result = await query(params)
+      const { observations: _observations, source_ids, ...result } = await query(params)
       if (!grants.has(grant)) return send(401, { error: '微信查询已结束。' })
       const read = receipt(params, result, grant.owner + ':wechat:' + ((grant.reads?.length ?? 0) + 1))
-      if (read) grant.reads?.push(read)
+      if (read && grant.reads) {
+        const refs = host.sensitiveRefs
+        grant.reads.push(refs && source_ids?.length ? {
+          ...read, title: refs.put(read.title, source_ids, 'wechat-title'), text: refs.put(read.text, source_ids, 'wechat-receipt'),
+        } : read)
+      }
       send(200, read ? { locator: read.locator, ...result } : result)
     } catch (error) {
       if (error instanceof SyntaxError || error instanceof BadRequestError) return send(400, { error: '无效的微信只读查询。' })
@@ -201,7 +206,10 @@ function readServer(host: Host, query: WeChatArchiveService['query']) {
     const token = randomBytes(32).toString('hex')
     const grant: Grant = { secret: Buffer.from(token), owner, reads: opts?.recordReceipts ? [] : undefined }
     grants.add(grant)
-    return { url, token, cliPath, revoke: () => grants.delete(grant), receipts: () => grant.reads?.slice() ?? [] }
+    return {
+      url, token, cliPath, revoke: () => grants.delete(grant),
+      receipts: () => grant.reads?.map(read => host.sensitiveRefs?.resolveAllRefsInObject(read) ?? read) ?? [],
+    }
   }
   return { issueScopedToken, revokeAll: () => grants.clear() }
 }
@@ -337,7 +345,13 @@ export function wechatArchive(host: Host) {
     if (read.op === 'search' && Date.parse(read.start || read.end) < Date.now() - config.backfillDays * 86400000) {
       read.include_history = true
     }
-    return rpc('query', read)
+    if (host.sensitiveRefs || params.record_observation === true) {
+      read.record_observation = true
+      if (clean(params.run_id)) read.run_id = clean(params.run_id)
+    }
+    const result = await rpc('query', read)
+    if (Array.isArray(result.source_ids)) host.sensitiveRefs?.track(result.source_ids)
+    return result
   }
 
   asrRoute(host)
@@ -512,7 +526,10 @@ export function wechatArchive(host: Host) {
       const report = await rpc('purge', {
         ...(clean(convId) ? { conv_id: convId } : {}), ...(clean(eventId) ? { event_id: eventId } : {}), ...(all === true ? { all } : {}),
       })
+      const deleted = Array.isArray(report.deleted_source_ids)
+        ? report.deleted_source_ids.filter((id: unknown): id is string => typeof id === 'string' && !!id) : []
       clearPulse()
+      if (deleted.length) await host.forgot(deleted)
       await refreshStatus()
       return report
     },

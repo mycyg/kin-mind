@@ -10,15 +10,17 @@
  */
 import {
   CONTEXT_WINDOW, FAST_BUDGET_SKIP_RATIO, OUTPUT_BUDGET,
-  estimateRequestTokens, requestThreshold, roughRequestUpperBound,
+  estimateRequestTokens, requestThreshold, resetBpeTokenCache, roughRequestUpperBound,
 } from './model-budget.js'
+import { randomUUID } from 'node:crypto'
+import type { SensitiveRefStore } from './sensitive-refs.js'
 import { answerText, modelOutput } from './model-output.js'
 import { replyWithCorrection, type ReplyTarget } from './reply-output.js'
 import type {} from './index.js'
 import { modelRequest, rememberRoute } from './model-history.js'
 import type { Context } from '@deepseek-ai/cordis'
 import {
-  LlmAdapter, LlmError, ReasoningEffortId, type GenerateOptions, type LlmFailure, type LlmResolvedModelInfo, type StreamChunk,
+  BlockAssembler, LlmAdapter, LlmError, ReasoningEffortId, type GenerateOptions, type LlmFailure, type LlmResolvedModelInfo, type StreamChunk,
 } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-agent-default-model'
 import type {} from '@deepseek-ai/dsh-compaction'
@@ -51,7 +53,66 @@ export interface LastCall {
   failed: { route: Route; reason: string; code?: string }[]
 }
 
-const laneOf = (model: string): Lane => (model === 'task' ? 'task' : 'chat')
+const modelId = (model: string) => model.replace(/^kin\//, '')
+const laneOf = (model: string): Lane => modelId(model) === 'task' || modelId(model).startsWith('task@') ? 'task' : 'chat'
+
+export interface RouteProfile {
+  readonly profileId: string
+  readonly routes: readonly Route[]
+}
+
+const protectedArguments: Record<string, readonly string[]> = {
+  kin_background: ['title', 'task', 'wechat_query'],
+  kin_delegate: ['title', 'task', 'wechat_query'],
+  kin_work_tell: ['message'],
+  kin_note: ['text'],
+  kin_tell: ['text'],
+  kin_recall: ['about'],
+}
+
+/** Rebuild deltas from the authoritative assembled blocks. Opaque replay data can repeat the entire answer. */
+async function* protectOutput(output: AsyncIterable<StreamChunk>, store: SensitiveRefStore, sources: string[]): AsyncIterable<StreamChunk> {
+  const assembled = new BlockAssembler()
+  let terminal: Extract<StreamChunk, { type: 'finish' }> | undefined
+  for await (const chunk of output) {
+    assembled.push(chunk)
+    if (chunk.type === 'finish') terminal = chunk
+  }
+  if (!terminal) throw new Error('敏感回复未收到结束确认')
+  const { reason } = terminal
+  if (reason.kind === 'error' || reason.kind === 'aborted') {
+    yield { type: 'finish', reason: { kind: reason.kind, failure: { code: reason.failure.code, message: '敏感请求未完成' } } }
+    return
+  }
+  for (const [index, original] of assembled.blocks().entries()) {
+    if (original.type === 'text' || original.type === 'reasoning') {
+      const text = original.text ? store.put(original.text, sources, original.type === 'text' ? 'reply' : 'reasoning') : ''
+      yield { type: 'block-start', index, blockType: original.type }
+      yield { type: original.type === 'text' ? 'text-delta' : 'reasoning-delta', index, text }
+      yield { type: 'block-end', index, block: { type: original.type, text } }
+    } else if (original.type === 'tool-call') {
+      const { id, name } = original
+      let args = original.arguments
+      if (Object.hasOwn(protectedArguments, name)) {
+        let parsed: Record<string, unknown>
+        try { parsed = JSON.parse(args) } catch { throw new Error('敏感工具参数格式错误') }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('敏感工具参数格式错误')
+        for (const field of protectedArguments[name]) {
+          const value = parsed[field]
+          if (value === undefined) continue
+          if (typeof value !== 'string') throw new Error('敏感工具参数类型错误')
+          if (value) parsed[field] = store.put(value, sources, name + '.' + field)
+        }
+        args = JSON.stringify(parsed)
+      }
+      yield { type: 'block-start', index, blockType: 'tool-call' }
+      yield { type: 'tool-call-delta', index, id, name, argumentsDelta: args }
+      yield { type: 'block-end', index, block: { type: 'tool-call', id, name, arguments: args } }
+    } else throw new Error('不支持的敏感输出类型')
+  }
+  if (assembled.usage) yield { type: 'usage', usage: assembled.usage }
+  yield { type: 'finish', reason: { kind: reason.kind } }
+}
 
 export class KinModel extends LlmAdapter {
   readonly replyTargets = new Map<string, ReplyTarget>()
@@ -78,8 +139,38 @@ export class KinModel extends LlmAdapter {
    */
   readonly summaries = new Map<string, { at: number; rests: Set<string> }>()
 
-  constructor(private readonly ctx: Context, private readonly configured: (lane: Lane) => Route[]) {
+  readonly sensitiveSourceIds = new Map<string, Set<string>>()
+  private readonly profiles = new Map<string, readonly Route[]>()
+
+  constructor(private readonly ctx: Context, private readonly configured: (lane: Lane) => Route[],
+    private readonly store?: SensitiveRefStore) {
     super()
+  }
+
+  /** A fresh id per edit. A persisted Work may register the same snapshot again on restart. */
+  registerRouteProfile(snapshot: RouteProfile | readonly Route[], id: string = randomUUID()): string {
+    const { profileId, routes } = 'profileId' in snapshot ? snapshot : { profileId: id, routes: snapshot }
+    if (!/^[\w.-]+$/.test(profileId)) throw new Error('无效的路线编号')
+    const frozen = Object.freeze((routes.length ? routes : this.routes('task')).map(
+      ({ provider, model, effort, toolInputLimit, longInputWaitMs }) => {
+        if (!provider || provider === PROVIDER || !model) throw new Error('无效的模型路线')
+        return Object.freeze({ provider, model, effort, toolInputLimit, longInputWaitMs })
+      }))
+    const previous = this.profiles.get(profileId)
+    if (previous && JSON.stringify(previous) !== JSON.stringify(frozen)) throw new Error('冻结的模型路线不能覆盖')
+    if (!previous) this.profiles.set(profileId, frozen)
+    return 'task@' + profileId
+  }
+
+  forgetSources(ids: readonly string[]) {
+    resetBpeTokenCache()
+    const erased = new Set(ids)
+    for (const [session, active] of this.sensitiveSourceIds) {
+      if (![...active].some(id => erased.has(id))) continue
+      this.lastSilentNote.delete(session)
+      this.sensitiveSourceIds.delete(session)
+    }
+    for (const [session, id] of this.lastSources) if (erased.has(id)) this.lastSources.delete(session)
   }
 
   /** Clear route cooldowns (e.g. after route order or config changes). */
@@ -136,7 +227,14 @@ export class KinModel extends LlmAdapter {
   }
 
   /** The routes a call on this lane walks. */
-  routes(lane: Lane): Route[] {
+  routes(model: string): Route[] {
+    const key = modelId(model)
+    if (key.startsWith('task@')) {
+      const profile = this.profiles.get(key.slice(5))
+      if (!profile) throw new Error('未找到冻结的模型路线')
+      return [...profile]
+    }
+    const lane = laneOf(model)
     const chosen = this.configured(lane)
     if (chosen.length) return chosen
     const fallback = this.ctx.get('agentDefaultModel')?.currentSelection()
@@ -155,7 +253,7 @@ export class KinModel extends LlmAdapter {
   // Any route of the lane may take the turn, so the conversation must fit the smallest of them.
   override async resolveModel(_provider: string, model: string, signal?: AbortSignal): Promise<LlmResolvedModelInfo> {
     const lane = laneOf(model)
-    const settled = await Promise.allSettled(this.routes(lane).map((route) => this.ctx.llm.resolveModelInfo(route.provider, route.model, signal)))
+    const settled = await Promise.allSettled(this.routes(model).map((route) => this.ctx.llm.resolveModelInfo(route.provider, route.model, signal)))
     const infos = settled.flatMap((result) => (result.status === 'fulfilled' ? [result.value] : []))
     const sized = infos.flatMap((info) => (info.context ? [{ window: info.context.contextWindow, output: info.defaultMaxTokens ?? OUTPUT_BUDGET }] : []))
     const images = infos.length > 0 && infos.every((info) => info.inputModalities?.includes('image'))
@@ -164,7 +262,7 @@ export class KinModel extends LlmAdapter {
     const window = Math.min(...sized.map((route) => route.window))
     const reserved = window - Math.min(...sized.map((route) => route.window - Math.min(OUTPUT_BUDGET, route.output)))
     return {
-      provider: PROVIDER, id: lane, name: NAMES[lane],
+      provider: PROVIDER, id: modelId(model).startsWith('task@') ? model : lane, name: NAMES[lane],
       inputModalities: images ? ['text', 'image'] : ['text'],
       ...(sized.length ? { context: { contextWindow: window }, ...(reserved > 0 ? { defaultMaxTokens: reserved } : {}) } : {}),
     }
@@ -173,7 +271,7 @@ export class KinModel extends LlmAdapter {
   async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     const lane = laneOf(options.model)
     // Older sessions can already contain the relay envelope. Do not feed it back as spoken dialogue.
-    const messages = options.messages.map((message) => {
+    const filtered = options.messages.map((message) => {
       // A block of her context that rests on something deleted since: its words (including source.sections) are not sent again.
       if (message.role === 'user' && message.source?.kind === 'kin-context' && message.source.rests?.some((id) => this.erased.has(id))) {
         return { role: 'user' as const, content: [{ type: 'text' as const, text: '（这里原来有一段你想起来的事，其中有后来被删掉的内容，已经撤下。）' }] }
@@ -188,9 +286,28 @@ export class KinModel extends LlmAdapter {
       if (content.every((block, i) => block.type !== 'text' || block.text === (message.content[i] as { text: string }).text)) return message
       return { ...message, content, source: { ...message.source, replayState: undefined } }
     })
+    const store = this.store ?? this.ctx.kin?.sensitiveRefs
+    const session = !options.purpose && options.sessionId
+    const active = new Set(session ? this.sensitiveSourceIds.get(session) : undefined)
+    const hydrate = (ids: string[]) => {
+      for (const id of ids) active.add(id)
+      if (session) this.sensitiveSourceIds.set(session, active)
+    }
+    const messages = store ? filtered.map(message => {
+      if (message.role === 'user' && message.source?.kind === 'kin-context') {
+        const ids = message.source.rests?.filter(id => store.isSensitive([id])) ?? []
+        if (ids.length) hydrate(ids)
+      }
+      return store.resolveAllRefsInObject(message, hydrate)
+    }) : filtered
+    const sources = [...active]
+    if (sources.length && !store) throw new Error('敏感引用存储未就绪')
+    const checkLive = () => {
+      if (sources.some(id => this.erased.has(id))) throw LlmError.fromFailure({ code: 'ABORTED', message: '来源已撤回' })
+    }
     const tokenCache = new Map<string, number>()
     const fileText = (ref: Parameters<typeof this.ctx.llm.fileRequestText>[0]) => this.ctx.llm.fileRequestText(ref)
-    const routes = this.routes(lane)
+    const routes = this.routes(options.model)
     let cachedRoughUpper: number | undefined
     const roughUpperFor = (route?: Route): number => {
       if (route) {
@@ -208,7 +325,7 @@ export class KinModel extends LlmAdapter {
     // A pressure finish here reaches DSH's normal compaction recovery before any route can answer.
     // Fast-path skip multi-route BPE when a conservative byte-level upper bound is well below 65% of threshold.
     if (options.sessionId && !options.purpose) {
-      const info = await this.resolveModel(PROVIDER, lane, options.signal)
+      const info = await this.resolveModel(PROVIDER, options.model, options.signal)
       if (info.context) {
         const output = options.maxTokens ?? info.defaultMaxTokens ?? 0
         const threshold = requestThreshold(info.context.contextWindow, output)
@@ -303,6 +420,7 @@ export class KinModel extends LlmAdapter {
           }
           // Unset chat routes auto-downgrade to `low` effort for speed; lift that auto-downgrade on format repairs.
           const attemptEffort = retryAttempt > 0 && !route.effort ? undefined : effort
+          checkLive()
           return modelOutput(observe(this.ctx.llm.stream(modelRequest({
             ...options, messages: feedback ? [...messages, { role: 'user', content: [{ type: 'text', text: feedback }] }] : messages, maxTokens, provider: route.provider, model: route.model, signal: attempt.signal,
             reasoningEffort: attemptEffort ? ReasoningEffortId(attemptEffort) : undefined,
@@ -320,21 +438,27 @@ export class KinModel extends LlmAdapter {
           },
           signal: attempt.signal, accepted: (empty, hasNote, noteText = '') => {
             acceptedEmpty = empty
+            checkLive()
             this.recordStepNote(target.id, hasNote)
-            this.recordSilentNote(target.sessionId, empty, noteText)
+            this.recordSilentNote(target.sessionId, empty, empty && noteText && sources.length
+              ? store!.put(noteText, sources, 'silent-note') : noteText)
           },
           save: async (note, reply) => {
             if (attempt.signal.aborted || options.signal?.aborted) throw LlmError.fromFailure({ message: '回复已取消，未保存札记', code: 'ABORTED' })
             const { channel: _channel, ...scope } = this.ctx.kin.scopeOf(target.sessionId)
+            checkLive()
+            const sourceIds = [...new Set([...(target.sourceIds ?? []), ...sources])]
             const saved = await this.ctx.kin.mind.call<{ state: string }>('private-note-save', {
               id: target.id, group_id: target.id, ...(target.inputId ? { input_id: target.inputId } : {}),
-              ...(target.sourceIds?.length ? { source_ids: target.sourceIds } : {}),
+              ...(sourceIds.length ? { source_ids: sourceIds } : {}),
               text: note, reply_text: reply, session: target.sessionId, provider: route.provider, model: route.model, ...scope,
             })
             if (saved.state !== 'saved') throw new Error('note not saved')
           },
         }) : source()
-        for await (const chunk of output) {
+        const safe = sources.length ? protectOutput(output, store!, sources) : output
+        for await (const chunk of safe) {
+          checkLive()
           if (chunk.type === 'finish') {
             finished = true
             if (answering && (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted')) {
@@ -378,6 +502,10 @@ export class KinModel extends LlmAdapter {
         }
         if (!answering && !acceptedEmpty && !failure) failure = { code: 'NO_RESPONSE', message: '模型没有返回内容' }
       } catch (error) {
+        if (sources.length) {
+          const code = (error as { code?: string }).code ?? 'ROUTE_FAILED'
+          error = LlmError.fromFailure({ code, message: '敏感请求未完成' })
+        }
         if (options.signal?.aborted) {
           failure = { code: 'ABORTED', message: (error as Error).message || '请求已取消' }
         } else if ((error as { code?: string }).code === 'REPLY_NOTE_SAVE_FAILED') {

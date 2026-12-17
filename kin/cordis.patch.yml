@@ -191,3 +191,89 @@
                   maxTasks: 256
               - id: tool-agent-team
                 name: '@deepseek-ai/dsh-tool-agent-team'
+    - id: preset-kin-swarm-master
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: 'kin-swarm-master'
+        name: KIN 蜂群调度
+        description: 蜂群调度
+        order: 10
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: You are a coding agent powered by the {{model}} model.
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              applyPatch: false
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+            config:
+              # The same margin as her own preset: this one runs on her lanes too.
+              - id: compaction-basic
+                name: 'dsh-kin/compaction'
+                config:
+                  thresholdRatio: 0.9
+                  headroomTokens: 32768
+                  maxTokens: 16384
+                  summarizationProvider: ''
+                  summarizationModel: ''
+                  retainTokens: 20000
+    - id: preset-kin-swarm-isolated
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: 'kin-swarm-isolated'
+        name: KIN 蜂群独立任务
+        description: 蜂群独立任务
+        order: 11
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: You are a coding agent powered by the {{model}} model.
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              applyPatch: false
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+            config:
+              # The same margin as her own preset: this one runs on her lanes too.
+              - id: compaction-basic
+                name: 'dsh-kin/compaction'
+                config:
+                  thresholdRatio: 0.9
+                  headroomTokens: 32768
+                  maxTokens: 16384
+                  summarizationProvider: ''
+                  summarizationModel: ''
+                  retainTokens: 20000

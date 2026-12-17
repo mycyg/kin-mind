@@ -22,7 +22,7 @@ import * as contact from './contact/preset.js'
 import * as mcpBridgesPreset from './mcp-bridges/preset.js'
 import * as wechatArchivePreset from './wechat-archive/preset.js'
 import { MindError } from './mind.js'
-import { replyNoteContext } from './reply-context.js'
+import { noteText, replyNoteContext, type PrivateNote } from './reply-context.js'
 import { REPLY_INSTRUCTION } from './reply-output.js'
 import { PROVIDER } from './models.js'
 import { RECALL, extractLegacyContextHints, mergeMomentState, mergeStandingState, renderContext, stamp, when } from './render.js'
@@ -177,6 +177,21 @@ function recentWindowContext(session: Session): { sourceIds: string[]; memoryKey
   return { sourceIds, memoryKeys }
 }
 
+// Core serializes each memory as one JSON line. Include rests_on in the renderer's
+// dependency list so omitted or deduplicated records do not taint unrelated replies.
+function memorySources<T extends { rendered_text?: string; text?: string }>(answer: T): T {
+  const field = answer.rendered_text !== undefined ? 'rendered_text' : 'text'
+  const value = answer[field]
+  if (!value?.includes('"rests_on"')) return answer
+  const normalized = value.split('\n').map(line => {
+    if (!line.startsWith('{')) return line
+    const item = JSON.parse(line)
+    if (!Array.isArray(item.rests_on)) return line
+    return JSON.stringify({ ...item, source_ids: [...new Set([...(item.source_ids ?? []), ...item.rests_on])] })
+  }).join('\n')
+  return { ...answer, [field]: normalized }
+}
+
 export function apply(ctx: Context) {
   const { kin } = ctx
   const warn = (what: string) => (error: Error) => ctx.logger('kin').warn('%s: %s', what, error.message)
@@ -193,7 +208,8 @@ export function apply(ctx: Context) {
   ctx.on('agent/request', async ({ agent, turn, step }, next) => {
     const request = await next()
     const input = heard(agent, ctx.get('attachments')).at(-1)
-    const sourceIds = [...restsOf(agent.session)].filter(id => !kin.erased.has(id) && /^(?:src|mem)_/.test(id)).slice(-200)
+    const sourceIds = [...restsOf(agent.session)].filter(id => !kin.erased.has(id)
+      && !kin.sensitiveRefs?.isSensitive([id]) && /^(?:src|mem)_/.test(id)).slice(-200)
     kin.replyTargets.set(agent.session.id, {
       id: `note:${agent.session.id}:${turn}:${step}`,
       sessionId: agent.session.id,
@@ -240,6 +256,11 @@ export function apply(ctx: Context) {
     intimacyTracker.delete(id)
     hydratedSessions.delete(id)
   }
+
+  if (kin.onForgot) ctx.effect(() => kin.onForgot(() => {
+    for (const id of hydratedSessions) resetSessionHints(id)
+    showing.clear()
+  }), 'kin recall cache')
 
   // Hydrate all standing/session dedup hints from the current compaction window on cold restart so warm sessions
   // never re-inject unchanged header, mood, traits, impressions, recalled memories, or other-conversation turns after an app restart.
@@ -374,7 +395,7 @@ export function apply(ctx: Context) {
     const noteRead = () => replyNoteContext(
       agent.session,
       id => kin.mind.call('private-notes', { identifier: id, limit: 1, semantic: false, ...scope }),
-      stepId => kin.stepNotes?.get(stepId),
+      stepId => kin.stepNotes?.get(stepId), kin.sensitiveRefs,
     )
     if (step !== 1 && !said) {
       const noteContext = await noteRead()
@@ -426,7 +447,7 @@ export function apply(ctx: Context) {
             && hasIntimacyInvite(String(answer.moment ?? ''))
             ? INTIMACY_REFRESH_SLOTS
             : undefined
-          const rendered = renderContext(answer, kin.dimensions(), kin.nameOf, {
+          const rendered = renderContext(memorySources(answer), kin.dimensions(), kin.nameOf, {
             shown: hints.feeling,
             shownStanding: hints.standing,
             shownImpressions: impressionsSeen,
@@ -483,7 +504,10 @@ export function apply(ctx: Context) {
     const asked = wait && `（对方说过先别打扰，到 ${wait} 为止。）`
     const continuity = elsewhere.length ? '和这个人在其他对话里最近的记录（按原时间）：\n'
       + elsewhere.map(turn => dialogueLine({ ...turn, text: turn.text.slice(0, 500) }, kin.nameOf(scope.recipient_person_id))).join('\n') : ''
-    const text = [here, days, away, asked, recalled, continuity, work].filter(Boolean).join('\n')
+    const dependencies = [...new Set([...rests, ...elsewhere.map(turn => turn.source_id)])]
+    const sensitive = kin.sensitiveRefs?.isSensitive(dependencies)
+    const context = [here, days, away, asked, recalled, continuity, work].filter(Boolean).join('\n')
+    const text = sensitive && context ? kin.sensitiveRefs.put(context, dependencies, 'context') : context
     if (!text) {
       if (feeling !== undefined && feeling !== hints.feeling) {
         if (feeling) feelings.set(session, feeling)
@@ -496,10 +520,10 @@ export function apply(ctx: Context) {
       source: {
         kind: 'kin-context', form: 'snapshot', sections: [{ name: 'kin-context', text }],
         ...(recalled && receipt ? { receipt } : {}),
-        ...((rests.length || elsewhere.length) ? { rests: [...rests, ...elsewhere.map(turn => turn.source_id)] } : {}),
+        ...(dependencies.length ? { rests: dependencies } : {}),
         ...(recalled && emittedImpressions ? { impressions: emittedImpressions } : {}),
-        ...(recalled && moodEmitted && feeling ? { mood: feeling } : {}),
-        ...(recalled && standingEmitted && standingText ? { standing: standingText } : {}),
+        ...(!sensitive && recalled && moodEmitted && feeling ? { mood: feeling } : {}),
+        ...(!sensitive && recalled && standingEmitted && standingText ? { standing: standingText } : {}),
         ...(needHere ? { here: true } : {}),
         ...(elsewhereSeenIds.length ? { elsewhereIds: elsewhereSeenIds } : {}),
         ...(recalled && emittedMemoryKeys.length ? { memoryKeys: emittedMemoryKeys } : {}),
@@ -579,6 +603,7 @@ export function apply(ctx: Context) {
     kin.replying(agent.session.id, status === 'running')
     if (status !== 'idle') return
     kin.replyTargets.delete(agent.session.id)
+    kin.sensitiveSourceIds?.delete(agent.session.id)
     kin.timeline.rest(agent.session.id, kin.channelOf(agent.session.id) !== 'app')
     void enqueueRecord(agent).then(() => kin.nudge(), warn('recording failed'))
   })
@@ -701,13 +726,14 @@ export function apply(ctx: Context) {
       // Her memories, and the notes she kept to herself about it (Core's private notes), as this conversation may see them.
       const session = exec.agent?.session.id ?? ''
       const { channel: _channel, ...scope } = kin.scopeOf(session)
+      const about = kin.sensitiveRefs?.resolveText(args.about).text ?? args.about
       const [answer, { notes }] = await Promise.all([
-        kin.mind.call('memory-context', { query: args.about, ...RECALL, session, ...scope }),
-        kin.mind.call<{ notes: { at: string; text: string }[] }>('private-notes', { query: args.about, limit: 3, ...scope }),
+        kin.mind.call('memory-context', { query: about, ...RECALL, session, ...scope }),
+        kin.mind.call<{ notes: PrivateNote[] }>('private-notes', { query: about, limit: 3, ...scope }),
       ])
-      const mine = notes.map((note) => `- ${stamp(note.at)}：${note.text}`)
+      const mine = notes.map((note) => `- ${stamp(note.at)}：${noteText(note, kin.sensitiveRefs)}`)
       const hints = exec.agent?.session ? hydrateSessionHints(exec.agent.session) : undefined
-      return [renderContext(answer, kin.dimensions(), kin.nameOf, {
+      const rendered = renderContext(memorySources(answer), kin.dimensions(), kin.nameOf, {
         ids: true,
         ...(hints ? {
           shown: hints.feeling,
@@ -715,7 +741,10 @@ export function apply(ctx: Context) {
           shownImpressions: hints.impressions,
           impressionKey: impressionDigest,
         } : {}),
-      }).text, mine.length ? '你当时心里记下的（只有你自己知道）：\n' + mine.join('\n') : '']
+      })
+      const memories = rendered.text && kin.sensitiveRefs?.isSensitive(rendered.rests)
+        ? kin.sensitiveRefs.put(rendered.text, rendered.rests, 'recall') : rendered.text
+      return [memories, mine.length ? '你当时心里记下的（只有你自己知道）：\n' + mine.join('\n') : '']
         .filter(Boolean).join('\n') || '没想起什么相关的。'
     },
   }))

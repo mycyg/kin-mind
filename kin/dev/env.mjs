@@ -12,7 +12,7 @@ export const repo = resolve(kinDir, '..')
 /** How fast her waits pass in a suite (the plugin's `pace`): a minute is three seconds. KIN_PACE=1 runs at her real pace. */
 export const PACE = Number(process.env.KIN_PACE || 0.05)
 
-export async function bootDsh({ name, extraRows = '', mockText = '嗯嗯，我在呢。', fresh = true, kinFiles = {}, pace = PACE }) {
+export async function bootDsh({ name, extraRows = '', mockText = '嗯嗯，我在呢。', fresh = true, kinFiles = {}, pace = PACE, manualSwarmSmoke = false }) {
   const root = join(repo, '.dev', name)
   if (fresh) rmSync(root, { recursive: true, force: true })
   const home = join(root, 'dsh-home'), dataDir = join(root, 'kin-data')
@@ -41,6 +41,8 @@ ${extraRows}`)
     '--profile', name, '--patch', overlay, '--no-open', '--port', '0'], {
     cwd: root,
     env: { ...process.env, HOME: root, DSH_HOME: home, DSH_TELEMETRY_DISABLED: '1',
+      KIN_SWARM_DISABLE_CLI_DISCOVERY: manualSwarmSmoke ? process.env.KIN_SWARM_DISABLE_CLI_DISCOVERY ?? '1' : '1',
+      KIN_SWARM_DISABLE_EXTERNAL_EXEC: manualSwarmSmoke ? process.env.KIN_SWARM_DISABLE_EXTERNAL_EXEC ?? '1' : '1',
       DEEPSEEK_BASE_URL: mock.baseURL, DEEPSEEK_API_KEY: 'mock-key' },
     stdio: ['ignore', 'pipe', 'pipe'],
   })

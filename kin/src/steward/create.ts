@@ -7,13 +7,18 @@
  * A creation runs beside the owner's chat; her decision, a stop or a shutdown ends it.
  */
 import { createHash, randomBytes } from 'node:crypto'
-import { closeSync, createReadStream, mkdirSync, openSync, readSync, realpathSync, statSync } from 'node:fs'
+import { closeSync, createReadStream, mkdirSync, openSync, readSync, realpathSync, lstatSync, readFileSync, readdirSync } from 'node:fs'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
+import { z } from 'zod'
+import { isKinRef, type SensitiveFileEntry } from '../sensitive-refs.js'
+import type { Orchestrator } from './orchestrator.js'
+import { canonicalPath, guardedPath, inside, readState, saveState, type ExecutionBoundary } from './workspace.js'
 import type { Host } from '../index.js'
 import { runWithWechat, type Helpers } from './helpers.js'
 import type { Outing } from './explore.js'
 import { skillsGuide } from './skills.js'
+import { sanitizeExploreRoots } from '../fs-picker.js'
 import { DEFAULT_WORKSPACE_WATCH, normalizeWorkspaceConfig, scanWorkspaceActivity, WORKSPACE_WATCH_FILE, type WorkspaceWatchConfig } from './workspace-watch.js'
 
 const RENEW_MS = 20_000
@@ -58,16 +63,27 @@ function sha256FileSync(filePath: string): string {
   }
 }
 
-export const CREATION_SCHEMA: ObjectJsonSchema = {
+const artifactBounds = { min: 1, max: 24 } as const
+const artifactSchema = {
+  type: 'array', items: { type: 'string' },
+  description: '产物路径（相对当前工作区，必填 1 到 24 个实际写出的非空文件；不能传空数组，纯文字草图或笔记也要先写成工作区内的 .txt 或 .md 文件）',
+} as const
+
+export const CREATION_SCHEMA = {
   type: 'object', additionalProperties: false, required: ['summary', 'artifacts', 'verification', 'remaining'],
   properties: {
     summary: { type: 'string' },
-    artifacts: {
-      type: 'array', items: { type: 'string' },
-      description: '产物路径（相对当前工作区，必填 1 到 24 个实际写出的非空文件；不能传空数组，纯文字草图或笔记也要先写成工作区内的 .txt 或 .md 文件）',
-    },
+    artifacts: artifactSchema,
     verification: { type: 'array', items: { type: 'string' } },
     remaining: { type: 'array', items: { type: 'string' } },
+  },
+} satisfies ObjectJsonSchema
+
+export const CREATION_EPHEMERAL_SCHEMA = {
+  ...CREATION_SCHEMA,
+  properties: {
+    ...CREATION_SCHEMA.properties,
+    artifacts: { ...artifactSchema, minItems: artifactBounds.min, maxItems: artifactBounds.max },
   },
 }
 
@@ -80,111 +96,593 @@ const BRIEF = '请在这个工作区里完成下面选定的创作、工作协�
 
 interface Claimed {
   state: string
-  run: { id: string; fence: number }
+  lease_until?: number
+  run: { id: string; fence: number; lease_until?: number }
   plan: { id: string; goal: string; motivation?: string }
   step: { id: string; goal: string }
+  provenance?: {
+    source_ids?: string[]; inherited_source_ids?: string[]; input_source_ids?: string[]; sensitive_source_ids?: string[]
+    anomalous_dependency?: boolean; anomalous_required_evidence?: boolean
+    has_wechat_sensitive?: boolean; requires_erasable_storage?: boolean
+  }
   brief: unknown
 }
+type Fence = { run_id: string; owner: string; fence: number }
+interface Recovery {
+  still_leased: (string | { id: string })[]
+  resumable_reviews: (Fence & { plan_id?: string; step_id?: string })[]
+}
+const strings = z.array(z.string())
+const ids = z.array(z.string().min(1))
+const review = z.object({
+  runId: z.string().min(1), owner: z.string().min(1), fence: z.number().int(), planId: z.string(), stepId: z.string(),
+  workspace: z.string().min(1), produced_at: z.iso.datetime(), receipt: z.object({
+    executor: z.enum(['kin-swarm', 'dsh-helper']), model: z.string(), thread_id: z.string(), run_id: z.string(),
+    workspace: z.string(), exit_code: z.literal(0),
+  }).passthrough(),
+  artifacts: z.array(z.object({
+    artifact_id: z.string(), path: z.string(), relative: z.string(), bytes: z.number().int().positive(),
+    sha256: z.string().regex(/^[a-f0-9]{64}$/), source_ids: ids, per_artifact_provenance: z.boolean(), sensitive: z.boolean(),
+  })).min(artifactBounds.min).max(artifactBounds.max),
+  runtime_source_ids: ids, sensitive: z.boolean(), summary: z.string(),
+  verification: z.union([strings, z.string()]), remaining: z.union([strings, z.string()]),
+})
+type Review = z.infer<typeof review>
+const fail = (code: string): never => { throw Object.assign(Error(code), { code }) }
+function conflict(error: unknown) {
+  const e = error as { status?: number; code?: string; detail?: { error?: string; code?: string; kind?: string } }
+  return /\b409\b|conflict|expired|replaced|fence|lease-lost/i.test(
+    [e?.status, e?.code, e?.detail?.error, e?.detail?.kind, e?.detail?.code, String(error)].join(' '))
+}
 
-export function creating(host: Host, run: Helpers, skillsDir?: string): Outing {
-  const { mind } = host
-  // Core's own setting (mind.ts): it checks every artifact is inside it; never fall back to CWD.
-  const configuredRoot = host.load<{ creation_directory?: string }>('mind-config.json', {}).creation_directory?.trim()
-  const root = configuredRoot || join(host.config.dataDir, 'KIN', 'creations')
-  const readWatchConfig = () => normalizeWorkspaceConfig(
-    typeof host.load === 'function' ? host.load<WorkspaceWatchConfig>(WORKSPACE_WATCH_FILE, DEFAULT_WORKSPACE_WATCH) : DEFAULT_WORKSPACE_WATCH,
-  )
-  // This plugin's own lease name: a run a previous one left is Core's to take back (plan-recover).
-  const owner = 'kin-creator-' + randomBytes(4).toString('hex')
-  let current: { title: string; since: string; stop: AbortController } | null = null
-  let last: ReturnType<Outing['last']> = null
-  host.ctx.effect(() => () => current?.stop.abort('host-closing'), 'kin creation')
+function keepLease(host: Host, fence: Fence, stop: AbortController, leaseUntilMs: number) {
+  let failures = 0
+  let renewInFlight: Promise<void> | undefined
+  let deadlineTimer: NodeJS.Timeout
+  let closed = false
+  const check = () => {
+    if (Date.now() >= leaseUntilMs - 2_000) stop.abort('lease-lost')
+  }
+  const schedule = () => {
+    clearTimeout(deadlineTimer)
+    check()
+    deadlineTimer = setTimeout(() => stop.abort('lease-lost'), Math.max(0, leaseUntilMs - Date.now() - 2_000))
+    deadlineTimer.unref()
+  }
+  schedule()
+  const timer = setInterval(() => {
+    check()
+    if (stop.signal.aborted || renewInFlight) return
+    const sent = Date.now()
+    renewInFlight = host.mind.call('plan-renew', fence).then(answer => {
+      if (closed) return
+      check()
+      if (stop.signal.aborted) return
+      if (answer.state !== 'renewed') return stop.abort('plan-changed')
+      failures = 0
+      leaseUntilMs = answer.lease_until ? answer.lease_until * 1000 : Math.max(leaseUntilMs, sent + 90_000)
+      schedule()
+    }).catch(error => {
+      if (closed || stop.signal.aborted) return
+      if (conflict(error) || ++failures >= RENEW_MAX_FAILURES) stop.abort('lease-lost')
+      else host.log(`creation: plan-renew transient failure (${failures}/${RENEW_MAX_FAILURES})`)
+    }).finally(() => { renewInFlight = undefined })
+  }, RENEW_MS)
+  timer.unref()
+  return {
+    check() { check(); stop.signal.throwIfAborted() },
+    close() { closed = true; clearInterval(timer); clearTimeout(deadlineTimer) },
+  }
+}
 
-  host.heartbeat.every('creation', async () => {
-    const claimed = await mind.call<Claimed>('plan-claim', { actor: 'create', owner })
-    if (claimed.state !== 'claimed') return
-    const { run: lease, plan, step } = claimed
-    const fence = { run_id: lease.id, owner, fence: lease.fence }
-    const stop = new AbortController()
-    current = { title: plan.goal, since: new Date().toISOString(), stop }
-    host.heartbeat.note('creation', { state: 'running' })
-    let renewFailures = 0
-    const renew = setInterval(() => {
-      mind.call('plan-renew', fence)
-        .then((answer) => {
-          renewFailures = 0
-          if (answer.state !== 'renewed') stop.abort('plan-changed')
-        })
-        .catch((error: Error) => {
-          renewFailures++
-          host.log(`creation: plan-renew transient failure (${renewFailures}/${RENEW_MAX_FAILURES}): ${error.message}`)
-          if (renewFailures >= RENEW_MAX_FAILURES) stop.abort('lease-lost')
-        })
-    }, RENEW_MS)
-    renew.unref()
+function pendingReviews(host: Host) {
+  const path = join(host.config.dataDir, 'swarm-state', 'pending-creation-reviews.json')
+  function list(): Review[] {
+    const rows = readState(path, z.array(z.unknown()), [])
+    const valid = rows.flatMap(row => {
+      const parsed = review.safeParse(row)
+      return parsed.success ? [parsed.data] : []
+    })
+    if (valid.length !== rows.length) {
+      host.log('creation: discarded incomplete review inputs')
+      saveState(path, valid)
+    }
+    return valid
+  }
+  function remove(matches: (entry: Review) => boolean) {
+    const rows = list()
+    const keep = rows.filter(entry => !matches(entry))
+    if (rows.length !== keep.length) saveState(path, keep)
+  }
+  function put(entry: Review) {
+    saveState(path, [...list().filter(e => e.runId !== entry.runId), review.parse(entry)])
+  }
+  // Core needs the manifest to fence a crashed writer, never the review prose.
+  function recover(entries: Review[], workersStopped: boolean) {
+    return host.mind.run<Recovery>('plan-recover', { workers_stopped: workersStopped,
+      pending_review_runs: entries.map(e => ({ run_id: e.runId, plan_id: e.planId, step_id: e.stepId,
+        owner: e.owner, fence: e.fence, artifacts: e.artifacts, runtime_source_ids: e.runtime_source_ids })),
+    })
+  }
+  return { list, remove, put, recover }
+}
+
+// Heartbeat also calls plan-recover without manifests. Fence crashed runs before
+// releasing its startup gate, or that call could discard their review inputs.
+// Reopening reviews waits for the full host tombstone pass in recoverReviews.
+export async function recoverCreationManifests(host: Host) {
+  const pending = pendingReviews(host)
+  const entries = pending.list()
+  if (!entries.length) return
+  await host.ready
+  const source_ids = [...new Set(entries.flatMap(e => e.runtime_source_ids))]
+  if (source_ids.length) {
+    const { deleted } = await host.mind.call<{ deleted: string[] }>('deleted-sources', { source_ids })
+    if (deleted.length) await host.forgot(deleted)
+  }
+  await pending.recover(pending.list(), true)
+}
+
+function reviewInput(host: Host, entry: Review) {
+  const resolve = (value: unknown) => {
+    if (!entry.sensitive) return value
+    const record = isKinRef(value) && host.sensitiveRefs.get(value)
+    if (!record || record.sourceIds.some(id => !entry.runtime_source_ids.includes(id) || host.model.erased.has(id)))
+      return fail('source-erased')
+    return record.text
+  }
+  const lines = (value: string | string[]) => strings.parse(entry.sensitive ? JSON.parse(String(resolve(value))) : value)
+  return { summary: z.string().parse(resolve(entry.summary)), artifacts: entry.artifacts.map(a => a.relative),
+    verification: lines(entry.verification), remaining: lines(entry.remaining) }
+}
+
+async function verifyReview(host: Host, entry: Review, root: string) {
+  const { workspace, runId, artifacts, receipt, sensitive } = entry
+  const expected = join(canonicalPath(root), sensitive ? '.kin-sensitive' : '', digest(entry.planId), digest(entry.stepId))
+  if (canonicalPath(workspace) !== expected || receipt.workspace !== workspace || receipt.run_id !== runId) return false
+  const files = sensitive && host.sensitiveRefs.listSensitiveCreationEntries().find(d => d.dirPath === expected)?.files
+  const checked = await inspectCreationOutputAsync(reviewInput(host, entry), workspace, runId, receipt)
+  return checked.ok && checked.result.artifacts.every((file, i) => {
+    const a = artifacts[i]
+    const indexed = files && files[file.relative]
+    return a.artifact_id === file.artifact_id && a.path === file.path && a.relative === file.relative &&
+      a.bytes === file.bytes && a.sha256 === file.sha256 && sensitive === a.sensitive &&
+      a.source_ids.every(id => entry.runtime_source_ids.includes(id)) &&
+      (!sensitive || (indexed && indexed.absPath === file.path && indexed.sourceIds.length === a.source_ids.length &&
+        indexed.sourceIds.every(id => a.source_ids.includes(id))))
+  })
+}
+
+function creationBoundary(host: Host, workspace: string, readOnlyRoots: string[], skillsDir?: string, sensitive = false): ExecutionBoundary {
+  const dataDir = canonicalPath(host.config.dataDir)
+  const writableRoots = [workspace]
+  if (!sensitive && skillsDir) {
+    const skills = canonicalPath(skillsDir)
+    if (skills !== join(dataDir, 'KIN', 'skills')) fail('creation-anomalous-dependency')
+    writableRoots.push(skills)
+  }
+  // Seatbelt's normal workspace profile cannot fence reads outside this list.
+  return { dataDir, workspaceRoot: workspace, writableRoots, exemptDirs: writableRoots,
+    readableRoots: [...writableRoots, ...readOnlyRoots], readOnlyRoots,
+    blockedDirs: [dataDir, join(dataDir, 'swarm-state'), join(workspace, '.kin-context')],
+    strictIsolation: true, writeScope: 'strict-roots-only', allowShell: false, network: false,
+    allowExternalEffects: false, tainted: sensitive ? 'wechat-sensitive' : false, requireErasableStorage: sensitive }
+}
+
+function creationPrompt(claimed: Claimed, activity: ReturnType<typeof scanWorkspaceActivity>) {
+  const { plan, step, brief } = claimed
+  return {
+    plan: { id: plan.id, goal: plan.goal, motivation: plan.motivation }, step, brief,
+    ...(activity?.roots.length ? { workspace_activity: { roots: activity.roots,
+      recent_files: activity.recent_files.slice(0, 12).map(({ path, rel, mtime }) => ({ path, rel, mtime })) } } : {}),
+    host_verification_capabilities: { static_html_render: false },
+  }
+}
+
+const SWARM_BRIEF = '请完成选定的创作步骤。记忆和查到的资料只供参考，不要对外发送。原稿只读，产物写到当前工作区。'
+  + '用 read、work_search_files 查资料，用 write、edit 制作和核对文件。完成后调用 structured_output，填入实际写出的相对路径和核对结果。\n'
+
+function checkWorkspace(host: Host, workspace: string) {
+  if (canonicalPath(workspace) !== workspace || host.sensitiveRefs.listSensitiveCreationEntries()
+    .some(d => inside(d.dirPath, workspace) || inside(workspace, d.dirPath))) fail('creation-anomalous-dependency')
+  if (!lstatSync(workspace, { throwIfNoEntry: false })) return
+  const scan = (dir: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name)
+      if (/^(?:\.kin-sensitive|\.kin-context|swarm-state|\.kin-wechat-cli\.mjs|sensitive-creation-index\.json)$/i.test(entry.name) ||
+          entry.isSymbolicLink() || (entry.isFile() && lstatSync(path).nlink !== 1)) fail('creation-anomalous-dependency')
+      if (entry.isDirectory()) scan(path)
+    }
+  }
+  scan(workspace)
+}
+
+async function runSwarm(host: Host, run: Helpers, orch: Orchestrator, claimed: Claimed, root: string,
+  activity: ReturnType<typeof scanWorkspaceActivity>, sources: Set<string>, signal: AbortSignal,
+  onStarted: () => void, skillsDir?: string) {
+  const runId = claimed.run.id
+  const planHash = digest(claimed.plan.id), stepHash = digest(claimed.step.id)
+  const ordinary = join(root, planHash, stepHash)
+  const managed = join(root, '.kin-sensitive', planHash, stepHash)
+  const refs = host.sensitiveRefs
+  const provenance = claimed.provenance
+  const config = orch.config()
+  const snapshot = orch.masterRouteSnapshot()
+  const model = snapshot ? orch.ensureMasterRouteRegistered(snapshot) : 'task'
+  const specialists: string[] = []
+  const gates: { verdict: string }[] = []
+  const limit = Math.min(10, config.maxBackendLaunchesPerWork)
+  const timeoutMs = Math.min(900, config.workTotalBudgetSec) * 1000
+  const budget = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+  const archive = host.ctx.get?.('kinWechatArchive')
+  const canQuery = archive?.isEnabled()
+  const data = JSON.stringify(creationPrompt(claimed, activity))
+  const refInfo = refs.resolveText(data)
+  if (refInfo.hadErased) fail('creation-anomalous-dependency')
+  refInfo.hydratedSourceIds.forEach(id => sources.add(id))
+  if (canonicalPath(managed) !== managed) fail('creation-anomalous-dependency')
+  const prior = refs.getCreationDirSources(managed)
+  if (prior.some(id => host.model.erased.has(id))) fail('source-erased')
+  if (lstatSync(managed, { throwIfNoEntry: false })) {
+    const dir = refs.listSensitiveCreationEntries().find(d => d.dirPath === managed)
+    for (const name of readdirSync(managed)) {
+      const file = dir?.files[name]
+      const st = lstatSync(join(managed, name))
+      if (!file || !st.isFile() || st.nlink !== 1 || file.sourceIds.some(id => !prior.includes(id)))
+        fail('creation-anomalous-dependency')
+    }
+  }
+  const sensitive = provenance?.has_wechat_sensitive || provenance?.requires_erasable_storage ||
+    provenance?.sensitive_source_ids?.length || prior.length || refs.isSensitive([...sources]) ||
+    [...sources].some(id => id.startsWith('wechat:'))
+  if ([...sources].some(id => host.model.erased.has(id))) fail('source-erased')
+  const result = (workspace: string, session: string, structured: unknown, complete: boolean,
+    files?: SensitiveFileEntry[]) => ({
+    workspace, structured, files, complete, receipt: {
+      executor: 'kin-swarm', thread_id: session, configured_route: host.load<{ creation_model?: string }>('mind-config.json', {}).creation_model ?? 'kin/task',
+      model: snapshot?.model ?? model, specialists_used: specialists, gate_receipts: gates, swarm: { specialists, gates },
+    },
+  })
+  let query: string | undefined
+  let observedContext: string | undefined
+  const progress: string[] = []
+  const roots = sanitizeExploreRoots(activity?.roots ?? [], host.config.dataDir)
+  let launches = 0
+  if (!sensitive) {
+    checkWorkspace(host, ordinary)
+    orch.runner.assertIdle(ordinary)
+    mkdirSync(ordinary, { recursive: true, mode: 0o700 })
+    const boundary = creationBoundary(host, ordinary, roots, skillsDir)
+    const switcher = new AbortController()
+    const active = AbortSignal.any([budget, switcher.signal])
+    const switchToWechat = (term: string, observed: string[] = []) => {
+      observed.forEach(id => sources.add(id))
+      if (active.aborted) return
+      query = term
+      Object.assign(boundary, { tainted: 'wechat-sensitive', requireErasableStorage: true,
+        writableRoots: [], readableRoots: [], exemptDirs: [] })
+      switcher.abort('creation-lease-aborted')
+    }
+    const internal = config.specialists.filter(p => p.enabled && p.backend === 'dsh-route')
+    const allowedTools = ['read', 'read_image', 'write', 'edit', 'work_search_files', 'structured_output',
+      ...(internal.length ? ['creation_specialist'] : []), ...(canQuery ? ['work_read_wechat_context'] : [])]
+    let roomId: string | undefined
     try {
-      const workspace = join(root, digest(plan.id), digest(step.id))
-      mkdirSync(workspace, { recursive: true, mode: 0o700 })
-      const begun = Date.now()
-      const watchCfg = readWatchConfig()
-      const readOnlyRoots = watchCfg.enabled ? watchCfg.roots : []
-      const workspaceActivity = readOnlyRoots.length ? scanWorkspaceActivity(watchCfg) : null
-      const writableDirs = skillsDir ? [workspace, skillsDir] : [workspace]
-      const skillHint = skillsDir ? `\n${skillsGuide(skillsDir)}\n` : ''
-      const wechat = host.ctx.get?.('kinWechatArchive')?.pulseSnapshot()
-      const made = await runWithWechat(host, run, {
-        label: '创作：' + plan.goal, cwd: workspace, timeoutMs: TIMEOUT_MS, signal: stop.signal, outputSchema: CREATION_SCHEMA,
-        readOnlyRoots, writableDirs, allowBash: true,
-        prompt: BRIEF + skillHint + JSON.stringify({
-          plan: { id: plan.id, goal: plan.goal, motivation: plan.motivation }, step, brief: claimed.brief,
-          ...(workspaceActivity?.roots.length ? {
-            workspace_activity: {
-              roots: workspaceActivity.roots,
-              recent_files: workspaceActivity.recent_files.slice(0, 12).map((f) => ({ path: f.path, rel: f.rel, mtime: f.mtime })),
-            },
-          } : {}),
-          ...(wechat ? { wechat_events_pulse: wechat } : {}),
-          host_verification_capabilities: { static_html_render: false },
-        }),
-        onStarted: () => void mind.call('plan-started', fence).catch((error: Error) => host.log('creation start not recorded: ' + error.message)),
+      launches++
+      const made = await run({
+        label: '创作：' + claimed.plan.goal, cwd: ordinary, signal: active, timeoutMs, onStarted,
+        outputSchema: CREATION_SCHEMA, artifactBounds, swarmBoundary: boundary, agentPreset: 'kin-swarm-master', model, allowedTools,
+        readOnlyRoots: roots, writableDirs: boundary.writableRoots, requestWechat: switchToWechat,
+        prompt: [SWARM_BRIEF, config.orchestrationPrinciple, skillsDir && skillsGuide(skillsDir),
+          internal.length && '可用 creation_specialist 请内部专家核对：' + internal.map(p => p.id + ' ' + p.strengths).join('、'),
+          canQuery && '如需微信材料，请调用 work_read_wechat_context，随后在可撤回环境继续。', data].filter(Boolean).join('\n'),
+        async specialist(id, task, toolSignal, session) {
+          active.throwIfAborted()
+          if (!internal.some(p => p.id === id) || task.includes('@kin-ref:')) return 'creation-cli-read-isolation-required'
+          if (launches >= limit) return 'budget-exhausted'
+          launches++
+          roomId = session
+          const reply = await orch.runSpecialistTool({
+            workId: session, generation: 1, room: orch.createRoom(session, 1), boundary,
+            signal: AbortSignal.any([active, toolSignal]), isCurrent: () => !active.aborted, sourceIds: () => [],
+          }, { specialistId: id, prompt: task, write: false })
+          active.throwIfAborted()
+          if (reply.health === 'completed' && /^[a-zA-Z0-9_./@:#+-]+$/.test(id)) specialists.push(id)
+          return reply.response ?? reply.health
+        },
+        onToolResult(exec, answer) {
+          const value = (answer as { value?: unknown })?.value ?? answer
+          if ((answer as { isError?: boolean })?.isError) return
+          const read = value as { sourceIds?: unknown; source_ids?: unknown }
+          const reported = ids.safeParse(read?.sourceIds ?? read?.source_ids)
+          const observed = [...(reported.success ? reported.data : []), ...refs.sourceIdsIn(answer)]
+          if (exec.name === 'work_read_wechat_context' || refs.isSensitive(observed) || observed.some(id => id.startsWith('wechat:'))) {
+            switchToWechat(String((exec.arguments as { query?: string })?.query ?? ''), observed)
+            if (observed.length) observedContext = JSON.stringify(value)
+          } else if (!active.aborted && ['write', 'edit'].includes(exec.name)) {
+            const path = (exec.arguments as { file_path?: string })?.file_path
+            if (path && inside(resolve(ordinary, path), ordinary)) progress.push(path)
+          }
+        },
       })
-      const receipt = {
-        executor: 'dsh-helper', model: 'kin/task', run_id: lease.id, thread_id: made.session, exit_code: made.state === 'complete' ? 0 : null,
-        ...(made.wechatReads?.length ? { wechat_reads: made.wechatReads } : {}),
-        workspace, elapsed_ms: Date.now() - begun,
-      }
-      const checked = stop.signal.aborted ? null : await inspectCreationOutputAsync(made.structured, workspace, lease.id, receipt)
-      const result = stop.signal.aborted ? { state: 'interrupted', reason: String(stop.signal.reason), receipt, checkpoint: workspace }
-        : checked?.ok ? checked.result
-        : { state: 'failed', reason: made.state === 'complete' ? checked!.reason : 'native-run-incomplete', receipt, checkpoint: workspace }
-      // Core reviews the files against the step's goal; a review with no free model slot is asked again.
-      let settled = await mind.run('plan-result', { ...fence, result })
-      for (let tries = 0; settled.state === 'waiting' && tries < REVIEW_RETRIES && !stop.signal.aborted; tries++) {
-        await sleepWithAbort(RENEW_MS, stop.signal)
-        if (stop.signal.aborted) break
-        settled = await mind.run('plan-result', { ...fence, result })
-      }
-      if (settled.state === 'waiting') throw Object.assign(new Error('completion review unavailable'), { code: 'completion-review-unavailable' })
-      last = { title: plan.goal, state: settled.state, at: new Date().toISOString(), summary: settled.result?.summary, folder: workspace }
-      // A finished step is hers to think over, and a plan may go on.
-      host.heartbeat.nudge()
-      return { state: settled.state === 'completed' ? 'complete' : settled.state, reason: settled.result?.reason ?? undefined }
+      budget.throwIfAborted()
+      if (!switcher.signal.aborted) return result(ordinary, made.session, made.structured, made.state === 'complete')
     } catch (error) {
-      // A mind action's own failure code (MindError), or the one this round gave.
-      const code = (error as { detail?: { code?: string } }).detail?.code ?? (error as { code?: string }).code
+      if (!switcher.signal.aborted || budget.aborted || (error as Error)?.message === 'helper-drain-failed') throw error
+    } finally {
+      if (roomId) orch.clearWork(roomId)
+    }
+    // Helper disposal drains its calls. No WeChat query can reach the persisted session.
+    orch.runner.assertIdle(ordinary)
+  }
+  budget.throwIfAborted()
+  if (launches >= limit) fail('budget-exhausted')
+  const boundary = creationBoundary(host, managed, roots, undefined, true)
+  if (!sources.size && prior.length) prior.forEach(id => sources.add(id))
+  refs.registerCreationDir(managed, [...sources], runId)
+  const readWechat = async (term: string, abort: AbortSignal) => {
+    abort.throwIfAborted()
+    if (!archive?.isEnabled()) return fail('unsupported')
+    const { source_ids, observations: _, ...answer } = await archive.query({ op: 'search', query: term,
+      record_observation: true, run_id: runId })
+    abort.throwIfAborted()
+    const observed = ids.min(1).parse(source_ids)
+    for (const id of observed) {
+      if (host.model.erased.has(id)) fail('source-erased')
+      sources.add(id)
+    }
+    refs.appendCreationDirSources(managed, observed)
+    return { text: JSON.stringify(answer), sourceIds: observed }
+  }
+  const release = await orch.slots.acquire('kin-ephemeral', runId, budget)
+  try {
+    budget.throwIfAborted()
+    onStarted()
+    let prompt = SWARM_BRIEF + data
+    if (query !== undefined) {
+      // Carry only authorised drafts into the in-memory turn. Never write private data back to them.
+      const draft = creationBoundary(host, ordinary, [], undefined)
+      for (const path of new Set(progress)) {
+        if (path) prompt += '\n' + JSON.stringify({ path, draft: readFileSync(guardedPath(draft, path), 'utf8') })
+      }
+      if (observedContext || query) prompt += '\n微信参考资料：' + (observedContext ?? (await readWechat(query, budget)).text)
+    }
+    if (!sources.size && !canQuery) fail('creation-anomalous-dependency')
+    const made = await orch.ephemeral.run({ runId, workId: runId, signal: budget, model, prompt,
+      boundary, sourceIds: [...sources], creation: { directory: root, planHash, stepHash, schema: CREATION_EPHEMERAL_SCHEMA },
+      readWechat: canQuery ? readWechat : undefined })
+    budget.throwIfAborted()
+    made.sourceIds.forEach(id => sources.add(id))
+    return result(managed, made.thread_id, made.structured, true, made.files)
+  } finally { release() }
+}
+
+export function creating(host: Host, run: Helpers, skillsDir?: string, orchestrator?: Orchestrator) {
+  const { mind } = host
+  const settings = () => host.load<{ creation_directory?: string; companion?: { shared_session?: boolean } }>('mind-config.json', {})
+  const root = settings().creation_directory?.trim() || join(host.config.dataDir, 'KIN', 'creations')
+  const owner = 'kin-creator-' + randomBytes(4).toString('hex')
+  const pending = pendingReviews(host)
+  let current: { runId: string; title: string; since: string; stop: AbortController; sources: Set<string>; done: Promise<void> } | null = null
+  let last: ReturnType<Outing['last']> = null
+  let lastSources = new Set<string>()
+  let closed = false
+  host.ctx.effect(() => () => { closed = true; current?.stop.abort('host-closing') }, 'kin creation')
+  host.onForgot?.(async erasedIds => {
+    const hit = (sources: Set<string>) => erasedIds.some(id => sources.has(id))
+    const active = current
+    const affected = active && (hit(active.sources) || host.sensitiveRefs.listSensitiveCreationEntries()
+      .some(d => d.runId === active.runId && hit(new Set(d.dirSourceIds))))
+    if (affected) {
+      active.title = ''
+      active.stop.abort('source-erased')
+    }
+    if (hit(lastSources)) { last = null; lastSources.clear() }
+    pending.remove(e => hit(new Set([...e.runtime_source_ids, ...e.artifacts.flatMap(a => a.source_ids)])))
+    if (affected) await active.done
+  })
+
+  async function execute(fence: Fence, until: number, title: string, sources: Set<string>,
+    make: (signal: AbortSignal, check: () => void) => Promise<{ entry?: Review; failed?: object; workspace: string }>,
+    resume = false) {
+    const stop = new AbortController()
+    const { signal } = stop
+    let finish!: () => void
+    const done = new Promise<void>(resolve => { finish = resolve })
+    current = { runId: fence.run_id, title, since: new Date().toISOString(), stop, sources, done }
+    const lease = keepLease(host, fence, stop, until)
+    const timeout = setTimeout(() => stop.abort('creation-lease-aborted'), TIMEOUT_MS)
+    timeout.unref()
+    const drop = () => pending.remove(e => e.runId === fence.run_id)
+    let intent: Review | undefined
+    let reviewing = false
+    let interruption: Promise<unknown> | undefined
+    const interrupt = (reason: string) => {
+      const resumeLater = reason === 'completion-review-unavailable' && intent
+      return interruption ??= mind.call('plan-interrupt', { ...fence, reason, runtime_source_ids: [...sources],
+        ...(resumeLater ? { resumable_review: true, artifacts: resumeLater.artifacts } : {}) })
+        .catch(error => host.log('creation interrupt: ' + String(error)))
+    }
+    signal.addEventListener('abort', () => {
+      if (reviewing) void interrupt(String(signal.reason))
+    }, { once: true })
+    try {
+      if (closed) stop.abort('host-closing')
+      lease.check()
+      host.heartbeat.note('creation', { state: 'running' })
+      const { entry, failed, workspace } = await make(signal, lease.check)
+      lease.check()
+      if (entry) {
+        pending.put(entry)
+        intent = entry
+      }
+      for (let attempt = 0; ; attempt++) {
+        lease.check()
+        let result = failed
+        if (entry) {
+          const { receipt, artifacts, runtime_source_ids, sensitive, produced_at } = entry
+          result = { ...reviewInput(host, entry), state: 'produced', receipt, artifacts, runtime_source_ids, sensitive, produced_at }
+        }
+        reviewing = true
+        const settled = await mind.run('plan-result', { ...fence, ...(resume ? { resume_review: true } : {}), result }, undefined, signal)
+        signal.throwIfAborted()
+        if (settled.state === 'waiting') {
+          if (attempt >= REVIEW_RETRIES) fail('completion-review-unavailable')
+          await sleepWithAbort(RENEW_MS, signal)
+          continue
+        }
+        if (settled.result?.resume_action !== 'review-existing-artifacts') drop()
+        last = { title, state: settled.state, at: new Date().toISOString(), summary: settled.result?.summary, folder: workspace }
+        lastSources = new Set([...sources, ...(settled.result?.source_ids ?? [])])
+        host.heartbeat.nudge()
+        return { state: settled.state === 'completed' ? 'complete' : settled.state, reason: settled.result?.reason ?? undefined }
+      }
+    } catch (error) {
+      const e = error as { detail?: { code?: string }; code?: string }
+      const code = signal.aborted ? signal.reason : e?.detail?.code ?? e?.code
       const reason = typeof code === 'string' && /^[a-z0-9][a-z0-9-]{0,79}$/.test(code) ? code : 'creation-executor-failed'
-      await mind.call('plan-interrupt', { ...fence, reason }).catch(() => {})
+      // A lost response can mean Core already committed. Reconcile it before another claim.
+      if (intent && reviewing && !signal.aborted && !conflict(error) && reason !== 'completion-review-unavailable')
+        return { state: 'waiting', reason: 'completion-review-unavailable' }
+      if (reason !== 'completion-review-unavailable') drop()
+      await interrupt(reason)
       return { state: 'interrupted', reason }
     } finally {
-      clearInterval(renew)
+      lease.close()
+      clearTimeout(timeout)
       current = null
+      finish()
     }
+  }
+
+  async function recoverReviews() {
+    await host.ready
+    await host.swarmRecoveryReady?.()
+    if (current || closed) return true
+    const entries = pending.list()
+    if (!entries.length) return false
+    if (settings().companion?.shared_session && entries.some(e => e.receipt.executor === 'kin-swarm')) return true
+    const answer = await pending.recover(entries, false)
+    const held = new Set(answer.still_leased.map(item => typeof item === 'string' ? item : item.id))
+    for (const entry of pending.list()) {
+      if (held.has(entry.runId)) continue
+      const token = answer.resumable_reviews.find(a => a.run_id === entry.runId)
+      const drop = () => pending.remove(e => e.runId === entry.runId)
+      if (!token || (token.plan_id && token.plan_id !== entry.planId) || (token.step_id && token.step_id !== entry.stepId)) {
+        drop()
+        continue
+      }
+      const fence = { run_id: entry.runId, owner: token.owner, fence: token.fence }
+      const sources = new Set(entry.runtime_source_ids)
+      if ([...sources].some(id => host.model.erased.has(id))) { drop(); continue }
+      if (entry.sensitive) {
+        const { deleted } = await mind.call<{ deleted: string[] }>('deleted-sources', { source_ids: [...sources] })
+        if (deleted.length) { await host.forgot(deleted); drop(); continue }
+      }
+      let valid = false
+      try { valid = await verifyReview(host, entry, root) }
+      catch { host.log('creation: original review inputs unavailable') }
+      if (!valid) { drop(); continue }
+      if (closed || !pending.list().some(e => e.runId === entry.runId)) continue
+      await execute(fence, Date.now() + 120_000, '创作评审', sources, async () => ({
+        workspace: entry.workspace, entry: { ...entry, owner: token.owner, fence: token.fence },
+      }), true)
+    }
+    return pending.list().length > 0
+  }
+
+  let recovering: Promise<boolean> | undefined
+  function resumePendingCreationReviews() {
+    return recovering ??= recoverReviews().finally(() => { recovering = undefined })
+  }
+  if (orchestrator) void resumePendingCreationReviews().catch(error => host.log('creation recovery: ' + String(error)))
+
+  host.heartbeat.every('creation', async () => {
+    if (await resumePendingCreationReviews() || closed) return
+    const config = orchestrator?.config()
+    const swarm = config?.swarmEnabled && config.applyToCreation ? orchestrator : undefined
+    if (swarm && settings().companion?.shared_session) return { state: 'unsupported', reason: 'shared-session' }
+    const sent = Date.now()
+    const claimed = await mind.call<Claimed>('plan-claim', { actor: 'create', owner })
+    if (claimed.state !== 'claimed') return
+    const { run: lease, plan, step, provenance } = claimed
+    const fence = { run_id: lease.id, owner, fence: lease.fence }
+    const until = claimed.lease_until ?? lease.lease_until
+    const sources = new Set<string>()
+    return execute(fence, until == null ? sent + 90_000 : until * 1000, plan.goal, sources, async (signal, check) => {
+      if (provenance?.anomalous_dependency || provenance?.anomalous_required_evidence ||
+          (swarm && provenance !== undefined && (!provenance || typeof provenance !== 'object' || Array.isArray(provenance))))
+        fail('creation-anomalous-dependency')
+      for (const list of [provenance?.source_ids, provenance?.input_source_ids, provenance?.inherited_source_ids, provenance?.sensitive_source_ids]) {
+        if (list === undefined) continue
+        if (!ids.safeParse(list).success) fail('creation-anomalous-dependency')
+        list.forEach(id => sources.add(id))
+      }
+      const begun = Date.now()
+      const watch = normalizeWorkspaceConfig(host.load<WorkspaceWatchConfig>(WORKSPACE_WATCH_FILE, DEFAULT_WORKSPACE_WATCH))
+      watch.roots = sanitizeExploreRoots(watch.roots, host.config.dataDir)
+      const activity = scanWorkspaceActivity(watch, { blockedDirs: [canonicalPath(host.config.dataDir)] })
+      let started = false
+      const onStarted = () => {
+        if (started || signal.aborted) return
+        started = true
+        void mind.call('plan-started', fence).catch(error => host.log('creation start not recorded: ' + String(error)))
+      }
+      check()
+      const classic = async () => {
+        const workspace = join(root, digest(plan.id), digest(step.id))
+        mkdirSync(workspace, { recursive: true, mode: 0o700 })
+        const wechat = host.ctx.get?.('kinWechatArchive')?.pulseSnapshot()
+        const payload = creationPrompt(claimed, activity)
+        const made = await runWithWechat(host, run, {
+          label: '创作：' + plan.goal, cwd: workspace, timeoutMs: TIMEOUT_MS, signal, onStarted,
+          outputSchema: CREATION_SCHEMA, artifactBounds,
+          readOnlyRoots: watch.enabled ? watch.roots : [], writableDirs: skillsDir ? [workspace, skillsDir] : [workspace],
+          allowBash: true, prompt: BRIEF + (skillsDir ? '\n' + skillsGuide(skillsDir) + '\n' : '') +
+            JSON.stringify({ ...payload, ...(wechat ? { wechat_events_pulse: wechat } : {}) }),
+        })
+        return { workspace, complete: made.state === 'complete', structured: made.structured, files: undefined,
+          receipt: { executor: 'dsh-helper', model: 'kin/task', thread_id: made.session,
+            ...(made.wechatReads?.length ? { wechat_reads: made.wechatReads } : {}) } }
+      }
+      const made = swarm ? await runSwarm(host, run, swarm, claimed, canonicalPath(root), activity, sources, signal, onStarted, skillsDir)
+        : await classic()
+      check()
+      const { workspace, files } = made
+      const sensitive = !!files
+      const receipt = { ...made.receipt, run_id: lease.id, workspace, exit_code: made.complete ? 0 : null, elapsed_ms: Date.now() - begun }
+      if (swarm && !sensitive) {
+        const paths = (made.structured as { artifacts?: unknown })?.artifacts
+        const boundary = creationBoundary(host, workspace, [])
+        if (Array.isArray(paths)) for (const path of paths) guardedPath(boundary, path)
+      }
+      const checked = await inspectCreationOutputAsync(made.structured, workspace, lease.id, receipt)
+      check()
+      if (!checked.ok || !made.complete) return { workspace, failed: { state: 'failed',
+        reason: !made.complete || checked.ok ? 'native-run-incomplete' : checked.reason,
+        receipt, checkpoint: workspace, runtime_source_ids: [...sources] } }
+      const { summary, verification, remaining, produced_at } = checked.result
+      const runtime_source_ids = [...sources]
+      const artifacts = checked.result.artifacts.map(a => {
+        const file = files?.find(f => f.absPath === a.path && f.relativePath === a.relative)
+        if (sensitive && (!file || !file.sourceIds.length || file.sourceIds.some(id => !sources.has(id)))) fail('creation-anomalous-dependency')
+        return { ...a, source_ids: file?.sourceIds ?? runtime_source_ids, per_artifact_provenance: !!file, sensitive }
+      })
+      const protect = (value: string) => host.sensitiveRefs.put(value, runtime_source_ids, 'creation-review')
+      const entry = review.parse({ runId: lease.id, owner, fence: lease.fence, planId: plan.id, stepId: step.id,
+        workspace, receipt, artifacts, runtime_source_ids, produced_at, sensitive,
+        summary: sensitive ? protect(summary) : summary,
+        verification: sensitive ? protect(JSON.stringify(verification)) : verification,
+        remaining: sensitive ? protect(JSON.stringify(remaining)) : remaining })
+      return { entry, workspace }
+    })
   }, { everyMinutes: 2 })
 
   return {
-    current: () => (current ? { title: current.title, since: current.since } : null),
+    current: () => (current && !current.stop.signal.aborted ? { title: current.title, since: current.since } : null),
     last: () => last,
     stop: () => current?.stop.abort('owner-stop'),
+    resumePendingCreationReviews,
   }
 }
 
@@ -201,7 +699,8 @@ function classifyInvalidCreation(value: unknown) {
 function validateArtifactFiles(value: unknown, workspace: string) {
   const answer = value as { summary?: unknown; artifacts?: unknown; verification?: unknown; remaining?: unknown } | undefined
   const paths = answer?.artifacts
-  if (!answer || typeof answer.summary !== 'string' || !Array.isArray(paths) || !paths.length || paths.length > 24) return undefined
+  if (!answer || typeof answer.summary !== 'string' || !Array.isArray(paths) ||
+      paths.length < artifactBounds.min || paths.length > artifactBounds.max) return undefined
   const base = realpathSync(workspace)
   const seen = new Set<string>()
   let total = 0
@@ -214,7 +713,9 @@ function validateArtifactFiles(value: unknown, workspace: string) {
     } catch {
       return undefined
     }
-    const size = statSync(file)
+    if (file !== resolve(base, path)) return undefined
+    const size = lstatSync(file)
+    if (size.nlink !== 1) return undefined
     total += size.size
     if (!file.startsWith(base + sep) || seen.has(file) || !size.isFile() || !size.size || total > 128 * 1024 * 1024) return undefined
     seen.add(file)

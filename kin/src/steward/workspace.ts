@@ -1,0 +1,217 @@
+import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
+import { dirname, isAbsolute, join, matchesGlob, relative, resolve, sep } from 'node:path'
+import { tmpdir } from 'node:os'
+import { randomUUID } from 'node:crypto'
+import type { PromptPresentation } from '@deepseek-ai/dsh-system-prompt'
+import { expandRootPath, hasSensitiveSegment, isSafeReadablePath as checkFile } from './workspace-watch.js'
+
+/** Resolve prospective files too. A dangling link is not a missing directory. */
+export function canonicalPath(path: string): string {
+  const p = resolve(expandRootPath(path))
+  const tail: string[] = []
+  let parent = p
+  while (!lstatSync(parent, { throwIfNoEntry: false })) {
+    if (dirname(parent) === parent) throw Error('path-unresolvable')
+    tail.unshift(parent.slice(dirname(parent).length).replace(/^\/+/, ''))
+    parent = dirname(parent)
+  }
+  return join(realpathSync(parent), ...tail)
+}
+
+export function inside(path: string, root: string) {
+  const rel = relative(root, path)
+  return !isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep)
+}
+export function intersects(a: string, b: string) {
+  const fold = (s: string) => process.platform === 'darwin' ? s.normalize('NFC').toLowerCase() : s
+  return inside(fold(a), fold(b)) || inside(fold(b), fold(a))
+}
+
+export type WriteScope = 'workspace-sandbox' | 'strict-roots-only'
+export interface ExecutionBoundary {
+  workspaceRoot: string
+  lockRoot?: string
+  dataDir: string
+  readableRoots: readonly string[]
+  writableRoots: readonly string[]
+  readOnlyRoots?: readonly string[]
+  blockedDirs?: readonly string[]
+  exemptDirs?: readonly string[]
+  protectedRoots?: readonly string[]
+  inputsDir?: string
+  writeScope: WriteScope
+  strictIsolation: boolean
+  network: boolean
+  allowShell: boolean
+  allowExternalEffects: boolean
+  tainted?: 'wechat-sensitive' | false
+  requireErasableStorage?: boolean
+}
+
+export function checkEffectiveWritableRootOverlap(effectiveWritableRoots: readonly string[], protectedRoots: readonly string[]) {
+  const roots = [...new Set([...effectiveWritableRoots, '/tmp', tmpdir()].map(canonicalPath))]
+  for (const path of protectedRoots.map(canonicalPath)) {
+    if (roots.some(root => intersects(root, path))) throw Error('sandbox-writable-overlap')
+  }
+  return roots
+}
+
+type GuardOptions = Pick<ExecutionBoundary, 'blockedDirs' | 'exemptDirs' | 'tainted' | 'requireErasableStorage'> & { dataDir?: string; workspaceRoot?: string }
+export function isSafeReadablePath(path: string, roots: readonly string[], options: GuardOptions = {}) {
+  const deny = { ok: false, reason: 'protected-runtime-directory-blocked', realPath: undefined }
+  try {
+    const allowSensitive = (options.tainted || options.requireErasableStorage) &&
+      options.workspaceRoot && hasSensitiveSegment(expandRootPath(options.workspaceRoot))
+    const result = checkFile(path, roots, allowSensitive ? { allowKinSensitiveUnder: options.workspaceRoot } : undefined)
+    if (!result.ok || !result.realPath) return result
+    const target = canonicalPath(path)
+    const lexical = resolve(expandRootPath(path))
+    const workspace = options.workspaceRoot && canonicalPath(options.workspaceRoot)
+    const data = options.dataDir && canonicalPath(options.dataDir)
+    const blocks = [...(options.blockedDirs ?? [])]
+    if (data) blocks.push(data, join(data, 'swarm-state'))
+    if (workspace) blocks.push(join(workspace, '.kin-context'))
+    for (const p of [lexical, target]) {
+      if (p.split(sep).some(part => /^(?:\.kin-context|\.git|swarm-state)$/i.test(part))) return deny
+      for (const block of blocks) {
+        const b = canonicalPath(block)
+        if (!inside(p, b) && !inside(p, resolve(expandRootPath(block)))) continue
+        // Only a specifically authorised child of dataDir may cross its enclosing fence.
+        if (b === data && options.exemptDirs?.some(dir => {
+          const ex = canonicalPath(dir)
+          const skills = join(data, 'KIN', 'skills')
+          const authorized = ex === skills ? !options.tainted && !options.requireErasableStorage
+            : workspace && inside(ex, workspace)
+          return authorized && ex !== data && inside(ex, data) && inside(target, ex)
+        })) continue
+        return deny
+      }
+    }
+    if (target !== result.realPath) return deny
+    const stat = lstatSync(target, { throwIfNoEntry: false })
+    if (stat && !(stat.isDirectory() || (stat.isFile() && stat.nlink === 1))) return deny
+    return result
+  } catch (error) {
+    return { ...deny, reason: (error as NodeJS.ErrnoException).code ?? 'path-unresolvable' }
+  }
+}
+
+export function guardedPath(boundary: ExecutionBoundary, path: string, write = false) {
+  if (!path?.trim()) throw Error('empty-path')
+  const candidate = resolve(boundary.workspaceRoot, path)
+  if (write && boundary.tainted) throw Error('managed-output-required')
+  const result = isSafeReadablePath(candidate, write ? boundary.writableRoots : boundary.readableRoots, boundary)
+  if (!result.ok || !result.realPath) throw Error(result.reason)
+  const target = result.realPath
+  if (write && [...(boundary.readOnlyRoots ?? []), ...(boundary.inputsDir ? [boundary.inputsDir] : [])]
+    .some(r => inside(target, canonicalPath(r)))) throw Error('read-only')
+  return target
+}
+
+export function validateReadImagePath(args: { file_path: string }, boundary: ExecutionBoundary) {
+  const path = guardedPath(boundary, args.file_path)
+  if (!lstatSync(path).isFile()) throw Error('not-file')
+  return path
+}
+
+export interface SearchRequest { path?: string; glob?: string; grep?: string }
+export function workSearchFiles(args: SearchRequest, boundary: ExecutionBoundary, signal?: AbortSignal) {
+  const root = guardedPath(boundary, args.path ?? '.')
+  const hits: { path: string; line?: number; text?: string }[] = []
+  function visit(dir: string) {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      signal?.throwIfAborted()
+      const file = join(dir, entry.name)
+      if (entry.isSymbolicLink()) continue
+      const checked = isSafeReadablePath(file, boundary.readableRoots, boundary)
+      if (!checked.ok || checked.realPath !== file) continue
+      if (entry.isDirectory()) { visit(file); continue }
+      const path = relative(root, file)
+      if (!entry.isFile() || (args.glob && !matchesGlob(path, args.glob))) continue
+      if (!args.grep) hits.push({ path })
+      else {
+        const bytes = readFileSync(file)
+        if (!bytes.includes(0)) bytes.toString().split(/\r?\n/).forEach((text, i) => {
+          if (text.includes(args.grep!)) hits.push({ path, line: i + 1, text })
+        })
+      }
+    }
+  }
+  visit(root)
+  return hits
+}
+
+/** Pass only names registered by the isolated preset, never deployment variables. */
+export function filterSystemPromptSections(assembly: PromptPresentation, allowed: readonly string[] = ['harness:identity', 'deployment:persona-prefix', 'kin-swarm-isolated']): PromptPresentation {
+  return { sections: assembly.sections.filter(s => allowed.includes(s.name) && !/mcp|agents\.md|global/i.test(s.name)),
+    contexts: [], variables: { model: assembly.variables.model } }
+}
+
+type Release = () => void
+type Waiter = { roots: string[]; start: () => void; cancel: (reason: unknown) => void }
+export class WorkspaceCoordinator {
+  private readonly held = new Set<string>()
+  private readonly blocked = new Set<string>()
+  private readonly queue: Waiter[] = []
+
+  quarantine(root: string) { this.blocked.add(canonicalPath(root)); this.drain() }
+  recovered(root: string) { this.blocked.delete(canonicalPath(root)); this.drain() }
+
+  acquire(lockRoot: string | readonly string[], signal?: AbortSignal): Promise<Release> {
+    const roots = [...new Set((typeof lockRoot === 'string' ? [lockRoot] : lockRoot).map(canonicalPath))]
+    return new Promise((accept, reject) => {
+      signal?.throwIfAborted()
+      if (!roots.length) throw Error('missing-lock-root')
+      const abort = () => entry.cancel(signal!.reason)
+      const remove = () => {
+        this.queue.splice(this.queue.indexOf(entry), 1)
+        signal?.removeEventListener('abort', abort)
+      }
+      const entry: Waiter = { roots,
+        cancel: error => { remove(); reject(error); this.drain() },
+        start: () => {
+          remove()
+          roots.forEach(r => this.held.add(r))
+          let active = true
+          accept(() => {
+            if (!active) return
+            active = false
+            roots.forEach(r => this.held.delete(r))
+            this.drain()
+          })
+        },
+      }
+      signal?.addEventListener('abort', abort, { once: true })
+      this.queue.push(entry)
+      this.drain()
+    })
+  }
+  private drain() {
+    const busy = [...this.held]
+    for (const item of [...this.queue]) {
+      const overlaps = (r: string) => item.roots.some(p => intersects(p, r))
+      if ([...this.blocked].some(overlaps)) return item.cancel(Error('recovery-conflict'))
+      if (!busy.some(overlaps)) item.start()
+      busy.push(...item.roots)
+    }
+  }
+  async withLock<T>(root: string | readonly string[], action: () => T | Promise<T>, signal?: AbortSignal) {
+    const release = await this.acquire(root, signal)
+    try { signal?.throwIfAborted(); return await action() } finally { release() }
+  }
+}
+export const workspaceCoordinator = new WorkspaceCoordinator()
+
+/** Synchronous read/replace sections are indivisible on the host event loop. */
+export function readState<T>(path: string, schema: { parse(input: unknown): T }, initial: T): T {
+  const stat = lstatSync(path, { throwIfNoEntry: false })
+  if (!stat) return initial
+  if (!stat.isFile() || stat.nlink !== 1) throw Error('recovery-conflict')
+  return schema.parse(JSON.parse(readFileSync(path, 'utf8')))
+}
+export function saveState(path: string, state: unknown) {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
+  const tmp = path + '.' + randomUUID()
+  writeFileSync(tmp, JSON.stringify(state), { flag: 'wx', mode: 0o600, flush: true })
+  renameSync(tmp, path)
+}

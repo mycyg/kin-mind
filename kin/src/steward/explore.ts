@@ -7,6 +7,8 @@
  */
 import { existsSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { sanitizeExploreRoots } from '../fs-picker.js'
+import { canonicalPath } from './workspace.js'
 import type { Host } from '../index.js'
 import { runWithWechat, type Helpers } from './helpers.js'
 import { DEFAULT_WORKSPACE_WATCH, normalizeWorkspaceConfig, scanWorkspaceActivity, WORKSPACE_WATCH_FILE, type WorkspaceWatchConfig } from './workspace-watch.js'
@@ -51,9 +53,11 @@ export function exploring(host: Host, run: Helpers, skillsDir?: string): Outing 
   let current: ReturnType<Outing['current']> = null
   let last: ReturnType<Outing['last']> = null
 
-  const readWatchConfig = () => normalizeWorkspaceConfig(
-    typeof host.load === 'function' ? host.load<WorkspaceWatchConfig>(WORKSPACE_WATCH_FILE, DEFAULT_WORKSPACE_WATCH) : DEFAULT_WORKSPACE_WATCH,
-  )
+  const readWatchConfig = () => {
+    const watch = normalizeWorkspaceConfig(typeof host.load === 'function'
+      ? host.load<WorkspaceWatchConfig>(WORKSPACE_WATCH_FILE, DEFAULT_WORKSPACE_WATCH) : DEFAULT_WORKSPACE_WATCH)
+    return { ...watch, roots: sanitizeExploreRoots(watch.roots, host.config.dataDir) }
+  }
 
   host.ctx.effect(() => host.bridge.serve('/v1/kin/helper', async (body, signal) => {
     const watchCfg = readWatchConfig()
@@ -94,7 +98,7 @@ export function exploring(host: Host, run: Helpers, skillsDir?: string): Outing 
         return { state: 'interrupted', reason: 'budget-elapsed' }
       }
       const watchCfg = readWatchConfig()
-      const workspaceActivity = watchCfg.enabled && watchCfg.roots.length ? scanWorkspaceActivity(watchCfg) : null
+      const workspaceActivity = scanWorkspaceActivity(watchCfg, { blockedDirs: [canonicalPath(host.config.dataDir)] })
       const wechat = host.ctx.get?.('kinWechatArchive')?.pulseSnapshot()
       const result = await host.mind.run('explore', {
         ...(wechat ? { wechat_events_pulse: wechat } : {}),

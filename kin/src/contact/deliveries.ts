@@ -11,6 +11,7 @@
  *   writing, each finished paragraph its next part (`extend`), and the finished message finds it by that step.
  */
 import type { Address, Part, Sent, Transport } from '../channels/transport.js'
+import { isKinRef, KIN_REF_PREFIX, WITHDRAWN } from '../sensitive-refs.js'
 import type { Host } from '../index.js'
 
 export type State = 'pending' | 'accepted' | 'unknown' | 'cancelled' | 'needs-review'
@@ -26,6 +27,7 @@ export interface Delivery {
   transport: string
   to: Address
   parts: Part[]
+  sensitiveSourceIds?: string[]
   /** What became of each part tried so far, in order. */
   sent: Sent[]
   state: State
@@ -91,6 +93,44 @@ export class Deliveries {
     private readonly settled: (delivery: Delivery) => Promise<void>,
   ) {
     this.all = host.load<Record<string, Delivery>>(FILE, {})
+    host.onForgot?.(async ids => {
+      const erased = new Set(ids)
+      const cancelled: Promise<unknown>[] = []
+      for (const delivery of this.list()) {
+        const deps = delivery.sensitiveSourceIds ?? host.sensitiveRefs.sourceIdsIn(delivery.parts)
+        if (!deps.some(id => erased.has(id))) continue
+        delivery.parts = delivery.parts.map(part => 'text' in part ? { text: WITHDRAWN } : part)
+        delivery.excerpt = WITHDRAWN
+        delete delivery.sensitiveSourceIds
+        delete delivery.settlementError
+        delete delivery.reason
+        if (delivery.state === 'pending' || delivery.state === 'unknown') {
+          cancelled.push(this.cancel(delivery.id, WITHDRAWN))
+        }
+      }
+      this.save()
+      await Promise.all(cancelled)
+    })
+  }
+
+  private protect(parts: Part[], session?: string, dependencies: string[] = []) {
+    const store = this.host.sensitiveRefs
+    const active = session ? this.host.model?.sensitiveSourceIds?.get(session) : undefined
+    const sources = [...new Set([...dependencies, ...(active ?? []), ...(store?.sourceIdsIn(parts) ?? [])])]
+    if (!sources.length) return { parts }
+    const protectedParts = parts.map(part => {
+      if (!('text' in part) || isKinRef(part.text)) return part
+      const value = store.resolveText(part.text)
+      return { text: value.hadErased ? WITHDRAWN : store.put(value.text, sources, 'delivery') }
+    })
+    return { parts: protectedParts, sensitiveSourceIds: sources }
+  }
+
+  private outbound(part: Part): Part | undefined {
+    if (!('text' in part) || !part.text.includes(KIN_REF_PREFIX)) return part
+    const resolved = this.host.sensitiveRefs.resolveText(part.text)
+    if (resolved.hadErased || resolved.text.includes(KIN_REF_PREFIX)) return
+    return { text: resolved.text }
   }
 
   get sending() {
@@ -106,15 +146,17 @@ export class Deliveries {
   }
 
   /** A delivery under its own id: made once, and the same one when asked again. Its words change only while none has gone out. */
-  open(given: Pick<Delivery, 'id' | 'kind' | 'key' | 'recipient' | 'transport' | 'to' | 'parts'> & Pick<Delivery, 'fromSession' | 'notBefore' | 'written' | 'selfRelay'>): Delivery {
+  open(given: Pick<Delivery, 'id' | 'kind' | 'key' | 'recipient' | 'transport' | 'to' | 'parts'> & Pick<Delivery, 'fromSession' | 'notBefore' | 'written' | 'selfRelay' | 'sensitiveSourceIds'>): Delivery {
     const known = this.all[given.id]
     if (known && (known.sent.length || known.state !== 'pending')) return known
-    const excerpt = given.parts.map((part) => (
+    const safe = this.protect(given.parts, given.fromSession ?? given.written?.session, given.sensitiveSourceIds)
+    const firstRef = safe.parts.find(part => 'text' in part && isKinRef(part.text))
+    const excerpt = firstRef && 'text' in firstRef ? firstRef.text : safe.parts.map((part) => (
       'text' in part ? part.text
         : part.stickerId ? `[表情包${part.label ? '：' + part.label : ''}]`
         : `[${PART_WORDS[part.kind]}]`
     )).join(' ').slice(0, 80)
-    this.all[given.id] = { ...given, sent: [], state: 'pending', at: known?.at ?? new Date().toISOString(), excerpt }
+    this.all[given.id] = { ...given, ...safe, sent: [], state: 'pending', at: known?.at ?? new Date().toISOString(), excerpt }
     this.save()
     return this.all[given.id]!
   }
@@ -150,7 +192,13 @@ export class Deliveries {
   extend(id: string, parts: Part[]): Delivery {
     const delivery = this.all[id]!
     if (!parts.length || delivery.withdrawn) return delivery
-    delivery.parts.push(...parts)
+    const safe = this.protect(parts, delivery.fromSession ?? delivery.written?.session, delivery.sensitiveSourceIds)
+    delivery.parts.push(...safe.parts)
+    if (safe.sensitiveSourceIds) {
+      delivery.sensitiveSourceIds = safe.sensitiveSourceIds
+      const ref = safe.parts.find(part => 'text' in part && isKinRef(part.text))
+      if (ref && 'text' in ref && !isKinRef(delivery.excerpt)) delivery.excerpt = ref.text
+    }
     if (delivery.state === 'accepted') delivery.state = 'pending'
     this.save()
     return delivery
@@ -325,7 +373,13 @@ export class Deliveries {
         if (delivery.withdrawn) return this.close(delivery)
         if (!may()) return delivery
       }
-      const sent: Sent = await transport.send(delivery.to, delivery.parts[index]!, partId(delivery, index))
+      const part = this.outbound(delivery.parts[index]!)
+      if (!part) {
+        delivery.withdrawn = true
+        delivery.reason = WITHDRAWN
+        return this.close(delivery)
+      }
+      const sent: Sent = await transport.send(delivery.to, part, partId(delivery, index))
         .catch((error: Error) => ({ state: 'unknown', reason: error.message }))
       if (sent.state === 'failed') {
         if (delivery.withdrawn) return this.close(delivery)
@@ -344,6 +398,9 @@ export class Deliveries {
         return this.finish(delivery, delivery.sent.length ? 'needs-review' : 'cancelled')
       }
       delivery.sent.push(sent)
+      if (delivery.withdrawn && sent.state === 'unknown' && delivery.reason === WITHDRAWN) {
+        return this.finish(delivery, 'cancelled')
+      }
       if (sent.state === 'accepted') delivery.acceptedAt ??= new Date().toISOString()
       delivery.tries = 0
       delete delivery.retryAt
@@ -382,6 +439,7 @@ export class Deliveries {
     let answer: Sent = transport?.check
       ? await transport.check(delivery.to, partId(delivery, index)).catch(() => ({ state: 'unknown' as const }))
       : { state: 'unknown' }
+    if (delivery.state !== 'unknown') return
     if (answer.state === 'unknown' && answer.expired) {
       if (answer.reason) delivery.reason = answer.reason
       return void await this.finish(delivery, 'needs-review')
@@ -393,8 +451,11 @@ export class Deliveries {
     if (answer.state === 'unknown' && transport && may() && (delivery.retries ?? 0) < TRIES) {
       delivery.retries = (delivery.retries ?? 0) + 1
       this.save()
-      const retried = await transport.send(delivery.to, delivery.parts[index]!, partId(delivery, index), true)
+      const part = this.outbound(delivery.parts[index]!)
+      if (!part) return void await this.cancel(delivery.id, WITHDRAWN)
+      const retried = await transport.send(delivery.to, part, partId(delivery, index), true)
         .catch((error: Error): Sent => ({ state: 'unknown', reason: error.message }))
+      if (delivery.state !== 'unknown') return
       if (retried.state === 'unknown' && retried.expired) {
         if (retried.reason) delivery.reason = retried.reason
         return void await this.finish(delivery, 'needs-review')

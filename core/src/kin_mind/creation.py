@@ -36,26 +36,199 @@ def _is_transient_review_error(error: Exception) -> bool:
     return False
 
 
+def check_sources(conn, scope, run, result, *, plan=None):
+    """Rebuild actual input closures, including reads made after the claim."""
+    from .decision_context import SourceGraph
+    from .erasure import seen
+
+    graph = SourceGraph(conn, scope)
+    refs = [run["decision"]["evidence"], run.get("shown", []), result.get("evaluated_sources", [])]
+    if plan:
+        refs.append(plan["evidence"])
+    ids = graph.named(refs)
+    ids.update(run.get("source_ids", []))
+    ids.update(run.get("runtime_source_ids", []))
+    ids.update(result.get("source_ids", []))
+    ids.update(result.get("runtime_source_ids", []))
+    ids.update(result.get("evidence_ids", []))
+    independent = {}
+    for index, art in enumerate(result.get("artifacts", [])):
+        own = art.get("source_ids", [])
+        if not isinstance(own, list) or not all(isinstance(i, str) and i.startswith("src_") for i in own):
+            raise Conflict("Invalid artifact dependencies", code="creation-anomalous-dependency")
+        ids.update(own)
+        if art.get("per_artifact_provenance") is True and "source_ids" in art:
+            independent[index] = graph.resolve(own)
+    if not all(isinstance(i, str) and i for i in ids):
+        raise Conflict("Invalid creation dependencies", code="creation-anomalous-dependency")
+    sources = graph.resolve(ids)
+    if (sources is None or None in independent.values()
+            or seen(conn, ids, run.get("tombstone_mark")) != ids):
+        raise Conflict("Creation dependencies unavailable", code="creation-anomalous-dependency")
+    return sorted(sources), independent
+
+
+def _identity():
+    from . import recipient
+    from .companion_view import ACTIVE_VIEW
+    return {"actor": "agent:kin", "speaker_person_id": "agent:kin", "recipient_person_id": recipient.current(),
+            "conversation_key": ACTIVE_VIEW.get().conversation if ACTIVE_VIEW.get() else None}
+
+
+def backfill(mind, run_id):
+    """Both normal settlement and crash recovery use the committed, erasable row."""
+    from . import recipient
+    from .actions import ActionEvents
+    from .memory import MemoryContinuity
+    from .plans import AutonomousPlans
+    from .play import after_activity
+    from .reinforcement import record
+
+    plans, memory = AutonomousPlans(mind), MemoryContinuity(mind)
+    scope = mind.scope.key()
+    event_id = memory._id("runtime", run_id + ":result")
+
+    def read(conn):
+        row = conn.execute("SELECT data FROM mind_plan_runs WHERE scope=? AND " + recipient.predicate() +
+                           " AND id=?", (scope, run_id)).fetchone()
+        return json.loads(row[0])
+
+    def event(conn):
+        return conn.execute("SELECT json_extract(data,'$.source_id') FROM mind_runtime_events WHERE scope=? AND id=?",
+                            (scope, event_id)).fetchone()
+
+    with mind.engine.db.connect() as conn:
+        run = read(conn)
+        result = run["result"]
+        existing = event(conn)
+        if existing and run.get("post_settle_effects_applied") is not False:
+            return run
+        try:
+            inputs, _ = check_sources(conn, scope, run, result)
+        except Conflict:
+            # A deleted result must never be recreated from a retry payload.
+            return run
+    verified = run["state"] == "completed" and result.get("verified") is True
+    if not existing:
+        memory.ingest({**_identity(), "conversation_key": result.get("conversation_key"),
+            "id": run_id + ":result", "kind": "task-result", "at": result.get("produced_at") or run["started_at"],
+            "task_id": run_id, "text": result.get("summary"), "verified": verified,
+            "plan_id": run["plan_id"], "step_id": run["step_id"],
+            "completion_review": result.get("completion_review"), "review_receipt": result.get("review_receipt"),
+            "native_receipt": result.get("native_receipt"), "input_source_ids": inputs,
+            "shown_sources": result.get("evaluated_sources") or run.get("shown", [])})
+    if run.get("post_settle_effects_applied") is not False:
+        return run
+    with mind.engine.db.connect(write=True) as conn:
+        latest_run = read(conn)
+        if latest_run.get("post_settle_effects_applied") is not False:
+            return latest_run
+        try:
+            check_sources(conn, scope, latest_run, latest_run["result"])
+        except Conflict:
+            return latest_run
+        outcome = event(conn)
+        source_id = outcome[0] if outcome else latest_run["result"].get("source_id")
+        if not source_id:
+            return latest_run
+        plan = plans.get(conn, latest_run["plan_id"])
+        if latest_run["state"] == "completed":
+            for ref in latest_run["decision"]["evidence"]:
+                if ref.get("record_id"):
+                    record(conn, scope, ref["record_id"], run_id, "verified_task", mind.clock(),
+                           {"verified": True, "result_id": run_id, "plan_id": plan["id"]})
+        ActionEvents(mind).emit(conn, "creation-result", run_id,
+            {"evidence_ids": [source_id],
+             "agent_version": latest_run["result"].get("agent_version") or plan["agent_version"], "plan_id": plan["id"], "run_id": run_id})
+        if latest_run["state"] == "completed":
+            after_activity(conn, mind, plan["goal"])
+        latest_run["post_settle_effects_applied"] = True
+        conn.execute("UPDATE mind_plan_runs SET data=? WHERE id=? AND scope=?",
+                     (plans._row(conn, "mind_plan_runs", latest_run), run_id, scope))
+        return latest_run
+
+
+def _execution_valid(receipt, route):
+    executor = receipt.get("executor", "dsh-helper")
+    if executor not in ("kin-swarm", "dsh-helper") or type(receipt.get("exit_code")) is not int or receipt["exit_code"] != 0:
+        return False
+    model = receipt.get("model")
+    configured = receipt.get("configured_route", model if executor == "dsh-helper" else None)
+    if configured != route or not isinstance(model, str) or not model.strip():
+        return False
+    if not isinstance(receipt.get("thread_id"), str) or not receipt["thread_id"].strip():
+        return False
+    if executor == "kin-swarm":
+        if receipt["thread_id"].startswith("ephemeral_creation:") and receipt["thread_id"] != "ephemeral_creation:" + str(receipt.get("run_id")):
+            return False
+        specialists, gates = receipt.get("specialists_used"), receipt.get("gate_receipts")
+        if not isinstance(specialists, list) or not isinstance(gates, list):
+            return False
+        if not all(isinstance(x, (str, dict)) for x in specialists) or not all(isinstance(x, dict) for x in gates):
+            return False
+        swarm = receipt.get("swarm")
+        if swarm is not None:
+            if (not isinstance(swarm, dict) or set(swarm) - {"specialists", "gates"}
+                    or not isinstance(swarm.get("specialists", []), list)
+                    or not isinstance(swarm.get("gates", []), list)
+                    or not all(isinstance(x, (str, dict)) for x in swarm.get("specialists", []))
+                    or not all(isinstance(x, dict) for x in swarm.get("gates", []))):
+                return False
+        # The host reports identifiers, counters and verdicts, never specialist prose.
+        def structured(value):
+            if isinstance(value, dict):
+                return all(structured(k) and structured(v) for k, v in value.items())
+            if isinstance(value, list):
+                return all(structured(v) for v in value)
+            return (value is None or isinstance(value, (bool, int, float))
+                    or isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_./@:#+-]+", value))
+        if not structured([specialists, gates, swarm]):
+            return False
+    return True
+
+
 def accept_result(mind, config, request, provider=None):
     from .appraisal import DeepSeek
+    from .erasure import tombstoned_since
     from .memory import MemoryContinuity, fingerprint_file
     from .model_lanes import ModelAdmissionWait
     from . import recipient
-    from .companion_view import ACTIVE_VIEW
-    from .plans import AutonomousPlans
+    from .plans import AutonomousPlans, EXECUTOR_CODE
     plans, memory = AutonomousPlans(mind), MemoryContinuity(mind)
     run_id, owner, fence, result = (request[k] for k in ("run_id", "owner", "fence", "result"))
     resume_review = bool(request.get("resume_review"))
+    if request.get("runtime_source_ids"):
+        result = {**result, "runtime_source_ids": list(dict.fromkeys(
+            [*result.get("runtime_source_ids", []), *request["runtime_source_ids"]]))}
     with mind.engine.db.connect() as conn:
         row = conn.execute("SELECT data,state FROM mind_plan_runs WHERE scope=? AND "+recipient.predicate()+" AND id=?", (mind.scope.key(), run_id)).fetchone()
         if not row:
             raise Conflict("Unknown creator run", code="creation-run-unknown")
         run = json.loads(row[0])
+        if row["state"] == "completed":
+            return backfill(mind, run_id)
         if row["state"] != "running":
             saved = {a["artifact_id"]: a for a in run.get("result", {}).get("artifacts", [])}
             if any(a.get("artifact_id") in saved and any(a.get(k) != saved[a["artifact_id"]].get(k) for k in ("sha256", "bytes")) for a in result.get("artifacts", [])):
                 raise Conflict("Creation retry changed its output", code="creation-output-changed")
+            if row["state"] == "failed" and run.get("post_settle_effects_applied") is False:
+                return backfill(mind, run_id)
             if resume_review and row["state"] == "interrupted" and (run.get("result") or {}).get("resume_action") == "review-existing-artifacts":
+                original = run["result"]
+                if original.get("runtime_source_ids") and not set(original["runtime_source_ids"]) <= set(result.get("runtime_source_ids", [])):
+                    raise Conflict("Review inputs changed", code="creation-dependencies-changed")
+                expected = [a["artifact_id"] for a in original["artifacts"]
+                            if not (a.get("inspection") or {}).get("render_verified")]
+                if [a.get("artifact_id") for a in result.get("artifacts", [])] != expected:
+                    raise Conflict("Review manifest changed", code="creation-output-changed")
+                for art in result.get("artifacts", []):
+                    prior = saved.get(art.get("artifact_id"))
+                    if (prior.get("per_artifact_provenance") is True) != (art.get("per_artifact_provenance") is True):
+                        raise Conflict("Review provenance changed", code="creation-dependencies-changed")
+                _, restored = check_sources(conn, mind.scope.key(), run, result)
+                _, saved_inputs = check_sources(conn, mind.scope.key(), run, {**original, "artifacts": [saved[k] for k in expected]})
+                if restored != saved_inputs:
+                    raise Conflict("Review provenance changed", code="creation-dependencies-changed")
                 run, plan, step = plans.reopen_for_review(run_id, owner, fence)
             else:
                 return run
@@ -63,20 +236,31 @@ def accept_result(mind, config, request, provider=None):
             plan = plans.get(conn, run["plan_id"])
             step = next(s for s in plan["steps"] if s["id"] == run["step_id"])
     renewal = plans.renew(run_id, owner, fence)
-    # Every settled result names what the run rested on and what its brief showed, so a delete of
-    # any of it, in the settling write or later, takes the words the review and the summary wrote
-    # from it (CR5-MM-02).
-    base = {"run_id": run_id, "native_receipt": result.get("receipt"), "checkpoint": result.get("checkpoint") or result.get("receipt", {}).get("workspace"),
-            "evidence_ids": sorted({ref[key] for ref in run["decision"]["evidence"] for key in ("source_id", "record_id")}),
-            "evaluated_sources": run.get("shown") or []}
-    if result.get("state") != "produced" or renewal["state"] != "renewed":
+    reviewable = result.get("state") == "produced" and renewal["state"] == "renewed"
+    with mind.engine.db.connect() as conn:
+        try:
+            inputs, independent = check_sources(conn, mind.scope.key(), run, result, plan=plan)
+        except Conflict:
+            if reviewable:
+                raise
+            inputs, independent = [], {}
+    shown = [*run.get("shown", []), *({"source_id": sid} for sid in inputs)]
+    base = {"run_id": run_id, "agent_version": config.get("agent_version"), "native_receipt": result.get("receipt"),
+            "checkpoint": result.get("checkpoint") or result.get("receipt", {}).get("workspace"),
+            "source_ids": inputs, "runtime_source_ids": result.get("runtime_source_ids", []),
+            "evidence_ids": sorted(set(inputs) | {r["record_id"] for r in run["decision"]["evidence"] if r.get("record_id")}),
+            "evaluated_sources": shown, "produced_at": result.get("produced_at") or run["started_at"],
+            "conversation_key": _identity()["conversation_key"]}
+    if not reviewable:
         # Preserve the executor's static failure code, not raw provider text. A successful
         # tool receipt or incomplete read provenance alone says nothing about final output.
         for key in ("reason", "failure_code"):
             value = result.get(key)
-            if isinstance(value, str) and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,79}", value):
+            if isinstance(value, str) and EXECUTOR_CODE.fullmatch(value):
                 base[key] = value
-        return plans.settle(run_id, owner, fence, state="interrupted" if result.get("state") == "interrupted" or renewal["state"] != "renewed" else "failed", result=base)
+        interrupted = result.get("state") == "interrupted" or renewal["state"] != "renewed"
+        settled = plans.settle(run_id, owner, fence, state="interrupted" if interrupted else "failed", result=base)
+        return settled if interrupted else backfill(mind, run_id)
     receipt = result.get("receipt", {})
     if config.get("companion", {}).get("shared_session"):
         native = receipt.get("native_receipt") or {}
@@ -86,7 +270,7 @@ def accept_result(mind, config, request, provider=None):
             and receipt.get("thread_id") == (native.get("fork_thread_id") if native.get("channel") == "fork" else request.get("native_review_session_id"))
             and receipt.get("model") == (request.get("native_review_profile") or {}).get("model"))
     else:
-        valid_execution = receipt.get("model") == config.get("creation_model", "gpt-6-sol") and receipt.get("exit_code") == 0
+        valid_execution = _execution_valid(receipt, config.get("creation_model", "gpt-6-sol"))
     if not valid_execution or receipt.get("run_id") != run_id or not receipt.get("thread_id"):
         raise Conflict("Native creation receipt is incomplete", code="creation-receipt-incomplete")
     root = Path(config["creation_directory"]).resolve(strict=True)
@@ -122,6 +306,13 @@ def accept_result(mind, config, request, provider=None):
                 raise Conflict("Invalid artifact content", code="creation-artifact-invalid") from error
             inspection.update(excerpt=text[:18000], excerpt_complete=len(text) <= 18000)
             inspection["content_verified"] = True
+        own = sorted(independent[index]) if index in independent else inputs
+        actual.update(source_ids=own, evaluated_sources=[{"source_id": sid} for sid in own]
+                      if index in independent else shown)
+        if index in independent:
+            actual["per_artifact_provenance"] = True
+        if artifact.get("sensitive") is True or ".kin-sensitive" in path.parts:
+            actual["sensitive"] = True
         artifacts.append({**actual, "inspection": inspection})
     # Only the trusted executor adapter supplies these receipts; creator JSON
     # cannot populate them. Verify source and rendered bytes again at the host.
@@ -150,6 +341,7 @@ def accept_result(mind, config, request, provider=None):
             width, height = struct.unpack(">II", header[16:24])
             if not 0 < width <= 4096 or not 0 < height <= 8000:
                 raise Conflict("Rendered image dimensions exceed verification budget", code="creation-render-too-large")
+            actual.update({k: source[k] for k in ("source_ids", "evaluated_sources", "per_artifact_provenance", "sensitive") if k in source})
             artifacts.append({**actual, "inspection": {"format": ".png", "content_verified": False,
                 "render_verified": True, "source_artifact_id": source["artifact_id"], "width": width, "height": height,
                 "visual_quality": "not-independently-assessed"}})
@@ -230,58 +422,54 @@ def accept_result(mind, config, request, provider=None):
         fresh = fingerprint_file(artifact["path"], artifact_id=artifact["artifact_id"])
         if any(fresh[k] != artifact[k] for k in ("sha256", "bytes")):
             raise Conflict("Creation output changed during review", code="creation-output-changed")
+
+    def inputs_lost():
+        if not base["runtime_source_ids"]:
+            return False
+        with mind.engine.db.connect() as conn:
+            return bool(tombstoned_since(conn, base["runtime_source_ids"], run.get("tombstone_mark")))
+
     current = plans.renew(run_id, owner, fence)
+    lost = inputs_lost() or bool(invalid) or current["state"] != "renewed"
     gaps = list(dict.fromkeys([*decision.step_remaining, *decision.remaining]))
-    complete = decision.complete and not gaps and bool(decision.artifact_ids) and not invalid and current["state"] == "renewed"
+    complete = decision.complete and not gaps and bool(decision.artifact_ids) and not lost
     if set(decision.artifact_ids) - {a["artifact_id"] for a in artifacts}:
         raise Conflict("Completion review cites unknown artifacts", code="creation-review-unknown-artifact")
     produced_at = result.get("produced_at") or run["started_at"]
     # One work per plan step, whichever run made its bytes (K2-20).
     work_id = memory._id("work", ["plan-step", plan["id"], step["id"]])
-    identity = {"actor": "agent:kin", "speaker_person_id": "agent:kin", "recipient_person_id": recipient.current(),
-                "conversation_key": ACTIVE_VIEW.get().conversation if ACTIVE_VIEW.get() else None}
-    placed = [memory.ingest({**identity, "id": run_id + ":artifact:" + str(index), "kind": "artifact-created", "at": produced_at,
-            "task_id": run_id, "work_id": work_id, "artifact": artifact,
-            "text": result["summary"], "input_source_ids": [r["source_id"] for r in run["decision"]["evidence"]],
-            "shown_sources": run.get("shown") or []})
-        for index, artifact in enumerate(artifacts)]
-    # The artifacts are facts whatever the plan says; the verified result is written only once
-    # the plan has accepted the completion, so a refused settlement leaves no verified result
-    # behind for recall, the behaviour chain or method learning (K2-03, K2-18).
-    artifact_source = next((entry.get("source_id") for entry in placed if entry.get("source_id")), None)
-    if not artifact_source:
-        return plans.settle(run_id, owner, fence, state="interrupted", result={**base, "verified": False,
-            "artifacts": artifacts, "completion_review": decision.model_dump(), "review_receipt": review_receipt,
-            "waiting_reason": "result-memory-disabled"})
-    lost = invalid or current["state"] != "renewed"
-    # A review that found the step incomplete is not an interruption (K2-02).
+    for index, artifact in enumerate(artifacts):
+        # Even an invalidated review can retain a withheld file fact. A stopped or
+        # expired executor cannot publish any new artifact.
+        gate = plans.renew(run_id, owner, fence)
+        if gate["state"] != "renewed":
+            with mind.engine.db.connect() as conn:
+                withheld = tombstoned_since(conn, base["evidence_ids"], run.get("tombstone_mark"))
+            if not withheld:
+                return plans.settle(run_id, owner, fence, state="interrupted",
+                                    result={**base, "verified": False, "reason": gate["reason"]})
+            complete, lost = False, True
+        placed = memory.ingest({**_identity(), "id": run_id + ":artifact:" + str(index),
+            "kind": "artifact-created", "at": produced_at, "task_id": run_id, "work_id": work_id,
+            "artifact": artifact, "text": "artifact-created" if artifact.get("per_artifact_provenance") else result["summary"],
+            "input_source_ids": artifact["source_ids"], "shown_sources": artifact["evaluated_sources"]})
+        if inputs_lost():
+            complete, lost = False, True
+        if not placed.get("source_id"):
+            return plans.settle(run_id, owner, fence, state="interrupted", result={**base, "verified": False,
+                "artifacts": artifacts, "completion_review": decision.model_dump(), "review_receipt": review_receipt,
+                "phase": "needs_verification", "resume_action": "review-existing-artifacts",
+                "waiting_reason": "result-memory-disabled", "verification_gaps": ["result-memory-disabled"]})
+        artifact["artifact_source_id"] = placed["source_id"]
     settled = plans.settle(run_id, owner, fence, state="completed" if complete else "interrupted" if lost else "failed",
-        result={**base, "verified": complete, "source_id": artifact_source, "artifacts": artifacts,
+        result={**base, "verified": complete, "source_id": artifacts[0]["artifact_source_id"], "artifacts": artifacts,
                 "completion_review": decision.model_dump(), "review_receipt": review_receipt,
                 "summary": result.get("summary"),
                 "phase": "completed" if complete else "interrupted" if lost else "needs_verification",
                 "reason": None if complete else "lease-lost-during-review" if lost else "completion-review-incomplete",
-                "verification_gaps": gaps if gaps else ([] if complete else ["completion-not-established"]),
+                "verification_gaps": [] if complete or gaps else ["completion-not-established"],
+                "review_gaps": gaps,
                 "resume_action": None if complete else "inspect-checkpoint-and-run-missing-checks"})
-    outcome = memory.ingest({**identity, "id": run_id + ":result", "kind": "task-result", "at": produced_at,
-        "task_id": run_id, "text": result["summary"], "verified": complete,
-        "plan_id": plan["id"], "step_id": step["id"], "completion_review": decision.model_dump(),
-        "review_receipt": review_receipt, "native_receipt": receipt,
-        # Written from the step's evidence: a derived source, checked and dependent; and from what
-        # the brief showed besides, checked with it (CR5-MM-02).
-        "input_source_ids": [r["source_id"] for r in run["decision"]["evidence"]], "shown_sources": run.get("shown") or []})
-    if complete:
-        from .reinforcement import record
-        with mind.engine.db.connect(write=True) as conn:
-            for ref in run["decision"]["evidence"]:
-                record(conn, mind.scope.key(), ref["record_id"], run_id, "verified_task", mind.clock(),
-                       {"verified": True, "result_id": run_id, "plan_id": plan["id"]})
-    from .actions import ActionEvents
-    with mind.engine.db.connect(write=True) as conn:
-        ActionEvents(mind).emit(conn, "creation-result", run_id,
-            {"evidence_ids": [outcome.get("source_id") or artifact_source], "agent_version": config["agent_version"], "plan_id": plan["id"], "run_id": run_id})
-        if complete:
-            # The interests the plan was about were spent time on (play.py).
-            from .play import after_activity
-            after_activity(conn, mind, plan["goal"])
+    if settled["state"] in {"completed", "failed"}:
+        return backfill(mind, run_id)
     return settled

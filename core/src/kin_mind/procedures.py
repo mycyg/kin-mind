@@ -47,13 +47,13 @@ class Procedures:
             status="active" if procedure["status"] == "active" else "unverified", confirmation="inferred", generated=True,
             attributes={"procedure_id": procedure["id"], "procedure_revision": procedure["revision"], "execution_gate": "read_procedure_memory"}))
 
-    def _case(self, conn, task_id):
+    def _case(self, conn, task_id, work_id=None):
         """One case per piece of work: a task that is a plan run counts as its plan, as the plan run
         itself does, so reruns of one step never make two independent cases (K2-16)."""
         if not task_id:
-            return None
+            return work_id
         row = conn.execute("SELECT plan_id FROM mind_plan_runs WHERE scope=? AND id=?", (self.scope, task_id)).fetchone()
-        return row[0] if row else task_id
+        return row[0] if row else work_id or task_id
 
     def outcome(self, conn, identifier):
         row = conn.execute("SELECT data FROM mind_plan_runs WHERE scope=? AND id=? AND state='completed'", (self.scope, identifier)).fetchone()
@@ -69,6 +69,7 @@ class Procedures:
             row = conn.execute("SELECT data FROM mind_runtime_events WHERE scope=? AND id IN (?,?) AND kind IN ('task-result','artifact-created')", (self.scope, identifier, scoped)).fetchone()
             if row:
                 data = json.loads(row[0])
+                work_id = data.get("work_id")
                 if data.get("kind") == "artifact-created":
                     completion = conn.execute("SELECT data FROM mind_runtime_events WHERE scope=? AND kind='task-result' "
                         "AND json_extract(data,'$.task_id')=? AND json_extract(data,'$.verified')=1 ORDER BY seq DESC LIMIT 1",
@@ -79,7 +80,7 @@ class Procedures:
                 from .behavior_chain import settled_task
                 if (data.get("kind") == "artifact-created" and data.get("artifact", {}).get("artifact_id")) or (
                     data.get("kind") == "task-result" and data.get("verified") is True and settled_task(conn, self.scope, data)):
-                    return {"case_id": self._case(conn, data.get("task_id")) or identifier,
+                    return {"case_id": self._case(conn, data.get("task_id"), data.get("work_id") or work_id) or identifier,
                             "source_id": data["source_id"], "external": False}
         raise Conflict("Method learning requires an actual verified result")
 
@@ -272,7 +273,7 @@ class Procedures:
         task_text = f"{event.get('label') or ''} {event.get('text') or ''}".casefold()
         if not task_text.strip():
             return []
-        task_case = self._case(conn, event.get("task_id")) or event_id
+        task_case = self._case(conn, event.get("task_id"), event.get("work_id")) or event_id
         recorded = []
         candidates = conn.execute(
             "SELECT data FROM mind_procedures WHERE scope=? AND status='candidate' ORDER BY updated_at DESC",

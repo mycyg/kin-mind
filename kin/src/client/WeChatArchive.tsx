@@ -5,6 +5,7 @@ import {
   type WeChatArchiveEvent as ArchiveEvent, type WeChatArchiveEventDetail as EventDetail,
   type WeChatArchivePublicConfig as Config, type WeChatArchiveStatus,
 } from './api.js'
+import { PathPicker } from './PathPicker.js'
 import { ChevronDown } from './icons.js'
 import { StaleBanner } from './StaleBanner.js'
 import { clock, day } from './time.js'
@@ -216,17 +217,21 @@ function ArchiveConfig({ initial, onSaved }: { initial: Config; onSaved: () => v
             {Object.entries(ADAPTERS).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
           </select>
         </label>
-        <label className="kin-inline-form">
+        <div className="kin-inline-form">
           <span>{directory ? '数据库目录' : '数据库文件'}</span>
-          <input type="text" spellCheck={false} value={directory ? config.dbDir : config.dbPath}
+          <PathPicker key={adapter} kind={directory ? 'directory' : 'file'} purpose="wechat-db"
+            buttonLabel={directory ? '选择文件夹' : '选择数据库文件'}
+            inputProps={{ spellCheck: false, 'aria-label': directory ? '数据库目录' : '数据库文件' }}
+            value={directory ? config.dbDir : config.dbPath}
             placeholder={directory ? '微信 4.x 数据库所在的目录' : '导出的 SQLite 文件路径'}
-            onChange={(e) => edit(directory ? { dbDir: e.target.value } : { dbPath: e.target.value })} />
-        </label>
-        <label className="kin-inline-form">
+            onChange={path => edit(directory ? { dbDir: path } : { dbPath: path })} />
+        </div>
+        <div className="kin-inline-form">
           <span>媒体目录</span>
-          <input type="text" spellCheck={false} value={config.mediaDir} placeholder="可选，用于匹配 msg/file 明文文件与图片"
-            onChange={(e) => edit({ mediaDir: e.target.value })} />
-        </label>
+          <PathPicker kind="directory" purpose="browse-dir" value={config.mediaDir}
+            inputProps={{ spellCheck: false, 'aria-label': '媒体目录' }}
+            placeholder="可选，用于匹配 msg/file 明文文件与图片" onChange={mediaDir => edit({ mediaDir })} />
+        </div>
         {adapter === 'wx4_sqlcipher' ? (
           <>
             <label className="kin-inline-form">

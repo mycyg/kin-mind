@@ -1,10 +1,14 @@
 /** KIN's settings, on her own page: who she is, which models she speaks and works with, which inner-life parts are on. */
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { api, invalidateApi, useApi, type Feature, type McpBridgeStatus, type Route, type Settings as Data, type TraitItem, type WorkspaceWatchStatus } from './api.js'
+import type { AppearanceData } from './api.js'
+import { AppearanceSettings } from './AppearanceSettings.js'
+import { PathPicker } from './PathPicker.js'
 import { Channels } from './Channels.js'
 import { Health } from './Health.js'
 import { Bell, Close, Grip } from './icons.js'
 import { ContactRules, People } from './People.js'
+import { OrchestratorSettings, useOrchestratorEditor } from './steward/OrchestratorSettings.js'
 import { Permission } from './steward/Permission.js'
 import { TalkSettings } from './Talk.js'
 import { StaleBanner } from './StaleBanner.js'
@@ -13,10 +17,11 @@ import { ago } from './time.js'
 
 type Lane = keyof Data['models']['lanes']
 type Catalog = Data['models']['catalog']
-export type SettingsTab = 'her' | 'models' | 'connect' | 'health'
+export type SettingsTab = 'her' | 'appearance' | 'models' | 'connect' | 'health'
 
 const TABS: { id: SettingsTab; label: string }[] = [
   { id: 'her', label: '她自己' },
+  { id: 'appearance', label: '外观' },
   { id: 'models', label: '模型与权限' },
   { id: 'connect', label: '消息与人' },
   { id: 'health', label: '健康检查' },
@@ -47,7 +52,13 @@ const FEATURES: { key: Feature; title: string; hint: string; defaultOn?: boolean
   },
 ]
 
-export function Settings({ tabRequest }: { tabRequest?: { tab: SettingsTab; id: number } } = {}) {
+export function Settings({ tabRequest, appearance, onAppearanceChange, onAppearancePreview }: {
+  tabRequest?: { tab: SettingsTab; id: number }
+  appearance?: AppearanceData
+  onAppearanceChange?: (next: AppearanceData) => void
+  onAppearancePreview?: (draft: AppearanceData | null) => void
+} = {}) {
+  const orchEditor = useOrchestratorEditor()
   const { data, error, reload } = useApi<Data>('api/kin/settings')
   const [tab, setTab] = useState<SettingsTab>(tabRequest?.tab ?? 'her')
   const [refreshing, setRefreshing] = useState(false)
@@ -55,6 +66,9 @@ export function Settings({ tabRequest }: { tabRequest?: { tab: SettingsTab; id: 
     if (tabRequest) setTab(tabRequest.tab)
   }, [tabRequest?.id, tabRequest?.tab])
   const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({})
+  useEffect(() => {
+    tabRefs.current[tab]?.scrollIntoView?.({ inline: 'nearest', block: 'nearest' })
+  }, [tab, !!data])
   const onTabKeyDown = (index: number, event: KeyboardEvent) => {
     const move = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : event.key === 'Home' ? -index : event.key === 'End' ? TABS.length - 1 - index : 0
     if (!move) return
@@ -69,8 +83,8 @@ export function Settings({ tabRequest }: { tabRequest?: { tab: SettingsTab; id: 
   }
   const head = (
     <header className="kin-collection-head">
-      <h2 className="kin-script">Settings</h2>
-      <span>她是谁、用哪些模型、心里开着什么、认识谁</span>
+      <h2>设置</h2>
+      <span>她的偏好、外观、模型与消息</span>
     </header>
   )
   if (!data) {
@@ -78,7 +92,7 @@ export function Settings({ tabRequest }: { tabRequest?: { tab: SettingsTab; id: 
       return (
         <div className="kin-scroll kin-settings">
           {head}
-          <p className="kin-quiet">
+          <p className="kin-quiet" role="alert">
             设置没读出来：{error}{' '}
             <button type="button" className="kin-link" onClick={() => void reload()}>重试</button>
           </p>
@@ -86,7 +100,7 @@ export function Settings({ tabRequest }: { tabRequest?: { tab: SettingsTab; id: 
       )
     }
     return (
-      <div className="kin-scroll kin-settings kin-skeletons">
+      <div className="kin-scroll kin-settings kin-skeletons" aria-label="正在读取设置">
         {head}
         <div className="kin-card kin-skeleton-card">
           <span className="kin-skeleton-line" style={{ width: '26%' }} />
@@ -104,7 +118,7 @@ export function Settings({ tabRequest }: { tabRequest?: { tab: SettingsTab; id: 
     <div className="kin-scroll kin-settings">
       {head}
       {error ? <StaleBanner error={error} retry={reload} label="设置暂时没刷新出来" /> : null}
-      <div className="kin-tabs" role="tablist" aria-label="设置分类">
+      <div className="kin-tabs" style={{ '--kin-tab-count': TABS.length } as React.CSSProperties} role="tablist" aria-label="设置分类">
         {TABS.map((item, index) => (
           <button key={item.id} ref={(el) => { tabRefs.current[item.id] = el }}
             id={`kin-settings-tab-${item.id}`} type="button" role="tab" className="kin-tab"
@@ -122,6 +136,11 @@ export function Settings({ tabRequest }: { tabRequest?: { tab: SettingsTab; id: 
           <Features features={data.features} onSaved={reload} />
           <RhythmSettings />
           <TalkSettings />
+        </div>
+      ) : null}
+      {tab === 'appearance' ? (
+        <div role="tabpanel" id="kin-settings-panel-appearance" aria-labelledby="kin-settings-tab-appearance" className="kin-tabpanel">
+          <AppearanceSettings value={appearance} onSaved={onAppearanceChange} onPreview={onAppearancePreview} />
         </div>
       ) : null}
       {tab === 'models' ? (
@@ -144,6 +163,7 @@ export function Settings({ tabRequest }: { tabRequest?: { tab: SettingsTab; id: 
             ))}
           </section>
           <Permission />
+          <OrchestratorSettings editor={orchEditor} />
           <WorkspaceAccess />
         </div>
       ) : null}
@@ -384,8 +404,9 @@ function WorkspaceAccess() {
   const [saving, setSaving] = useState(false)
   const [problem, setProblem] = useState<string>()
   const roots = data?.rootStatus ?? (data?.roots ?? []).map((path) => ({ path, exists: true, readable: true }))
-  if (!roots.length && !error) return null
-  const update = (patch: Partial<Pick<WorkspaceWatchStatus, 'enabled' | 'allowWrite'>>) => {
+  const paths = data?.roots ?? roots.map(item => item.path)
+  const access = data?.allowWrite ? '允许后台编辑与新增文件' : '仅只读浏览'
+  const update = (patch: Partial<Pick<WorkspaceWatchStatus, 'enabled' | 'allowWrite' | 'roots'>>) => {
     if (saving) return
     setSaving(true)
     setProblem(undefined)
@@ -397,14 +418,14 @@ function WorkspaceAccess() {
   return (
     <section className="kin-card">
       <h3 className="kin-card-title">后台桌面与文件权限</h3>
-      <p className="kin-hint">控制她在后台反思、本地探索与自主创作时可只读查阅的白名单目录（开放通用 bash 与办公文档解析；所有修改稿与产出只写入 Kin 自己的工作区和技能库，绝不改写原稿，并始终拦截敏感凭证、数据库与破坏性删除）。</p>
+      {data && <p className="kin-hint">白名单目录权限 · {access}。{!data.enabled && '后台目录感知已关闭。'}</p>}
       {error ? <StaleBanner error={error} retry={reload} label="目录权限暂时没刷新出来" /> : null}
       {data ? (
         <>
           <div className="kin-switch-row">
             <div>
               <p>启用后台白名单目录感知</p>
-              <span className="kin-dim">允许她在静息反思里瞥见近期变动，并按需自由翻找（glob / grep / read / read_image）</span>
+              <span className="kin-dim">她可以查看近期变动，按需查阅白名单里的文件。</span>
             </div>
             <button type="button" role="switch" aria-checked={Boolean(data.enabled)} aria-label="启用后台白名单目录感知"
               className="kin-switch" disabled={saving} onClick={() => update({ enabled: !data.enabled })} />
@@ -412,21 +433,29 @@ function WorkspaceAccess() {
           <div className="kin-switch-row">
             <div>
               <p>允许后台编辑与新增文件</p>
-              <span className="kin-dim">开启后她可在白名单目录里用 edit / write 编辑草稿、整理笔记或留小纸条（不删除文件）</span>
+              <span className="kin-dim">开启后，她可以在白名单里修改草稿、整理笔记，不能删除文件。</span>
             </div>
             <button type="button" role="switch" aria-checked={Boolean(data.allowWrite)} aria-label="允许后台编辑与新增文件"
               className="kin-switch" disabled={saving || !data.enabled} onClick={() => update({ allowWrite: !data.allowWrite })} />
           </div>
+          {!roots.length && <p className="kin-dim">还没有添加文件夹。</p>}
           {roots.map((item) => (
             <div key={item.path} className="kin-switch-row">
               <div>
-                <p>{item.path}</p>
+                <p style={{ overflowWrap: 'anywhere' }}>{item.path}</p>
                 <span className={item.readable ? 'kin-dim' : 'kin-error'}>
-                  {item.readable ? '只读 · 已纳入白名单' : item.exists ? '暂无系统访问权限（可在系统设置 → 隐私与安全性 → 完全磁盘访问权限授权）' : '目录不存在'}
+                  {item.readable ? access : item.exists ? '暂无系统访问权限（可在系统设置 → 隐私与安全性 → 完全磁盘访问权限授权）' : '目录不存在'}
                 </span>
               </div>
+              <button type="button" className="kin-link" disabled={saving} aria-label={'移除 ' + item.path}
+                onClick={() => update({ roots: paths.filter(path => path !== item.path) })}>移除</button>
             </div>
           ))}
+          <PathPicker kind="directory" purpose="browse-dir" inputMode="pill" buttonLabel="+ 添加文件夹"
+            value="" disabled={saving} onChange={path => {
+              if (paths.includes(path)) setProblem('这个文件夹已经在白名单里了。')
+              else update({ roots: [...paths, path] })
+            }} />
         </>
       ) : null}
       {problem ? <p className="kin-error">{problem}</p> : null}
@@ -492,7 +521,7 @@ function RhythmSettings() {
               </button>
             ))}
           </div>
-          <div className="kin-accounts">
+          <div className="kin-rhythm-fields">
             <label><span>聊完合批防抖（秒）</span>
               <input className="kin-field" type="number" min={10} max={600} defaultValue={data.interactionSettleSeconds}
                 key={`settle-${data.interactionSettleSeconds}`}
@@ -543,14 +572,23 @@ function Persona({ text: loaded, onSaved }: { text: string; onSaved?: () => void
   const [text, setText] = useState(loaded)
   const [saving, setSaving] = useState(false)
   const [state, setState] = useState<'idle' | 'saved' | string>('idle')
-  useEffect(() => { setSaved(loaded); setText(loaded) }, [loaded])
+  const current = useRef(text)
+  current.current = text
+  useEffect(() => {
+    setSaved(loaded)
+    setText(value => value === saved ? loaded : value)
+  }, [loaded])
   const save = () => {
     if (saving || text.trim() === saved.trim()) return
     setSaving(true)
     setState('idle')
     const submitted = text
     void api('api/kin/persona', { text: submitted })
-      .then(() => { setSaved(submitted); setState('saved'); onSaved?.() })
+      .then(() => {
+        setSaved(submitted)
+        if (current.current === submitted) setState('saved')
+        onSaved?.()
+      })
       .catch((reason: Error) => setState(reason.message))
       .finally(() => setSaving(false))
   }
@@ -591,6 +629,10 @@ function RouteLane({ lane, title, hint, answered, data, catalog, onSaved }: {
 
   // Rows glide from where they were to where they are now.
   useLayoutEffect(() => {
+    if (window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches) {
+      before.current.clear()
+      return
+    }
     for (const [key, row] of rows.current) {
       const was = before.current.get(key)
       const now = row.getBoundingClientRect()
@@ -603,8 +645,8 @@ function RouteLane({ lane, title, hint, answered, data, catalog, onSaved }: {
   }, [routes])
 
   const save = (next: Route[]) => api('api/kin/models', { lane, routes: next })
-    .then(() => { setProblem(undefined); invalidateApi('api/kin/settings'); onSaved() })
-    .catch((reason: Error) => { setRoutes(committed.current); setProblem(reason.message) })
+    .then(() => { setProblem(undefined); invalidateApi('api/kin/settings'); onSaved(); return true })
+    .catch((reason: Error) => { setRoutes(committed.current); setProblem(reason.message); return false })
   const move = (index: number, to: number): Route[] | undefined => {
     if (to < 0 || to >= latest.current.length || index === to) return
     for (const [key, row] of rows.current) before.current.set(key, row.getBoundingClientRect())
@@ -626,6 +668,7 @@ function RouteLane({ lane, title, hint, answered, data, catalog, onSaved }: {
   const failed = (route: Route) => data.last?.failed.find((f) => same(f.route, route))
   // 测一下: a tiny call through exactly this route; what it said stays on the row.
   const [tests, setTests] = useState<Record<string, 'testing' | Probe>>({})
+  const [applying, setApplying] = useState(false)
   const [editingKey, setEditingKey] = useState<string>()
   const [limitInput, setLimitInput] = useState('')
   const [waitInput, setWaitInput] = useState('')
@@ -633,7 +676,7 @@ function RouteLane({ lane, title, hint, answered, data, catalog, onSaved }: {
     if (editingKey === key) return setEditingKey(undefined)
     setEditingKey(key)
     setLimitInput(route.toolInputLimit ? String(route.toolInputLimit) : '')
-    setWaitInput(route.longInputWaitMs ? String(Math.round(route.longInputWaitMs / 1000)) : '')
+    setWaitInput(route.longInputWaitMs ? String(route.longInputWaitMs / 1000) : '')
     setProblem(undefined)
   }
   const saveAdvanced = (index: number) => {
@@ -641,22 +684,26 @@ function RouteLane({ lane, title, hint, answered, data, catalog, onSaved }: {
     const rawWait = waitInput.trim()
     const toolInputLimit = rawLimit ? Number(rawLimit) : undefined
     const waitSec = rawWait ? Number(rawWait) : undefined
-    if (toolInputLimit !== undefined && (!Number.isInteger(toolInputLimit) || toolInputLimit <= 0)) {
-      return setProblem('工具输入上限需要填写正整数 token 数')
+    if (toolInputLimit !== undefined && (!Number.isSafeInteger(toolInputLimit) || toolInputLimit < 8193)) {
+      return setProblem('工具输入上限需要填写不小于 8193 的整数')
     }
-    if (waitSec !== undefined && (!Number.isFinite(waitSec) || waitSec <= 0)) {
-      return setProblem('长输入等待需要填写大于 0 的秒数')
+    const waitMs = waitSec === undefined ? undefined : Math.round(waitSec * 1000)
+    if (waitMs !== undefined && (!Number.isSafeInteger(waitMs) || waitMs / 1000 !== waitSec || waitMs < 60000 || waitMs > 300000)) {
+      return setProblem('长输入等待应为 60 至 300 秒，最多精确到毫秒')
     }
     const next = routes.map((r, i) => {
       if (i !== index) return r
       const updated: Route = { provider: r.provider, model: r.model, ...(r.effort ? { effort: r.effort } : {}) }
       if (toolInputLimit !== undefined) updated.toolInputLimit = toolInputLimit
-      if (waitSec !== undefined) updated.longInputWaitMs = Math.round(waitSec * 1000)
+      if (waitMs !== undefined) updated.longInputWaitMs = waitMs
       return updated
     })
     setRoutes(next)
-    setEditingKey(undefined)
-    void save(next)
+    setApplying(true)
+    void save(next).then(ok => {
+      setApplying(false)
+      if (ok) setEditingKey(current => current === editingKey ? undefined : current)
+    })
   }
   const test = (key: string, route: Route) => {
     setTests((all) => ({ ...all, [key]: 'testing' }))
@@ -747,16 +794,17 @@ function RouteLane({ lane, title, hint, answered, data, catalog, onSaved }: {
                   <div className="kin-route-adv" onMouseDown={(e) => e.stopPropagation()}>
                     <label>
                       <span>工具输入上限 (tokens)</span>
-                      <input type="number" min={1000} step={1000} value={limitInput} placeholder="默认" aria-label="工具输入上限"
+                      <input type="number" disabled={applying} min={8193} step={1} value={limitInput} placeholder="默认" aria-label="工具输入上限"
                         onChange={(e) => setLimitInput(e.target.value)} />
                     </label>
                     <label>
                       <span>长输入等待 (秒)</span>
-                      <input type="number" min={1} step={5} value={waitInput} placeholder="默认" aria-label="长输入等待秒数"
+                      <input type="number" disabled={applying} min={60} max={300} step={0.001} value={waitInput} placeholder="默认" aria-label="长输入等待秒数"
                         onChange={(e) => setWaitInput(e.target.value)} />
                     </label>
-                    <button type="button" className="kin-btn" data-primary="" onClick={() => saveAdvanced(index)}>应用</button>
+                    <button type="button" className="kin-btn" data-primary="" disabled={applying} onClick={() => saveAdvanced(index)}>应用</button>
                     <button type="button" className="kin-link" onClick={() => setEditingKey(undefined)}>取消</button>
+                    {problem && <p className="kin-error" role="alert">{problem}</p>}
                   </div>
                 ) : null}
               </li>
@@ -779,7 +827,7 @@ function RouteLane({ lane, title, hint, answered, data, catalog, onSaved }: {
         </select>
         <button type="button" className="kin-btn" disabled={!choice} onClick={add}>加上</button>
       </div>
-      {problem ? <p className="kin-error">{problem}</p> : null}
+      {problem && !editingKey ? <p className="kin-error">{problem}</p> : null}
     </div>
   )
 }

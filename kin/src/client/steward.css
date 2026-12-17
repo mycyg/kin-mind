@@ -7,7 +7,7 @@
   margin-top: 4px; font-family: var(--kin-voice); font-size: 13px; line-height: 1.6; color: var(--kin-ink-2);
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
 }
-.kin-work[data-state="running"] .kin-tag { background: var(--kin-accent); color: #fff; }
+.kin-work[data-state="running"] .kin-tag { background: var(--kin-selected); color: var(--kin-ink); }
 .kin-work .kin-btn { flex: none; }
 
 /* A team at work: its members as small glass pills, its task board as a quiet checklist. */
@@ -19,14 +19,14 @@
 }
 .kin-crew-member i { width: 6px; height: 6px; border-radius: 50%; background: var(--kin-ink-3); }
 .kin-crew-member[data-status="running"] { color: var(--kin-ink); }
-.kin-crew-member[data-status="running"] i { background: var(--kin-rose); animation: kin-crew-beat 1.8s var(--kin-ease) infinite; }
-.kin-crew-member[data-status="provisioning"] i { background: var(--kin-lilac); }
+.kin-crew-member[data-status="running"] i { background: var(--kin-info); }
+.kin-crew-member[data-status="provisioning"] i { background: var(--kin-glow-secondary); }
 .kin-crew-member[data-status="failed"] { text-decoration: line-through; }
 .kin-crew-tasks { list-style: none; margin: 8px 0 0; padding: 0; }
 .kin .kin-crew-tasks li { display: flex; align-items: baseline; gap: 8px; padding: 2px 0; border: 0; font-size: 12.5px; line-height: 1.6; color: var(--kin-ink-2); }
 .kin-crew-tasks li::before { content: ""; flex: none; align-self: center; width: 9px; height: 9px; border-radius: 50%; border: 1.5px solid var(--kin-ink-3); }
-.kin-crew-tasks li[data-status="in_progress"]::before { border-color: var(--kin-rose); background: radial-gradient(circle, var(--kin-rose) 0 2px, transparent 2.5px); }
-.kin-crew-tasks li[data-status="completed"]::before { border-color: transparent; background: var(--kin-accent); }
+.kin-crew-tasks li[data-status="in_progress"]::before { border-color: var(--kin-focus); background: radial-gradient(circle, var(--kin-accent-decorative) 0 2px, transparent 2.5px); }
+.kin-crew-tasks li[data-status="completed"]::before { border-color: transparent; background: var(--kin-success); }
 .kin-crew-tasks li[data-status="completed"] .kin-crew-task { color: var(--kin-ink-3); text-decoration: line-through; }
 .kin-crew-task { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .kin-crew-tasks .kin-dim { flex: none; }
@@ -36,30 +36,22 @@
 .kin-outing-main p { margin: 0; }
 .kin-outing-what { font-size: 15px; line-height: 1.5; overflow-wrap: anywhere; }
 .kin-outing-dot {
-  flex: none; width: 10px; height: 10px; border-radius: 50%; background: var(--kin-rose);
-  box-shadow: 0 0 0 0 rgb(226 119 159 / .5); animation: kin-outing-pulse 2.4s var(--kin-ease) infinite;
+  flex: none; width: 10px; height: 10px; border-radius: 50%; background: var(--kin-accent-decorative);
 }
-.kin-outing[data-kind="creation"] .kin-outing-dot { background: var(--kin-lilac); }
+.kin-outing[data-kind="creation"] .kin-outing-dot { background: var(--kin-glow-secondary); }
 .kin-outing-last { overflow-wrap: anywhere; }
-@keyframes kin-outing-pulse {
-  0% { box-shadow: 0 0 0 0 rgb(226 119 159 / .5); }
-  70%, 100% { box-shadow: 0 0 0 10px rgb(226 119 159 / 0); }
-}
-@keyframes kin-crew-beat { 50% { opacity: .3; } }
 @container kin-right (max-width: 430px) {
   .kin-work, .kin-outing { flex-wrap: wrap; }
   .kin-work .kin-btn, .kin-outing .kin-btn { margin-left: auto; }
 }
-@media (prefers-reduced-motion: reduce) { .kin-outing-dot, .kin-crew-member i { animation: none; } }
 
 /* 帮手的权限: a row per mode, the chosen one's dot filled like a switch that is on. */
 .kin-choice { width: 100%; border: 0; background: none; font: inherit; color: inherit; text-align: left; cursor: pointer; }
 .kin-choice-dot {
   flex: none; width: 20px; height: 20px; border-radius: 50%; background: var(--kin-hairline);
-  box-shadow: inset 0 1px 3px rgb(40 20 50 / .18); transition: background .3s;
+  box-shadow: inset 0 1px 3px var(--kin-hairline); transition: background .3s;
 }
-.kin-choice[aria-checked="true"] .kin-choice-dot { background: radial-gradient(circle, #fff 0 3.5px, transparent 4px), var(--kin-me); box-shadow: 0 2px 6px rgb(40 20 50 / .2); }
-.kin-choice:focus-visible { outline: 2px solid var(--kin-rose); outline-offset: 2px; border-radius: 12px; }
+.kin-choice[aria-checked="true"] .kin-choice-dot { background: radial-gradient(circle, var(--kin-on-accent) 0 3.5px, transparent 4px), var(--kin-accent-solid); box-shadow: 0 2px 6px var(--kin-shadow-small); }
 
 /* Technical reports stay available without taking over the wishes page. */
 .kin-outing-details { margin-top: .5rem; }
@@ -70,10 +62,120 @@
 .kin-work-btns { display: inline-flex; align-items: center; gap: 10px; flex: none; }
 .kin-work-approval {
   margin-top: 8px; padding: 9px 12px; border-radius: 14px; background: var(--kin-fill-2);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--kin-rose) 38%, var(--kin-hairline));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--kin-accent-decorative) 38%, var(--kin-hairline));
 }
 .kin-work-approval-q { margin: 0 0 4px; font-size: 13px; line-height: 1.5; }
 .kin-work-approval-acts { display: flex; gap: 8px; margin-top: 8px; }
 .kin-work-files { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .kin-work-file { text-decoration: none; display: inline-flex; align-items: center; }
 .kin-work-tell { margin-top: 8px; }
+
+/* Swarm settings */
+.kin-specialist-logo {
+  display: inline-block; vertical-align: middle; flex: none; border-radius: 50%;
+  color: var(--kin-brand, var(--kin-ink)); background: color-mix(in srgb, currentColor 10%, var(--kin-card-bg));
+  box-shadow: inset 0 0 0 1px var(--kin-rim);
+}
+.kin [data-brand="claude"], .kin-specialist-logo[data-brand="claude"] { --kin-brand: #D97757; }
+.kin [data-brand="openai"], .kin-specialist-logo[data-brand="openai"] { --kin-brand: var(--kin-ink); }
+.kin [data-brand="gemini"], .kin-specialist-logo[data-brand="gemini"] { --kin-brand: #686AF2; }
+.kin [data-brand="deepseek"], .kin-specialist-logo[data-brand="deepseek"] { --kin-brand: #4D6BFE; }
+.kin-swarm { overflow-wrap: anywhere; }
+.kin-swarm-title, .kin-specialist-name { display: flex; align-items: center; gap: 8px; }
+.kin-swarm-title { white-space: nowrap; }
+.kin-swarm .kin-card-bar > button { margin-left: auto; }
+.kin-specialist-id { color: var(--kin-ink-2); background: var(--kin-surface-float); border-radius: 8px; padding: 2px 6px; }
+.kin-swarm fieldset { min-width: 0; padding: 0; margin: 0; border: 0; }
+.kin-swarm-status { margin: 0; color: var(--kin-ink-2); background: var(--kin-fill-2); }
+.kin-swarm-status::before {
+  content: ""; display: inline-block; width: 6px; height: 6px; margin-right: 6px; vertical-align: 1px;
+  border-radius: 50%; background: var(--kin-glow-secondary);
+}
+.kin-swarm-status[data-state="ready"]::before { background: var(--kin-success); }
+.kin-swarm-status[data-state="conflict"]::before { background: var(--kin-danger); }
+.kin-swarm-offline {
+  margin: 8px 0; padding: 8px 12px; border-radius: 12px; font-size: 12px; color: var(--kin-ink-2);
+  background: color-mix(in srgb, var(--kin-glow-secondary) 16%, var(--kin-fill-2));
+}
+.kin-swarm-section { padding: 12px 0; border-top: 1px solid var(--kin-hairline); }
+.kin-swarm summary, .kin-swarm-bar { font-size: 13px; font-weight: 500; color: var(--kin-ink); }
+.kin-swarm summary { cursor: pointer; line-height: 1.7; }
+.kin-swarm-grid {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px;
+  align-items: end; margin: 8px 0 14px; color: var(--kin-ink-2); font-size: 12px;
+}
+.kin-swarm-grid label { min-width: 0; display: grid; gap: 5px; }
+.kin-swarm-wide { grid-column: 1 / -1; }
+.kin-swarm-grid :is(input, select, textarea) {
+  width: 100%; min-width: 0; box-sizing: border-box; padding: 7px 11px; border: 0; border-radius: 12px;
+  background: var(--kin-fill-2); color: var(--kin-ink); font: inherit; font-size: 13px; line-height: 1.55;
+  box-shadow: inset 0 0 0 1px var(--kin-rim-2);
+}
+.kin-swarm-grid textarea { resize: vertical; }
+.kin-swarm-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.kin-swarm-bar > :first-child { flex: 1; min-width: 6em; }
+.kin-specialist {
+  margin: 10px 0; padding: 10px 12px; border-radius: 16px;
+  background: var(--kin-fill-2); box-shadow: inset 0 1px 0 var(--kin-rim);
+}
+.kin-specialist .kin-swarm-grid { margin-bottom: 2px; }
+.kin-specialist summary { margin-top: 4px; font-size: 12px; color: var(--kin-ink-2); }
+.kin-specialist input[type="checkbox"] { accent-color: var(--kin-accent-solid); vertical-align: middle; margin: 0 4px 1px 0; }
+.kin-swarm-bar > .kin-specialist-name { flex: 1 1 max-content; flex-wrap: wrap; gap: 6px; }
+.kin-swarm-feedback { font-size: 12px; color: var(--kin-ink-2); max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.kin-swarm-feedback[data-state="success"] { color: var(--kin-success); }
+.kin-swarm-feedback[data-state="error"] { color: var(--kin-danger); }
+.kin-swarm-err-detail { margin: 8px 0 0; font-size: 12px; line-height: 1.5; color: var(--kin-danger); white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* Task room */
+.kin-work-what, .kin-work-note, .kin-room { overflow-wrap: anywhere; }
+.kin-work[data-state] .kin-swarm-tag { color: var(--kin-ink); background: color-mix(in srgb, var(--kin-glow-secondary) 26%, transparent); }
+.kin-work[data-state] .kin-gate { color: var(--kin-ink-2); background: var(--kin-fill-2); }
+.kin-work[data-state] .kin-gate:is([data-verdict="failed"], [data-verdict="worktree_merge_conflict"]) { color: var(--kin-danger); }
+.kin-room-toggle { margin-top: 8px; }
+.kin-room-toggle::after { content: " ▾"; }
+.kin-room-toggle[aria-expanded="true"]::after { content: " ▴"; }
+.kin-room {
+  margin-top: 8px; padding: 4px 12px; border-radius: 14px; color: var(--kin-ink-2);
+  background: var(--kin-fill-2); box-shadow: inset 0 1px 0 var(--kin-rim);
+  max-height: min(28vh, 240px); overflow-y: auto; scrollbar-width: thin;
+}
+.kin-room-message { padding: 8px 0; font-size: 13px; }
+.kin-room-message + .kin-room-message { border-top: 1px solid var(--kin-hairline); }
+.kin-room-message header { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 8px; color: var(--kin-ink-3); font-size: 11px; }
+.kin-room-message strong { color: var(--kin-ink); font-size: 12px; }
+.kin-room-message time { margin-left: auto; }
+.kin-room-message p { margin: 3px 0 0; white-space: pre-wrap; }
+.kin-room-members { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.kin-room-members .kin-chip { display: inline-flex; align-items: center; gap: 5px; white-space: normal; overflow-wrap: anywhere; }
+@container kin-right (max-width: 520px) {
+  .kin-work:has(.kin-room-toggle) { flex-direction: column; align-items: stretch; gap: 6px; }
+  .kin-work:has(.kin-room-toggle) .kin-work-btns { align-self: flex-end; }
+}
+@container kin-right (max-width: 360px) {
+  .kin-swarm-grid { grid-template-columns: minmax(0, 1fr); }
+}
+
+.kin-specialist { container: specialist / inline-size; padding: 16px; margin-block: 16px; }
+.kin-specialist-main {
+  display: grid;
+  grid-template-columns: minmax(0, 1.8fr) minmax(108px, .8fr) minmax(140px, 1fr);
+  gap: 12px; align-items: start; margin-top: 16px; font-size: 13px;
+}
+.kin-specialist-main > * { min-width: 0; }
+.kin-specialist-main label + input { margin-top: 6px; }
+.kin-effort { display: grid; gap: 5px; }
+.kin-effort-static {
+  display: flex; align-items: center; justify-content: center; height: 38px;
+  border-radius: 10px; font-size: 12px; background: var(--kin-surface-float); color: var(--kin-ink-2);
+  box-shadow: inset 0 0 0 1px var(--kin-hairline);
+}
+.kin-specialist-main :is(input, select) { height: 38px; font-size: 14px; border-radius: 10px; background: var(--kin-card-bg); }
+.kin-specialist summary { overflow-wrap: anywhere; }
+@container specialist (max-width: 560px) {
+  .kin-specialist-main { grid-template-columns: minmax(108px, .8fr) minmax(140px, 1fr); }
+  .kin-specialist-main > :first-child { grid-column: 1 / -1; }
+}
+@container specialist (max-width: 300px) {
+  .kin-specialist-main { grid-template-columns: minmax(0, 1fr); }
+}

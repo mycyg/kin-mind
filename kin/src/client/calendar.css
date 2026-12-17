@@ -2,34 +2,34 @@
 
 /* A mark: a small light in one of three of her colours, hollow once its thing has passed. */
 .kin-cal-dot {
-  --kin-cal-tint: var(--kin-rose);
+  --kin-cal-tint: var(--kin-accent-decorative);
   flex: none; display: block; width: 6px; height: 6px; box-sizing: border-box; border-radius: 50%; corner-shape: round;
   background: var(--kin-cal-tint); box-shadow: 0 0 7px color-mix(in srgb, var(--kin-cal-tint) 70%, transparent);
 }
-.kin-cal-dot[data-mark^="peach"] { --kin-cal-tint: color-mix(in srgb, var(--kin-peach) 84%, var(--kin-ink)); }
-.kin-cal-dot[data-mark^="lilac"] { --kin-cal-tint: color-mix(in srgb, var(--kin-lilac) 86%, var(--kin-ink)); }
+.kin-cal-dot[data-mark^="peach"] { --kin-cal-tint: color-mix(in srgb, var(--kin-glow-warm) 84%, var(--kin-ink)); }
+.kin-cal-dot[data-mark^="lilac"] { --kin-cal-tint: color-mix(in srgb, var(--kin-glow-secondary) 86%, var(--kin-ink)); }
 .kin-cal-dot[data-mark$="past"] {
   background: color-mix(in srgb, var(--kin-cal-tint) 24%, transparent); border: 1px solid var(--kin-cal-tint); box-shadow: none;
 }
 .kin-cal-dot[data-mark="none"] { visibility: hidden; }
 /* A stretch of days on a day's thread: a short upright band; hers lean lilac. */
 .kin-cal-entry > .kin-cal-dot[data-mark^="band"] {
-  --kin-cal-tint: color-mix(in srgb, var(--kin-peach) 70%, var(--kin-rose));
+  --kin-cal-tint: color-mix(in srgb, var(--kin-glow-warm) 70%, var(--kin-accent-decorative));
   height: 14px; margin-top: 4px; border-radius: 3px;
 }
-.kin-cal-dot[data-mark^="band"][data-by="kin"] { --kin-cal-tint: var(--kin-lilac); }
-.kin-cal-dot[data-mark="band"] { background: linear-gradient(180deg, var(--kin-peach), var(--kin-sakura)); }
-.kin-cal-dot[data-mark="band"][data-by="kin"] { background: linear-gradient(180deg, var(--kin-lilac), var(--kin-sakura)); }
+.kin-cal-dot[data-mark^="band"][data-by="kin"] { --kin-cal-tint: var(--kin-glow-secondary); }
+.kin-cal-dot[data-mark="band"] { background: linear-gradient(180deg, var(--kin-glow-warm), var(--kin-glow-primary)); }
+.kin-cal-dot[data-mark="band"][data-by="kin"] { background: linear-gradient(180deg, var(--kin-glow-secondary), var(--kin-glow-primary)); }
 .kin-cal-swatch {
   display: block; width: 16px; height: 8px; border-radius: 999px;
-  background: linear-gradient(90deg, rgb(246 195 164 / .75), rgb(242 167 195 / .65));
+  background: linear-gradient(90deg, color-mix(in srgb, var(--kin-glow-warm) 75%, transparent), color-mix(in srgb, var(--kin-glow-primary) 65%, transparent));
 }
-body[data-ds-dark-theme] .kin-cal-swatch { background: linear-gradient(90deg, rgb(246 195 164 / .32), rgb(226 119 159 / .38)); }
+.kin[data-mode="dark"] .kin-cal-swatch { background: linear-gradient(90deg, color-mix(in srgb, var(--kin-glow-warm) 32%, transparent), color-mix(in srgb, var(--kin-accent-decorative) 38%, transparent)); }
 
 /* An anniversary: a small rose-gold twinkle, at its numeral's shoulder on the month. */
 .kin-cal-spark {
-  display: inline-grid; place-items: center; color: color-mix(in srgb, var(--kin-rosegold) 80%, var(--kin-rose));
-  filter: drop-shadow(0 0 3px rgb(231 180 156 / .9)) drop-shadow(0 0 7px rgb(242 167 195 / .5));
+  display: inline-grid; place-items: center; color: color-mix(in srgb, var(--kin-glow-warm) 80%, var(--kin-accent-decorative));
+  filter: drop-shadow(0 0 3px color-mix(in srgb, var(--kin-glow-warm) 90%, transparent)) drop-shadow(0 0 7px color-mix(in srgb, var(--kin-glow-primary) 50%, transparent));
 }
 .kin-cal-cell > .kin-cal-spark {
   position: absolute; left: calc(50% + var(--kin-cal-h) * .22); top: calc(50% - 4.5px - var(--kin-cal-h) * .24);
@@ -44,9 +44,9 @@ body[data-ds-dark-theme] .kin-cal-swatch { background: linear-gradient(90deg, rg
 .kin-cal-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 0 8px 12px; }
 .kin-cal-head > .kin-numeral {
   font-size: 52px; line-height: .9; letter-spacing: -.02em;
-  background: linear-gradient(180deg, var(--kin-ink) 30%, color-mix(in srgb, var(--kin-ink) 50%, var(--kin-rose)));
+  background: linear-gradient(180deg, var(--kin-ink) 30%, color-mix(in srgb, var(--kin-ink) 65%, var(--kin-focus)));
   -webkit-background-clip: text; background-clip: text; color: transparent;
-  filter: drop-shadow(0 6px 16px rgb(226 119 159 / .28));
+  filter: drop-shadow(0 6px 16px color-mix(in srgb, var(--kin-accent-decorative) 28%, transparent));
 }
 .kin-cal-head h3 { margin: 0; font-size: 28px; white-space: nowrap; }
 .kin-cal-head h3 + span { font-size: 12px; letter-spacing: .1em; color: var(--kin-ink-2); }
@@ -55,17 +55,17 @@ body[data-ds-dark-theme] .kin-cal-swatch { background: linear-gradient(90deg, rg
 .kin-cal-turn {
   flex: none; width: 34px; height: 34px; display: grid; place-items: center; border: 0; cursor: pointer;
   border-radius: 50%; corner-shape: round; color: var(--kin-ink);
-  background: var(--kin-fill-2); box-shadow: inset 0 1px 0 var(--kin-rim), 0 6px 14px -10px rgb(80 40 90 / .5);
-  transition: transform .45s var(--kin-spring), background .2s;
+  background: var(--kin-fill-2); box-shadow: inset 0 1px 0 var(--kin-rim), 0 6px 14px -10px var(--kin-shadow-small);
+  transition: transform 140ms var(--kin-ease-out), background .2s;
 }
-.kin-cal-turn:hover { background: var(--kin-fill-3); }
-.kin-cal-turn:active { transform: scale(.9); }
+@media (hover: hover) and (pointer: fine) { .kin-cal-turn:hover { background: var(--kin-fill-3); } }
+.kin-cal-turn:active { transform: scale(.97); transition-duration: 100ms; }
 .kin-cal-turn[data-next] .kin-icon { transform: scaleX(-1); }
 
 .kin-cal-names, .kin-cal-row { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); }
 .kin-cal-row { position: relative; }
 .kin-cal-names { padding-bottom: 4px; font-size: 11px; text-align: center; color: var(--kin-ink-3); }
-.kin-cal-names span:nth-child(n + 6) { color: color-mix(in srgb, var(--kin-rose) 60%, var(--kin-ink-3)); }
+.kin-cal-names span:nth-child(n + 6) { color: var(--kin-ink); }
 .kin-cal-weeks { --kin-cal-h: clamp(46px, 12cqw, 58px); position: relative; }
 .kin-cal-weeks[data-from="next"] { animation: kin-cal-next .5s var(--kin-ease); }
 .kin-cal-weeks[data-from="prev"] { animation: kin-cal-prev .5s var(--kin-ease); }
@@ -75,29 +75,29 @@ body[data-ds-dark-theme] .kin-cal-swatch { background: linear-gradient(90deg, rg
 .kin-cal-lens {
   position: absolute; z-index: 1; top: 0; left: 0; width: calc(100% / 7); height: var(--kin-cal-h); pointer-events: none;
   transform: translate(calc(var(--kin-cal-col) * 100%), calc(var(--kin-cal-row) * 100%));
-  transition: transform .55s var(--kin-spring);
+  transition: transform 240ms var(--kin-ease-move);
 }
 .kin-cal-lens::before {
   content: ""; position: absolute; inset: 2px 3px; border-radius: 16px;
   background: linear-gradient(160deg, var(--kin-fill-3), var(--kin-fill-2));
-  box-shadow: inset 0 1px 0 var(--kin-rim), inset 0 -1px 2px rgb(255 255 255 / .2), 0 8px 18px -10px rgb(110 58 120 / .55);
+  box-shadow: inset 0 1px 0 var(--kin-rim), inset 0 -1px 2px rgb(255 255 255 / .2), 0 8px 18px -10px var(--kin-shadow-small);
 }
 .kin-cal-cell {
   position: relative; z-index: 1; height: var(--kin-cal-h); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
   padding: 0; border: 0; border-radius: 16px; background: none; cursor: pointer; font: inherit; color: var(--kin-ink);
-  transition: transform .45s var(--kin-spring);
+  transition: transform 140ms var(--kin-ease-out);
 }
-.kin-cal-cell:active { transform: scale(.92); }
+.kin-cal-cell:active { transform: scale(.97); transition-duration: 100ms; }
 .kin-cal-cell[data-out] { color: var(--kin-ink-3); }
 .kin-cal-cell[data-out] .kin-cal-dots { opacity: .5; }
 .kin-cal-cell .kin-numeral, .kin-cal-strip .kin-numeral {
   width: 1.55em; height: 1.55em; display: grid; place-items: center; border-radius: 50%; corner-shape: round;
   font-size: clamp(18px, 4.6cqw, 23px); line-height: 1; transition: background .2s;
 }
-.kin-cal-cell:hover .kin-numeral { background: var(--kin-fill-2); }
+@media (hover: hover) and (pointer: fine) { .kin-cal-cell:hover .kin-numeral { background: var(--kin-fill-2); } }
 .kin-cal-cell[data-today] .kin-numeral, .kin-cal-strip [data-today] .kin-numeral {
-  color: #fff; background: var(--kin-me);
-  box-shadow: inset 0 1px 0 rgb(255 255 255 / .35), 0 8px 16px -8px rgb(226 119 159 / .95);
+  color: var(--kin-on-accent); background: var(--kin-accent-solid);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / .35), 0 8px 16px -8px var(--kin-shadow-accent);
 }
 .kin-cal-dots { display: flex; gap: 3px; height: 6px; }
 /* A stretch of days: a soft band of warm glass behind its numerals, round where it begins and ends, fading out
@@ -105,20 +105,20 @@ body[data-ds-dark-theme] .kin-cal-swatch { background: linear-gradient(90deg, rg
 .kin-cal-band {
   --kin-cal-w: calc(100% / 7); --kin-cal-bh: calc(var(--kin-cal-h) * .62);
   --kin-cal-l: calc((var(--kin-cal-w) - var(--kin-cal-bh)) / 2); --kin-cal-r: var(--kin-cal-l);
-  --kin-cal-a: rgb(246 195 164 / .5); --kin-cal-b: rgb(242 167 195 / .42);
+  --kin-cal-a: color-mix(in srgb, var(--kin-glow-warm) 50%, transparent); --kin-cal-b: color-mix(in srgb, var(--kin-glow-primary) 42%, transparent);
   position: absolute; top: calc(50% - 4.5px); height: var(--kin-cal-bh); translate: 0 -50%; pointer-events: none;
   left: calc(var(--kin-cal-from) * var(--kin-cal-w) + var(--kin-cal-l));
   width: calc(var(--kin-cal-span) * var(--kin-cal-w) - var(--kin-cal-l) - var(--kin-cal-r));
   border-radius: 999px; background: linear-gradient(90deg, var(--kin-cal-a), var(--kin-cal-b));
-  box-shadow: inset 0 1px 0 rgb(255 255 255 / .6), inset 0 -1px 1px rgb(226 119 159 / .14);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / .6), inset 0 -1px 1px var(--kin-accent-soft);
   mask-image: linear-gradient(90deg, var(--kin-cal-fade-l, #000), #000 22px, #000 calc(100% - 22px), var(--kin-cal-fade-r, #000));
 }
-.kin-cal-band[data-by="kin"] { --kin-cal-a: rgb(195 180 241 / .46); --kin-cal-b: rgb(242 167 195 / .34); }
+.kin-cal-band[data-by="kin"] { --kin-cal-a: color-mix(in srgb, var(--kin-glow-secondary) 46%, transparent); --kin-cal-b: color-mix(in srgb, var(--kin-glow-primary) 34%, transparent); }
 .kin-cal-band[data-before] { --kin-cal-l: 0px; --kin-cal-fade-l: transparent; border-start-start-radius: 0; border-end-start-radius: 0; }
 .kin-cal-band[data-after] { --kin-cal-r: 0px; --kin-cal-fade-r: transparent; border-start-end-radius: 0; border-end-end-radius: 0; }
 .kin-cal-band[data-done] { opacity: .5; }
-body[data-ds-dark-theme] .kin-cal-band { --kin-cal-a: rgb(246 195 164 / .2); --kin-cal-b: rgb(226 119 159 / .24); box-shadow: inset 0 1px 0 rgb(255 255 255 / .14); }
-body[data-ds-dark-theme] .kin-cal-band[data-by="kin"] { --kin-cal-a: rgb(195 180 241 / .22); --kin-cal-b: rgb(226 119 159 / .18); }
+.kin[data-mode="dark"] .kin-cal-band { --kin-cal-a: color-mix(in srgb, var(--kin-glow-warm) 20%, transparent); --kin-cal-b: color-mix(in srgb, var(--kin-accent-decorative) 24%, transparent); box-shadow: inset 0 1px 0 rgb(255 255 255 / .14); }
+.kin[data-mode="dark"] .kin-cal-band[data-by="kin"] { --kin-cal-a: color-mix(in srgb, var(--kin-glow-secondary) 22%, transparent); --kin-cal-b: color-mix(in srgb, var(--kin-accent-decorative) 18%, transparent); }
 .kin-cal-legend {
   display: flex; flex-wrap: wrap; justify-content: center; gap: 4px 14px; margin: 12px 0 0;
   font-size: 11px; color: var(--kin-ink-3);
@@ -148,16 +148,18 @@ body[data-ds-dark-theme] .kin-cal-band[data-by="kin"] { --kin-cal-a: rgb(195 180
 .kin-cal-acts { display: flex; align-items: center; margin: -3px -4px 0 0; }
 /* 和她说说: a quiet bubble on each line, which says its name as you reach for it. */
 .kin-cal-talk { position: relative; opacity: .5; transition: opacity .2s, background .2s, color .2s; }
-.kin-cal-entry:hover .kin-cal-talk, .kin-cal-open li:hover .kin-cal-talk, .kin-cal-talk:focus-visible { opacity: 1; }
+.kin-cal-talk:focus-visible { opacity: 1; }
+@media (hover: hover) and (pointer: fine) { .kin-cal-entry:hover .kin-cal-talk, .kin-cal-open li:hover .kin-cal-talk { opacity: 1; } }
 .kin-cal-talk::after {
   content: attr(data-label); position: absolute; right: calc(100% + 4px); top: 50%; translate: 6px -50%;
   padding: 3px 10px; border-radius: 999px; white-space: nowrap; pointer-events: none;
   font-size: 11.5px; line-height: 1.5; color: var(--kin-ink); background: var(--kin-fill-3);
-  box-shadow: inset 0 1px 0 var(--kin-rim), 0 8px 18px -10px rgb(110 58 120 / .55);
-  -webkit-backdrop-filter: blur(12px) saturate(1.4); backdrop-filter: blur(12px) saturate(1.4);
+  box-shadow: inset 0 1px 0 var(--kin-rim), 0 8px 18px -10px var(--kin-shadow-small);
+  -webkit-backdrop-filter: var(--kin-material-float); backdrop-filter: var(--kin-material-float);
   opacity: 0; transition: opacity .2s, translate .45s var(--kin-spring);
 }
-.kin-cal-talk:hover::after, .kin-cal-talk:focus-visible::after { opacity: 1; translate: 0 -50%; }
+.kin-cal-talk:focus-visible::after { opacity: 1; translate: 0 -50%; }
+@media (hover: hover) and (pointer: fine) { .kin-cal-talk:hover::after { opacity: 1; translate: 0 -50%; } }
 @media (hover: none) { .kin-cal-talk { opacity: .8; } }
 .kin-cal-when { font-size: 15px; line-height: 22px; text-align: right; color: var(--kin-ink-2); white-space: nowrap; }
 .kin-cal-what {
@@ -168,16 +170,16 @@ body[data-ds-dark-theme] .kin-cal-band[data-by="kin"] { --kin-cal-a: rgb(195 180
 .kin-cal-what[data-checked] .kin-cal-text { text-decoration: line-through; text-decoration-color: color-mix(in srgb, var(--kin-ink-2) 60%, transparent); }
 .kin-cal-check {
   width: 17px; height: 17px; padding: 0; margin-right: 6px; vertical-align: -3px; border-radius: 6px; cursor: pointer;
-  display: inline-grid; place-items: center; color: #fff;
-  border: 1.5px solid color-mix(in srgb, var(--kin-lilac) 72%, var(--kin-ink-3));
+  display: inline-grid; place-items: center; color: var(--kin-on-accent);
+  border: 1.5px solid color-mix(in srgb, var(--kin-glow-secondary) 72%, var(--kin-ink-3));
   background: var(--kin-fill-2); transition: background .2s, border-color .2s, transform .35s var(--kin-spring);
 }
-.kin-cal-check:hover { border-color: var(--kin-rose); background: var(--kin-fill-3); }
-.kin-cal-check:active { transform: scale(.88); }
+@media (hover: hover) and (pointer: fine) { .kin-cal-check:hover { border-color: var(--kin-focus); background: var(--kin-fill-3); } }
+.kin-cal-check:active { transform: scale(.97); transition-duration: 100ms; }
 .kin-cal-check[data-checked] {
   border-color: transparent;
-  background: linear-gradient(135deg, color-mix(in srgb, var(--kin-lilac) 78%, var(--kin-rose)), var(--kin-rose));
-  box-shadow: 0 3px 8px -4px rgb(195 140 220 / .8);
+  background: var(--kin-accent-solid);
+  box-shadow: 0 3px 8px -4px var(--kin-shadow-accent);
 }
 .kin-cal-check:disabled { opacity: .6; cursor: default; }
 .kin-cal-meta { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-top: 2px; }
@@ -185,7 +187,7 @@ body[data-ds-dark-theme] .kin-cal-band[data-by="kin"] { --kin-cal-a: rgb(195 180
   display: inline-flex; align-items: center; padding: 1px 8px; border-radius: 999px; font-size: 11px; line-height: 1.55;
 }
 .kin-cal-pill {
-  background: rgb(226 119 159 / .14); color: color-mix(in srgb, var(--kin-rose) 62%, var(--kin-ink));
+  background: var(--kin-accent-soft); color: var(--kin-ink);
 }
 .kin-cal-who {
   background: var(--kin-fill-2); color: var(--kin-ink-2); box-shadow: inset 0 0 0 1px var(--kin-hairline);
@@ -195,16 +197,16 @@ body[data-ds-dark-theme] .kin-cal-band[data-by="kin"] { --kin-cal-a: rgb(195 180
 /* A door: the line leads to its place in her little world. */
 .kin-cal-door {
   position: relative; padding: 0 18px 0 0; border: 0; border-radius: 10px; cursor: pointer; font: inherit;
-  transition: transform .45s var(--kin-spring);
+  transition: transform 140ms var(--kin-ease-out);
 }
 .kin-cal-door:not(.kin-cal-slip) { background: none; color: inherit; }
 .kin-cal-door::after {
   content: ""; position: absolute; right: 4px; top: 8px; width: 5px; height: 5px; opacity: .4;
   border: solid currentColor; border-width: 1.5px 1.5px 0 0; transform: rotate(45deg);
-  transition: transform .45s var(--kin-spring), opacity .2s;
+  transition: transform 140ms var(--kin-ease-out), opacity .2s;
 }
-.kin-cal-door:hover::after { opacity: .9; transform: translateX(2px) rotate(45deg); }
-.kin-cal-door:active { transform: scale(.98); }
+@media (hover: hover) and (pointer: fine) { .kin-cal-door:hover::after { opacity: .9; transform: translateX(2px) rotate(45deg); } }
+.kin-cal-door:active { transform: scale(.97); transition-duration: 100ms; }
 /* Her own words keep their material: a diary line on paper, a dream on night glass (kin.css). */
 .kin-cal-slip { width: 100%; box-sizing: border-box; padding: 9px 28px 10px 14px; border-radius: 16px; }
 .kin-cal-slip::after { right: 13px; top: 17px; }
@@ -212,30 +214,30 @@ body[data-ds-dark-theme] .kin-cal-band[data-by="kin"] { --kin-cal-a: rgb(195 180
   font-family: var(--kin-voice); font-size: 14.5px; line-height: 1.75;
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
 }
-.kin-cal-slip.kin-paper .kin-tag { color: color-mix(in srgb, var(--kin-rose) 75%, var(--kin-paper-ink)); }
-.kin-cal-slip.kin-dream .kin-tag { background: rgb(255 255 255 / .14); color: rgb(246 238 247 / .88); }
+.kin-cal-slip.kin-paper .kin-tag { color: var(--kin-seal-ink); }
+.kin-cal-slip.kin-dream .kin-tag { background: rgb(255 255 255 / .14); color: var(--kin-dream-ink); }
 /* The newer kinds' tags in their families' colours; an anniversary's a little festive. */
-.kin-cal-what[data-kind="period"] .kin-tag { background: rgb(246 195 164 / .32); color: color-mix(in srgb, var(--kin-peach) 42%, var(--kin-ink)); }
-.kin-cal-what[data-kind="routine"] .kin-tag { background: rgb(195 180 241 / .28); color: color-mix(in srgb, var(--kin-lilac) 42%, var(--kin-ink)); }
-.kin-cal-what[data-kind="daily"] .kin-tag { background: rgb(195 180 241 / .32); color: color-mix(in srgb, var(--kin-lilac) 36%, var(--kin-ink)); }
+.kin-cal-what[data-kind="period"] .kin-tag { background: color-mix(in srgb, var(--kin-glow-warm) 32%, transparent); color: var(--kin-ink); }
+.kin-cal-what[data-kind="routine"] .kin-tag { background: color-mix(in srgb, var(--kin-glow-secondary) 28%, transparent); color: var(--kin-ink); }
+.kin-cal-what[data-kind="daily"] .kin-tag { background: color-mix(in srgb, var(--kin-glow-secondary) 32%, transparent); color: var(--kin-ink); }
 .kin-cal-what[data-kind="anniversary"] .kin-tag {
-  background: linear-gradient(100deg, rgb(231 180 156 / .36), rgb(242 167 195 / .3));
-  box-shadow: inset 0 0 0 1px rgb(231 180 156 / .4); color: color-mix(in srgb, var(--kin-rosegold) 40%, var(--kin-ink));
+  background: linear-gradient(100deg, color-mix(in srgb, var(--kin-glow-warm) 36%, transparent), color-mix(in srgb, var(--kin-glow-primary) 30%, transparent));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--kin-glow-warm) 40%, transparent); color: var(--kin-ink);
 }
 
 /* What the owner leaves on a day: a reminder for a time, or some days marked. */
 .kin-cal-leave { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--kin-hairline); }
 .kin-cal-modes {
   display: inline-flex; gap: 2px; padding: 3px; border-radius: 999px;
-  background: var(--kin-fill); box-shadow: inset 0 1px 2px rgb(80 40 90 / .1), inset 0 0 0 1px var(--kin-rim-2);
+  background: var(--kin-fill); box-shadow: inset 0 1px 2px var(--kin-hairline), inset 0 0 0 1px var(--kin-rim-2);
 }
 .kin-cal-modes button {
   border: 0; padding: 4px 13px; border-radius: 999px; cursor: pointer; font: inherit; font-size: 12px;
   color: var(--kin-ink-2); background: none; transition: background .25s, color .2s, box-shadow .25s;
 }
-.kin-cal-modes button:hover { color: var(--kin-ink); }
+@media (hover: hover) and (pointer: fine) { .kin-cal-modes button:hover { color: var(--kin-ink); } }
 .kin-cal-modes button[aria-pressed="true"] {
-  color: var(--kin-ink); background: var(--kin-fill-3); box-shadow: inset 0 1px 0 var(--kin-rim), 0 4px 10px -6px rgb(110 58 120 / .5);
+  color: var(--kin-ink); background: var(--kin-fill-3); box-shadow: inset 0 1px 0 var(--kin-rim), 0 4px 10px -6px var(--kin-shadow-small);
 }
 .kin-cal-leave .kin-inline-form { margin-top: 10px; }
 .kin-cal-remind { flex-wrap: wrap; }
@@ -256,7 +258,7 @@ body[data-ds-dark-theme] .kin-cal-band[data-by="kin"] { --kin-cal-a: rgb(195 180
 .kin-cal-range { flex: none; display: inline-flex; align-items: center; gap: 6px; }
 .kin-cal-range > i { width: 10px; height: 1.5px; border-radius: 1px; background: var(--kin-ink-3); }
 .kin-cal-range .kin-cal-date { flex: none; width: 10.2em; }
-body[data-ds-dark-theme] .kin-cal-time, body[data-ds-dark-theme] .kin-cal-date, body[data-ds-dark-theme] .kin-cal-select { color-scheme: dark; }
+.kin[data-mode="dark"] .kin-cal-time, .kin[data-mode="dark"] .kin-cal-date, .kin[data-mode="dark"] .kin-cal-select { color-scheme: dark; }
 
 /* 还没做的: what is still open, under the month. */
 .kin-cal-open li { display: flex; align-items: flex-start; gap: 10px; }
@@ -277,7 +279,7 @@ body[data-ds-dark-theme] .kin-cal-time, body[data-ds-dark-theme] .kin-cal-date, 
   display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); font-style: normal;
 }
 .kin-cal-strip b { display: flex; flex-direction: column; align-items: center; gap: 3px; font-weight: 400; }
-.kin-cal-strip b[data-past] { opacity: .5; }
+.kin-cal-strip b[data-past] { color: var(--kin-ink-muted); }
 .kin-cal-strip small { font-size: 10px; color: var(--kin-ink-3); }
 .kin-cal-strip .kin-numeral { font-size: clamp(15px, 4.2cqw, 19px); }
 ::view-transition-group(kin-calendar) { animation-duration: .5s; animation-timing-function: var(--kin-ease, ease); }
@@ -287,10 +289,10 @@ body[data-ds-dark-theme] .kin-cal-time, body[data-ds-dark-theme] .kin-cal-date, 
   --kin-r: 22px;
   width: 100%; box-sizing: border-box; display: flex; align-items: center; gap: 14px; padding: 12px 18px;
   border: 0; cursor: pointer; font: inherit; color: var(--kin-ink); text-align: left;
-  transition: transform .5s var(--kin-spring);
+  transition: transform 140ms var(--kin-ease-out);
 }
-.kin-cal-today:hover { transform: translateY(-2px); }
-.kin-cal-today:active { transform: scale(.98); }
+@media (hover: hover) and (pointer: fine) { .kin-cal-today:hover { transform: translateY(-2px); } }
+.kin-cal-today:active { transform: scale(.97); transition-duration: 100ms; }
 .kin-cal-today-date { flex: none; display: flex; flex-direction: column; align-items: center; gap: 2px; }
 .kin-cal-today-date .kin-numeral { font-size: 30px; line-height: 1; }
 .kin-cal-today-date small { font-size: 11px; letter-spacing: .2em; color: var(--kin-ink-2); }
@@ -301,15 +303,22 @@ body[data-ds-dark-theme] .kin-cal-time, body[data-ds-dark-theme] .kin-cal-date, 
 .kin-cal-today-lines > span { font-size: 13px; line-height: 1.65; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .kin-cal-today-lines b { margin-right: 8px; font-size: 14px; font-weight: 400; }
 
-@container kin-right (max-width: 430px) {
+@container kin-right (max-width: 639.98px) {
   .kin-tile[data-tile="calendar"] { grid-column: 1 / 3; grid-row: 7; }
+  .kin-tile[data-tile="calendar"] {
+    grid-template-columns: minmax(0, 1fr) auto; grid-template-rows: auto minmax(0, 1fr); row-gap: 4px;
+    padding-block: 10px;
+  }
+  .kin-tile[data-tile="calendar"] .kin-tile-title { grid-area: 1 / 1; font-size: 24px; }
+  .kin-tile[data-tile="calendar"] .kin-tile-note { grid-area: 1 / 2; max-width: 36cqw; }
+  .kin-tile > .kin-cal-strip { grid-area: 2 / 1 / 3 / 3; justify-self: center; }
   .kin-cal-head > .kin-numeral { font-size: 42px; }
   .kin-cal-head h3 { font-size: 22px; }
 }
 
 /* Routines & inline edit */
 .kin-routine-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
-.kin-routine-row[data-paused] .kin-routine-main { opacity: .62; }
+.kin-routine-row[data-paused] .kin-routine-main { color: var(--kin-ink-muted); }
 .kin-routine-main { flex: 1; min-width: 0; }
 .kin-routine-title { margin: 0 0 2px; display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 13.5px; }
 .kin-routine-acts { display: inline-flex; align-items: center; gap: 8px; flex: none; }

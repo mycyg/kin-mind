@@ -1,6 +1,7 @@
 /** Where she can find you: WeChat (scan to log in), Feishu (the app's credentials) and her voice, on her settings page. */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { api, invalidateApi, useApi } from './api.js'
+import { PathPicker } from './PathPicker.js'
+import { api, notifyVoiceConfigChanged, useApi, type DetectedToolsData } from './api.js'
 import { qr } from './qr.js'
 import { StaleBanner } from './StaleBanner.js'
 
@@ -41,7 +42,7 @@ export function Channels() {
           {error ? <StaleBanner error={error} retry={reload} label="渠道状态暂时没刷新出来" /> : null}
           <WeChat data={data.wechat} onChange={reload} />
           <Feishu data={data.feishu} onChange={reload} />
-          <Voice data={data.voice} hearing={data.hearing} hasKey={data.hasDeepSeekKey} onChange={() => { invalidateApi('api/kin/hear'); void reload() }} />
+          <Voice data={data.voice} hearing={data.hearing} hasKey={data.hasDeepSeekKey} onChange={() => { notifyVoiceConfigChanged(); void reload() }} />
         </>
       )}
     </section>
@@ -75,7 +76,8 @@ function WeChat({ data, onChange }: { data: Data['wechat']; onChange: () => void
             ]}
             initial={{ baseUrl: data?.baseUrl ?? '', cdnBaseUrl: data?.cdnBaseUrl ?? '' }}
             action={data ? '保存' : '连上微信'}
-            submit={(values) => api('api/kin/channels/wechat', values).then(() => { setEditing(false); onChange() })}
+            onEditing={setEditing}
+            submit={(values) => api('api/kin/channels/wechat', values).then(() => { setProblem(undefined); onChange() })}
           />
           {data ? <button type="button" className="kin-link" onClick={() => setEditing(false)}>收起</button> : null}
         </>
@@ -108,7 +110,8 @@ function Feishu({ data, onChange }: { data: Data['feishu']; onChange: () => void
             ]}
             initial={{ appId: data?.appId ?? '', appSecret: '', domain: data?.domain ?? '' }}
             action={data ? '保存并重连' : '连上飞书'}
-            submit={(values) => api('api/kin/channels/feishu', values).then(() => { setProblem(undefined); setEditing(false); onChange() })}
+            onEditing={setEditing}
+            submit={(values) => api('api/kin/channels/feishu', values).then(() => { setProblem(undefined); onChange() })}
           />
           {data ? <button type="button" className="kin-link" onClick={() => setEditing(false)}>收起</button> : null}
         </>
@@ -118,6 +121,11 @@ function Feishu({ data, onChange }: { data: Data['feishu']; onChange: () => void
   )
 }
 
+const DOMAINS = [
+  ['https://open.feishu.cn', '飞书中国版'],
+  ['https://open.larksuite.com', 'Lark 国际版'],
+] as const
+
 const VOICES: { id: 'stella' | 'tide'; label: string }[] = [
   { id: 'stella', label: '海星 · 女声' },
   { id: 'tide', label: '暗潮 · 男声' },
@@ -126,6 +134,12 @@ const VOICES: { id: 'stella' | 'tide'; label: string }[] = [
 export function Voice({ data, hearing, hasKey, onChange }: { data: Data['voice']; hearing?: Data['hearing']; hasKey?: boolean; onChange: () => void }) {
   const [localOpen, setLocalOpen] = useState(data?.provider === 'local')
   const [asrOpen, setAsrOpen] = useState(false)
+  const [detect, setDetect] = useState(false)
+  const tools = useApi<DetectedToolsData>(detect ? 'api/kin/fs/detect-tools' : undefined)
+  const detectTools = () => {
+    if (detect) void tools.reload()
+    else setDetect(true)
+  }
   const [busy, setBusy] = useState(false)
   const [previewing, setPreviewing] = useState(false)
   const [note, setNote] = useState<string>()
@@ -262,15 +276,25 @@ export function Voice({ data, hearing, hasKey, onChange }: { data: Data['voice']
       </div>
       {note ? <p className="kin-error">{note}</p> : null}
       <div className="kin-channel-compact">
-        <button type="button" className="kin-link" onClick={() => setLocalOpen((v) => !v)}>
+        <button type="button" className="kin-link" aria-expanded={localOpen}
+          onClick={() => { if (!localOpen && !detect) detectTools(); setLocalOpen(!localOpen) }}>
           {localOpen ? '收起本机语音配置' : '高级：配置本机 MLX 语音模型'}
         </button>
-        <button type="button" className="kin-link" onClick={() => setAsrOpen((v) => !v)}>
+        <button type="button" className="kin-link" aria-expanded={asrOpen}
+          onClick={() => { if (!asrOpen && !detect) detectTools(); setAsrOpen(!asrOpen) }}>
           {asrOpen ? '收起本机听写配置' : '配置本机听写（ASR）'}
         </button>
       </div>
+      {(localOpen || asrOpen) && <div className="kin-channel-actions">
+        <button type="button" className="kin-link" onClick={detectTools} disabled={detect && !tools.data && !tools.error}>
+          {detect && !tools.data && !tools.error ? '探测中…' : '探测本机工具'}
+        </button>
+        {tools.error && <span className="kin-error">探测失败，仍可手动选择程序。</span>}
+        {tools.data && !tools.data.python?.length && !tools.data.ffmpeg?.length &&
+          <span className="kin-dim">未找到本机程序，可手动选择文件。</span>}
+      </div>}
       {localOpen ? (
-        <Fields
+        <Fields tools={tools.data}
           fields={[
             { key: 'python', label: 'Python', placeholder: '装了 mlx-audio 的 Python 路径' },
             { key: 'model', label: '模型', placeholder: '语音模型所在的文件夹' },
@@ -292,7 +316,7 @@ export function Voice({ data, hearing, hasKey, onChange }: { data: Data['voice']
         />
       ) : null}
       {asrOpen ? (
-        <Fields
+        <Fields tools={tools.data}
           fields={[
             { key: 'python', label: 'ASR Python', placeholder: '本机语音识别 Python 路径' },
             { key: 'model', label: 'ASR 模型', placeholder: '本机听写模型名称或路径' },
@@ -354,7 +378,9 @@ function Code({ text }: { text: string }) {
   )
 }
 
-function Fields({ fields, initial, action, submit }: {
+function Fields({ fields, initial, action, submit, tools, onEditing }: {
+  onEditing?: (editing: boolean) => void
+  tools?: DetectedToolsData
   fields: { key: string; label: string; placeholder: string; secret?: boolean }[]
   initial: Record<string, string>
   action: string
@@ -363,6 +389,14 @@ function Fields({ fields, initial, action, submit }: {
   const [values, setValues] = useState(initial)
   const [state, setState] = useState<'idle' | 'busy' | 'saved' | string>('idle')
   const dirty = useRef(false)
+  const revision = useRef(0)
+  const edit = (key: string, value: string) => {
+    dirty.current = true
+    revision.current++
+    onEditing?.(true)
+    setValues(now => ({ ...now, [key]: value }))
+    setState(previous => previous === 'busy' ? previous : 'idle')
+  }
   const serialized = JSON.stringify(initial)
   useEffect(() => {
     if (!dirty.current) setValues(initial)
@@ -372,16 +406,39 @@ function Fields({ fields, initial, action, submit }: {
       event.preventDefault()
       if (state === 'busy') return
       setState('busy')
-      submit(values).then(() => { dirty.current = false; setState('saved') }, (reason: Error) => setState(reason.message))
+      const submitted = revision.current
+      submit(values).then(() => {
+        if (submitted !== revision.current) return setState('idle')
+        dirty.current = false
+        setState('saved')
+        onEditing?.(false)
+      }, (reason: Error) => setState(reason.message))
     }}>
-      {fields.map((field) => (
-        <label key={field.key} className="kin-inline-form">
-          <span>{field.label}</span>
-          <input type={field.secret ? 'password' : 'text'} value={values[field.key] ?? ''} placeholder={field.placeholder}
-            autoComplete="off" spellCheck={false}
-            onChange={(event) => { dirty.current = true; setValues((now) => ({ ...now, [field.key]: event.target.value })); setState('idle') }} />
-        </label>
-      ))}
+      {fields.map(({ key, label, placeholder, secret }) => {
+        const value = values[key] ?? ''
+        const binary = key === 'python' || key === 'ffmpeg'
+        if (binary || key === 'model' || key === 'referenceAudio') {
+          return <div key={key} className="kin-inline-form">
+            <span>{label}</span>
+            <PathPicker kind={key === 'model' ? 'directory' : 'file'}
+              purpose={binary ? 'binary' : key === 'model' ? 'browse-dir' : 'audio'}
+              detectedOptions={binary ? tools?.[key] : undefined}
+              inputProps={{ 'aria-label': label, autoComplete: 'off', spellCheck: false }}
+              value={value} placeholder={placeholder} onChange={next => edit(key, next)} />
+          </div>
+        }
+        return <div key={key} className="kin-inline-form">
+          <span>{label}</span>
+          {key === 'domain' && <select aria-label="飞书平台" style={{ flex: 'none' }}
+            value={DOMAINS.some(([url]) => url === value) ? value : ''}
+            onChange={event => edit(key, event.target.value)}>
+            {DOMAINS.map(([url, name]) => <option key={url} value={url}>{name}</option>)}
+            <option value="">自定义…</option>
+          </select>}
+          <input type={secret ? 'password' : 'text'} aria-label={label} value={value} placeholder={placeholder}
+            autoComplete="off" spellCheck={false} onChange={event => edit(key, event.target.value)} />
+        </div>
+      })}
       <div className="kin-row-end">
         <span className={state === 'saved' || state === 'idle' || state === 'busy' ? 'kin-dim' : 'kin-error'}>
           {state === 'saved' ? '存好了' : state === 'busy' ? '正在连…' : state === 'idle' ? '' : state}

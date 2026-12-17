@@ -6,6 +6,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { createMcpToolDefinition } from '@deepseek-ai/dsh-mcp-client'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import type { SensitiveRefStore } from '../sensitive-refs.js'
 import { toolNoteId } from '../reply-context.js'
 import type {} from '../index.js'
 import { checkedTool } from '../tool-arguments.js'
@@ -76,6 +77,30 @@ export function fillCurrentSource(toolName: string, args: unknown, currentSource
   return args
 }
 
+// Each later note, delivery or nested result can have different evidence from its parent.
+function protectResult(text: string, store: SensitiveRefStore, fallback: string[]): string {
+  const provenance = new Set(['source_ids', 'rests_on', 'evidence_ids', 'input_source_ids', 'source_id'])
+  function walk(value: unknown, inherited: string[]): unknown {
+    if (Array.isArray(value)) return value.map(item => walk(item, inherited))
+    if (!value || typeof value !== 'object') {
+      return typeof value === 'string' && value && store.isSensitive(inherited)
+        ? store.put(value, inherited, 'chat-tool') : value
+    }
+    const entries = Object.entries(value)
+    const own = entries.flatMap(([key, data]) => provenance.has(key)
+      ? (Array.isArray(data) ? data : [data]).filter((id): id is string => typeof id === 'string' && !!id) : [])
+    const sources = own.length ? [...new Set(own)] : inherited
+    return Object.fromEntries(entries.map(([key, data]) => [key,
+      provenance.has(key) || /^(?:id|.*_id|at|state|channel|kind|type|basis|visibility)$/.test(key)
+        ? data : walk(data, sources)]))
+  }
+  let result: unknown
+  try { result = JSON.parse(text) } catch {
+    return store.isSensitive(fallback) ? store.put(text, fallback, 'chat-tool') : text
+  }
+  return JSON.stringify(walk(result, fallback))
+}
+
 export async function apply(ctx: Context) {
   const { kin, kinTalk } = ctx
   const warn = (what: string) => (error: Error) => ctx.logger('kin').warn('%s: %s', what, error.message)
@@ -99,7 +124,12 @@ export async function apply(ctx: Context) {
         // with their local stamps, as her recall shows them.
         call: async (args, execution) => {
           const answer = await kin.mind.call('chat-tool', { name: tool.name, arguments: args, ...viewOf(execution.agent?.session.id) })
-          for (const block of answer.content ?? []) if (block.type === 'text') block.text = localTimes(block.text)
+          for (const block of answer.content ?? []) {
+            if (block.type !== 'text') continue
+            const text = localTimes(block.text)
+            block.text = kin.sensitiveRefs ? protectResult(text, kin.sensitiveRefs,
+              block.source_ids ?? answer.source_ids ?? []) : text
+          }
           return answer
         },
       }))
@@ -181,9 +211,13 @@ export async function apply(ctx: Context) {
       const sessionId = exec.agent?.session.id ?? ''
       const input = exec.agent ? heard(exec.agent).at(-1) : undefined
       const stepId = kin.replyTargets.get(sessionId)?.id ?? `note:${sessionId || 'unknown'}`
+      const note = kin.sensitiveRefs?.resolveText(args.text)
+      if (note?.hadErased) throw new Error('札记来源已撤回')
+      const sources = new Set([...(kin.replyTargets.get(sessionId)?.sourceIds ?? []),
+        ...(kin.sensitiveSourceIds?.get(sessionId) ?? []), ...(note?.hydratedSourceIds ?? [])])
       await kin.mind.call('private-note-save', {
         id: toolNoteId(stepId, exec.callId), group_id: input?.id ?? exec.callId, ...(input ? { input_id: input.id } : {}),
-        text: args.text, session: sessionId, ...viewOf(sessionId),
+        text: note?.text ?? args.text, ...(sources.size ? { source_ids: [...sources] } : {}), session: sessionId, ...viewOf(sessionId),
       })
       return '记下了。'
     },

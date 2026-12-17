@@ -1,0 +1,2024 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync, readdirSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { build, transform } from 'esbuild'
+import ts from 'typescript'
+
+const client = resolve(import.meta.dirname, '../src/client')
+const read = name => readFileSync(join(client, name), 'utf8')
+
+// Share Wave 4's reconciler without loading its tests. Supply the DOM methods used by refs.
+const source = ts.createSourceFile('wave.mjs', read('../../test/ui-wave4.test.mjs'), ts.ScriptTarget.Latest)
+const runtime = source.statements.filter(ts.isVariableStatement).flatMap(s => [...s.declarationList.declarations])
+  .find(d => d.name.text === 'FAKE_REACT_SOURCE').initializer.text
+  .replace('hostObj: { focus() {},', 'hostObj: { ...hostMethods(vnode.type),')
+  .replace('if (inst.refObj)', 'if (inst.hostObj) inst.hostObj.isConnected = false; if (inst.refObj)')
+  .replace('animate() {}', 'animate(frames, options) { document.animations.push({ target: this, frames, options }) }')
+const bundle = await build({
+  stdin: { resolveDir: client, contents: [
+    "export { mount, jsx } from 'react'",
+    "export * from './steward/brand-icons.js'",
+    ...['api', 'index', 'theme', 'Page', 'Sky', 'AppearanceSettings', 'PathPicker', 'Settings',
+      'Channels', 'WeChatArchive', 'Chat', 'Now', 'steward/OrchestratorSettings', 'steward/SwarmStudio', 'steward/Work']
+      .map(name => "export * from './" + name + ".js'"),
+  ].join('\n') },
+  bundle: true, write: false, format: 'cjs', jsx: 'automatic', loader: { '.css': 'text' },
+  plugins: [{ name: 'wave4-react', setup(plugin) {
+    plugin.onResolve({ filter: /^react(?:-dom|\/jsx-runtime)?$/ }, () => ({ path: 'react', namespace: 'fake' }))
+    plugin.onLoad({ filter: /.*/, namespace: 'fake' }, () => ({ contents: runtime }))
+  } }],
+})
+function hostMethods(type) {
+  return {
+    type, isConnected: true, style: {}, clientWidth: 1024, scrollHeight: 400, clientHeight: 400, scrollTop: 0,
+    focus() { document.activeElement = this },
+    setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end },
+    addEventListener() {}, removeEventListener() {}, scrollIntoView() {},
+    closest() { return null }, querySelector() { return null }, querySelectorAll() { return [] },
+    showModal() { this.open = true }, close() { this.open = false },
+  }
+}
+const mod = {}
+new Function('module', 'hostMethods', bundle.outputFiles[0].text)(mod, hostMethods)
+const ui = mod.exports
+const defaults = ui.DEFAULT_APPEARANCE_DATA
+const appearance = 'api/kin/appearance'
+const work = 'api/kin/work'
+const config = 'api/kin/orchestrator/config'
+const models = 'api/kin/orchestrator/models'
+const pick = 'api/kin/fs/pick'
+const tools = 'api/kin/fs/detect-tools'
+const project = '/fixture/projects/sample'
+const binary = '/fixture/versions/long-synthetic-tool-distribution/current/bin/codex'
+
+function nodes(root, pred = () => true) {
+  const found = []
+  function visit(n) {
+    if (!n) return
+    if (pred(n)) found.push(n)
+    if (n.child) visit(n.child)
+    n.children?.forEach(visit)
+  }
+  visit(root)
+  return found
+}
+const text = n => nodes(n, x => x.kind === 'text').map(x => x.text).join('')
+const hosts = (root, pred) => nodes(root, n => n.kind === 'host' && pred(n))
+const tags = (root, type) => hosts(root, n => n.type === type)
+const has = (n, cls) => n.props.className?.split(/\s+/).includes(cls)
+const classes = (root, cls) => hosts(root, n => has(n, cls))
+function one(list, name) {
+  assert.equal(list.length, 1, 'Expected one ' + name + ', found ' + list.length)
+  return list[0]
+}
+const cls = (root, name) => one(classes(root, name), name)
+const tag = (root, name) => one(tags(root, name), name)
+const label = (root, name) => one(hosts(root, n => n.props['aria-label'] === name), name)
+const btn = (root, title) => one(tags(root, 'button').filter(n => text(n) === title), title)
+const event = (n, props) => ({ target: n.hostObj, currentTarget: n.hostObj, nativeEvent: {},
+  preventDefault() {}, stopPropagation() {}, ...props })
+
+function fixture(t, routes = {}) {
+  ui.invalidateApi()
+  const calls = [], storage = new Map(), intervals = new Set()
+  const window = Object.assign(new EventTarget(), {
+    setInterval(fn) { intervals.add(fn); return fn }, clearInterval(fn) { intervals.delete(fn) },
+    setTimeout(fn) { queueMicrotask(fn); return 1 }, clearTimeout() {},
+  })
+  const document = Object.assign(new EventTarget(), {
+    animations: [], getElementById(id) { return hosts(view.tree, n => n.props.id === id)[0]?.hostObj },
+    hidden: false, hasFocus: () => true, activeElement: null,
+    body: Object.freeze({ hasAttribute: () => false, dataset: Object.freeze({}), style: Object.freeze({}) }),
+  })
+  const env = {
+    window, document, navigator: { clipboard: { async writeText(value) { document.copied = value } } },
+    setInterval: window.setInterval, clearInterval: window.clearInterval,
+    CSS: { supports: () => true }, ResizeObserver: class { observe() {} disconnect() {} },
+    requestAnimationFrame(fn) { queueMicrotask(fn); return 1 }, cancelAnimationFrame() {},
+    Image: class { async decode() {} },
+    localStorage: { getItem: k => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, String(v)), removeItem: k => storage.delete(k) },
+    async fetch(url, init = {}) {
+      const [path, query] = url.split('?')
+      const body = typeof init.body === 'string' ? JSON.parse(init.body) : init.body
+      const call = { url, path, params: new URLSearchParams(query), method: init.method ?? 'GET', body, init }
+      calls.push(call)
+      const route = routes[url] ?? routes[path]
+      const result = typeof route === 'function' ? await route(call) : route
+      return result instanceof Response ? result : Response.json(result ?? {})
+    },
+  }
+  const saved = Object.getOwnPropertyDescriptors(globalThis)
+  for (const [key, value] of Object.entries(env)) {
+    Object.defineProperty(globalThis, key, { value, writable: true, configurable: true })
+  }
+  let view
+  t.after(() => {
+    try { view?.unmount() } finally {
+      for (const k of Object.keys(env)) {
+        if (saved[k]) Object.defineProperty(globalThis, k, saved[k])
+        else delete globalThis[k]
+      }
+    }
+  })
+  const flush = () => view.flush(3)
+  async function fire(n, handler, props) {
+    assert.ok(!n.props.disabled, 'Disabled: ' + text(n))
+    await n.props[handler](event(n, props))
+    await flush()
+  }
+  const requests = (path, method) => calls.filter(c => c.path === path && (!method || method === c.method))
+  return {
+    routes, calls, requests, storage, flush,
+    post: path => one(requests(path, 'POST'), 'POST ' + path).body,
+    get tree() { return view.tree },
+    async mount(Component, props = {}) {
+      view?.unmount()
+      view = ui.mount(() => ui.jsx(Component, props))
+      await flush()
+    },
+    async render() { view.rerender(); await flush() },
+    async poll() { window.dispatchEvent(new Event('focus')); await flush() },
+    click: n => fire(typeof n === 'string' ? btn(view.tree, n) : n, 'onClick', { detail: 1 }),
+    change: (n, value) => {
+      Object.assign(n.hostObj, typeof value === 'object' ? value : { value })
+      return fire(n, 'onChange')
+    },
+    key: (n, key, props) => fire(n, 'onKeyDown', { key, ...props }),
+    fire,
+  }
+}
+
+const styles = readdirSync(client, { recursive: true }).filter(name => name.endsWith('.css')).sort()
+const css = styles.map(read).join('\n').replace(/\/\*[\s\S]*?\*\//g, '')
+// Read the declarations for a particular selector, including grouped rules and later overrides.
+const baseCss = css.replace(/@(?:media|container|supports)[^{]*\{(?:[^{}]|\{[^{}]*\})*\}/g, '')
+function rule(selector) {
+  const result = {}
+  for (const [, selectors, block] of baseCss.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    if (!selectors.split(/,(?![^(]*\))/).some(s => s.trim() === selector)) continue
+    for (const [, key, value] of block.matchAll(/([\w-]+)\s*:\s*([^;]+)/g)) result[key] = value.trim()
+  }
+  return result
+}
+test('all nine stylesheets parse without warnings and reach the injected style element', async t => {
+  fixture(t)
+  assert.equal(styles.length, 9)
+  assert.ok(styles.includes('steward/swarm-studio.css'))
+  let style
+  document.createElement = type => ({ type, dataset: {} })
+  document.head = { append(el) { style = el } }
+  ui.apply({ effect(fn, name) { if (name === 'kin styles') fn() } })
+  assert.equal(style.type, 'style')
+  for (const name of styles) {
+    const { warnings } = await transform(read(name), { loader: 'css', sourcefile: name, logLevel: 'silent' })
+    assert.deepEqual(warnings, [], name)
+    assert.ok(style.textContent.includes(read(name)), name)
+  }
+})
+
+function rgb(hex) {
+  assert.match(hex, /^#[0-9a-f]{6}$/i)
+  return hex.slice(1).match(/../g).map(s => parseInt(s, 16))
+}
+const mix = (fg, bg, a) => fg.map((c, i) => c * a + bg[i] * (1 - a))
+function contrast(fg, bg, min = 4.5) {
+  const luminance = color => color.reduce((sum, c, i) => {
+    const x = c / 255
+    return sum + [0.2126, 0.7152, 0.0722][i] * (x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4)
+  }, 0.05)
+  const ratio = luminance(fg) / luminance(bg)
+  const actual = Math.max(ratio, 1 / ratio)
+  assert.ok(actual >= min, 'rgb(' + fg + ') on rgb(' + bg + ') = ' + actual + ' < ' + min)
+}
+const palette = {
+  sakura: ['#AE3564', '#F6E5F0', '#211535'],
+  glacier: ['#2B5E9B', '#E7F0F8', '#101C2C'],
+  sage: ['#386C59', '#E8EFE8', '#12231F'],
+  terracotta: ['#994D35', '#F5EBDF', '#281C18'],
+  aurora: ['#5745AA', '#ECEAF9', '#15142B'],
+  graphite: ['#41454E', '#EFF0F2', '#15171B'],
+}
+const presets = Object.keys(palette)
+const bubble = '.kin-msg[data-from="me"] .kin-bubble'
+for (const color of [...presets, '#ffffff', '#000000', '#00ff00', '#ffff00']) {
+  for (const mode of ['light', 'dark']) test('contrast and original colors · ' + color + ' · ' + mode, () => {
+    const data = { ...defaults, preset: color.startsWith('#') ? 'custom' : color }
+    if (data.preset === 'custom') data.customColors = { accent: color, secondary: color, sky: color }
+    const before = structuredClone(data)
+    const style = ui.themeStyleFor(data, mode)
+    assert.deepEqual(data, before)
+    const token = key => rgb(style['--kin-' + key])
+    const theme = { ...rule('.kin'), ...rule('.kin[data-mode="' + mode + '"]') }
+    assert.equal(theme['color-scheme'], mode)
+    if (palette[color]) {
+      const [solid, lightSky, darkSky] = palette[color]
+      assert.deepEqual(token('sky-2'), rgb(mode === 'light' ? lightSky : darkSky))
+      if (mode === 'light') assert.deepEqual(token('accent-solid'), rgb(solid))
+    }
+    contrast(token('on-accent'), token('accent-solid'), color === 'sakura' && mode === 'light' ? 6 : 4.5)
+    const card = token('card-bg')
+    function checkText(bg) {
+      for (const ink of ['--kin-ink', '--kin-ink-muted']) contrast(rgb(theme[ink]), bg)
+      contrast(token('focus'), bg)
+    }
+    function checkSurfaces(vars, under) {
+      for (const key of ['--kin-surface', '--kin-surface-work']) {
+        const [, percent] = vars[key].match(/^color-mix\(in srgb, var\(--kin-card-bg\) (\d+)%, transparent\)$/)
+        checkText(mix(card, under, Number(percent) / 100))
+      }
+    }
+    checkText(card)
+    for (const sky of [1, 2, 3].map(i => token('sky-' + i))) {
+      checkText(sky)
+      checkSurfaces(theme, sky)
+      checkSurfaces(rule(':is(.kin, .kin-mini)[data-surface="frosted"]'), sky)
+    }
+    // Both ends of a split black/white wallpaper with the weakest permitted scrim.
+    for (const photo of ['#000000', '#ffffff']) {
+      checkSurfaces(rule(':is(.kin, .kin-mini)[data-wallpaper]'), mix(token('sky-2'), rgb(photo), .15))
+    }
+    const ends = style['--kin-owner-surface'].match(/#[\da-f]{6}/ig)
+    assert.equal(ends.length, 2)
+    if (color === 'sakura' && mode === 'light') {
+      assert.deepEqual(token('on-accent'), rgb('#ffffff'))
+      assert.deepEqual(token('owner-ink'), rgb('#382744'))
+      assert.deepEqual(ends.map(rgb), [rgb('#f4abc6'), rgb('#e2779f')])
+    }
+    const ink = token('owner-ink')
+    const opacity = Number(rule('.kin-rt-lang').opacity)
+    assert.ok(opacity >= .88 && opacity <= 1)
+    for (const end of ends.map(rgb)) {
+      contrast(ink, end)
+      for (const suffix of [' .kin-rt-code', ' .kin-rt-pre']) {
+        const chip = rule(bubble + suffix)
+        assert.equal(chip.color, 'var(--kin-owner-ink)')
+        const background = mode === 'light' ? chip.background :
+          rule('.kin[data-mode="dark"] ' + bubble + ' :is(.kin-rt-code, .kin-rt-pre)').background
+        const [, r, g, b, a] = background.match(/^rgb\((\d+) (\d+) (\d+) \/ ([.\d]+)\)$/).map(Number)
+        if (mode === 'light') assert.deepEqual([r, g, b, a], [255, 255, 255, .58])
+        const bg = mix([r, g, b], end, a)
+        contrast(ink, bg)
+        contrast(mix(ink, bg, opacity), bg)
+      }
+    }
+  })
+}
+test('buttons, outgoing bubbles, pending messages and checkboxes use readable colors', () => {
+  for (const selector of ['.kin-btn[data-primary]', '.kin-studio .ks-primary', '.kin-send']) {
+    assert.equal(rule(selector).background, 'var(--kin-accent-solid)')
+    assert.equal(rule(selector).color, 'var(--kin-on-accent)')
+  }
+  assert.equal(rule(bubble).background, 'var(--kin-owner-surface)')
+  assert.equal(rule(bubble).color, 'var(--kin-owner-ink)')
+  assert.equal(rule(bubble + ' .kin-rt-pre code').color, 'inherit')
+  assert.doesNotMatch(css, /[^{}]*\.kin-(?:msg|bubble)[^{]*\[data-pending\][^{]*\{[^}]*opacity:\s*0?\.6\b/)
+  assert.equal(rule('.kin-msg[data-pending] .kin-bubble').opacity ?? '1', '1')
+  const accents = [...read('steward.css').matchAll(/accent-color:\s*([^;}]+)/g)]
+  assert.ok(accents.length)
+  for (const [, value] of accents) assert.equal(value.trim(), 'var(--kin-accent-solid)')
+})
+
+test('host dark compatibility rules cannot override the local light palette', () => {
+  assert.equal(rule('.kin-wallpaper-scrim').background, 'var(--kin-sky-2)')
+  assert.equal(rule('.kin-sky-stars').opacity, '0')
+  assert.match(rule('.kin[data-mode="dark"]:not([data-wallpaper]) > .kin-sky .kin-sky-stars').animation, /kin-twinkle/)
+  assert.equal(rule('.kin[data-mode="light"] .kin-rt-pre').background, 'rgb(0 0 0 / .06)')
+  // Local mode selectors (0,3,0) outrank the host selector (0,2,1).
+  for (const [, target] of css.matchAll(/body\[data-ds-dark-theme\]\s+(\.[\w-]+)/g)) {
+    const host = rule('body[data-ds-dark-theme] ' + target)
+    for (const mode of ['light', 'dark']) {
+      const local = rule('.kin[data-mode="' + mode + '"] ' + target)
+      for (const key of Object.keys(host)) assert.ok(key in local, target + ' ' + mode + ' ' + key)
+    }
+  }
+})
+
+test('appearance cache rejects malformed or out-of-range values and preserves raw custom colors', t => {
+  const f = fixture(t)
+  const key = 'kin:appearance:v1'
+  const valid = { ...defaults, preset: 'custom', colorMode: 'dark', defaultSection: 'swarm',
+    customColors: { accent: '#00ff00', secondary: '#ffff00', sky: '#ABCDeF' },
+    wallpaper: { version: 'v2', mime: 'image/png' } }
+  ui.writeCachedAppearance(valid)
+  assert.deepEqual(JSON.parse(f.storage.get(key)), valid)
+  assert.deepEqual(ui.readCachedAppearance(), valid)
+  for (const patch of ['{', { preset: 'unknown' }, { customColors: null }, { colorMode: 'auto' },
+    { surface: 'invalid' }, { defaultSection: 'other' }, { wallpaper: { version: '1', mime: 'image/svg+xml' } },
+    { customColors: { ...valid.customColors, accent: '#123' } },
+    ...[{ blur: -1 }, { blur: 25 }, { scrim: 14 }, { scrim: 86 }, { position: 'outside' }]
+      .map(delta => ({ wallpaperDisplay: { ...defaults.wallpaperDisplay, ...delta } }))]) {
+    f.storage.set(key, typeof patch === 'string' ? patch : JSON.stringify({ ...valid, ...patch }))
+    assert.deepEqual(ui.readCachedAppearance(), defaults)
+  }
+  localStorage.getItem = () => { throw Error('unavailable') }
+  assert.deepEqual(ui.readCachedAppearance(), defaults)
+  const body = document.body
+  for (const dark of [false, true]) {
+    for (const mode of ['light', 'dark', 'system']) {
+      assert.equal(ui.resolveColorMode(mode, dark), mode === 'system' ? dark ? 'dark' : 'light' : mode)
+    }
+  }
+  assert.equal(document.body, body)
+})
+
+test('Sky swaps all native layers only after decode and falls back on failure', async t => {
+  const f = fixture(t)
+  const props = { warmth: .5, wallpaperDisplay: { blur: 8, scrim: 65, position: 'top' } }
+  const native = () => {
+    assert.equal(classes(f.tree, 'kin-wallpaper').length, 0)
+    assert.equal(classes(f.tree, 'kin-wallpaper-scrim').length, 0)
+    assert.equal(hosts(f.tree, n => n.props['data-glow']).length, 4)
+    for (const layer of ['stars', 'clouds', 'grain']) cls(f.tree, 'kin-sky-' + layer)
+  }
+  await f.mount(ui.Sky, props)
+  native()
+  const decode = Promise.withResolvers()
+  Image.prototype.decode = () => decode.promise
+  props.wallpaperUrl = 'fixture.png'
+  await f.render()
+  native()
+  decode.resolve()
+  await f.flush()
+  assert.deepEqual(hosts(f.tree, () => true).map(n => n.props.className), ['kin-wallpaper', 'kin-wallpaper-scrim'])
+  assert.equal(cls(f.tree, 'kin-wallpaper').props.style.backgroundImage, 'url("fixture.png")')
+  assert.equal(cls(f.tree, 'kin-wallpaper-scrim').props.style.opacity, .65)
+  Image.prototype.decode = async () => { throw Error('decode failed') }
+  props.wallpaperUrl = 'invalid.png'
+  await f.render()
+  native()
+})
+
+test('six preset cards and mode, material and home changes commit together', async t => {
+  const f = fixture(t, { [appearance]: ({ body }) => ({ ...defaults, ...body }) })
+  const saved = []
+  await f.mount(ui.AppearanceSettings, { onSaved: x => saved.push(x) })
+  assert.deepEqual(ui.THEME_PRESETS.map(p => p.id), presets)
+  assert.deepEqual(tags(cls(f.tree, 'kin-presets'), 'button').map(text), ui.THEME_PRESETS.map(p => p.name))
+  for (const title of ['静谧冰川', '深色', '轻磨砂', '蜂群']) {
+    await f.click(title)
+    assert.equal(btn(f.tree, title).props['aria-pressed'], true)
+  }
+  assert.equal(cls(f.tree, 'kin-mini').props['data-mode'], 'dark')
+  assert.equal(f.requests(appearance, 'POST').length, 0)
+  await f.click('保存')
+  const patch = { preset: 'glacier', colorMode: 'dark', surface: 'frosted', defaultSection: 'swarm' }
+  assert.deepEqual(f.post(appearance), patch)
+  assert.deepEqual(saved, [{ ...defaults, ...patch }])
+  assert.deepEqual(ui.readCachedAppearance(), saved[0])
+})
+
+test('color dragging previews without writes, raw wallpaper upload and clear preserve the draft', async t => {
+  const upload = appearance + '/wallpaper'
+  const preview = []
+  const f = fixture(t, {
+    [upload]: { ...defaults, wallpaper: { mime: 'image/png', version: '2' } },
+    [upload + '/clear']: defaults, [appearance]: ({ body }) => ({ ...defaults, ...body }),
+  })
+  await f.mount(ui.AppearanceSettings, { value: defaults, onPreview: x => preview.push(x) })
+  for (const hex of ['#ffffff', '#000000', '#00ff00', '#ffff00']) {
+    await f.change(label(f.tree, '主色'), hex)
+    assert.equal(preview.at(-1).customColors.accent, hex)
+  }
+  assert.equal(f.calls.length, 0)
+  assert.equal(f.storage.size, 0)
+  const file = new File(['fixture'], 'sample.png', { type: 'image/png' })
+  await f.change(one(tags(f.tree, 'input').filter(n => n.props.type === 'file'), 'upload'), { files: [file] })
+  const request = one(f.requests(upload, 'POST'), upload)
+  assert.equal(request.init.body, file)
+  assert.equal(new Headers(request.init.headers).get('content-type'), file.type)
+  cls(f.tree, 'kin-wallpaper')
+  await f.click('移除壁纸')
+  assert.deepEqual(f.post(upload + '/clear'), {})
+  assert.equal(classes(f.tree, 'kin-wallpaper').length, 0)
+  assert.equal(f.requests(appearance).length, 0)
+  assert.equal(preview.at(-1).customColors.accent, '#ffff00')
+  await f.click('保存')
+  assert.equal(f.post(appearance).customColors.accent, '#ffff00')
+  assert.equal(preview.at(-1), null)
+})
+
+test('native pick, cancel and directory fallback with Escape restoring trigger focus', async t => {
+  const f = fixture(t, { [pick]: { mode: 'native', path: project },
+    'api/kin/fs/list': { current: '/fixture', home: '/fixture', shortcuts: [],
+      entries: [{ name: 'projects', path: '/fixture/projects', kind: 'directory' }] } })
+  const changes = []
+  const props = { kind: 'directory', value: '', onChange(value) { props.value = value; changes.push(value) } }
+  await f.mount(ui.PathPicker, props)
+  await f.click('选择文件夹')
+  assert.deepEqual(f.post(pick), { kind: 'directory', purpose: 'browse-dir' })
+  assert.equal(tag(f.tree, 'input').props.value, project)
+  f.routes[pick] = { mode: 'native', cancelled: true }
+  await f.click('选择文件夹')
+  assert.equal(tag(f.tree, 'input').props.value, project)
+  f.routes[pick] = { mode: 'browse', unsupported: true }
+  const trigger = btn(f.tree, '选择文件夹').hostObj
+  await f.click('选择文件夹')
+  const dialog = tag(f.tree, 'dialog')
+  assert.ok(dialog.hostObj.open)
+  btn(dialog, '文件夹 · projects')
+  dialog.hostObj.focus()
+  await f.key(dialog, 'Escape')
+  assert.equal(tags(f.tree, 'dialog').length, 0)
+  assert.equal(document.activeElement, trigger)
+  assert.deepEqual(changes, [project])
+})
+test('CLI selector keeps short names, toggles the full path and reveals the selection', async t => {
+  const f = fixture(t)
+  const props = { inputMode: 'select', kind: 'file', value: '',
+    detectedOptions: [{ label: 'CLI · ' + binary, path: binary, isDefault: true }],
+    onChange(value) { props.value = value } }
+  await f.mount(ui.PathPicker, props)
+  const select = label(f.tree, '可执行文件')
+  const option = one(tags(select, 'option').filter(n => n.props.value === binary), 'candidate')
+  assert.match(text(option), /codex/)
+  assert.ok(text(option).length < binary.length)
+  await f.change(select, binary)
+  await f.render()
+  assert.equal(tag(f.tree, 'select').props.value, binary)
+  assert.ok(!text(f.tree).includes(binary))
+  await f.click('显示完整路径')
+  assert.ok(text(f.tree).includes(binary))
+  await f.click('收起完整路径')
+  assert.ok(!text(f.tree).includes(binary))
+  await f.click('在 Finder 中显示')
+  assert.deepEqual(f.post('api/kin/fs/reveal'), { path: binary })
+})
+
+const expert = { id: 'neon', enabled: true, backend: 'codex-cli', model: 'legacy-model', approvalMode: 'auto',
+  binaryPath: binary, reasoningEffort: 'high', strengths: '', weaknesses: '', notes: '' }
+const swarm = {
+  swarmEnabled: true, enableGitWorktrees: true, maxWorktreesPerWork: 2, externalWorkRoot: project,
+  applyToCreation: false, maxGlobalSlots: 3, maxSlotsPerWork: 2, workTotalBudgetSec: 900,
+  maxBackendLaunchesPerWork: 8, roomRelayLimit: 3, maxRelayDepth: 2, orchestrationPrinciple: '',
+  backendSlots: { 'codex-cli': 1, 'agy-cli': 1, 'claude-cli': 1, 'kin-ephemeral': 1, 'dsh-route': 1 },
+  masterRoute: [], specialists: [expert],
+}
+const directory = { models: {
+  'codex-cli': [{ id: 'fresh-model', efforts: ['low', 'high'] }],
+  'agy-cli': [{ id: 'variant', embeddedEffort: true }],
+  'dsh-route': [{ id: 'kin/chat' }],
+  'claude-cli': [{ id: 'limited', efforts: ['low'] }],
+} }
+const fail = (status = 503) => Response.json({ error: 'fixture-offline' }, { status })
+test('standalone expert form survives failed passive GET, refresh preserves custom model and #37d summary', async t => {
+  const f = fixture(t, { [config]: swarm, [models]: () => fail(), [models + '/refresh']: directory })
+  await f.mount(ui.OrchestratorSettings)
+  assert.equal(f.requests(models, 'GET').length, 1)
+  assert.equal(f.requests(models + '/refresh').length, 0)
+  assert.match(text(f.tree), /仍可手动填写模型/)
+  assert.equal(label(f.tree, '自定义模型').props.value, expert.model)
+  const main = cls(f.tree, 'kin-specialist-main')
+  assert.deepEqual(tags(main, 'select').map(n => n.props['aria-label']), ['模型', '推理强度', '权限审批'])
+  assert.equal(rule('.kin-specialist-main')['grid-template-columns'].match(/minmax\(/g).length, 3)
+  assert.equal(tags(main, 'details').length, 0)
+  assert.equal(tags(cls(f.tree, 'kin-specialist'), 'summary').map(text)[0], 'codex-cli · legacy-model · Auto（工作区自动编辑）')
+  await f.click('刷新上游模型')
+  assert.deepEqual(f.post(models + '/refresh'), {})
+  assert.match(text(label(f.tree, '模型')), /fresh-model/)
+  assert.equal(label(f.tree, '自定义模型').props.value, expert.model)
+  await f.change(label(f.tree, '权限审批'), 'human-approve')
+  assert.equal(btn(f.tree, '测试连通').props.disabled, false)
+  assert.equal(tags(cls(f.tree, 'kin-specialist'), 'summary').map(text)[0], 'codex-cli · legacy-model · 人工审批（每次需小光点头）')
+  await f.click('添加专家')
+  const cards = classes(f.tree, 'kin-specialist')
+  assert.equal(cards.length, 2)
+  assert.equal(label(cards[1], '权限审批').props.value, 'auto')
+})
+for (const backend of ['claude-cli', 'agy-cli', 'dsh-route']) test('switch clears stale executable and effort · ' + backend, async t => {
+  const f = fixture(t, { [config]: ({ body }) => body ?? swarm, [models]: directory })
+  await f.mount(ui.OrchestratorSettings)
+  assert.equal(label(f.tree, '可执行文件').props.value, binary)
+  assert.equal(label(f.tree, '推理强度').props.value, 'high')
+  await f.change(label(f.tree, '运行后端'), backend)
+  assert.equal(label(f.tree, '模型').props.value, directory.models[backend][0].id)
+  if (backend === 'claude-cli') {
+    assert.equal(label(f.tree, '推理强度').props.value, '')
+    assert.equal(label(f.tree, '可执行文件').props.value, '')
+  } else {
+    assert.equal(hosts(f.tree, n => n.props['aria-label']?.includes('推理强度')).length, 0)
+    assert.ok(text(f.tree).includes(backend === 'agy-cli' ? '由模型变体决定' : '跟随 Kin 通道设置'))
+  }
+  await f.fire(tag(f.tree, 'form'), 'onSubmit')
+  const [saved] = f.post(config).specialists
+  assert.equal(saved.backend, backend)
+  assert.equal(saved.binaryPath, undefined)
+  assert.equal(saved.reasoningEffort, undefined)
+})
+
+const workspace = 'api/kin/explore/workspace'
+async function settings(t) {
+  let access = { enabled: true, allowWrite: false, roots: [] }
+  const f = fixture(t, {
+    [config]: swarm, [models]: directory, [pick]: { mode: 'native', path: project },
+    [workspace]: ({ body }) => (access = { ...access, ...body }),
+    'api/kin/settings': { persona: 'Fixture', features: {}, models: {
+      lanes: { chat: { routes: [] }, task: { routes: [] } }, catalog: [] } },
+    'api/kin/permission': { offered: [], current: null },
+  })
+  await f.mount(ui.Settings, { tabRequest: { tab: 'models', id: 1 }, appearance: defaults })
+  return f
+}
+test('five settings tabs retain unsaved expert changes across appearance navigation', async t => {
+  const f = await settings(t)
+  const tabs = label(f.tree, '设置分类')
+  assert.equal(tags(tabs, 'button').length, 5)
+  assert.equal(tabs.props.style['--kin-tab-count'], 5)
+  assert.match(rule('.kin-tabs')['grid-template-columns'], /repeat\(var\(--kin-tab-count/)
+  await f.change(label(f.tree, '自定义模型'), 'draft-model')
+  await f.click('外观')
+  cls(f.tree, 'kin-appearance')
+  assert.equal(classes(f.tree, 'kin-specialist').length, 0)
+  await f.click('模型与权限')
+  assert.equal(label(f.tree, '自定义模型').props.value, 'draft-model')
+  assert.match(text(f.tree), /有未保存的更改/)
+  assert.equal(f.requests(config, 'POST').length, 0)
+})
+test('workspace shows empty card, adds and removes folders, updates permission copy in both directions', async t => {
+  const f = await settings(t)
+  assert.match(text(f.tree), /后台桌面与文件权限.*还没有添加文件夹/)
+  await f.click('+ 添加文件夹')
+  assert.deepEqual(f.post(workspace), { roots: [project] })
+  const write = '允许后台编辑与新增文件'
+  for (const enabled of [true, false]) {
+    await f.click(label(f.tree, write))
+    assert.equal(label(f.tree, write).props['aria-checked'], enabled)
+    const access = enabled ? write : '仅只读浏览'
+    assert.ok(text(f.tree).includes('白名单目录权限 · ' + access))
+    assert.ok(text(f.tree).includes(project + access))
+  }
+  await f.click(label(f.tree, '移除 ' + project))
+  assert.match(text(f.tree), /还没有添加文件夹/)
+  assert.deepEqual(f.requests(workspace, 'POST').map(c => c.body),
+    [{ roots: [project] }, { allowWrite: true }, { allowWrite: false }, { roots: [] }])
+})
+test('Feishu domain presets follow custom input and local ASR detects tools only on demand', async t => {
+  const f = fixture(t, { 'api/kin/channels': { wechat: null, feishu: null, voice: null } })
+  await f.mount(ui.Channels)
+  const platform = () => label(f.tree, '飞书平台')
+  const address = () => label(f.tree, '地址')
+  for (const domain of ['https://open.feishu.cn', 'https://open.larksuite.com', '']) {
+    await f.change(platform(), domain)
+    assert.equal(address().props.value, domain)
+  }
+  await f.change(address(), 'https://example.invalid')
+  assert.equal(platform().props.value, '')
+  await f.change(address(), 'https://open.feishu.cn')
+  assert.equal(platform().props.value, 'https://open.feishu.cn')
+  assert.equal(f.requests(tools).length, 0)
+  await f.click('配置本机听写（ASR）')
+  assert.equal(f.requests(tools, 'GET').length, 1)
+  btn(f.tree, '保存本机听写')
+})
+test('archive mount requests only configuration and status', async t => {
+  const f = fixture(t, {
+    'api/kin/wechat-archive/config': { config: { enabled: false, adapter: 'wx4_dir', dbDir: '', mediaDir: '',
+      pollMinutes: 10, eventizeMinutes: 30, backfillDays: 7, multimodal: { imageDailyLimit: 0 } } },
+    'api/kin/wechat-archive/status': { status: { enabled: false } },
+  })
+  await f.mount(ui.WeChatArchive)
+  label(f.tree, '数据库目录')
+  label(f.tree, '媒体目录')
+  assert.deepEqual(f.calls.map(c => c.method + ' ' + c.url).sort(),
+    ['GET api/kin/wechat-archive/config', 'GET api/kin/wechat-archive/status'])
+})
+
+
+const task = { id: 'w1', label: '示例任务', folder: project, state: 'running', generation: 2,
+  started: '2026-01-01T10:00:00Z', swarm: true, allowedSpecialists: ['neon', 'astra'] }
+const team = { ...swarm, specialists: [
+  expert, { ...expert, id: 'astra', approvalMode: 'human-approve' },
+  { id: 'local', enabled: true, backend: 'kin-ephemeral', model: 'kin/task', approvalMode: 'auto' },
+] }
+const launch = work + '/launch'
+const tell = work + '/tell'
+const answer = work + '/answer'
+const room = work + '/room'
+function page(items, total = items.length) {
+  return { work: items, total, hasMore: total > items.length, summary: {
+    total, running: items.filter(i => i.state === 'running').length,
+    waiting: items.filter(i => i.pendingApproval).length, issue: 0, attention: items.filter(i => i.pendingApproval).length,
+  } }
+}
+async function studio(t, item = task, messages = [], selected = true) {
+  const f = fixture(t, {
+    [config]: team, [work]: () => page([item]), [tell]: { ok: true, sent: true },
+    [room]: ({ params }) => ({ workId: params.get('id'), generation: item.generation, messages }),
+    [pick]: { mode: 'native', path: project, isGitRepo: true },
+    [launch]: { work: { ...task, id: 'created', label: '新任务' } },
+  })
+  await f.mount(ui.SwarmStudio, selected ? { initialWorkId: item.id } : {})
+  return f
+}
+
+test('server filters and hasMore pagination preserve the unfiltered work cache', async t => {
+  const cached = page([{ ...task, id: 'cached' }])
+  const rows = Array.from({ length: 31 }, (_, i) => ({ ...task, id: 'issue-' + i, state: 'failed' }))
+  const f = fixture(t, {
+    [config]: team, [work]: ({ params }) => {
+      if (!params.size) return cached
+      if (params.get('state') === 'attention') {
+        const start = Number(params.get('offset'))
+        return page(rows.slice(start, start + Number(params.get('limit'))), rows.length - start)
+      }
+      return page([])
+    },
+  })
+  const snapshots = []
+  function Probe() {
+    snapshots.push(ui.useApi(work).data)
+    return null
+  }
+  await f.mount(Probe)
+  assert.deepEqual(snapshots.at(-1), cached)
+  await f.mount(ui.SwarmStudio)
+  const filters = label(f.tree, '筛选任务')
+  assert.deepEqual(tags(filters, 'button').map(text), ['全部', '进行中', '待处理', '已完成'])
+  for (const [title, state] of [['全部', 'all'], ['进行中', 'running'], ['待处理', 'attention'], ['已完成', 'done']]) {
+    await f.click(btn(filters, title))
+    assert.equal(btn(filters, title).props['aria-pressed'], true)
+    const query = f.requests(work, 'GET').at(-1).params
+    assert.deepEqual(Object.fromEntries(query), { scope: 'all', state, limit: '30', offset: '0' })
+    if (state === 'attention') {
+      assert.equal(classes(f.tree, 'ks-task').length, 30)
+      await f.click('加载更多')
+      const more = f.requests(work, 'GET').at(-1).params
+      assert.equal(more.get('state'), 'attention')
+      assert.equal(Number(more.get('offset')) + Number(more.get('limit')), 60)
+      assert.equal(classes(f.tree, 'ks-task').length, 31)
+      assert.doesNotMatch(text(f.tree), /加载更多/)
+    }
+  }
+  assert.equal(f.calls.filter(c => c.url === work).length, 1)
+  snapshots.length = 0
+  await f.mount(Probe)
+  assert.deepEqual(snapshots[0], cached)
+})
+
+const startButton = f => cls(cls(f.tree, 'ks-start'), 'ks-primary')
+async function chooseLocal(f) {
+  const members = one(tags(cls(f.tree, 'ks-launch'), 'button').filter(n => n.props['aria-haspopup'] === 'dialog'), 'members')
+  await f.click(members)
+  const dialog = label(f.tree, '参与专家')
+  assert.match(text(dialog), /跟随全局设置.*Neon.*legacy-model · high.*Astra · 人工审批/)
+  const options = classes(dialog, 'ks-member')
+  assert.equal(options.length, 3)
+  for (const option of options.slice(0, 2)) await f.change(tag(option, 'input'), { checked: false })
+  assert.match(text(dialog), /本次使用 1 位专家.*不支持自动独立终审/)
+  await f.click('完成')
+  assert.match(text(f.tree), /仅使用本地临时执行器，不支持自动独立终审/)
+}
+test('project launch retains partial member choice and draft across tasks, retries with the same requestId', async t => {
+  const f = await studio(t, task, [], false)
+  const desc = '生成样例报告'
+  assert.equal(startButton(f).props.disabled, true)
+  await f.change(label(f.tree, '任务描述'), desc)
+  await f.change(label(f.tree, '短标题'), '样例')
+  await f.click('选择项目')
+  assert.deepEqual(f.post(pick), { kind: 'directory', purpose: 'project-folder' })
+  assert.equal(btn(f.tree, '临时沙箱').props['aria-pressed'], false)
+  await chooseLocal(f)
+  await f.click(cls(f.tree, 'ks-task'))
+  assert.equal(cls(f.tree, 'ks-launch').props.hidden, true)
+  cls(f.tree, 'ks-room')
+  await f.click('＋ 新建任务')
+  assert.equal(cls(f.tree, 'ks-launch').props.hidden, false)
+  assert.equal(label(f.tree, '任务描述').props.value, desc)
+  assert.equal(label(f.tree, '短标题').props.value, '样例')
+  assert.match(text(f.tree), /本次使用 1 位专家/)
+  f.routes[launch] = () => fail()
+  await f.click(startButton(f))
+  const first = f.post(launch)
+  assert.ok(typeof first.requestId === 'string' && first.requestId.trim())
+  assert.equal(first.task, desc)
+  assert.equal(first.folder, project)
+  assert.deepEqual(first.allowedSpecialists, ['local'])
+  assert.equal(label(f.tree, '任务描述').props.value, desc)
+  f.routes[launch] = { work: { ...task, id: 'created', label: '新任务' } }
+  await f.click(startButton(f))
+  assert.deepEqual(f.requests(launch, 'POST').map(c => c.body), [first, first])
+  assert.match(text(cls(f.tree, 'ks-head')), /新任务/)
+  assert.equal(label(f.tree, '任务描述').props.value, '')
+})
+test('scratch launch explicitly isolates WeChat searches and omits external members and worktrees', async t => {
+  const f = await studio(t, task, [], false)
+  await f.change(label(f.tree, '任务描述'), '整理样例')
+  await f.click('选择项目')
+  await f.click(label(f.tree, '高级选项'))
+  const checkbox = () => tag(tag(cls(f.tree, 'ks-advanced'), 'label'), 'input')
+  assert.equal(checkbox().props.checked, true)
+  await f.change(label(f.tree, '微信检索'), '样例关键词')
+  assert.match(text(f.tree), /隐私隔离模式：仅本地可撤回执行器，停用外部 CLI 与 Worktree/)
+  assert.ok(checkbox().props.disabled && !checkbox().props.checked)
+  assert.equal(hosts(f.tree, n => n.props['aria-haspopup'] === 'dialog').length, 0)
+  await f.click('临时沙箱')
+  assert.equal(btn(f.tree, '临时沙箱').props['aria-pressed'], true)
+  await f.key(label(f.tree, '任务描述'), 'Enter', { metaKey: true })
+  const payload = f.post(launch)
+  assert.equal(payload.scratch, true)
+  assert.equal(payload.folder, undefined)
+  assert.equal(payload.wechatQuery, '样例关键词')
+  assert.equal(payload.enableWorktrees, false)
+  assert.equal(payload.allowedSpecialists, undefined)
+  assert.ok(payload.requestId)
+})
+
+test('only current activeRuns show independent review, then actual gate verdicts replace it', async t => {
+  const run = { generation: 2, specialistId: 'neon', runId: 'run-1', role: 'audit',
+    auditMode: 'independent-session', startedAt: task.started }
+  const item = { ...task, activeRuns: [{ ...run, generation: 1, specialistId: 'astra' }, run] }
+  const f = await studio(t, item)
+  const feed = () => cls(f.tree, 'ks-feed')
+  assert.match(text(feed()), /Neon 正在独立会话复核使用全新只读会话，不沿用刚才的工作上下文/)
+  assert.doesNotMatch(text(feed()), /Astra|复核通过|需要修改/)
+  Object.assign(item, { activeRuns: [], state: 'done', result: '样例报告已生成' })
+  for (const [gateVerdict, title] of [['passed', '复核通过'], ['needs_revision', '需要修改'], ['failed', '复核未完成']]) {
+    item.gateVerdict = gateVerdict
+    await f.poll()
+    assert.equal(text(cls(feed(), 'ks-action')), title)
+    assert.match(text(feed()), /样例报告已生成/)
+    assert.doesNotMatch(text(feed()), /正在独立会话复核|全新只读会话/)
+  }
+})
+
+test('room combines speakers, folds status, links relay and renders structured approvals through outages', async t => {
+  const message = (seq, body, patch = {}) => ({ seq, message: body, kind: 'speech', generation: 2, runId: 'r',
+    specialistId: 'neon', chain: [], artifact_ids: [], timestamp: new Date(Date.UTC(2026, 0, 1, 10, 0, seq)).toISOString(), ...patch })
+  const messages = [
+    message(1, '原始样例'), message(2, '第二段'),
+    message(3, '记录甲', { kind: 'status' }), message(4, '记录乙', { kind: 'status' }),
+    message(5, '转述样例', { kind: 'relay', specialistId: 'astra', target: 'neon', source_seq: 1, chain: ['astra', 'neon'] }),
+    message(6, '原始事件', { kind: 'status', specialistId: 'kin-approver',
+      approval: { reviewer: 'kin-approver', decision: 'allow', targetSpecialistId: 'neon', reason: '范围符合要求' } }),
+  ]
+  const f = await studio(t, task, messages)
+  const feed = cls(f.tree, 'ks-feed')
+  const articles = tags(feed, 'article')
+  assert.deepEqual(articles.map(n => classes(n, 'ks-avatar').length), [1, 0, 1])
+  assert.equal(articles[1].props['data-combined'], true)
+  assert.equal(text(tag(feed, 'summary')), '执行记录 · 2 条')
+  assert.deepEqual(tags(cls(feed, 'ks-log'), 'p').map(text), ['Neon · 记录甲', 'Neon · 记录乙'])
+  const quote = cls(feed, 'ks-quote')
+  assert.equal(text(quote), 'Astra → Neon · 原始样例')
+  const original = articles[0].hostObj
+  original.classList = new Set()
+  original.classList.remove = original.classList.delete
+  let scrolled = false
+  original.scrollIntoView = () => { scrolled = true }
+  cls(feed, 'ks-reading').hostObj.querySelector = selector => selector === '[data-seq="1"]' ? original : null
+  await f.click(quote)
+  assert.ok(scrolled && original.classList.has('ks-highlight'))
+  assert.equal(text(cls(feed, 'ks-action')), 'Kin已允许 Neon范围符合要求')
+  const previous = text(feed)
+  f.routes[room] = () => { throw new TypeError('offline') }
+  await f.poll()
+  btn(f.tree, '刷新中断，重试刷新')
+  assert.equal(text(cls(f.tree, 'ks-feed')), previous)
+  f.routes[room] = { workId: task.id, generation: 2, messages: [...messages, message(7, '恢复连接')] }
+  await f.click('刷新中断，重试刷新')
+  assert.match(text(cls(f.tree, 'ks-feed')), /恢复连接/)
+})
+
+test('approval stays above composer, retains question on failure and enters once per approvalId', async t => {
+  const question = { id: 'approval-a', question: '允许生成样例文件吗？', detail: '仅当前项目', askedAt: 1 }
+  const item = { ...task, pendingApproval: question }
+  const f = await studio(t, item)
+  const card = () => cls(f.tree, 'ks-approval')
+  const layout = hosts(cls(f.tree, 'ks-room'), n => ['ks-feed', 'ks-approval', 'ks-composer'].some(c => has(n, c)))
+  assert.deepEqual(layout.map(n => n.props.className), ['ks-feed', 'ks-approval', 'ks-composer'])
+  assert.equal(card().props.role, 'alert')
+  btn(card(), '拒绝')
+  btn(card(), '允许这一次')
+  assert.equal(document.animations.length, 1)
+  assert.equal(document.animations[0].target, card().hostObj)
+  assert.equal(document.animations[0].options.duration, 160)
+  await f.poll()
+  await f.click('＋ 新建任务')
+  await f.click(cls(f.tree, 'ks-task'))
+  assert.equal(document.animations.length, 1)
+  const pending = Promise.withResolvers()
+  f.routes[answer] = () => pending.promise
+  const sending = f.click('允许这一次')
+  await f.flush()
+  assert.equal(btn(card(), '处理中…').props.disabled, true)
+  assert.equal(btn(card(), '拒绝').props.disabled, true)
+  pending.resolve(fail())
+  await sending
+  assert.match(text(card()), /允许生成样例文件吗？查看完整审批内容仅当前项目确认失败，可重试/)
+  const expected = { id: task.id, expectedGeneration: 2, approvalId: question.id, allow: true }
+  assert.deepEqual(f.post(answer), expected)
+  f.routes[answer] = ({ body }) => { item.pendingApproval = null; return { ok: true, answered: true, allow: body.allow } }
+  await f.click('允许这一次')
+  assert.equal(text(cls(f.tree, 'ks-receipt')), '已允许这一次')
+  assert.equal(document.animations.length, 1)
+  item.pendingApproval = { ...question, id: 'approval-b' }
+  await f.poll()
+  assert.equal(document.animations.length, 2)
+  await f.click('拒绝')
+  assert.deepEqual(f.requests(answer, 'POST').map(c => c.body), [expected, expected, { ...expected, approvalId: 'approval-b', allow: false }])
+  assert.equal(text(cls(f.tree, 'ks-receipt')), '已拒绝')
+})
+
+const prompts = [
+  ['running', undefined, '将结束当前轮次，并按新要求重新安排任务。', '开始下一轮'],
+  ['running', 'neon', '将结束当前轮次，由 Neon 先处理这条要求。', '开始下一轮'],
+  ['running', 'astra', '将结束当前轮次，并授权 Astra 执行这一次要求。', '授权并发送'],
+  ['done', undefined, '将根据这条要求开始新一轮任务。', '开始下一轮'],
+  ['done', 'neon', '将开始新一轮任务，由 Neon 先处理这条要求。', '开始下一轮'],
+  ['done', 'astra', '将开始新一轮任务，并授权 Astra 执行这一次要求。', '授权并发送'],
+]
+const composer = f => cls(f.tree, 'ks-composer')
+const input = f => label(f.tree, '补充要求')
+for (const [state, target, prompt, action] of prompts) {
+  test('structured recipient · ' + state + ' · ' + (target ?? 'none') + ' · ' + action, async t => {
+    const f = await studio(t, { ...task, state })
+    const message = '@neon 仅为正文'
+    await f.change(input(f), { value: message, selectionStart: message.length })
+    if (target) {
+      await f.click(label(composer(f), '选择收件人'))
+      const choices = tags(cls(f.tree, 'ks-mentions'), 'button')
+      assert.deepEqual(choices.map(n => text(n).split(' ')[0]), ['@Neon', '@Astra'])
+      await f.click(choices[target === 'neon' ? 0 : 1])
+      assert.equal(text(label(f.tree, '移除收件人')).trim().toLowerCase(), '@' + target)
+    }
+    assert.equal(text(one(hosts(composer(f), n => n.props.role === 'status'), 'prompt')), prompt)
+    assert.equal(text(cls(composer(f), 'ks-primary')), action)
+    await f.click(action)
+    const sent = f.post(tell)
+    assert.ok(sent.requestId)
+    assert.deepEqual(sent, { id: task.id, text: message, approveHuman: target === 'astra', ...(target ? { target } : {}), structuredTarget: true,
+      expectedGeneration: 2, requestId: sent.requestId })
+    assert.equal(input(f).props.value, '')
+  })
+}
+test('keyboard mention, composition, chip removal and conflict preserve the intended body', async t => {
+  const f = await studio(t)
+  await f.change(input(f), { value: '样例@', selectionStart: 3 })
+  assert.equal(input(f).props['aria-controls'], cls(f.tree, 'ks-mentions').props.id)
+  await f.key(input(f), 'Enter', { nativeEvent: { isComposing: true } })
+  await f.key(input(f), 'Enter', { shiftKey: true })
+  assert.equal(input(f).props.value, '样例@')
+  await f.key(input(f), 'ArrowDown')
+  const active = input(f).props['aria-activedescendant']
+  assert.match(text(one(hosts(f.tree, n => n.props.id === active), 'active recipient')), /Astra/)
+  await f.key(input(f), 'Enter')
+  assert.equal(f.requests(tell).length, 0)
+  assert.equal(input(f).props.value, '样例')
+  assert.match(text(label(f.tree, '移除收件人')), /Astra/)
+  await f.click(label(f.tree, '移除收件人'))
+  assert.equal(input(f).props.value, '样例')
+  f.routes[tell] = () => fail(409)
+  await f.key(input(f), 'Enter')
+  assert.equal(f.post(tell).target, undefined)
+  assert.match(text(composer(f)), /任务已换轮/)
+  assert.equal(input(f).props.value, '样例')
+})
+test('sensitive task suppresses both mention paths and all authorization copy', async t => {
+  const f = await studio(t, { ...task, tainted: 'wechat-sensitive', state: 'done' })
+  await f.change(input(f), { value: '样例@', selectionStart: 3 })
+  assert.equal(hosts(composer(f), n => n.props['aria-label'] === '选择收件人' || n.props.role === 'listbox').length, 0)
+  assert.doesNotMatch(text(composer(f)), /@|授权|审批/)
+  await f.click('开始下一轮')
+  assert.equal(f.post(tell).target, undefined)
+  assert.equal(f.post(tell).structuredTarget, true)
+})
+
+
+test('430px cluster leaves five equal dock cells beside the independent orb', () => {
+  const cluster = rule('.kin-nav-cluster')
+  const dock = rule('.kin-dock')
+  const orb = rule('.kin-orb-trigger')
+  assert.equal(cluster.display, 'flex')
+  const [, cap, inset] = cluster.width.match(/^min\((\d+)px,\s*calc\(100%\s*-\s*(\d+)px\)\)$/)
+  const width = Math.min(Number(cap), 430 - Number(inset))
+  assert.equal(width, 406)
+  assert.equal(orb.flex, 'none')
+  assert.equal(orb.width, '44px')
+  assert.equal(orb.height, '44px')
+  assert.equal(rule('.kin-orb-trigger .kin-orb').width, '40px')
+  assert.equal(cluster.gap, '10px')
+  assert.equal(dock.flex, '1 1 auto')
+  assert.equal(dock['min-width'], '0')
+  assert.equal(dock['box-sizing'], 'border-box')
+  assert.equal(dock.display, 'grid')
+  assert.match(dock['grid-template-columns'], /^repeat\(5,\s*minmax\(0,\s*1fr\)\)$/)
+  const fixed = parseFloat(orb.width) + parseFloat(cluster.gap)
+  const dockWidth = Math.min(parseFloat(dock['max-width']), width - fixed)
+  assert.equal(dockWidth, 352)
+  assert.equal((dockWidth - 2 * parseFloat(dock.padding)) / 5, 68)
+  assert.ok(dockWidth + fixed + Number(inset) <= 430)
+  assert.equal(rule('.kin-dock-item')['font-size'], '11.5px')
+  assert.equal(rule('.kin-work-badge').position, 'absolute')
+  assert.match(css, /@container\s*\(max-width:\s*429\.98px\)\s*\{\s*\.kin-orb-trigger\s*\{\s*display:\s*none/)
+})
+
+const home = { overview: {}, state: { dimensions: {}, dimension_groups: [], desires: [], concerns: [] },
+  liveness: {}, plans: [], heartbeat: {}, chat: { sessionId: 'session' } }
+const homeRoutes = {
+  'api/kin/home': home, 'api/kin/chat': home.chat, 'api/kin/health': { problems: [] },
+  'api/kin/contact': { rules: { enabled: false }, people: {}, alerts: [], deliveries: [], activity: {}, status: {} },
+  'api/kin/calendar': { items: [] }, 'api/kin/elsewhere': { turns: [] }, 'api/kin/hear': { hearing: false },
+  [appearance]: defaults, [work]: page([]), [config]: team,
+}
+test('Now uses a lightweight summary and opens the task awaiting approval first', async t => {
+  const f = fixture(t, homeRoutes)
+  const opened = []
+  const items = [task, { ...task, id: 'waiting', pendingApproval: { id: 'p', question: '确认样例？' } }]
+  await f.mount(ui.Now, { home, go() {}, workSummary: { items, summary: page(items).summary },
+    onOpenSwarm: id => opened.push(id) })
+  const summary = cls(f.tree, 'kin-work-summary')
+  assert.match(text(summary), /她还在忙 2 件事，有 1 件等你看一下/)
+  assert.equal(f.requests(work).length, 0)
+  await f.click(summary)
+  assert.deepEqual(opened, ['waiting'])
+})
+
+function observable(snapshot) {
+  const listeners = new Set()
+  return {
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn) },
+    getSnapshot: () => snapshot,
+    publish(next) { snapshot = next; for (const fn of listeners) fn() },
+  }
+}
+function chatContext() {
+  const binding = { sessionId: 'session', eventSource: observable({ entries: [] }),
+    session: observable({ openState: 'open', pendingSubmissions: [] }) }
+  const ctx = {
+    get() {}, binding, retained: 0, released: 0,
+    sessions: { retain() {
+      ctx.retained++
+      return { ready: Promise.resolve(binding), release() { ctx.released++ } }
+    } },
+  }
+  return ctx
+}
+const chatBox = f => label(f.tree, '给 KIN 的消息')
+test('hidden Chat defers seed and focus, counts unread by committed event and clears on reveal', async t => {
+  const ctx = chatContext()
+  const f = fixture(t, homeRoutes)
+  const unread = []
+  const props = { visible: false, mode: 'hidden', warmth: .5, sessionId: 'session',
+    seed: { id: 1, text: '合成预填' }, onUnreadChange: n => unread.push(n) }
+  const outside = document.activeElement = {}
+  await f.mount(ui.createChat(ctx), props)
+  assert.equal(document.activeElement, outside)
+  assert.equal(chatBox(f).props.value, '')
+  const entries = [1, 2].map(seq => ({ type: 'persistent', event: { type: 'assistant/message', seq, time: task.started,
+    data: { turn: seq, step: 1, message: { content: [{ type: 'text', text: '段落甲' }, { type: 'text', text: '段落乙' }] } } } }))
+  ctx.binding.eventSource.publish({ entries })
+  await f.flush()
+  assert.equal(unread.at(-1), 2)
+  await f.fire(cls(f.tree, 'kin-chat-list'), 'onScroll')
+  assert.equal(unread.at(-1), 2)
+  assert.equal(document.activeElement, outside)
+  Object.assign(props, { visible: true, mode: 'drawer' })
+  await f.render()
+  assert.equal(unread.at(-1), 0)
+  assert.equal(chatBox(f).props.value, props.seed.text)
+  assert.equal(document.activeElement, chatBox(f).hostObj)
+  props.mode = 'full'
+  await f.render()
+  assert.equal(chatBox(f).props.value, props.seed.text)
+})
+test('pending chat keeps the sending status outside its readable code bubble', async t => {
+  const ctx = chatContext()
+  const f = fixture(t, homeRoutes)
+  ctx.binding.session.publish({ openState: 'open', pendingSubmissions: [{ requestId: 'sample',
+    time: Date.parse(task.started), text: '样例 `x`\n\n```js\nconst x = 1\n```', attachments: [] }] })
+  await f.mount(ui.createChat(ctx), { sessionId: 'session', mode: 'full', visible: true, warmth: .5 })
+  const row = one(hosts(f.tree, n => n.props['data-pending'] !== undefined), 'pending message')
+  assert.equal(row.props['data-from'], 'me')
+  const content = cls(row, 'kin-bubble')
+  assert.equal(text(cls(content, 'kin-rt-code')), 'x')
+  assert.equal(text(cls(cls(content, 'kin-rt-pre'), 'kin-rt-lang')), 'js')
+  assert.doesNotMatch(text(content), /发送中/)
+  assert.equal(text(one(hosts(row, n => n.props.role === 'status'), 'sending status')), '发送中…')
+})
+
+
+const section = f => cls(f.tree, 'kin').props['data-section']
+const dockButton = (f, id) => one(hosts(f.tree, n => n.props.id === 'kin-dock-' + id), id)
+function checkChat(f, mode) {
+  const ids = hosts(f.tree, n => n.props.id).map(n => n.props.id)
+  assert.equal(new Set(ids).size, ids.length, 'duplicate id in page: ' + ids.join(', '))
+  const controls = dockButton(f, 'chat').props['aria-controls']
+  assert.equal(controls, 'kin-panel-chat')
+  const panel = one(hosts(f.tree, n => n.props.id === controls), controls)
+  assert.equal(panel.props['data-mode'], mode)
+  assert.equal(panel.hostObj.inert, mode === 'hidden')
+  assert.equal(panel.props['aria-hidden'], mode === 'hidden')
+  assert.equal(cls(panel, 'kin-chat').props['data-mode'], mode)
+  const chat = one(nodes(f.tree, n => n.kind === 'comp' && n.type.name === 'Chat'), 'Chat instance')
+  assert.equal(chat.props.visible, mode !== 'hidden')
+  assert.equal(classes(f.tree, 'kin-orb-trigger').length, mode === 'full' ? 0 : 1)
+  return panel
+}
+test('Page keeps one Chat and draft from hidden to drawer to full, restores focus on Escape', async t => {
+  const ctx = chatContext()
+  const f = fixture(t, homeRoutes)
+  await f.mount(ui.createPage(ctx))
+  assert.equal(section(f), 'now')
+  const cluster = cls(f.tree, 'kin-nav-cluster')
+  const dock = cls(cluster, 'kin-dock')
+  assert.deepEqual(tags(dock, 'button').map(text), ['此刻', '蜂群', '小世界', '聊天', '设置'])
+  assert.equal(dock.props.style['--kin-n'], 5)
+  const orb = cls(cluster, 'kin-orb-trigger')
+  assert.equal(orb.props['aria-haspopup'], 'dialog')
+  assert.equal(classes(dock, 'kin-orb-trigger').length, 0)
+  const panel = checkChat(f, 'hidden')
+  const box = chatBox(f).hostObj
+  panel.hostObj.querySelector = selector => selector === 'textarea' ? box : null
+  await f.click(orb)
+  assert.equal(checkChat(f, 'drawer').props['aria-modal'], true)
+  assert.equal(cls(f.tree, 'kin-background').hostObj.inert, true)
+  assert.equal(document.activeElement, box)
+  await f.change(chatBox(f), '合成草稿')
+  await f.key(panel, 'Escape')
+  checkChat(f, 'hidden')
+  assert.equal(document.activeElement, orb.hostObj)
+  assert.equal(cls(f.tree, 'kin-background').hostObj.inert, false)
+  await f.click(dockButton(f, 'swarm'))
+  await f.click(cls(f.tree, 'kin-orb-trigger'))
+  checkChat(f, 'drawer')
+  await f.click(label(f.tree, '展开全屏'))
+  checkChat(f, 'full')
+  assert.equal(section(f), 'chat')
+  await f.click('← 返回原任务')
+  assert.equal(section(f), 'swarm')
+  checkChat(f, 'hidden')
+  await f.click(dockButton(f, 'chat'))
+  checkChat(f, 'full')
+  assert.equal(chatBox(f).hostObj, box)
+  assert.equal(chatBox(f).props.value, '合成草稿')
+  assert.equal(ctx.retained, 1)
+  assert.equal(ctx.released, 0)
+})
+for (const manual of [false, true]) test('late appearance respects ' + (manual ? 'manual navigation' : 'startup default'), async t => {
+  const pending = Promise.withResolvers()
+  const f = fixture(t, { ...homeRoutes, [appearance]: () => pending.promise })
+  ui.writeCachedAppearance({ ...defaults, defaultSection: 'swarm', colorMode: 'light' })
+  const body = document.body
+  await f.mount(ui.createPage(chatContext()))
+  assert.equal(section(f), 'swarm')
+  if (manual) {
+    await f.click(dockButton(f, 'now'))
+    assert.equal(section(f), 'now')
+  }
+  pending.resolve({ ...defaults, defaultSection: 'chat', colorMode: 'dark' })
+  await f.flush()
+  assert.equal(cls(f.tree, 'kin').props['data-mode'], 'dark')
+  assert.equal(document.body, body)
+  assert.equal(ui.readCachedAppearance().defaultSection, 'chat')
+  assert.equal(section(f), manual ? 'now' : 'chat')
+  checkChat(f, manual ? 'hidden' : 'full')
+})
+
+
+const option = (f, index) => tags(cls(f.tree, 'ks-mentions'), 'button')[index]
+async function address(f, index) {
+  await f.click(label(composer(f), '选择收件人'))
+  await f.click(option(f, index))
+}
+const second = { ...task, id: 'other', label: '另一项任务' }
+const taskRow = (f, name) => one(classes(f.tree, 'ks-task').filter(n => text(n).includes(name)), name)
+const speech = (seq, timestamp) => ({ seq, generation: 2, runId: 'demo', specialistId: 'neon',
+  kind: 'speech', message: '示例' + seq, chain: [], artifact_ids: [], ...(timestamp ? { timestamp } : {}) })
+
+test('409 refreshes permissions and round, preserves the addressed draft and keeps consequences beside the error', async t => {
+  const item = { ...task }
+  const f = await studio(t, item)
+  await f.change(input(f), '先检查')
+  await address(f, 0)
+  f.routes[tell] = () => {
+    item.generation++
+    f.routes[config] = { ...team, specialists: [{ ...expert, approvalMode: 'human-approve' }] }
+    return Response.json({ error: '审批模式已变化' }, { status: 409 })
+  }
+  await f.click('开始下一轮')
+  const body = f.post(tell)
+  assert.deepEqual(body, { id: task.id, text: '先检查', target: 'neon', structuredTarget: true,
+    approveHuman: false, expectedGeneration: 2, requestId: body.requestId })
+  assert.ok(body.requestId)
+  assert.equal(f.requests(config).length, 2)
+  assert.equal(f.requests(work).length, 2)
+  assert.equal(input(f).props.value, body.text)
+  assert.match(text(label(f.tree, '移除收件人')), /Neon/)
+  assert.match(text(one(hosts(composer(f), n => n.props.role === 'alert'), 'error')), /审批模式已变化/)
+  assert.match(text(cls(composer(f), 'ks-start')), /将结束当前轮次，并授权 Neon.*授权并发送/)
+  f.routes[tell] = { ok: true, sent: true }
+  await f.click('授权并发送')
+  const retry = f.requests(tell).at(-1).body
+  assert.notEqual(retry.requestId, body.requestId)
+  assert.equal(retry.approveHuman, true)
+  assert.equal(retry.expectedGeneration, 3)
+  assert.equal(input(f).props.value, '')
+})
+
+test('pending tell follows the task across selection and Dock changes, on both failure and success', async t => {
+  const f = fixture(t, { ...homeRoutes, [work]: page([task, second]),
+    [room]: ({ params }) => ({ workId: params.get('id'), generation: 2, messages: [speech(1)] }) })
+  await f.mount(ui.createPage(chatContext()))
+  await f.click(dockButton(f, 'swarm'))
+  const rail = cls(f.tree, 'ks-tasks')
+  rail.hostObj.scrollTop = 85
+  await f.fire(rail, 'onScroll')
+  await f.click(taskRow(f, task.label))
+  const view = cls(f.tree, 'ks-viewport')
+  Object.assign(view.hostObj, { scrollHeight: 850, scrollTop: 189 })
+  await f.fire(view, 'onScroll')
+  await f.change(input(f), '甲的要求')
+  await address(f, 1)
+  for (const success of [false, true]) {
+    const pending = Promise.withResolvers()
+    f.routes[tell] = () => pending.promise
+    const sending = f.click('授权并发送')
+    await f.flush()
+    await f.click(taskRow(f, second.label))
+    assert.equal(input(f).props.value, success ? '乙的要求' : '')
+    await f.change(input(f), '乙的要求')
+    await f.click(taskRow(f, task.label))
+    await f.click(dockButton(f, 'chat'))
+    await f.click(dockButton(f, 'swarm'))
+    assert.equal(cls(f.tree, 'ks-viewport').hostObj.scrollTop, 189)
+    assert.equal(input(f).props.disabled, true)
+    assert.equal(input(f).props.value, '甲的要求')
+    assert.match(text(composer(f)), /发送中/)
+    pending.resolve(success ? { ok: true, sent: true } : fail(409))
+    await sending
+    assert.equal(input(f).props.disabled, false)
+    if (!success) assert.match(text(composer(f)), /任务已换轮/)
+    assert.equal(input(f).props.value, success ? '' : '甲的要求')
+  }
+  assert.equal(new Set(f.requests(tell).map(c => c.body.requestId)).size, 1)
+  await f.click('← 返回任务列表')
+  assert.equal(cls(f.tree, 'ks-tasks').hostObj.scrollTop, 85)
+  await f.click(taskRow(f, second.label))
+  assert.equal(input(f).props.value, '乙的要求')
+})
+
+test('old all poll and late tell completion cannot populate attention with ordinary tasks', async t => {
+  const issue = { ...second, state: 'failed' }
+  const f = await studio(t)
+  const slow = Promise.withResolvers(), sending = Promise.withResolvers()
+  f.routes[work] = ({ params }) => params.get('state') === 'attention'
+    ? page([issue]) : params.has('offset') ? slow.promise : page([task, issue])
+  f.routes[tell] = () => sending.promise
+  await f.change(input(f), '待发送')
+  const sent = f.click('开始下一轮')
+  await f.poll()
+  await f.click('待处理')
+  const onlyIssue = () => assert.deepEqual(classes(f.tree, 'ks-task').map(n => text(tag(n, 'strong'))), [issue.label])
+  onlyIssue()
+  const count = f.requests(work).length
+  sending.resolve({ ok: true, sent: true })
+  await sent
+  slow.resolve(page([task, issue]))
+  await f.flush()
+  assert.deepEqual(f.requests(work).slice(count).filter(c => c.params.has('offset')).map(c => c.params.get('state')), ['attention'])
+  onlyIssue()
+})
+
+test('approval success belongs to a single generation', async t => {
+  const item = { ...task, pendingApproval: { id: 'approval-next', question: '确认？', askedAt: 1 } }
+  const f = await studio(t, item)
+  f.routes[answer] = ({ body }) => { item.pendingApproval = null; return { ok: true, answered: true, allow: body.allow } }
+  await f.click('允许这一次')
+  assert.match(text(f.tree), /已允许这一次/)
+  item.generation++
+  await f.poll()
+  assert.match(text(cls(f.tree, 'ks-head')), /第 3 轮/)
+  assert.doesNotMatch(text(f.tree), /已允许这一次/)
+})
+
+test('legacy colliding IDs remain distinct throughout recipient selection and authorization', async t => {
+  const f = await studio(t, { ...task, allowedSpecialists: ['neon', 'Neon'] })
+  f.routes[config] = { ...team, specialists: ['neon', 'Neon'].map(id => ({ ...expert, id, approvalMode: 'human-approve' })) }
+  await f.poll()
+  await f.click(label(composer(f), '选择收件人'))
+  assert.match(text(option(f, 0)), /\(neon\)/)
+  assert.match(text(option(f, 1)), /\(Neon\)/)
+  await f.click(option(f, 0))
+  assert.match(text(label(f.tree, '移除收件人')), /\(neon\)/)
+  assert.match(text(cls(composer(f), 'ks-start')), /授权 Neon \(neon\)/)
+})
+
+test('launch blocks both shortcuts and the button during native selection, fallback and Git probes, ignoring obsolete results', async t => {
+  const f = await studio(t, task, [], false)
+  await f.change(label(f.tree, '任务描述'), '选项目')
+  const blocked = async () => {
+    assert.equal(startButton(f).props.disabled, true)
+    for (const key of ['ctrlKey', 'metaKey']) await f.key(label(f.tree, '任务描述'), 'Enter', { [key]: true })
+    assert.equal(f.requests(launch).length, 0)
+  }
+  const picking = Promise.withResolvers()
+  f.routes[pick] = () => picking.promise
+  const opening = f.click('选择项目')
+  await f.flush()
+  await blocked()
+  f.routes['api/kin/fs/list'] = { current: project, home: '/fixture', shortcuts: [], entries: [] }
+  picking.resolve({ mode: 'browse', unsupported: true })
+  await opening
+  await blocked()
+  await f.click('取消')
+  const older = Promise.withResolvers(), latest = Promise.withResolvers()
+  f.routes['api/kin/fs/list'] = () => older.promise
+  const recent = () => one(tags(cls(f.tree, 'ks-recent'), 'button').filter(n => n.props.title === project), 'recent')
+  await f.click(recent())
+  await blocked()
+  await f.click('临时沙箱')
+  f.routes['api/kin/fs/list'] = () => latest.promise
+  await f.click(recent())
+  await blocked()
+  older.resolve({ entries: [{ path: project, isGit: false }] })
+  await f.flush()
+  await blocked()
+  latest.resolve({ entries: [{ path: project, isGit: true }] })
+  await f.flush()
+  await f.key(label(f.tree, '任务描述'), 'Enter', { ctrlKey: true })
+  assert.equal(f.post(launch).folder, project)
+  assert.equal(f.post(launch).enableWorktrees, true)
+})
+
+test('corrupt and incomplete launch responses retain draft and key across Dock until valid success or payload change', async t => {
+  const f = fixture(t, { ...homeRoutes, [launch]: () => new Response('{"work":'), [room]: { workId: task.id, generation: 2, messages: [] } })
+  await f.mount(ui.createPage(chatContext()))
+  await f.click(dockButton(f, 'swarm'))
+  await f.click('＋ 新建任务')
+  await f.change(label(f.tree, '任务描述'), '保存描述')
+  await f.change(label(f.tree, '短标题'), '短标题')
+  const launchPane = cls(f.tree, 'ks-launch')
+  launchPane.hostObj.scrollTop = 58
+  await f.fire(launchPane, 'onScroll')
+  await f.click(startButton(f))
+  assert.match(text(f.tree), /响应不完整/)
+  const original = f.post(launch)
+  for (const result of [{}, { work: { id: 1 } }, { work: { id: '  ' } }]) {
+    await f.click(dockButton(f, 'chat'))
+    await f.click(dockButton(f, 'swarm'))
+    assert.equal(cls(f.tree, 'ks-launch').hostObj.scrollTop, 58)
+    assert.equal(label(f.tree, '任务描述').props.value, original.task)
+    assert.equal(label(f.tree, '短标题').props.value, original.label)
+    f.routes[launch] = result
+    await f.click(startButton(f))
+    assert.match(text(f.tree), /未收到有效的任务编号/)
+    assert.deepEqual(f.requests(launch).at(-1).body, original)
+  }
+  await f.change(label(f.tree, '任务描述'), '已修改')
+  f.routes[launch] = { work: task }
+  await f.click(startButton(f))
+  assert.notEqual(f.requests(launch).at(-1).body.requestId, original.requestId)
+  assert.equal(label(f.tree, '任务描述').props.value, '')
+  f.routes[launch] = () => new Response('not-json')
+  await assert.rejects(ui.api(launch), /响应不完整/)
+  for (const status of [200, 204]) {
+    f.routes[launch] = () => new Response(null, { status })
+    assert.deepEqual(await ui.api(launch), {})
+  }
+})
+
+
+test('reserved and case-duplicate specialist ids are rejected before POST', async t => {
+  const f = fixture(t, { [config]: { ...swarm, specialists: team.specialists.slice(0, 2) }, [models]: directory })
+  await f.mount(ui.OrchestratorSettings)
+  const idInput = () => tag(one(tags(classes(f.tree, 'kin-specialist')[1], 'label')
+    .filter(n => text(n) === '专家编号'), 'expert id'), 'input')
+  for (const id of ['Master', 'OWNER', 'kin', 'KIN-approver', 'system', 'All', 'NeOn']) {
+    await f.change(idInput(), id)
+    await f.fire(tag(f.tree, 'form'), 'onSubmit')
+    assert.equal(f.requests(config, 'POST').length, 0)
+    assert.match(text(cls(f.tree, 'kin-error')), id === 'NeOn' ? /重复/ : /保留/)
+  }
+})
+
+test('AGY variants strip stale effort before the first catalog refresh, while plain models retain the control', async t => {
+  const specialists = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent', 'plain'].map(id =>
+    ({ ...expert, id, backend: 'agy-cli', model: 'demo-' + id }))
+  const f = fixture(t, { [config]: c => c.body ?? { ...swarm, specialists }, [models]: () => fail() })
+  await f.mount(ui.OrchestratorSettings)
+  const cards = classes(f.tree, 'kin-specialist')
+  for (const card of cards.slice(0, -1)) {
+    assert.match(text(card), /由模型变体决定/)
+    assert.equal(hosts(card, n => n.props['aria-label']?.includes('推理强度')).length, 0)
+  }
+  assert.equal(label(cards.at(-1), '推理强度').props.value, expert.reasoningEffort)
+  await f.fire(tag(f.tree, 'form'), 'onSubmit')
+  assert.deepEqual(f.post(config).specialists.map(p => p.reasoningEffort), [...Array(9).fill(undefined), 'high'])
+})
+
+test('a principle edit after returning to settings retains human approval saved in another window', async t => {
+  const f = await settings(t)
+  let server = swarm
+  f.routes[config] = ({ body }) => (server = body ?? server)
+  const save = () => f.fire(tag(cls(f.tree, 'kin-swarm'), 'form'), 'onSubmit')
+  await f.change(label(f.tree, '权限审批'), 'auto')
+  await save()
+  assert.equal(f.post(config).specialists[0].approvalMode, 'auto')
+  assert.equal(f.requests(config, 'GET').length, 2)
+  await f.click('外观')
+  server = { ...server, specialists: [{ ...expert, approvalMode: 'human-approve' }] }
+  await f.click('模型与权限')
+  assert.equal(label(f.tree, '权限审批').props.value, 'human-approve')
+  const principle = one(tags(cls(f.tree, 'kin-swarm'), 'label').filter(n => text(n).startsWith('调度总原则')), 'principle')
+  await f.change(tag(principle, 'textarea'), '先检查再处理')
+  await save()
+  const payload = f.requests(config, 'POST').at(-1).body
+  assert.equal(payload.orchestrationPrinciple, '先检查再处理')
+  assert.equal(payload.specialists[0].approvalMode, 'human-approve')
+})
+
+test('saving a previous orchestrator draft cannot erase edits in a remounted models tab', async t => {
+  const f = await settings(t)
+  const saving = Promise.withResolvers()
+  f.routes[config] = c => c.body ? saving.promise : swarm
+  const form = () => tag(cls(f.tree, 'kin-swarm'), 'form')
+  const model = () => label(f.tree, '自定义模型')
+  await f.change(model(), 'draft-a')
+  await f.fire(form(), 'onSubmit')
+  await f.click('外观')
+  await f.click('模型与权限')
+  await f.change(model(), 'draft-b')
+  saving.resolve(f.post(config))
+  await f.flush()
+  assert.equal(model().props.value, 'draft-b')
+  assert.match(text(form()), /有未保存的更改/)
+  f.routes[config] = c => ({ ...(c.body ?? swarm), specialists: [{ ...expert, model: 'normalized-b' }] })
+  await f.fire(form(), 'onSubmit')
+  assert.equal(f.requests(config, 'POST').at(-1).body.specialists[0].model, 'draft-b')
+  assert.equal(model().props.value, 'normalized-b')
+  assert.match(text(form()), /蜂群配置已保存/)
+})
+
+test('persona reload updates the saved baseline without overwriting newer text', async t => {
+  const f = await settings(t)
+  f.routes['api/kin/traits'] = { traits: [] }
+  f.routes['api/kin/talk'] = { held: 0, replyChoice: 'always', energy: { enabled: false } }
+  await f.click('她自己')
+  const pending = Promise.withResolvers()
+  f.routes['api/kin/persona'] = () => pending.promise
+  const area = () => cls(f.tree, 'kin-persona')
+  const save = () => btn(classes(f.tree, 'kin-card')[0], '保存')
+  await f.change(area(), '第一版')
+  await f.click(save())
+  await f.change(area(), '新的输入')
+  f.routes['api/kin/settings'].persona = '第一版'
+  pending.resolve({})
+  await f.flush()
+  assert.equal(area().props.value, '新的输入')
+  assert.equal(save().props.disabled, false)
+  assert.doesNotMatch(text(f.tree), /记住啦/)
+  await f.click(save())
+  assert.equal(f.requests('api/kin/persona').at(-1).body.text, '新的输入')
+})
+
+test('ASR save refreshes mounted Chat and preserves subsequent edits across channel polling', async t => {
+  const ctx = chatContext()
+  const pending = Promise.withResolvers()
+  const channels = 'api/kin/channels'
+  const hear = 'api/kin/hear'
+  const f = fixture(t, { ...homeRoutes, [channels]: { wechat: null, feishu: null, voice: null },
+    [channels + '/hearing']: () => pending.promise })
+  const Chat = ui.createChat(ctx)
+  await f.mount(() => ui.jsx('div', { children: [
+    ui.jsx(Chat, { visible: false, sessionId: 'session', mode: 'hidden' }), ui.jsx(ui.Channels, {}),
+  ] }))
+  assert.equal(hosts(f.tree, n => n.props['aria-label'] === '语音输入').length, 0)
+  await f.click('配置本机听写（ASR）')
+  const model = () => label(f.tree, 'ASR 模型')
+  const form = () => one(tags(f.tree, 'form').filter(n => text(n).includes('保存本机听写')), 'ASR')
+  await f.change(model(), 'demo-a')
+  await f.fire(form(), 'onSubmit')
+  await f.change(model(), 'demo-b')
+  f.routes[hear] = { hearing: true }
+  f.routes[channels].hearing = { model: 'demo-a' }
+  pending.resolve({})
+  await f.flush()
+  assert.equal(f.requests(hear).length, 2)
+  label(f.tree, '语音输入')
+  assert.equal(ctx.retained, 1)
+  f.routes[channels].hearing.model = 'demo-c'
+  await f.poll()
+  assert.equal(model().props.value, 'demo-b')
+  assert.doesNotMatch(text(form()), /存好了/)
+})
+
+test('hidden voice submission and refusal leave pasted attachments and typed text exclusively for the composer', async t => {
+  const ctx = chatContext()
+  const upload = Promise.withResolvers()
+  const calls = [], prompts = []
+  ctx.get = name => name === 'fileUpload' ? { upload: () => upload.promise } : undefined
+  Object.assign(ctx.binding.session, {
+    projections: { faceOf: () => observable(undefined) },
+    beginSubmission(options) { calls.push(options); return { requestId: String(calls.length), abandon() {} } },
+    async prompt(parts) { prompts.push(parts) },
+  })
+  const props = { visible: true, sessionId: 'session', mode: 'drawer' }
+  const f = fixture(t, { ...homeRoutes, 'api/kin/hear': { hearing: true } })
+  await f.mount(ui.createChat(ctx), props)
+  await f.change(chatBox(f), '没写完')
+  await f.fire(chatBox(f), 'onPaste', { clipboardData: { files: [new File(['abc'], 'example.txt')] } })
+  Object.assign(props, { visible: false, mode: 'hidden' })
+  await f.render()
+  const voice = () => one(nodes(f.tree, n => n.type === ui.VoiceCompanion), 'voice').props
+  assert.equal(voice().onSend('上传期间'), true)
+  upload.resolve({ ok: true, value: { receiptId: 'receipt', file: { name: 'example.txt' } } })
+  await f.flush()
+  assert.equal(voice().onSend('只说这句'), true)
+  await f.flush()
+  assert.deepEqual(calls.map(c => c.attachments), [[], []])
+  assert.deepEqual(prompts, ['上传期间', '只说这句'].map(text => [{ type: 'text', text }]))
+  calls[1].onRetire({ reason: 'failed' })
+  Object.assign(props, { visible: true, mode: 'drawer' })
+  await f.render()
+  assert.equal(chatBox(f).props.value, '没写完')
+  assert.match(text(cls(f.tree, 'kin-drafts')), /example.txt/)
+  await f.click(label(f.tree, '发送'))
+  assert.deepEqual(prompts[2], [{ type: 'file', receiptId: 'receipt' }, { type: 'text', text: '没写完' }])
+})
+
+test('100px from bottom shows unread and reduced motion jumps instantly; resizing back to bottom clears the jump', async t => {
+  const ctx = chatContext(), f = fixture(t, homeRoutes)
+  let resize
+  globalThis.ResizeObserver = class { constructor(fn) { resize = fn } observe() {} disconnect() {} }
+  await f.mount(ui.createChat(ctx), { visible: true, sessionId: 'session', mode: 'full' })
+  const publish = async count => {
+    ctx.binding.eventSource.publish({ entries: Array.from({ length: count }, (_, i) => ({ type: 'persistent',
+      event: { type: 'assistant/message', seq: i + 1, time: task.started, data: { turn: i + 1, step: 1,
+        message: { content: [{ type: 'text', text: '段落' + i }] } } } })) })
+    await f.flush()
+  }
+  await publish(1)
+  const list = cls(f.tree, 'kin-chat-list')
+  const actions = []
+  Object.assign(list.hostObj, { scrollHeight: 800, scrollTop: 300, scrollTo(action) { actions.push(action) } })
+  await f.fire(list, 'onScroll')
+  await publish(2)
+  assert.match(text(cls(f.tree, 'kin-to-bottom')), /1 条新消息/)
+  assert.equal(list.hostObj.scrollTop, 300)
+  list.hostObj.scrollHeight = 700
+  resize()
+  await f.flush()
+  assert.equal(classes(f.tree, 'kin-to-bottom').length, 0)
+  for (const reduced of [true, false]) {
+    window.matchMedia = query => ({ matches: reduced && query === '(prefers-reduced-motion: reduce)' })
+    list.hostObj.scrollTop = 100
+    await f.fire(list, 'onWheel')
+    await f.fire(list, 'onScroll')
+    await f.click(cls(f.tree, 'kin-to-bottom'))
+    assert.equal(actions.at(-1).behavior, reduced ? 'auto' : 'smooth')
+  }
+})
+
+
+test('home reaches priority work outside the first twelve results', async t => {
+  const priority = { ...task, id: 'priority', label: '待确认的任务', pendingApprovalCount: 1 }
+  const items = Array.from({ length: 12 }, (_, i) => ({ ...task, id: 'ordinary-' + i }))
+  const summary = { ...page(items, 13).summary, attention: 1, waiting: 1, priorityWorkId: priority.id }
+  const f = fixture(t, { ...homeRoutes,
+    [work]: ({ params }) => params.get('limit') === '12' ? { ...page(items, 13), summary } : page([...items, priority]),
+    [room]: { workId: priority.id, generation: 2, messages: [] } })
+  await f.mount(ui.createPage(chatContext()))
+  await f.click(cls(f.tree, 'kin-work-summary'))
+  assert.equal(section(f), 'swarm')
+  assert.equal(text(tag(cls(f.tree, 'ks-head'), 'h2')), priority.label)
+})
+
+test('room uses local dates of ISO events, never combining unknown dates or adjacent days', async t => {
+  const at = day => new Date(2026, 0, day, 12, 34).toISOString()
+  const messages = [speech(1, at(1)), speech(2), speech(3), speech(4, at(1)), speech(5, at(2)), speech(6, at(2)),
+    ...[speech(7), speech(8), speech(9, at(2)), speech(10, at(3))].map(m => ({ ...m, kind: 'status' }))]
+  const f = await studio(t, task, messages)
+  const feed = cls(f.tree, 'ks-feed')
+  assert.deepEqual(tags(feed, 'article').map(n => !!n.props['data-combined']), [false, false, false, false, false, true])
+  assert.deepEqual(tags(feed, 'time').map(text), ['12:34', '12:34', '12:34'])
+  assert.equal(classes(feed, 'ks-divider').length, 5)
+  assert.equal(tags(feed, 'summary').length, 0)
+  assert.doesNotMatch(text(feed), /NaN/)
+})
+
+test('equal basename artifacts use relative paths and same-size changes replace preview and clipboard', async t => {
+  const files = ['a', 'b'].map(dir => ({ name: 'index.ts', path: dir + '/index.ts', size: 3,
+    mtimeMs: 1000, url: '/api/kin/work/file?id=w1&file=' + dir + '%2Findex.ts' }))
+  const f = await studio(t, { ...task, files })
+  const path = work + '/file'
+  f.routes[path] = () => new Response('one')
+  const buttons = tags(cls(f.tree, 'ks-files'), 'button')
+  assert.deepEqual(buttons.map(b => text(tag(b, 'span'))), files.map(file => file.path))
+  await f.click(buttons[1])
+  assert.equal(f.requests(path)[0].params.get('file'), files[1].path)
+  assert.equal(text(tag(f.tree, 'pre')), 'one')
+  assert.equal(text(tag(tag(f.tree, 'dialog'), 'h3')), 'b/index.ts')
+  await f.click('复制')
+  assert.equal(document.copied, 'one')
+  await f.poll()
+  assert.equal(f.requests(path).length, 1)
+  const pending = Promise.withResolvers()
+  f.routes[path] = () => pending.promise
+  files[1].mtimeMs++
+  await f.poll()
+  assert.equal(f.requests(path).length, 2)
+  assert.doesNotMatch(text(tag(f.tree, 'dialog')), /one|已复制/)
+  pending.resolve(new Response('two'))
+  await f.flush()
+  assert.equal(text(tag(f.tree, 'pre')), 'two')
+  await f.click('复制')
+  assert.equal(document.copied, 'two')
+})
+
+test('file picker restores focus to the live select when the original button disappears', async t => {
+  const f = fixture(t, { [pick]: { mode: 'native', path: binary } })
+  const props = { kind: 'file', inputMode: 'select', value: '', onChange: next => { props.value = next } }
+  await f.mount(ui.PathPicker, props)
+  const opener = btn(f.tree, '选择文件')
+  opener.hostObj.focus()
+  await f.click(opener)
+  assert.equal(opener.hostObj.isConnected, false)
+  assert.equal(tag(f.tree, 'select').props.value, binary)
+  assert.equal(document.activeElement, tag(f.tree, 'select').hostObj)
+})
+
+test('wallpaper settings error and retry meet 4.5:1 on dark Sakura over white at minimum scrim', async t => {
+  const f = fixture(t, { 'api/kin/settings': () => fail() })
+  await f.mount(ui.Settings)
+  const banner = cls(f.tree, 'kin-quiet')
+  assert.equal(banner.props.role, 'alert')
+  assert.ok(cls(f.tree, 'kin-scroll').children.includes(banner))
+  assert.ok(has(btn(banner, '重试'), 'kin-link'))
+  const surface = rule('.kin[data-wallpaper] :is(.kin-scroll, .kin-tabpanel, .kin-right) > :is(.kin-quiet, .kin-error, .kin-dim, .kin-stale)')
+  assert.equal(surface.background, 'var(--kin-surface-float)')
+  assert.equal(surface.color, 'var(--kin-ink)')
+  const link = rule('.kin[data-wallpaper] :is(.kin-quiet, .kin-error, .kin-stale) .kin-link')
+  assert.equal(link.color, 'inherit')
+  const style = ui.themeStyleFor({ ...defaults, preset: 'sakura' }, 'dark')
+  const wallpaper = mix(rgb(style['--kin-sky-2']), rgb('#ffffff'), .15)
+  const float = rule(':is(.kin, .kin-mini)[data-wallpaper]')['--kin-surface-float']
+  const alpha = Number(float.match(/var\(--kin-card-bg\) (\d+)%/)[1]) / 100
+  const bg = mix(rgb(style['--kin-card-bg']), wallpaper, alpha)
+  contrast(rgb(rule('.kin[data-mode="dark"]')['--kin-ink']), bg, 4.5)
+})
+
+async function routeSettings(t) {
+  const f = await settings(t)
+  f.routes['api/kin/settings'].models.lanes.chat.routes = ['a', 'b'].map(model => ({ provider: 'demo', model }))
+  f.routes['api/kin/settings?refresh=1'] = f.routes['api/kin/settings']
+  await f.click('刷新模型目录')
+  return f
+}
+test('advanced route validates server limits, keeps edited values after failure and closes only on success', async t => {
+  const f = await routeSettings(t)
+  const path = 'api/kin/models'
+  await f.click(btn(classes(f.tree, 'kin-route')[0], '参数'))
+  const limit = () => label(f.tree, '工具输入上限')
+  const wait = () => label(f.tree, '长输入等待秒数')
+  for (const [tokens, seconds] of [[8000, 60], [8192, 300], [8193.5, 60], [2 ** 53, 60],
+    [8193, 30], [8193, 59.999], [8193, 300.001], [8193, 65.0001]]) {
+    await f.change(limit(), String(tokens))
+    await f.change(wait(), String(seconds))
+    await f.click('应用')
+    cls(cls(f.tree, 'kin-route-adv'), 'kin-error')
+    assert.equal(f.requests(path).length, 0)
+  }
+  const pending = Promise.withResolvers()
+  f.routes[path] = () => pending.promise
+  await f.change(wait(), '60')
+  await f.click('应用')
+  assert.equal(f.post(path).routes[0].longInputWaitMs, 60000)
+  assert.equal(btn(f.tree, '应用').props.disabled, true)
+  pending.resolve(fail())
+  await f.flush()
+  assert.match(text(cls(f.tree, 'kin-route-adv')), /fixture-offline/)
+  assert.equal(limit().props.value, '8193')
+  assert.equal(wait().props.value, '60')
+  f.routes[path] = { ok: true }
+  await f.change(wait(), '300')
+  await f.click('应用')
+  const saved = f.requests(path).at(-1).body.routes[0]
+  assert.equal(saved.toolInputLimit, 8193)
+  assert.equal(saved.longInputWaitMs, 300000)
+  assert.equal(classes(f.tree, 'kin-route-adv').length, 0)
+  await f.click(btn(classes(f.tree, 'kin-route')[0], '参数'))
+  await f.change(wait(), '64.001')
+  await f.click('应用')
+  assert.equal(f.requests(path).at(-1).body.routes[0].longInputWaitMs, 64001)
+})
+
+for (const reduced of [true, false]) test('model reorder respects reduced motion · ' + reduced, async t => {
+  const f = await routeSettings(t)
+  window.matchMedia = query => ({ matches: reduced && query === '(prefers-reduced-motion: reduce)' })
+  const rows = classes(f.tree, 'kin-route')
+  for (const row of rows) row.hostObj.getBoundingClientRect = () => ({ top: 100 })
+  const pending = Promise.withResolvers()
+  f.routes['api/kin/models'] = () => pending.promise
+  await f.key(rows[0], 'ArrowDown', { altKey: true })
+  assert.equal(f.post('api/kin/models').routes[0].model, 'b')
+  assert.equal(document.animations.some(a => a.options.duration === 180), !reduced)
+  pending.resolve({})
+  await f.flush()
+})
+
+
+test('a pending launch remains busy across Dock changes and resolves into the live Studio exactly once', async t => {
+  const result = Promise.withResolvers()
+  const f = fixture(t, { ...homeRoutes, [launch]: () => result.promise,
+    [room]: { workId: task.id, generation: 2, messages: [] } })
+  await f.mount(ui.createPage(chatContext()))
+  await f.click(dockButton(f, 'swarm'))
+  await f.change(label(f.tree, '任务描述'), '等待启动')
+  const sending = f.click(startButton(f))
+  await f.flush()
+  await f.click(dockButton(f, 'chat'))
+  await f.click(dockButton(f, 'swarm'))
+  assert.equal(startButton(f).props.disabled, true)
+  assert.equal(label(f.tree, '任务描述').props.value, '等待启动')
+  await f.key(label(f.tree, '任务描述'), 'Enter', { metaKey: true })
+  assert.equal(f.requests(launch).length, 1)
+  result.resolve({ work: task })
+  await sending
+  assert.equal(text(tag(cls(f.tree, 'ks-head'), 'h2')), task.label)
+  await f.click('＋ 新建任务')
+  assert.equal(label(f.tree, '任务描述').props.value, '')
+  await f.change(label(f.tree, '任务描述'), '等待启动')
+  f.routes[launch] = { work: { id: 'archived' }, pruned: true }
+  await f.click(startButton(f))
+  assert.equal(new Set(f.requests(launch).map(c => c.body.requestId)).size, 2)
+  assert.equal(label(f.tree, '任务描述').props.value, '')
+})
+
+test('late file selection does not replace the newer manual path', async t => {
+  const pending = Promise.withResolvers()
+  const f = fixture(t, { [pick]: () => pending.promise })
+  const props = { kind: 'file', value: '', onChange(value) { props.value = value } }
+  await f.mount(ui.PathPicker, props)
+  const choosing = f.click('选择文件')
+  await f.flush()
+  await f.change(tag(f.tree, 'input'), 'manual')
+  pending.resolve({ mode: 'native', path: binary })
+  await choosing
+  assert.equal(tag(f.tree, 'input').props.value, 'manual')
+})
+
+test('a failed tell that settles off screen restores the target, server error and retry key on return', async t => {
+  const pending = Promise.withResolvers()
+  const f = await studio(t)
+  f.routes[work] = page([task, second])
+  f.routes[tell] = () => pending.promise
+  await f.poll()
+  await f.change(input(f), '保留要求')
+  await address(f, 1)
+  const sending = f.click('授权并发送')
+  await f.flush()
+  await f.click(taskRow(f, second.label))
+  pending.resolve(fail())
+  await sending
+  assert.doesNotMatch(text(composer(f)), /fixture-offline/)
+  await f.click(taskRow(f, task.label))
+  assert.match(text(composer(f)), /fixture-offline/)
+  assert.match(text(cls(composer(f), 'ks-start')), /授权 Astra/)
+  assert.equal(input(f).props.value, '保留要求')
+  f.routes[tell] = { ok: true, sent: true }
+  await f.click('授权并发送')
+  assert.deepEqual(f.requests(tell)[1].body, f.requests(tell)[0].body)
+})
+
+test('a tell without a sent receipt preserves the draft and reuses its ID until confirmed', async t => {
+  const f = await studio(t)
+  await f.change(input(f), '  保留正文  ')
+  await address(f, 1)
+  for (const response of [new Response(''), {}, { ok: true }, { sent: 'true' }]) {
+    f.routes[tell] = response
+    await f.click('授权并发送')
+    assert.equal(input(f).props.value, '  保留正文  ')
+    assert.match(text(composer(f)), /未收到发送回执/)
+  }
+  f.routes[tell] = { ok: true, sent: true }
+  await f.click('授权并发送')
+  const calls = f.requests(tell, 'POST')
+  assert.ok(calls[0].body.requestId)
+  for (const call of calls) assert.deepEqual(call.body, calls[0].body)
+  assert.equal(input(f).props.value, '')
+  await f.change(input(f), '保留正文')
+  await address(f, 1)
+  await f.click('授权并发送')
+  assert.notEqual(f.requests(tell).at(-1).body.requestId, calls[0].body.requestId)
+})
+
+test('each change of generation, approval intent, text or recipient starts a distinct tell', async t => {
+  const item = { ...task }
+  const f = await studio(t, item)
+  f.routes[tell] = () => fail()
+  await f.change(input(f), '检查')
+  await address(f, 0)
+  await f.click('开始下一轮')
+  item.generation++
+  await f.poll()
+  await f.click('开始下一轮')
+  f.routes[config] = { ...team, specialists: team.specialists.map(p => ({ ...p, approvalMode: 'human-approve' })) }
+  await f.poll()
+  await f.click('授权并发送')
+  await f.change(input(f), '再检查')
+  await f.click('授权并发送')
+  await address(f, 1)
+  await f.click('授权并发送')
+  const bodies = f.requests(tell).map(c => c.body)
+  assert.deepEqual(bodies.map(b => [b.expectedGeneration, b.approveHuman, b.text, b.target]), [
+    [2, false, '检查', 'neon'], [3, false, '检查', 'neon'], [3, true, '检查', 'neon'],
+    [3, true, '再检查', 'neon'], [3, true, '再检查', 'astra'],
+  ])
+  assert.ok(bodies.every(b => b.requestId))
+  assert.equal(new Set(bodies.map(b => b.requestId)).size, 5)
+})
+
+test('approval needs a matching receipt and exposes complete parameters beyond the summary', async t => {
+  const question = '参数'.repeat(100)
+  const detail = question + '\n最后一个参数：样例'
+  const item = { ...task, pendingApproval: { id: 'inspect', question, detail, askedAt: 1 } }
+  const f = await studio(t, item)
+  const card = () => cls(f.tree, 'ks-approval')
+  const disclosure = cls(card(), 'ks-approve-detail')
+  assert.equal(disclosure.type, 'details')
+  assert.ok(!disclosure.props.open)
+  assert.equal(text(tag(disclosure, 'summary')), '查看完整审批内容')
+  assert.equal(text(tag(disclosure, 'pre')), detail)
+  for (const [action, response] of [['允许这一次', new Response('')], ['拒绝', {}],
+    ['拒绝', { ok: true, answered: true, allow: true }]]) {
+    f.routes[answer] = response
+    await f.click(action)
+    assert.match(text(card()), /未收到.*审批回执/)
+    assert.equal(btn(card(), '允许这一次').props.disabled, false)
+    assert.equal(btn(card(), '拒绝').props.disabled, false)
+    assert.doesNotMatch(text(f.tree), /已允许这一次|已拒绝/)
+  }
+  item.pendingApproval = { ...item.pendingApproval, id: 'duplicate', detail: question }
+  await f.poll()
+  assert.equal(tags(card(), 'details').length, 0)
+})
+
+test('waiting supplies full approval arguments without duplicating the legacy reason or mixing requests', async t => {
+  const detail = 'x'.repeat(200) + '\nfinal parameter'
+  const first = { id: 'full', tool: 'example', summary: '查看参数', detail }
+  const next = { id: 'next', tool: 'example', summary: '下一项', detail: '下一项' }
+  const item = { ...task, waiting: [first, next], pendingApproval: {
+    id: first.id, question: first.summary, detail: '执行原因\n' + detail, askedAt: 1,
+  } }
+  const f = await studio(t, item)
+  const card = () => cls(f.tree, 'ks-approval')
+  assert.equal(text(tag(card(), 'p')), '执行原因')
+  assert.equal(text(tag(card(), 'pre')), detail)
+  assert.doesNotMatch(text(card()), /下一项/)
+  f.routes[answer] = () => {
+    item.waiting = [next]
+    item.pendingApproval = null
+    return { ok: true, answered: true, allow: false }
+  }
+  await f.click('拒绝')
+  assert.equal(f.post(answer).approvalId, first.id)
+  assert.equal(text(tag(card(), 'strong')), next.summary)
+  assert.equal(tags(card(), 'details').length, 0)
+  assert.doesNotMatch(text(card()), /执行原因|final parameter/)
+})
+
+test('launch recognizes ultra and persistent as embedded AGY effort', async t => {
+  const specialists = ['ultra', 'persistent'].map(id =>
+    ({ ...expert, id, backend: 'agy-cli', model: 'demo-' + id, reasoningEffort: undefined }))
+  const f = fixture(t, { [config]: { ...swarm, specialists }, [work]: page([]) })
+  await f.mount(ui.SwarmStudio)
+  await f.click(one(tags(cls(f.tree, 'ks-launch'), 'button').filter(n => n.props['aria-haspopup'] === 'dialog'), 'members'))
+  assert.deepEqual(classes(label(f.tree, '参与专家'), 'ks-member').map(n => text(tag(n, 'small'))),
+    ['demo-ultra · 模型内置强度', 'demo-persistent · 模型内置强度'])
+})
+
+test('same-size image replacements update both thumbnail and preview with one version', async t => {
+  const file = { name: 'image.png', path: 'dir/image.png', size: 42, mtimeMs: 100 }
+  const f = await studio(t, { ...task, files: [file] })
+  const thumb = () => tag(cls(f.tree, 'ks-files'), 'img').props.src
+  const preview = () => tag(tag(f.tree, 'dialog'), 'img').props.src
+  await f.click(tag(cls(f.tree, 'ks-files'), 'button'))
+  assert.equal(thumb(), work + '/file?id=w1&file=dir%2Fimage.png&v=100-42')
+  assert.equal(preview(), thumb())
+  file.mtimeMs++
+  await f.poll()
+  assert.equal(thumb(), work + '/file?id=w1&file=dir%2Fimage.png&v=101-42')
+  assert.equal(preview(), thumb())
+})
+
+test('legacy Work directs approval conflicts to Studio and distinguishes generation conflicts', async t => {
+  const f = fixture(t, { [work]: page([task]) })
+  await f.mount(ui.Work)
+  await f.click('捎句话')
+  const draft = '@neon 检查'
+  await f.change(tag(f.tree, 'input'), draft)
+  for (const error of ['approval-mode-changed', '审批方式已变更', 'generation-conflict']) {
+    f.routes[tell] = () => Response.json({ error }, { status: 409 })
+    await f.click('发送')
+    const message = text(cls(f.tree, 'kin-error'))
+    if (error === 'generation-conflict') assert.match(message, /任务已换轮/)
+    else {
+      assert.match(message, /人工审批.*蜂群.*授权并发送/)
+      assert.doesNotMatch(message, /换轮/)
+    }
+    assert.equal(tag(f.tree, 'input').props.value, draft)
+  }
+})
+
+test('delayed GET config change and server 409 version conflict both block overwriting another window approval mode', async t => {
+  const cfgAuto = { ...swarm, configVersion: 1, specialists: [{ ...expert, approvalMode: 'auto' }] }
+  const cfgHuman = { ...swarm, configVersion: 2, specialists: [{ ...expert, approvalMode: 'human-approve' }] }
+  const delayed = Promise.withResolvers()
+  const f = fixture(t, { [config]: cfgAuto })
+  await f.mount(ui.OrchestratorSettings)
+  f.routes[config] = req => req.body ? Response.json({ error: 'config-version-conflict' }, { status: 409 }) : delayed.promise
+  await f.mount(ui.OrchestratorSettings)
+  await f.change(tags(f.tree, 'textarea')[0], 'updated principle')
+  // Even BEFORE delayed GET settles, server 409 rejects stale expectedConfigVersion=1 and preserves draft!
+  await f.fire(tag(f.tree, 'form'), 'onSubmit')
+  assert.equal(f.post(config).expectedConfigVersion, 1)
+  assert.match(text(cls(f.tree, 'kin-error')), /其他窗口更新/)
+  assert.equal(tags(f.tree, 'textarea')[0].props.value, 'updated principle')
+  // Once delayed GET settles with human-approve, client baseline guard also blocks save without POSTing
+  delayed.resolve(cfgHuman)
+  await f.flush()
+  const postsBefore = f.requests(config).length
+  await f.fire(tag(f.tree, 'form'), 'onSubmit')
+  assert.equal(f.requests(config).length, postsBefore)
+  assert.equal(ui.hasEmbeddedAgyEffort('demo-persistent '), true)
+})
+
+test('legacy Work requires explicit receipts, reuses requestId on retry, and hydrates fullDetail refs', async t => {
+  const wItem = {
+    ...task,
+    swarm: false,
+    pendingApproval: { id: 'ap-w', question: '运行检查', detail: '简短原因', fullDetail: '含引用 @kin-ref:ref_full_1 详情' },
+  }
+  const f = fixture(t, {
+    [work]: page([wItem]), [tell]: {}, [answer]: {},
+    'api/kin/sensitive-ref': { resolved: { '@kin-ref:ref_full_1': '已解密内容' } },
+  })
+  await f.mount(ui.Work)
+  assert.equal(text(tag(cls(f.tree, 'kin-work-approval'), 'pre')), '含引用 已解密内容 详情')
+  await f.click('允许')
+  assert.match(text(cls(f.tree, 'kin-error')), /审批回执/)
+  await f.click('捎句话')
+  await f.change(tag(f.tree, 'input'), '继续检查')
+  await f.click('发送')
+  assert.match(text(cls(f.tree, 'kin-error')), /发送确认回执/)
+  assert.equal(tag(f.tree, 'input').props.value, '继续检查')
+  // Retrying identical message reuses the exact same requestId!
+  const firstId = f.requests(tell)[0].body.requestId
+  f.routes[tell] = { ok: true, sent: true }
+  await f.click('发送')
+  assert.equal(f.requests(tell)[1].body.requestId, firstId)
+  assert.equal(tag(f.tree, 'input').props.value, '')
+})
+
+test('OrchestratorSettings rejects blank, stale-version, or partial HTTP 200 save receipts and keeps draft intact', async t => {
+  const cfgV1 = { ...swarm, configVersion: 1 }
+  for (const [name, badReceipt] of [['blank', {}], ['stale', cfgV1], ['partial', { specialists: [], swarmEnabled: true, configVersion: 2 }]]) {
+    await t.test(name, async st => {
+      const f = fixture(st, { [config]: req => req.body ? badReceipt : cfgV1 })
+      await f.mount(ui.OrchestratorSettings)
+      await f.change(tags(f.tree, 'textarea')[0], 'keep this edit')
+      await f.fire(tag(f.tree, 'form'), 'onSubmit')
+      assert.equal(tags(f.tree, 'textarea')[0].props.value, 'keep this edit')
+      assert.match(text(cls(f.tree, 'kin-error')), /保存回执/)
+      assert.match(text(tag(f.tree, 'form')), /有未保存的更改/)
+      assert.doesNotMatch(text(tag(f.tree, 'form')), /蜂群配置已保存/)
+    })
+  }
+})
+
+const cliProfiles = [
+  { ...expert, id: 'claude', backend: 'claude-cli', model: 'sonnet' },
+  { ...expert, id: 'codex', backend: 'codex-cli', model: 'gpt' },
+  { ...expert, id: 'agy', backend: 'agy-cli', model: 'gemini' },
+]
+
+test('specialists use CLI display names, model brands and distinct SVG marks', async t => {
+  const f = fixture(t)
+  const profiles = [...cliProfiles, { id: 'route', model: 'deepseek' }, { id: 'custom' }]
+  const brands = ['claude', 'openai', 'gemini', 'deepseek', 'generic']
+  assert.deepEqual(profiles.map(p => ui.specialistLabel(p.id, p.backend)), ['Claude Code', 'Codex', 'Antigravity', 'route', 'custom'])
+  assert.deepEqual(profiles.map(ui.detectBrand), brands)
+  for (const [brand, ids] of Object.entries({
+    claude: ['Opus', 'sonnet', 'haiku', 'fable'], openai: ['gpt', 'astra', 'o1', 'o3-mini', 'o4'],
+    gemini: ['neon', 'hydrogen', 'Antigravity'], deepseek: ['DeepSeek'], generic: ['foo134'],
+  })) for (const id of ids) assert.equal(ui.detectBrand(id), brand)
+  for (const [i, { backend }] of cliProfiles.entries()) assert.equal(ui.detectBrand({ backend }), brands[i])
+  await f.mount(() => ui.jsx('div', { children: profiles.map(p => ui.jsx(ui.SpecialistLogo, p)) }))
+  const logos = tags(f.tree, 'svg')
+  assert.deepEqual(logos.map(n => n.props['data-brand']), brands)
+  assert.equal(new Set(logos.map(n => tag(n, 'path').props.d)).size, 5)
+  assert.deepEqual(tags(logos[2], 'stop').map(n => n.props.stopColor), ['#4285F4', '#8E6CEF'])
+})
+
+test('rhythm labels have independent full-width fields, clear of account label sizing', async t => {
+  const f = await settings(t)
+  f.routes['api/kin/traits'] = { traits: [] }
+  f.routes['api/kin/talk'] = { held: 0, replyChoice: 'always', energy: { enabled: false } }
+  f.routes['api/kin/rhythm'] = { preset: 'balanced', interactionSettleSeconds: 180,
+    idleMinMinutes: 60, idleQuietMinutes: 120, enrichmentSettleMinutes: 90 }
+  await f.click('她自己')
+  const fields = cls(f.tree, 'kin-rhythm-fields')
+  assert.equal(has(fields, 'kin-accounts'), false)
+  assert.deepEqual(tags(fields, 'label').map(n => tag(n, 'input').props.defaultValue), [180, 60, 120, 90])
+  assert.equal(rule('.kin-rhythm-fields span')['white-space'], 'nowrap')
+  assert.equal(rule('.kin-settings > .kin-tabs').top, '8px')
+  assert.equal(rule('.kin')['--kin-dock-gap'], '28px')
+})
+
+test('Now pairs thought with contacts and keeps today, concerns and wishes together', async t => {
+  const f = fixture(t, { ...homeRoutes, 'api/kin/calendar': ({ params }) => ({
+    items: [{ id: 'example', kind: 'plan', title: '日程样例', at: new Date(params.get('from')).toLocaleDateString('sv-SE') }],
+  }) })
+  await f.mount(ui.Now, { home: { ...home, state: { ...home.state, appraisal_summary: { reason: '样例想法' } } }, go() {} })
+  const [left, right] = cls(f.tree, 'kin-now-columns').children
+  assert.match(text(left), /她刚想到的.*主动联系/)
+  assert.match(text(right), /今天.*心事.*心愿/)
+  assert.equal(rule('.kin-now-columns')['grid-template-columns'], '1.2fr 1fr')
+  assert.equal(rule('.kin-reach-row')['grid-template-areas'], '"name last" "why why"')
+})
+
+test('Claude directory keeps aliases separate and connectivity shows a single clean result', async t => {
+  const probe = 'api/kin/orchestrator/test'
+  const f = fixture(t, {
+    [config]: { ...swarm, specialists: [cliProfiles[0]] },
+    [models]: { models: { 'claude-cli': [{ id: 'sonnet', group: 'Claude Code 目录' }, { id: 'opus', group: '官方别名' }] },
+      claudeReference: ['sonnet', 'opus', 'other'].map(id => ({ provider: 'demo', id: 'demo/' + id })) },
+    [probe]: { ok: true, health: 'completed', detail: '已登录' },
+  })
+  await f.mount(ui.OrchestratorSettings)
+  const select = label(f.tree, '模型')
+  assert.deepEqual(tags(select, 'optgroup').map(n => [n.props.label, tags(n, 'option').map(o => o.props.value)]),
+    [['Claude Code 目录', ['sonnet']], ['官方别名', ['opus']], ['参考目录', ['other']]])
+  assert.match(text(cls(f.tree, 'kin-specialist-name')), /Claude Code@claude/)
+  assert.match(text(f.tree), /主调度路线 · 跟随做事的她.*Kin 自己是蜂群主脑/)
+  for (const [ok, detail, expected] of [[true, '已登录', '已登录'], [true, 'OK\nraw log', '已连通'], [false, '尚未登录', '尚未登录']]) {
+    f.routes[probe] = { ok, health: ok ? 'completed' : 'failed', detail }
+    await f.click('测试连通')
+    assert.equal(text(cls(f.tree, 'kin-swarm-feedback')), expected)
+    assert.doesNotMatch(text(f.tree), /completed · |raw log/)
+  }
+  await f.click('添加专家')
+  assert.equal(label(classes(f.tree, 'kin-specialist')[1], '运行后端').props.value, 'codex-cli')
+})
+
+test('Studio shares Kin glass and type, opens roster pills and explains both workspace choices', async t => {
+  for (const selector of ['.ks-space', '.ks-rail']) {
+    assert.equal(rule(selector).background, 'var(--kin-surface)')
+    assert.equal(rule(selector)['backdrop-filter'], 'var(--kin-material)')
+  }
+  const studioStyle = rule('.kin-studio')
+  assert.equal(studioStyle['--kin-surface'], undefined)
+  assert.doesNotMatch([studioStyle.font, studioStyle['font-family']].join(' '), /system-ui/)
+  assert.equal(rule('.ks-launch h2')['font-family'], 'var(--kin-voice)')
+  const f = await studio(t, task, [], false)
+  const roster = cls(f.tree, 'ks-roster')
+  assert.equal(classes(roster, 'kin-specialist-logo').length, 3)
+  await f.click(btn(roster, 'Neon'))
+  assert.equal(classes(label(f.tree, '参与专家'), 'kin-specialist-logo').length, 3)
+  await f.click('完成')
+  const status = () => text(cls(f.tree, 'ks-workspace-status'))
+  assert.match(status(), /当前在临时沙箱运行/)
+  await f.click('选择项目')
+  assert.match(status(), /当前绑定项目目录.*Worktree/)
+  await f.click('临时沙箱')
+  assert.match(status(), /不影响本地项目/)
+  await f.click('选择项目')
+  await f.change(label(f.tree, '任务描述'), '检查项目')
+  await f.click(startButton(f))
+  assert.equal(f.post(launch).folder, project)
+  await f.click('＋ 新建任务')
+  assert.equal(btn(f.tree, '临时沙箱').props['aria-pressed'], true)
+  assert.match(status(), /当前在临时沙箱运行/)
+})
+
+test('room quick mentions toggle the real recipient without losing draft or approval', async t => {
+  const f = await studio(t, task, ['owner', 'master', 'neon'].map((specialistId, seq) =>
+    ({ specialistId, seq, message: '样例', generation: 2, chain: [], kind: 'speech' })))
+  const feed = cls(f.tree, 'ks-feed')
+  cls(feed, 'ks-owner')
+  cls(feed, 'kin-orb')
+  assert.equal(cls(feed, 'kin-specialist-logo').props.width, 32)
+  assert.equal(classes(cls(f.tree, 'ks-room-roster'), 'kin-specialist-logo').length, 2)
+  const quick = () => cls(composer(f), 'ks-quick-members')
+  assert.deepEqual(tags(quick(), 'button').map(text), ['@Neon', '@Astra'])
+  await f.change(input(f), '检查样例')
+  await f.click(btn(quick(), '@Neon'))
+  assert.equal(btn(quick(), '@Neon').props['aria-pressed'], true)
+  await f.click(btn(quick(), '@Neon'))
+  assert.equal(classes(composer(f), 'ks-chip').length, 0)
+  await f.click(btn(quick(), '@Astra'))
+  await f.click('授权并发送')
+  const sent = f.post(tell)
+  assert.deepEqual([sent.target, sent.text, sent.approveHuman], ['astra', '检查样例', true])
+})
+
+test('Work member chips display CLI names while inserting the configured ID', async t => {
+  const f = fixture(t, { [work]: page([task]), 'api/kin/orchestrator/status': { specialists: cliProfiles } })
+  await f.mount(ui.Work)
+  await f.click('捎句话')
+  const members = cls(f.tree, 'kin-room-members')
+  assert.deepEqual(tags(members, 'button').map(text), ['@Claude Code', '@Codex', '@Antigravity'])
+  assert.equal(classes(members, 'kin-specialist-logo').length, 3)
+  await f.click('@Claude Code')
+  assert.equal(tag(f.tree, 'input').props.value, '@claude ')
+})

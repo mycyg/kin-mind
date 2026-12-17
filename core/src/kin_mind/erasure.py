@@ -59,7 +59,7 @@ TEXT_KEYS = frozenset({
 # Keys whose value is a list of such words: each string goes, and a structured item keeps its ids
 # (a session advice's findings are records with a source id; an exploration's are sentences).
 TEXT_LISTS = frozenset({
-    "findings", "open_questions", "advisory", "downstream", "remaining", "step_remaining", "grounds",
+    "findings", "open_questions", "advisory", "downstream", "remaining", "step_remaining", "review_gaps", "grounds",
     "avoid", "conditions_met", "preconditions", "queries", "bubbles", "topic_tags", "new_interests",
     "key_decisions", "open_items", "related_files", "participants", "conv_names", "quotes",
 })
@@ -89,7 +89,7 @@ HABIT_PREFERENCES = "preferences"
 # shown -- the mind's state, methods, entries marked for review -- by the sources and records it names
 # (CL6-MM-03).
 REF_LISTS = ("evidence", "resolution_evidence", "refs", "evaluated_sources", "seed_sources")
-ID_LISTS = ("evidence_ids", "source_ids", "record_ids", "input_ids", "result_ids", "member_ids",
+ID_LISTS = ("runtime_source_ids", "evidence_ids", "source_ids", "record_ids", "input_ids", "result_ids", "member_ids",
             "evaluated_continuity", "evaluated_ids")
 # A field copied from elsewhere names what it was written from beside it, as `<field>_evidence_ids`:
 # an erase takes that field's words, and only that field's (CR5-MM-01).
@@ -100,7 +100,7 @@ FIELD_EVIDENCE = "_evidence_ids"
 # with the record, at the delete (CL7B-MM-03). Only the store's records and sources are ever erased
 # (`db.NAMED`), so an `id` matches nothing but a copy of one: never a wish, a plan or a family (a
 # graph node that projects a record takes its id, and names it in `record_ids` besides).
-ID_KEYS = ("source_id", "record_id", "id")
+ID_KEYS = ("artifact_source_id", "source_id", "record_id", "id")
 # A topic candidate copies a family of records, titled by one of them, and the store deletes the family
 # with any of its members (`Engine.delete`): the copy goes with any member it shows (CL7B-MM-03).
 MEMBER_LISTS = ("members",)
@@ -360,7 +360,7 @@ def _deleted_after(conn, ids):
     return after
 
 
-def _blank(value):
+def _blank(value, ids=(), *, receipts=True):
     if isinstance(value, str):
         # What an earlier erase left is left as it is, the same object, so a second run of the
         # same erase changes nothing and can say so (CR-MEM-06).
@@ -370,20 +370,20 @@ def _blank(value):
             # Structured items -- a plan's steps, with their ids, states and receipts -- stay, each
             # without its words: emptied, the plan would lose its steps, and every host call that
             # looks one up by id would fail on a plan whose evidence was deleted.
-            return _blank_each(value)
+            return _blank_each(value, ids, receipts=receipts)
         return [] if value else value
     if isinstance(value, dict):
-        return scrub(value, (), erase=True)
+        return scrub(value, ids, erase=True, receipts=receipts)
     return value
 
 
 def _blank_each(items, ids=(), *, receipts=True):
-    out = [_blank(item) if isinstance(item, str) else scrub(item, ids, erase=True, receipts=receipts) for item in items]
+    out = [_blank(item, ids, receipts=receipts) if isinstance(item, str) else scrub(item, ids, erase=True, receipts=receipts) for item in items]
     return items if all(a is b for a, b in zip(out, items)) else out
 
 
-def _blank_values(mapping):
-    out = {key: _blank(item) if isinstance(item, str) else scrub(item, (), erase=True) for key, item in mapping.items()}
+def _blank_values(mapping, ids, *, receipts):
+    out = {key: _blank(item, ids, receipts=receipts) if isinstance(item, str) else scrub(item, ids, erase=True, receipts=receipts) for key, item in mapping.items()}
     return mapping if all(out[key] is mapping[key] for key in mapping) else out
 
 
@@ -392,8 +392,8 @@ def _blank_words(items):
     return items if all(a is b for a, b in zip(out, items)) else out
 
 
-def _blank_keys(mapping, keys):
-    out = {key: _blank(item) if key in keys else item for key, item in mapping.items()}
+def _blank_keys(mapping, keys, ids, *, receipts):
+    out = {key: _blank(item, ids, receipts=receipts) if key in keys else item for key, item in mapping.items()}
     return mapping if all(out[key] is mapping[key] for key in mapping) else out
 
 
@@ -430,19 +430,29 @@ def scrub(value, ids, *, erase=False, receipts=True):
     if not isinstance(value, dict):
         return value
     erase = erase or cites(value, ids)
+    sensitive_file = erase and (value.get("sensitive") is True or ".kin-sensitive/" in str(value.get("path", "")))
     out, changed = {}, False
     for key, item in value.items():
         if not receipts and _receipt(key):
             new = item
+        elif sensitive_file and key in {"path", "relative", "members", "display_name", "displayName", "original_name"}:
+            changed = True
+            continue
+        elif key in {"artifacts", "delivery_artifacts"} and isinstance(item, list) and ids:
+            # An isolated output inherits no sibling's inputs. A forced scrub has no
+            # target ids, so it always follows the ordinary recursive branch below.
+            new = [scrub(a, ids, erase=erase and not (isinstance(a, dict) and a.get("per_artifact_provenance") is True),
+                         receipts=receipts) for a in item]
+            new = item if all(a is b for a, b in zip(new, item)) else new
         elif erase and key in TEXT_KEYS:
-            new = _blank(item)
+            new = _blank(item, ids, receipts=receipts)
         elif _field_cites(value, key, ids):
             # A field copied from what was erased, whatever its shape: its words go.
-            new = _blank(item) if isinstance(item, str) else scrub(item, (), erase=True)
+            new = _blank(item, ids, receipts=receipts) if isinstance(item, str) else scrub(item, ids, erase=True, receipts=receipts)
         elif erase and key in TEXT_LISTS and isinstance(item, list):
             new = _blank_each(item, ids, receipts=receipts)
         elif erase and key in TEXT_MAPS and isinstance(item, dict):
-            new = _blank_values(item)
+            new = _blank_values(item, ids, receipts=receipts)
         elif erase and key == "action" and isinstance(item, str) and item != ERASED and not ENUM.fullmatch(item):
             new = ERASED
         elif erase and key in CODED_TEXT and isinstance(item, str) and item != ERASED and not CODE.fullmatch(item):
@@ -450,9 +460,9 @@ def scrub(value, ids, *, erase=False, receipts=True):
         elif erase and key in CODED_LISTS and isinstance(item, list):
             new = _blank_words(item)
         elif erase and key == "value" and HABIT_ENTRY <= value.keys():
-            new = _blank(item)
+            new = _blank(item, ids, receipts=receipts)
         elif key == HABIT_PREFERENCES and isinstance(item, dict) and (erase or _habits_erased(value, ids)):
-            new = _blank_keys(item, item if erase else _habits_erased(value, ids))
+            new = _blank_keys(item, item if erase else _habits_erased(value, ids), ids, receipts=receipts)
         elif key in REF_LISTS and isinstance(item, list):
             new = [_tombstone(ref, ids) for ref in item]
             new = item if all(a is b for a, b in zip(new, item)) else new

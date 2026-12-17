@@ -729,7 +729,11 @@ describe('Wave 4 UI: World summary, Memes, Calendar routines/edit, WindowNotes, 
     await app.flush()
     findButton(app.tree, '发送').props.onClick()
     await app.flush()
-    assert.deepEqual(posts[1], { url: 'api/kin/work/tell', body: { id: 'w1', message: '顺便加个摘要' } })
+    assert.equal(posts[1].url, 'api/kin/work/tell')
+    assert.equal(posts[1].body.id, 'w1')
+    assert.equal(posts[1].body.message, '顺便加个摘要')
+    assert.match(posts[1].body.requestId, /^[0-9a-f-]{36}$/i)
+    assert.deepEqual(Object.keys(posts[1].body).sort(), ['id', 'message', 'requestId'])
     app.unmount()
   })
 
@@ -806,13 +810,13 @@ describe('Wave 4 UI: World summary, Memes, Calendar routines/edit, WindowNotes, 
     findButton(sModels.tree, '参数').props.onClick()
     await sModels.flush()
     findOne(sModels.tree, (n) => n.props['aria-label'] === '工具输入上限').props.onChange({ target: { value: '96000' } })
-    findOne(sModels.tree, (n) => n.props['aria-label'] === '长输入等待秒数').props.onChange({ target: { value: '45' } })
+    findOne(sModels.tree, (n) => n.props['aria-label'] === '长输入等待秒数').props.onChange({ target: { value: '90' } })
     await sModels.flush()
     findButton(sModels.tree, '应用').props.onClick()
     await sModels.flush()
     const modelPost = posts.find((p) => p.url === 'api/kin/models')?.body
     assert.equal(modelPost.routes[0].toolInputLimit, 96000)
-    assert.equal(modelPost.routes[0].longInputWaitMs, 45000)
+    assert.equal(modelPost.routes[0].longInputWaitMs, 90000)
     sModels.unmount()
 
     // 3. DesktopNotifyCard mute toggle + ContactRules timeZone + Channels local TTS/ASR.

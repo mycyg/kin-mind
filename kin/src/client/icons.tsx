@@ -42,3 +42,11 @@ export const Grip = (p: P) => (
     {[8, 12, 16].flatMap((y) => [9, 15].map((x) => <circle key={`${x}-${y}`} cx={x} cy={y} r="1.3" />))}
   </Icon>
 )
+export const Swarm = (p: P) => (
+  <Icon {...p}>
+    <path d="m12 2 4.5 2.6v5.2L12 12.4 7.5 9.8V4.6L12 2Zm0 10.4v5.2L7.5 20.2 3 17.6v-5.2l4.5-2.6m9 0 4.5 2.6v5.2l-4.5 2.6-4.5-2.6" />
+  </Icon>
+)
+export const Appearance = (p: P) => <Icon {...p}><circle cx="12" cy="12" r="9" /><path d="M12 3a9 9 0 0 0 0 18Z" fill="currentColor" /></Icon>
+export const Folder = (p: P) => <Icon {...p}><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM3 10h18" /></Icon>
+export const Expand = (p: P) => <Icon {...p}><path d="M14 4h6v6m0-6-7 7M4 14v6h6m-6 0 7-7" /></Icon>

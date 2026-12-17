@@ -4,7 +4,7 @@
  * think again; what is left of today on her calendar; what is on her mind and what she wants.
  */
 import { useState } from 'react'
-import { activeWish, openConcern, type Beat, type Dimension, type Home } from './api.js'
+import { activeWish, openConcern, type Beat, type Dimension, type Home, type WorkSummaryCounts } from './api.js'
 import { Today } from './Calendar.js'
 import { Contact } from './Contact.js'
 import { HealthNote } from './Health.js'
@@ -12,9 +12,11 @@ import { Bubble, ChevronDown, Waves } from './icons.js'
 import { ago, soon } from './time.js'
 import { StaleBanner } from './StaleBanner.js'
 import { CONCERN_KINDS, Wishes, type Place } from './World.js'
-import { Work } from './steward/Work.js'
+import { Work, needsAttention, type WorkItem } from './steward/Work.js'
 
-export function Now({ home, error, retry, go, talk, openHealth }: {
+export function Now({ home, error, retry, go, talk, openHealth, workSummary, onOpenSwarm }: {
+  workSummary?: { items: WorkItem[]; summary: WorkSummaryCounts }
+  onOpenSwarm?: (workId?: string) => void
   home: Home | undefined; error?: string; retry?: () => unknown; go: (place: Place) => void; talk?: (text: string) => void; openHealth?: () => void
 }) {
   const [all, setAll] = useState(false)
@@ -74,8 +76,11 @@ export function Now({ home, error, retry, go, talk, openHealth }: {
     : ''
   const statusLine = [`此刻${feeling}${undertone && undertone !== feeling ? `，心底${undertone}` : ''}`, rhythm, driveNote].filter(Boolean).join(' · ')
 
+  const counts = workSummary?.summary
+  const priority = workSummary?.items.find(item => item.pendingApprovalCount || item.pendingApproval)
+    ?? workSummary?.items.find(needsAttention) ?? workSummary?.items.find(item => item.state === 'running')
   return (
-    <div className="kin-scroll">
+    <div className="kin-scroll kin-now">
       {error ? <StaleBanner error={error} retry={retry} label="状态暂时没刷新出来" /> : null}
       <header className="kin-hero">
         <span className="kin-script">Now</span>
@@ -87,90 +92,101 @@ export function Now({ home, error, retry, go, talk, openHealth }: {
         </span>
       </header>
 
-      <section className="kin-card" aria-label="她心里的各种感觉">
+      <section className="kin-card" data-sheen="" aria-label="她心里的各种感觉">
         <GaugeBoard items={standout.slice(0, 8)} bare />
       </section>
       <button type="button" className="kin-link kin-more" aria-expanded={all} onClick={() => setAll(!all)}>{all ? '收起' : '看看每一样'}</button>
       {all ? state.dimension_groups.map((group) => (
-        <section key={group.id} className="kin-card">
+        <section key={group.id} className="kin-card" data-sheen="">
           <h3 className="kin-card-title">{group.label}</h3>
           <GaugeBoard items={group.members.map((key) => state.dimensions[key]).filter(Boolean) as Dimension[]} bare />
         </section>
       )) : null}
 
-      {thought?.reason ? (
-        <article className="kin-paper kin-thought">
-          <h3><Waves size={17} />她刚想到的</h3>
-          <p>{thought.reason}</p>
-          <footer>
-            <span>{thought.at ? `${ago(thought.at)}静下来想过` : ''}</span>
-            {home.nextReview ? <span>{soon(home.nextReview) === '马上' ? '待会儿再想想' : `她说 ${soon(home.nextReview)}再想`}</span> : null}
-            {talk ? (
-              <button type="button" className="kin-say-btn" onClick={() => talk(`看到你刚想到的事：「${thought.reason}」，想和你聊聊这个`)}>
-                <Bubble size={13} /> 和她说说
-              </button>
-            ) : null}
-          </footer>
-        </article>
-      ) : null}
-
-      <Today open={() => go('calendar')} />
-      <section className="kin-card">
-        <h3 className="kin-card-title">心事</h3>
-        {activeConcerns.length ? (
-          <ul className="kin-list kin-list-scroll" tabIndex={0} aria-label="心事列表">
-            {activeConcerns.map((concern) => (
-              <li key={concern.id} className="kin-list-item">
-                <span className="kin-list-body">
-                  {concern.kind ? <span className="kin-tag">{CONCERN_KINDS[concern.kind] ?? concern.kind}</span> : null}
-                  {concern.content ?? concern.topic}
-                </span>
+      <div className="kin-now-columns">
+        <div>
+          {thought?.reason ? (
+            <article className="kin-paper kin-thought" data-sheen="">
+              <h3><Waves size={17} />她刚想到的</h3>
+              <p>{thought.reason}</p>
+              <footer>
+                <span>{thought.at ? `${ago(thought.at)}静下来想过` : ''}</span>
+                {home.nextReview ? <span>{soon(home.nextReview) === '马上' ? '待会儿再想想' : `她说 ${soon(home.nextReview)}再想`}</span> : null}
                 {talk ? (
-                  <button type="button" className="kin-say-btn" onClick={() => talk(`看到你在挂念「${concern.content ?? concern.topic}」，想和你聊聊`)}>
+                  <button type="button" className="kin-say-btn" onClick={() => talk(`看到你刚想到的事：「${thought.reason}」，想和你聊聊这个`)}>
                     <Bubble size={13} /> 和她说说
                   </button>
                 ) : null}
-              </li>
-            ))}
-          </ul>
-        ) : <p className="kin-quiet">{easingTotal ? '此刻没有新挂着的心事' : '心里暂时没有挂着的事'}</p>}
-        {easingTotal > 0 ? (
-          <>
-            <button type="button" className="kin-link kin-easing-toggle" aria-expanded={showEasing} onClick={() => setShowEasing((v) => !v)}>
-              <ChevronDown size={13} className={showEasing ? 'kin-rot' : undefined} />
-              {showEasing ? '收起正在慢慢放下的心事' : `还有 ${easingTotal} 件正在慢慢放下的心事`}
-            </button>
-            {showEasing ? (
+              </footer>
+            </article>
+          ) : null}
+
+          <Contact />
+        </div>
+        <div>
+          <Today open={() => go('calendar')} />
+          <section className="kin-card" data-sheen="">
+            <h3 className="kin-card-title">心事</h3>
+            {activeConcerns.length ? (
+              <ul className="kin-list kin-list-scroll" tabIndex={0} aria-label="心事列表">
+                {activeConcerns.map((concern) => (
+                  <li key={concern.id} className="kin-list-item">
+                    <span className="kin-list-body">
+                      {concern.kind ? <span className="kin-tag">{CONCERN_KINDS[concern.kind] ?? concern.kind}</span> : null}
+                      {concern.content ?? concern.topic}
+                    </span>
+                    {talk ? (
+                      <button type="button" className="kin-say-btn" onClick={() => talk(`看到你在挂念「${concern.content ?? concern.topic}」，想和你聊聊`)}>
+                        <Bubble size={13} /> 和她说说
+                      </button>
+                    ) : null}
+                  </li>
+                ))}
+              </ul>
+            ) : <p className="kin-quiet">{easingTotal ? '此刻没有新挂着的心事' : '心里暂时没有挂着的事'}</p>}
+            {easingTotal > 0 ? (
               <>
-                {easingConcerns.length ? (
-                  <ul className="kin-list kin-list-scroll kin-list-easing" tabIndex={0} aria-label="慢慢放下的心事">
-                    {easingConcerns.map((concern) => (
-                      <li key={concern.id} className="kin-list-item">
-                        <span className="kin-list-body">
-                          {concern.kind ? <span className="kin-tag">{CONCERN_KINDS[concern.kind] ?? concern.kind}</span> : null}
-                          {concern.content ?? concern.topic}
-                        </span>
-                        {talk ? (
-                          <button type="button" className="kin-say-btn" onClick={() => talk(`想起你之前挂心的「${concern.content ?? concern.topic}」，现在好些了吗？`)}>
-                            <Bubble size={13} /> 和她说说
-                          </button>
-                        ) : null}
-                      </li>
-                    ))}
-                  </ul>
+                <button type="button" className="kin-link kin-easing-toggle" aria-expanded={showEasing} onClick={() => setShowEasing((v) => !v)}>
+                  <ChevronDown size={13} className={showEasing ? 'kin-rot' : undefined} />
+                  {showEasing ? '收起正在慢慢放下的心事' : `还有 ${easingTotal} 件正在慢慢放下的心事`}
+                </button>
+                {showEasing ? (
+                  <>
+                    {easingConcerns.length ? (
+                      <ul className="kin-list kin-list-scroll kin-list-easing" tabIndex={0} aria-label="慢慢放下的心事">
+                        {easingConcerns.map((concern) => (
+                          <li key={concern.id} className="kin-list-item">
+                            <span className="kin-list-body">
+                              {concern.kind ? <span className="kin-tag">{CONCERN_KINDS[concern.kind] ?? concern.kind}</span> : null}
+                              {concern.content ?? concern.topic}
+                            </span>
+                            {talk ? (
+                              <button type="button" className="kin-say-btn" onClick={() => talk(`想起你之前挂心的「${concern.content ?? concern.topic}」，现在好些了吗？`)}>
+                                <Bubble size={13} /> 和她说说
+                              </button>
+                            ) : null}
+                          </li>
+                        ))}
+                      </ul>
+                    ) : null}
+                    {easingOmitted > 0 ? <p className="kin-dim kin-easing-more">其余 {easingOmitted} 件早先的挂念已悄悄沉淀下来</p> : null}
+                  </>
                 ) : null}
-                {easingOmitted > 0 ? <p className="kin-dim kin-easing-more">其余 {easingOmitted} 件早先的挂念已悄悄沉淀下来</p> : null}
               </>
             ) : null}
-          </>
-        ) : null}
-      </section>
-      <section className="kin-card">
-        <h3 className="kin-card-title">心愿</h3>
-        {wishes.length ? <Wishes wishes={wishes} talk={talk} /> : <p className="kin-quiet">还没有特别想做的事</p>}
-      </section>
-      <Contact />
-      <Work />
+          </section>
+          <section className="kin-card" data-sheen="">
+            <h3 className="kin-card-title">心愿</h3>
+            {wishes.length ? <Wishes wishes={wishes} talk={talk} /> : <p className="kin-quiet">还没有特别想做的事</p>}
+          </section>
+        </div>
+      </div>
+      {onOpenSwarm ? counts?.total ? (
+        <button type="button" className="kin-card kin-work-summary" data-sheen="" onClick={() => onOpenSwarm(counts.priorityWorkId ?? priority?.id)}>
+          {counts.running ? `她还在忙 ${counts.running} 件事` : '蜂群任务'}
+          {counts.attention ? `，有 ${counts.attention} 件等你看一下` : ''} →
+        </button>
+      ) : null : <Work />}
 
       <p className="kin-footnote">
         {liveness.last?.contact_sent_at ? `上次主动找你：${ago(liveness.last.contact_sent_at)}` : '她还没有主动找过你'}

@@ -139,14 +139,17 @@ export function health(host: Host) {
       // `host.ready` (never failing the route if boot fails) so the heartbeat timer & worker arm before returning.
       if (!frozen && (!heartbeat.running || !heartbeat.lastMinute)) {
         let timer: NodeJS.Timeout | undefined
-        const settled = await Promise.race([
-          host.ready.then(() => true, () => false),
-          new Promise<boolean>((resolve) => {
-            timer = setTimeout(() => resolve(false), 15_000)
-            timer.unref()
-          }),
+        const deadline = new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), 15_000)
+          timer.unref()
+        })
+        await Promise.race([
+          host.ready.then(async () => {
+            if (!heartbeat.frozen) await heartbeat.ensureBeating?.()
+            return true
+          }, () => false),
+          deadline,
         ]).finally(() => clearTimeout(timer))
-        if (settled && !heartbeat.frozen) heartbeat.ensureBeating?.()
       }
       return view()
     },

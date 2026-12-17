@@ -3,34 +3,13 @@
  * folder, how far, inline approvals, output files, a quick "捎句话" input, and a way to stop it;
  * for work a team does, who is on the team and its task board. Nothing shows while there is nothing to show.
  */
-import { useState } from 'react'
-import { api, invalidateApi, useApi } from '../api.js'
-import { ago } from '../time.js'
+import { useLayoutEffect, useRef, useState } from 'react'
+import { api, invalidateApi, useApi, useSensitiveRefs, type OrchestratorStatusData, type WorkRoomResponse } from '../api.js'
+import { ago, clock, day, formatSize, workFileName, workFileUrl, workFolder, MEMBERS, STATES, TASKS, VERDICTS, type WorkItem } from './work-helpers.js'
+import { SpecialistLogo, specialistLabel } from './brand-icons.js'
+export * from './work-helpers.js'
 
-export interface WorkFile { name: string; path: string; size?: number; url?: string }
-export interface WorkApproval { id: string; question: string; detail?: string; askedAt: number }
-
-export interface WorkItem {
-  id: string
-  label: string
-  folder: string
-  state: 'running' | 'done' | 'stopped' | 'failed' | 'interrupted'
-  started: string
-  ended?: string
-  result?: string
-  progress?: string
-  files?: WorkFile[]
-  pendingApproval?: WorkApproval | null
-  crew?: {
-    members: { name: string; status: 'running' | 'inactive' | 'provisioning' | 'failed'; job?: string }[]
-    tasks: { title: string; status: 'pending' | 'in_progress' | 'completed' | 'deleted'; owner?: string }[]
-  }
-}
-
-const STATES: Record<WorkItem['state'], string> = { running: '在做', done: '做完了', stopped: '停下了', failed: '没做成', interrupted: '断在半路' }
-const MEMBERS = { running: '在做', inactive: '歇着', provisioning: '刚叫来', failed: '没叫来' }
-const TASKS = { pending: '还没开始', in_progress: '在做', completed: '做完了', deleted: '' }
-const formatSize = (bytes?: number) => (!bytes ? '' : bytes < 1024 ? `${bytes} B` : bytes < 1048576 ? `${Math.round(bytes / 1024)} KB` : `${(bytes / 1048576).toFixed(1)} MB`)
+const mention = /^@([\w-][\w.-]*)(?:\s+|$)/
 
 export function Work() {
   const { data, reload } = useApi<{ work: WorkItem[] }>('api/kin/work', 10_000)
@@ -40,8 +19,16 @@ export function Work() {
   const [tellOpen, setTellOpen] = useState<Record<string, boolean>>({})
   const [tellDraft, setTellDraft] = useState<Record<string, string>>({})
   const [tellStatus, setTellStatus] = useState<Record<string, string>>({})
+  const tellReqRef = useRef<Record<string, { id: string; sig: string }>>({})
   const [error, setError] = useState<string>()
   const items = data?.work ?? []
+  const [roomOpen, setRoomOpen] = useState<Record<string, boolean>>({})
+  const { resolve } = useSensitiveRefs(items.flatMap(item => [
+    item.labelRef, item.resultRef, item.label, item.result, item.progress,
+    item.pendingApproval?.question, item.pendingApproval?.detail, item.pendingApproval?.fullDetail,
+  ]))
+  const choosing = items.some(item => item.swarm && tellOpen[item.id])
+  const { data: status, error: statusError } = useApi<OrchestratorStatusData>(choosing ? 'api/kin/orchestrator/status' : undefined)
   if (!items.length) return null
 
   const refresh = () => {
@@ -49,38 +36,65 @@ export function Work() {
     void reload()
   }
 
-  const stop = (id: string) => {
+  const failed = (reason: Error & { status?: number }) => {
+    if (/approval-mode-changed|审批方式/.test(reason.message)) {
+      setError('这位专家需要人工审批。请进入「蜂群」，打开该任务，选择专家后点击「授权并发送」。')
+      refresh()
+    } else if (reason.status === 409 || /generation-conflict|\b409\b/.test(reason.message)) {
+      setError('任务已换轮，这次操作没有生效。请核对最新进度后重试。')
+      refresh()
+    } else setError(reason.message)
+  }
+
+  const stop = (item: WorkItem) => {
+    const { id } = item
     setStopping(id)
     setError(undefined)
-    void api('api/kin/work/stop', { id })
+    void api('api/kin/work/stop', { id, expectedGeneration: item.generation })
       .then(() => refresh())
-      .catch((reason: Error) => setError(reason.message))
+      .catch(failed)
       .finally(() => setStopping(undefined))
   }
 
-  const answer = (id: string, approvalId: string, allow: boolean) => {
+  const answer = (item: WorkItem, approvalId: string, allow: boolean) => {
+    const { id } = item
     const key = `${id}:${approvalId}`
     if (answering === key) return
     setAnswering(key)
     setError(undefined)
-    void api('api/kin/work/answer', { id, approvalId, allow })
-      .then(() => refresh())
-      .catch((reason: Error) => setError(reason.message))
+    void api<{ answered?: boolean; allow?: boolean }>('api/kin/work/answer', { id, approvalId, allow, expectedGeneration: item.generation })
+      .then((res) => {
+        if (res?.answered !== true || res.allow !== allow) throw new Error('未收到与本次决定一致的审批回执。')
+        refresh()
+      })
+      .catch(failed)
       .finally(() => setAnswering((now) => (now === key ? undefined : now)))
   }
 
-  const tell = (id: string) => {
-    const msg = (tellDraft[id] ?? '').trim()
-    if (!msg || telling[id]) return
+  const tell = (item: WorkItem) => {
+    const { id } = item
+    const draft = (tellDraft[id] ?? '').trim()
+    const member = item.swarm ? draft.match(mention) : null
+    const target = member?.[1]
+    const message = draft.slice(member?.[0].length ?? 0)
+    if (!message || telling[id]) return
+    const sig = JSON.stringify([item.generation ?? 1, target ?? '', message])
+    const reused = tellReqRef.current[id]?.sig === sig ? tellReqRef.current[id].id : crypto.randomUUID()
+    tellReqRef.current[id] = { id: reused, sig }
+    const requestId = reused
     setTelling((now) => ({ ...now, [id]: true }))
     setError(undefined)
-    void api('api/kin/work/tell', { id, message: msg })
-      .then(() => {
+    void api<{ sent?: boolean }>('api/kin/work/tell', item.swarm
+      ? { id, text: message, target, structuredTarget: true, approveHuman: false, expectedGeneration: item.generation, requestId }
+      : { id, message, expectedGeneration: item.generation, requestId })
+      .then((res) => {
+        if (res?.sent !== true) throw new Error('未收到发送确认回执，请重试。')
+        delete tellReqRef.current[id]
         setTellDraft((now) => ({ ...now, [id]: '' }))
-        setTellStatus((now) => ({ ...now, [id]: '已捎话给帮手' }))
+        setTellStatus((now) => ({ ...now, [id]: target ? `已捎话给 @${specialistLabel(target)}` : '已捎话给帮手' }))
         refresh()
       })
-      .catch((reason: Error) => setError(reason.message))
+      .catch(failed)
       .finally(() => setTelling((now) => ({ ...now, [id]: false })))
   }
 
@@ -89,7 +103,14 @@ export function Work() {
       <h3 className="kin-card-title">手头的活</h3>
       <ul className="kin-list kin-list-scroll" tabIndex={0}>
         {items.map((item) => {
-          const where = folderName(item.folder)
+          const where = workFolder(item)
+          const label = resolve(item.labelRef ?? item.label)
+          const note = item.state === 'running' ? item.progress : item.resultRef ?? item.result
+          const draft = tellDraft[item.id] ?? ''
+          const changeDraft = (value: string) => {
+            setTellDraft(now => ({ ...now, [item.id]: value }))
+            setTellStatus(now => ({ ...now, [item.id]: '' }))
+          }
           const isTemp = where === '临时工作区'
           const approval = item.pendingApproval
           const approvalKey = approval ? `${item.id}:${approval.id}` : ''
@@ -97,61 +118,92 @@ export function Work() {
             <li key={item.id} className="kin-work" data-state={item.state}>
               <div className="kin-work-main">
                 <p className="kin-work-what">
-                  <span className="kin-tag">{STATES[item.state]}</span>{item.label}
+                  <span className="kin-tag">{STATES[item.state]}</span>
+                  {item.swarm ? <>
+                    <span className="kin-tag kin-swarm-tag">蜂群 · g{item.generation ?? 1}</span>
+                    {item.gateVerdict ? <span className="kin-tag kin-gate" data-verdict={item.gateVerdict}>
+                      {VERDICTS[item.gateVerdict] ?? item.gateVerdict}
+                    </span> : null}
+                  </> : null}
+                  {label}
                 </p>
                 <p className="kin-work-where" title={isTemp ? undefined : item.folder}>
                   {where} · {item.state === 'running' ? `${ago(item.started)}开始` : ago(item.ended)}
                 </p>
-                {item.state === 'running' ? (item.progress ? <p className="kin-work-note">{item.progress}</p> : null)
-                  : item.result ? <p className="kin-work-note">{item.result}</p> : null}
+                {note ? <p className="kin-work-note">{resolve(note)}</p> : null}
                 {approval ? (
                   <div className="kin-work-approval" role="alert">
-                    <p className="kin-work-approval-q"><strong>需要你点头：</strong>{approval.question}</p>
-                    {approval.detail ? <p className="kin-dim">{approval.detail}</p> : null}
+                    <p className="kin-work-approval-q"><strong>需要你点头：</strong>{resolve(approval.question)}</p>
+                    {approval.detail ? <p className="kin-dim">{resolve(approval.detail)}</p> : null}
+                    {approval.fullDetail && approval.fullDetail !== approval.detail && approval.fullDetail !== approval.question ? (
+                      <details className="ks-approve-detail">
+                        <summary>查看完整审批内容</summary>
+                        <pre>{resolve(approval.fullDetail)}</pre>
+                      </details>
+                    ) : null}
                     <div className="kin-work-approval-acts">
                       <button type="button" className="kin-btn" data-primary="" disabled={answering === approvalKey}
-                        onClick={() => answer(item.id, approval.id, true)}>允许</button>
+                        onClick={() => answer(item, approval.id, true)}>允许</button>
                       <button type="button" className="kin-btn" disabled={answering === approvalKey}
-                        onClick={() => answer(item.id, approval.id, false)}>拒绝</button>
+                        onClick={() => answer(item, approval.id, false)}>拒绝</button>
                     </div>
                   </div>
                 ) : null}
                 {item.files?.length ? (
                   <div className="kin-work-files" aria-label="产物文件">
                     {item.files.map((file) => {
-                      const rawHref = file.url || `api/kin/work/file?id=${encodeURIComponent(item.id)}&file=${encodeURIComponent(file.path)}`
-                      const href = rawHref.startsWith('/api/kin/') ? rawHref.slice(1) : rawHref
+                      const href = workFileUrl(item.id, file)
                       const sz = formatSize(file.size)
                       return (
                         <a key={file.path} className="kin-chip kin-work-file" href={href} target="_blank" rel="noopener noreferrer">
-                          {file.name}{sz ? ` · ${sz}` : ''}
+                          {workFileName(file, item.files!)}{sz ? ` · ${sz}` : ''}
                         </a>
                       )
                     })}
                   </div>
                 ) : null}
                 {item.crew ? <Crew {...item.crew} /> : null}
-                {item.state === 'running' && tellOpen[item.id] ? (
+                {item.swarm ? <>
+                  <button type="button" className="kin-chip kin-room-toggle" aria-expanded={!!roomOpen[item.id]}
+                    onClick={() => setRoomOpen(now => ({ ...now, [item.id]: !now[item.id] }))}>
+                    {roomOpen[item.id] ? '收起任务群' : '任务群'}{item.roomCount ? ` · ${item.roomCount}` : ''}
+                  </button>
+                  {roomOpen[item.id] ? <Room key={item.id} item={item} /> : null}
+                </> : null}
+                {tellOpen[item.id] ? <>
+                  {item.swarm ? <div className="kin-room-members" aria-label="选择收话成员">
+                    {statusError ? <span className="kin-error">成员列表读取失败，可直接输入 @成员 和消息。</span> : null}
+                    {status?.specialists?.filter(p => p.enabled).map(p => {
+                      const active = draft.match(mention)?.[1] === p.id
+                      return <button type="button" className="kin-chip" key={p.id} aria-pressed={active}
+                        data-active={active ? '' : undefined} disabled={telling[item.id]}
+                        onClick={() => changeDraft((active ? '' : '@' + p.id + ' ') + draft.replace(mention, ''))}>
+                        <SpecialistLogo id={p.id} backend={p.backend} model={p.model} size={18} />
+                        @{specialistLabel(p.id, p.backend)}
+                      </button>
+                    })}
+                  </div> : null}
                   <div className="kin-inline-form kin-work-tell">
-                    <input value={tellDraft[item.id] ?? ''} placeholder="给帮手捎句话…" aria-label={`给「${item.label}」捎句话`}
-                      onChange={(e) => { setTellDraft((now) => ({ ...now, [item.id]: e.target.value })); setTellStatus((now) => ({ ...now, [item.id]: '' })) }}
-                      onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) tell(item.id) }} />
-                    <button type="button" className="kin-btn" data-primary="" disabled={Boolean(telling[item.id]) || !(tellDraft[item.id] ?? '').trim()}
-                      onClick={() => tell(item.id)}>
+                    <input value={draft} disabled={telling[item.id]} placeholder={item.swarm ? '捎句话，或 @成员 指定收话人' : '给帮手捎句话…'}
+                      aria-label={`给「${label}」捎句话`} onChange={e => changeDraft(e.target.value)}
+                      onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) tell(item) }} />
+                    <button type="button" className="kin-btn" data-primary=""
+                      disabled={telling[item.id] || !(item.swarm ? draft.trim().replace(mention, '') : draft.trim())}
+                      onClick={() => tell(item)}>
                       {telling[item.id] ? '发送中…' : '发送'}
                     </button>
                   </div>
-                ) : null}
+                </> : null}
                 {tellStatus[item.id] ? <p className="kin-dim">{tellStatus[item.id]}</p> : null}
               </div>
-              {item.state === 'running' ? (
+              {item.state === 'running' || item.swarm ? (
                 <div className="kin-work-btns">
                   <button type="button" className="kin-link" onClick={() => setTellOpen((now) => ({ ...now, [item.id]: !now[item.id] }))}>
                     {tellOpen[item.id] ? '收起' : '捎句话'}
                   </button>
-                  <button type="button" className="kin-btn" disabled={stopping === item.id} onClick={() => stop(item.id)}>
+                  {item.state === 'running' ? <button type="button" className="kin-btn" disabled={stopping === item.id} onClick={() => stop(item)}>
                     {stopping === item.id ? '在叫停…' : '停下'}
-                  </button>
+                  </button> : null}
                 </div>
               ) : null}
             </li>
@@ -160,6 +212,39 @@ export function Work() {
       </ul>
       {error ? <p className="kin-error">{error}</p> : null}
     </section>
+  )
+}
+
+function Room({ item }: { item: WorkItem }) {
+  const { data, error, reload } = useApi<WorkRoomResponse>(`api/kin/work/room?id=${encodeURIComponent(item.id)}`, 4_000)
+  const messages = !error && data?.workId === item.id && data.generation >= (item.generation ?? 1) ? data.messages : []
+  const { resolve } = useSensitiveRefs(messages.map(event => event.message))
+  const list = useRef<HTMLDivElement>(null)
+  const pinned = useRef(true)
+  useLayoutEffect(() => {
+    if (list.current && pinned.current) list.current.scrollTop = list.current.scrollHeight
+  }, [messages.length, resolve])
+  return (
+    <div ref={list} className="kin-room" role="region" aria-label="任务群" tabIndex={0}
+      onScroll={e => {
+        const { scrollTop, scrollHeight, clientHeight } = e.currentTarget
+        pinned.current = scrollHeight - scrollTop - clientHeight < 12
+      }}>
+      {error ? <p className="kin-error">{error} <button type="button" className="kin-link" onClick={() => void reload()}>重试</button></p>
+        : !messages.length ? <p className="kin-dim">{data ? '还没有群消息' : '正在读取任务群…'}</p> : null}
+      {messages.map(event => (
+        <article key={event.seq} className="kin-room-message">
+          <header>
+            <strong>{specialistLabel(event.specialistId)}</strong>
+            <span>{{ speech: '发言', relay: '传话', status: '进度' }[event.kind]}</span>
+            <span>g{event.generation} · #{event.seq}</span>
+            {event.timestamp != null ? <time>{day(event.timestamp)} {clock(event.timestamp)}</time> : null}
+          </header>
+          {event.chain.length > 1 ? <div className="kin-dim">{event.chain.map(id => specialistLabel(id)).join(' → ')}</div> : null}
+          <p>{resolve(event.message)}</p>
+        </article>
+      ))}
+    </div>
   )
 }
 
@@ -187,11 +272,4 @@ function Crew({ members, tasks }: NonNullable<WorkItem['crew']>) {
       ) : null}
     </div>
   )
-}
-
-/** Friendly label for scratch temp workspaces; otherwise last two path segments. */
-export function folderName(path: string): string {
-  if (/\/(?:kin-bg|works)\/[0-9a-f-]{8,}(?:\/|$)/i.test(path)) return '临时工作区'
-  const parts = path.split('/').filter(Boolean)
-  return parts.length ? (parts.length > 2 ? '…/' + parts.slice(-2).join('/') : '/' + parts.join('/')) : path
 }

@@ -6,6 +6,7 @@ Kin step. Owner participation remains a separate, sourced semantic decision.
 from __future__ import annotations
 
 import json
+import re
 import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -55,6 +56,16 @@ UNSHOWN = "unshown:"
 # the run is not one of the day's creations (play.left).
 HELD_OFF = ("not-started", "creation-slot-busy", "dispatch-frozen")
 HELD_OFF_RETRIES = 3
+
+
+STOP_REASONS = {"owner-stop", "plan-changed", "lease-lost", "host-closing", "creation-lease-aborted"}
+EXECUTOR_CODE = re.compile(r"[a-z0-9][a-z0-9-]{0,79}")
+
+
+def review_interruption(intent, reason):
+    return {"verified": False, "phase": "needs_verification", "waiting_reason": reason,
+            "resume_action": "review-existing-artifacts", "artifacts": intent.get("artifacts", []),
+            "runtime_source_ids": intent.get("runtime_source_ids", [])}
 
 
 def owner_origin(plan, step):
@@ -878,7 +889,17 @@ class AutonomousPlans:
                     plan_person = plan.get("recipient_person_id") or person_a
                     with recipient.target_scope(self.mind, plan_person):
                         for step in plan["steps"]:
-                            if step["actor"] != actor or self.waiting_reason(conn, plan, step, state):
+                            if step["actor"] != actor:
+                                continue
+                            waiting = self.waiting_reason(conn, plan, step, state)
+                            if actor == "create" and waiting == "source-needs-review":
+                                from .decision_context import SourceGraph
+                                graph = SourceGraph(conn, self.scope)
+                                if graph.resolve(graph.named([plan["evidence"], step["decision"]["evidence"]])) is None:
+                                    return {"state": "interrupted", "reason": "creation-anomalous-dependency",
+                                            "provenance": {"input_source_ids": [], "sensitive_source_ids": [],
+                                                           "requires_erasable_storage": False, "anomalous_required_evidence": True}}
+                            if waiting:
                                 continue
                             origin = owner_origin(plan, step)
                             if capped and not origin:
@@ -889,14 +910,20 @@ class AutonomousPlans:
                                        "step_revision": step["revision"], "actor": actor, "decision": step["decision"], "state": "running",
                                        "energy_activity_id": "plan:" + digest([plan["id"], step["id"], step["goal"], step["completion"]])[:40],
                                        "started_at": self.mind.clock(), "owner": owner, "fence": 1, **({"origin": "owner"} if origin else {})}
-                            conn.execute("INSERT INTO mind_plan_runs VALUES(?,?,?,?,?,?,?,?,?,?)", (run_id, self.scope, plan["id"], step["id"], actor, "running", time.time() + 90, owner, 1, self._row(conn, "mind_plan_runs", attempt)))
+                            if actor == "create":
+                                # A direct claim shows the plan evidence. The host adds its
+                                # execution brief via note_shown before dispatch.
+                                attempt["shown"] = [{k: r[k] for k in ("source_id", "record_id", "revision") if k in r}
+                                                    for r in plan["evidence"]]
+                            attempt["lease_until"] = time.time() + 90
+                            conn.execute("INSERT INTO mind_plan_runs VALUES(?,?,?,?,?,?,?,?,?,?)", (run_id, self.scope, plan["id"], step["id"], actor, "running", attempt["lease_until"], owner, 1, self._row(conn, "mind_plan_runs", attempt)))
                             step.update(state="running", run_id=run_id)
                             plan["revision"] += 1
                             self._save(conn, plan, "claim:" + run_id)
-                            return {"state": "claimed", "run": attempt, "plan": plan, "step": step}
+                            return {"state": "claimed", "lease_until": attempt["lease_until"], "run": attempt, "plan": plan, "step": step}
             return {"state": "waiting", "reason": "daily-limit-reached" if limited else "no-current-decision"}
 
-    def note_shown(self, run_id, shown, mark=None):
+    def note_shown(self, run_id, shown, mark=None, *, source_ids=()):
         """What a claimed run's brief showed its executor besides the decision's evidence -- the
         dialogue, earlier results, histories. The run's result is stored only while all of it
         still stands (creation.accept_result, CR5-MM-02). `mark`: the `tombstone_mark` taken before
@@ -905,7 +932,7 @@ class AutonomousPlans:
             row = conn.execute("SELECT data FROM mind_plan_runs WHERE scope=? AND " + recipient.predicate() + " AND id=? AND state='running'",
                                (self.scope, run_id)).fetchone()
             if row:
-                noted = {"shown": shown, **({"tombstone_mark": mark} if mark is not None else {})}
+                noted = {"shown": shown, "source_ids": list(source_ids), **({"tombstone_mark": mark} if mark is not None else {})}
                 conn.execute("UPDATE mind_plan_runs SET data=? WHERE id=?", (self._row(conn, "mind_plan_runs", {**json.loads(row[0]), **noted}), run_id))
 
     def started(self, run_id, owner, fence):
@@ -945,8 +972,10 @@ class AutonomousPlans:
             if (plan["status"] != "active" or step.get("decision", {}).get("id") != decision["id"]
                     or not self.mind._fresh(conn, decision["evidence"]) or not self.mind._fresh(conn, plan["evidence"])):
                 return {"state": "interrupt", "reason": "plan-or-evidence-changed"}
-            conn.execute("UPDATE mind_plan_runs SET lease_until=? WHERE id=?", (time.time() + 90, run_id))
-            return {"state": "renewed"}
+            new_until = max(row["lease_until"], time.time() + 90)
+            conn.execute("UPDATE mind_plan_runs SET lease_until=?,data=json_set(data,'$.lease_until',?) WHERE id=?",
+                         (new_until, new_until, run_id))
+            return {"state": "renewed", "lease_until": new_until}
 
     def settle(self, run_id, owner, fence, *, state, result):
         """Host-only: verified result manifests, never a model 'done' claim."""
@@ -962,8 +991,28 @@ class AutonomousPlans:
             # delete's own rule, in this write (CR5-MM-02) -- deleted since the run was claimed, when
             # the claim noted how far the deletes went: nothing deleted before reached its executor
             # or its review (CL6E-MM-02).
-            from .erasure import drop_deleted
+            from .erasure import drop_deleted, tombstoned_since
+            if state == "completed":
+                runtime_deps = sorted(set(result.get("runtime_source_ids", [])))
+                if runtime_deps and tombstoned_since(conn, runtime_deps, run.get("tombstone_mark")):
+                    raise Conflict("Completion lost its current decision or evidence")
+            if row["actor"] == "create" and result.get("checkpoint_retained") and (
+                    result.get("runtime_source_ids") or result.get("resume_action")):
+                from .creation import check_sources
+                try:
+                    sources, _ = check_sources(conn, self.scope, run, result)
+                    result = {**result, "source_ids": sources}
+                except Conflict:
+                    # A stop must still release the executor if deletion raced the interrupt.
+                    result = {"checkpoint_retained": True, "verified": False,
+                              "reason": result.get("reason") if result.get("reason") in STOP_REASONS
+                              else "creation-anomalous-dependency"}
+            reason = result.get("reason")
             result = drop_deleted(conn, result, since=run.get("tombstone_mark"))
+            # The executor's static status code shares a field with free-text reasons.
+            if (row["actor"] == "create" and state in {"interrupted", "failed"}
+                    and isinstance(reason, str) and EXECUTOR_CODE.fullmatch(reason)):
+                result["reason"] = reason
             if row["state"] != "running":
                 if run.get("result") == result and row["state"] == state:
                     return run
@@ -983,7 +1032,13 @@ class AutonomousPlans:
                 raise Conflict("Completion lost its current decision or evidence")
             from .energy import finish_recorded_execution
             finish_recorded_execution(conn, self.mind, "work", run.get("energy_activity_id"), run_id)
-            run.update(state=state, result=result, finished_at=self.mind.clock())
+            run.update(state=state, result=result, finished_at=self.mind.clock(), lease_until=0)
+            if row["actor"] == "create":
+                run["source_ids"] = sorted(set(run.get("source_ids", [])) | set(result.get("source_ids", []))
+                                           | set(result.get("runtime_source_ids", [])))
+                run["runtime_source_ids"] = result.get("runtime_source_ids", [])
+                if state in {"completed", "failed"}:
+                    run["post_settle_effects_applied"] = False
             conn.execute("UPDATE mind_plan_runs SET state=?,lease_until=0,data=? WHERE id=?", (state, self._row(conn, "mind_plan_runs", run), run_id))
             held_off = (state == "interrupted" and row["actor"] == "create" and result.get("reason") in HELD_OFF and step.get("decision")
                         and sum(r.get("reason") in HELD_OFF for r in step["receipts"]) < HELD_OFF_RETRIES)
@@ -1022,11 +1077,13 @@ class AutonomousPlans:
             if not self.mind._fresh(conn, run["decision"]["evidence"]) or not self.mind._fresh(conn, plan["evidence"]):
                 raise Conflict("Completion review dependencies changed before resume",
                                kind="runtime", code="creation-dependencies-changed", target=run_id)
-            run["state"] = "running"
+            from .creation import check_sources
+            check_sources(conn, self.scope, run, res)
+            run.update(state="running", lease_until=time.time() + 120, runtime_source_ids=res.get("runtime_source_ids", []))
             run.pop("finished_at", None)
             conn.execute(
                 "UPDATE mind_plan_runs SET state='running',lease_until=?,data=? WHERE id=?",
-                (time.time() + 120, self._row(conn, "mind_plan_runs", run), run_id),
+                (run["lease_until"], self._row(conn, "mind_plan_runs", run), run_id),
             )
             step["state"] = "running"
             step["decision"] = run["decision"]
@@ -1035,14 +1092,15 @@ class AutonomousPlans:
             self._save(conn, plan, "resume-review:" + run_id)
             return run, plan, step
 
-    def recover(self, *, workers_stopped=False, all_recipients=False):
-        """Return the executions a stopped host left running, and only those.
+    def recover(self, *, workers_stopped=False, all_recipients=False, pending_review_runs=None):
+        """Fence stopped executors first. Reconcile committed effects outside the reclaim transaction."""
+        from .creation import backfill, check_sources
+        from .memory import MemoryContinuity
 
-        The caller's `workers_stopped` is kept for the hosts that still send it and
-        is no longer what decides: an execution whose lease has not expired is held
-        by an executor that is still working, and interrupting it here would take a
-        step away from a run that is about to settle it. Such a row is reported
-        instead, so the operator sees why it stayed."""
+        pending = pending_review_runs or []
+        if isinstance(pending, dict):
+            pending = [dict(v, run_id=k) for k, v in pending.items()]
+        intents = {v["run_id"]: v for v in pending if isinstance(v, dict) and v.get("run_id")}
         with self.engine.db.connect() as conn:
             evidence = liveness.checks_enabled(conn, self.scope)
         if not evidence and not workers_stopped:
@@ -1054,11 +1112,69 @@ class AutonomousPlans:
                 if evidence and row["lease_until"] > time.time():
                     held.append({"id": row["id"], "lease_until": row["lease_until"]})
                     continue
-                self._reclaim(conn, row, "host-restart")
+                intent = intents.get(row["id"])
+                review = None
+                if (row["actor"] == "create" and workers_stopped and intent and intent.get("artifacts")
+                        and all(intent.get(k, row[k]) == row[k] for k in ("plan_id", "step_id", "owner"))
+                        and not intent.get("stopped") and not intent.get("cancelled")
+                        and intent.get("reason") not in STOP_REASONS):
+                    run = json.loads(row["data"])
+                    prior = run.get("result") or {}
+                    # A reopened review may still have the original pre-write fence.
+                    if (run.get("reason") not in STOP_REASONS and prior.get("reason") not in STOP_REASONS
+                            and (intent.get("fence", row["fence"]) == row["fence"]
+                                 or prior.get("resume_action") == "review-existing-artifacts")):
+                        review = review_interruption(intent, "host-restart")
+                        try:
+                            ids, _ = check_sources(conn, self.scope, run, review)
+                            review["source_ids"] = ids
+                        except Conflict:
+                            review = None
+                self._reclaim(conn, row, "host-restart", review=review)
                 recovered.append(row["id"])
-        return {"recovered": recovered, "still_leased": held}
 
-    def _reclaim(self, conn, row, reason):
+        resumable, completed, failed = [], [], []
+        memory = MemoryContinuity(self.mind)
+        with self.engine.db.connect() as conn:
+            for row in conn.execute("SELECT * FROM mind_plan_runs WHERE scope=?" + pred +
+                    " AND actor='create' AND state='interrupted' AND json_extract(data,'$.result.resume_action')="
+                    "'review-existing-artifacts'", (self.scope,)):
+                run = json.loads(row["data"])
+                intent = intents.get(row["id"]) or {}
+                if (run.get("reason") in STOP_REASONS or run["result"].get("reason") in STOP_REASONS
+                        or intent.get("stopped") or intent.get("cancelled") or intent.get("reason") in STOP_REASONS):
+                    continue
+                with recipient.target_scope(self.mind, self._run_recipient(run)):
+                    plan = self.get(conn, row["plan_id"])
+                if plan["status"] != "active" or not any(
+                        s["id"] == row["step_id"] and s.get("run_id") == row["id"] for s in plan["steps"]):
+                    continue
+                try:
+                    check_sources(conn, self.scope, run, run["result"], plan=plan)
+                except Conflict:
+                    continue
+                resumable.append({"run_id": row["id"], **{k: row[k] for k in ("owner", "fence", "plan_id", "step_id")}})
+
+            for row in conn.execute("SELECT id,state,json_extract(data,'$.recipient_person_id') AS person,"
+                    "json_type(data,'$.post_settle_effects_applied') AS effects FROM mind_plan_runs WHERE scope=?" + pred +
+                    " AND actor='create' AND ((state='completed' AND json_extract(data,'$.result.verified')=1)"
+                    " OR (state='failed' AND json_type(data,'$.post_settle_effects_applied')='false'))",
+                    (self.scope,)):
+                if row["state"] == "failed":
+                    failed.append((row["id"], row["person"]))
+                    continue
+                if row["effects"] == "false" or not conn.execute(
+                        "SELECT 1 FROM mind_runtime_events WHERE scope=? AND id=?",
+                        (self.scope, memory._id("runtime", row["id"] + ":result"))).fetchone():
+                    completed.append((row["id"], row["person"]))
+        from .companions import person_a
+        for run_id, person in completed + failed:
+            with recipient.target_scope(self.mind, person or person_a):
+                backfill(self.mind, run_id)
+        return {"recovered": recovered, "still_leased": held, "resumable_reviews": resumable,
+                "completed_needing_backfill": [identifier for identifier, _ in completed]}
+
+    def _reclaim(self, conn, row, reason, *, review=None):
         """Take back a run no executor holds any more. The fence moves, so a late answer from the
         old executor is refused; the step waits for Kin's next decision with the reason in its
         receipts."""
@@ -1068,7 +1184,11 @@ class AutonomousPlans:
         state = "unconfirmed" if row["actor"] == "contact" else "interrupted"
         from .energy import finish_recorded_execution
         finish_recorded_execution(conn, self.mind, "work", run.get("energy_activity_id"), row["id"])
-        run.update(state=state, reason=reason, checkpoint_retained=True, fence=row["fence"] + 1)
+        run.update(state=state, reason=reason, checkpoint_retained=True, fence=row["fence"] + 1, lease_until=0)
+        if review:
+            run.update(result=review, source_ids=review["source_ids"], runtime_source_ids=review["runtime_source_ids"])
+        elif (run.get("result") or {}).get("resume_action") == "review-existing-artifacts":
+            run["result"].pop("resume_action")
         conn.execute("UPDATE mind_plan_runs SET state=?,lease_until=0,fence=fence+1,data=? WHERE id=?", (state, self._row(conn, "mind_plan_runs", run), row["id"]))
         with recipient.target_scope(self.mind, self._run_recipient(run)):
             plan = self.get(conn, row["plan_id"])
@@ -1076,7 +1196,7 @@ class AutonomousPlans:
             if step.get("run_id") == row["id"]:
                 step.update(state="unconfirmed" if state == "unconfirmed" else "waiting", revision=step["revision"] + 1)
                 step.pop("decision", None)
-                step.setdefault("receipts", []).append({"run_id": row["id"], "state": state, "reason": reason, "checkpoint_retained": True})
+                step.setdefault("receipts", []).append({"run_id": row["id"], "state": state, "reason": reason, "checkpoint_retained": True, **(review or {})})
             plan.update(revision=plan["revision"] + 1, next_review_at=self.mind.clock())
             self._save(conn, plan, "reclaim:" + row["id"])
 
@@ -1181,7 +1301,7 @@ class AutonomousPlans:
                     status = "wanted" if ready else "abandoned" if decision["action"] == "abandon" else "waiting"
                     state["desires"][did].update(status=status, plan_id=plan["id"], plan_step_id=step["id"],
                         plan_decision_id=step["decision"]["id"], decision_receipt=step["decision"]["receipt"],
-                        delivery_artifacts=step.get("delivery_artifacts", []))
+                        delivery_artifacts=[dict(a) for a in step.get("delivery_artifacts", [])])
                     step["desire_id"] = did
                     # Linking a host delivery handle is not a semantic revision.
                     conn.execute("UPDATE mind_plans SET data=? WHERE id=?", (self._row(conn, "mind_plans", plan), plan["id"]))

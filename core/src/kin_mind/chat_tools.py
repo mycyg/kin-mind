@@ -102,6 +102,30 @@ def tools(engine, scope=None):
             for name in CHAT_TOOLS if name in by_name and name not in hidden]
 
 
+def _link_sources(engine, scope, result):
+    """Resolve each returned item's own references before the bridge serializes it."""
+    from eventmem.core.models import Scope
+    from .decision_context import SourceGraph
+
+    with engine.db.connect() as conn:
+        graph = SourceGraph(conn, Scope.model_validate(scope).key())
+        pending = [result]
+        while pending:
+            item = pending.pop()
+            if isinstance(item, list):
+                pending.extend(item)
+            elif isinstance(item, dict):
+                pending.extend(v for v in item.values() if isinstance(v, (list, dict)))
+                direct = {k: v for k, v in item.items() if k in {
+                    "id", "source_id", "record_id", "source_ids", "record_ids", "evidence_ids",
+                    "evidence", "refs", "rests_on", "input_source_ids", "artifact_source_id", "evaluated_sources"}}
+                ids = graph.named(direct)
+                if ids:
+                    sources = graph.resolve(ids)
+                    if sources:
+                        item["source_ids"] = sorted(sources)
+
+
 def call(engine, scope, name, arguments):
     """One of the MCP server's tools, called in this store's scope, answered as the MCP server answers a
     call: its result as text, or what was wrong with the call (`isError`), so she can make it again. The
@@ -114,4 +138,5 @@ def call(engine, scope, name, arguments):
         result = asyncio.run(tool.run({**(arguments or {}), **scoped}))
     except ToolError as error:
         return {"content": [{"type": "text", "text": str(error)}], "isError": True}
+    _link_sources(engine, scope, result)
     return {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, default=str)}]}

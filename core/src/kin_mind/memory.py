@@ -667,7 +667,13 @@ class MemoryContinuity:
                 # too. The one reduced artifact is what the source, the version node and the event
                 # row below are written with (CL6-MM-05).
                 from .erasure import scrub
-                if artifact:
+                if artifact and (artifact.get("sensitive") is True or ".kin-sensitive" in Path(artifact.get("path") or "").parts):
+                    # ZIP member names, aliases and original paths can all be authored text.
+                    inspection = artifact.get("inspection") or {}
+                    artifact = {**{k: artifact[k] for k in ("artifact_id", "bytes", "sha256") if k in artifact},
+                                "sensitive": True, "inspection": {k: inspection[k] for k in
+                                    ("format", "content_verified", "render_verified", "width", "height") if k in inspection}}
+                elif artifact:
                     artifact = {**{key: value for key, value in artifact.items() if key != "inspection"},
                                 **({"inspection": scrub(artifact["inspection"], (), erase=True)}
                                    if isinstance(artifact.get("inspection"), dict) else {})}
@@ -715,11 +721,13 @@ class MemoryContinuity:
                     receipt.update(related_share_id=linked["share_id"], activity_refs=linked["activity_refs"])
             work_id = event.get("work_id")
             if artifact:
+                if kind == "artifact-created" and "source_ids" in artifact:
+                    artifact["artifact_source_id"] = source_id
                 work_id = work_id or self._id("work", event.get("task_id") or artifact["artifact_id"])
                 try:
                     work = self._get(conn, work_id)
                 except Missing:
-                    work = {"id": work_id, "kind": "work", "title": artifact["name"], "versions": [], "event_ids": [], "source_ids": [], "record_ids": [], "task_ids": [], "created_by": "unknown"}
+                    work = {"id": work_id, "kind": "work", "title": artifact.get("name") or "artifact", "versions": [], "event_ids": [], "source_ids": [], "record_ids": [], "task_ids": [], "created_by": "unknown"}
                 version_id = artifact["artifact_id"]
                 version = self._put(conn, {"id": version_id, "kind": "artifact", "work_id": work_id, **artifact, "basis": "observed", "source_ids": list(dict.fromkeys([*self._optional_sources(conn, version_id), source_id]))})
                 work["versions"] = list(dict.fromkeys([*work["versions"], version_id]))

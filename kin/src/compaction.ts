@@ -258,7 +258,7 @@ export default class KinCompactionEngine extends BasicCompactionEngine {
         const first = session.eventAt(older[0])
         const singleCheckpoint = older.length === 1
           && first?.type === 'user/message'
-          && first.data.source.kind === 'compact-checkpoint'
+          && first.data.source?.kind === 'compact-checkpoint'
         if (singleCheckpoint) return null
         const measurement = this.ctx.tokenMeter?.measure(session)
         if (measurement) {
@@ -283,20 +283,46 @@ export default class KinCompactionEngine extends BasicCompactionEngine {
     const latest = agent.session.requestHeader()?.config
     const target = latest ?? agent.options
     const override = this.config.modelPolicies.find(policy => policy.provider === target.provider && policy.model === target.model)
-    const provider = (override?.summarizationProvider ?? this.config.summarizationProvider) || target.provider
-    const model = (override?.summarizationModel ?? this.config.summarizationModel) || target.model
+    const frozen = target.provider === 'kin' && /^(?:kin\/)?task@/.test(target.model ?? '')
+    const provider = frozen ? target.provider : (override?.summarizationProvider ?? this.config.summarizationProvider) || target.provider
+    const model = frozen ? target.model : (override?.summarizationModel ?? this.config.summarizationModel) || target.model
     if (!provider || !model) throw new Error('no provider/model available for compaction')
     const maxTokens = override?.maxTokens ?? this.config.maxTokens
     // Strip system prompts from the archived transcript so persona/instructions are not billed twice.
     const transcript = input.messages.filter((message) => message.role !== 'system')
-    const messages = [createSystemMessage(INSTRUCTION), ...transcript.map(message => createUserMessage({
-      // Keep source identities so KIN's existing deletion filter still removes erased recalls and checkpoints.
-      source: message.role === 'user' ? message.source : { kind: 'kin-compaction' as const },
-      content: [
-        { type: 'text' as const, text: formatCompactionMessage(message) },
-        ...message.content.filter(block => block.type === 'image' || block.type === 'file'),
-      ],
-    })), createUserMessage({ source: { kind: 'kin-compaction' },
+    const kin = this.ctx.get?.('kin')
+    const store = kin?.sensitiveRefs
+    const sources = new Set<string>()
+    const originals = new Map<string, Message>()
+    if (store) {
+      const wanted = new Set(transcript.map(message => message.id))
+      for (const seq of agent.session.surface.nodes) {
+        const event = agent.session.eventAt(seq)
+        const original = event?.type === 'user/message' ? event.data
+          : event?.type === 'assistant/message' || event?.type === 'tool/result' ? event.data.message : undefined
+        if (original && wanted.has(original.id)) originals.set(original.id, original)
+      }
+    }
+    const archive = transcript.map(message => {
+      const original = originals.get(message.id) ?? message
+      if (store) {
+        const source = original.source
+        const deps = source?.kind === 'kin-context' ? source.rests
+          : source?.kind === 'compact-checkpoint' ? kin.summaries.get(source.compactionId)?.rests : undefined
+        for (const id of deps ?? []) if (!kin.erased.has(id) && store.isSensitive([id])) sources.add(id)
+        for (const id of store.sourceIdsIn(original.content)) sources.add(id)
+        for (const id of store.sourceIdsIn(message.content)) sources.add(id)
+      }
+      return createUserMessage({
+        // Keep source identities so KIN's existing deletion filter still removes erased recalls and checkpoints.
+        source: original.role === 'user' && original.source ? original.source : { kind: 'kin-compaction' as const },
+        content: [
+          { type: 'text' as const, text: formatCompactionMessage(message) },
+          ...message.content.filter(block => block.type === 'image' || block.type === 'file'),
+        ],
+      })
+    })
+    const messages = [createSystemMessage(INSTRUCTION), ...archive, createUserMessage({ source: { kind: 'kin-compaction' },
       content: [{ type: 'text', text: '现在请按要求的五个标题写出这份累积式上下文摘要，不要回复对话里的任何人。' }] })]
     const assembler = new BlockAssembler()
     for await (const chunk of this.ctx.llm.stream({ provider, model, maxTokens, messages,
@@ -304,8 +330,20 @@ export default class KinCompactionEngine extends BasicCompactionEngine {
     const finish = assembler.finish
     if (finish.kind === 'error' || finish.kind === 'aborted') throw LlmError.fromFailure(finish.failure)
     if (finish.kind !== 'stop') throw new Error(`compaction did not finish a checkpoint: ${finish.kind}`)
-    const rawOutput = assembler.blocks()
+    const blocks = assembler.blocks()
+    let rawOutput = store ? store.resolveAllRefsInObject(blocks, ids => {
+      for (const id of ids) sources.add(id)
+    }) : blocks
     validateCheckpoint(rawOutput)
+    if (store && sources.size) {
+      if ([...sources].some(id => kin.erased.has(id))) throw new Error('压缩期间来源已撤回')
+      const checkpoint = rawOutput.filter(block => block.type === 'text').map(block => block.text).join('\n')
+      const ref = store.put(checkpoint, [...sources], 'checkpoint')
+      // A single reference keeps the framed replacement small. DSH checks its actual cost before commit.
+      const text = CHECKPOINT_SECTIONS.map((name, i) => '## ' + name + '\n- ' + (i ? '（无）' : ref)).join('\n')
+      rawOutput = [{ type: 'text', text }]
+      validateCheckpoint(rawOutput)
+    }
     return { summary: rawOutput.filter(block => block.type === 'text'), rawOutput, llmStreamCall: true as const,
       provider, model, maxTokens, ...(assembler.usage ? { usage: assembler.usage } : {}) }
   }

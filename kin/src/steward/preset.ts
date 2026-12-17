@@ -10,7 +10,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import { SessionSeq } from '@deepseek-ai/dsh-session'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { ownerSpoke } from '../turn.js'
+import { lastTurn, ownerSpoke, spoken } from '../turn.js'
 import { crewWords, type Work } from './work.js'
 
 export const name = 'kin-steward'
@@ -62,13 +62,14 @@ export function apply(ctx: Context) {
       folder: { type: 'string', required: true, description: '在哪个文件夹里做，小光给的绝对路径' },
       task: { type: 'string', required: true, description: '交代给帮手的完整任务：要做什么、做到什么样、要注意什么' },
       wechat_query: { type: 'string', description: '需要参考小光的微信记录时，给出关联的项目名、文件名或关键词' },
+      swarm: { type: 'boolean', description: '启用蜂群时可由主调度按任务选择专家，填 false 使用经典帮手。与带队互斥。' },
       team: { type: 'boolean', description: '这件活值得几个帮手分头并行做时填 true：这个帮手当队长，在同一个文件夹里叫队友、分工、汇总；一个帮手做得完的不用填' },
     },
     output: text,
     async execute(args, exec) {
       const team = args.team === true
       const agent = exec.agent!
-      const work = await steward.delegate({ session: agent.session.id, label: args.title, task: args.task, folder: args.folder, team, wechatQuery: args.wechat_query })
+      const work = await steward.delegate({ session: agent.session.id, label: args.title, task: args.task, folder: args.folder, team, swarm: args.swarm, wechatQuery: args.wechat_query })
       if (spokeOnlyAsyncHandoff(agent)) exec.concludeTurn()
       return `交给帮手了（帮手 ${work.id}，在 ${work.folder}）。`
         + (work.team ? '它带队，会自己叫队友分头做。' : team ? '这个 DSH 里帮手队没起来，这件活由它一个人做。' : '')
@@ -82,13 +83,14 @@ export function apply(ctx: Context) {
       title: { type: 'string', required: true, description: '这件活的简短名字，几个字' },
       task: { type: 'string', required: true, description: '交代给后台帮手的完整任务（包括背景、对方原话要点和想要什么结果；它看不到对话历史）' },
       wechat_query: { type: 'string', description: '需要参考小光的微信记录时，给出关联的项目名、文件名或关键词' },
+      swarm: { type: 'boolean', description: '启用蜂群时可由主调度按任务选择专家，填 false 使用经典帮手。与带队互斥。' },
       team: { type: 'boolean', description: '适合拆成多路并行查证或起草时填 true' },
     },
     output: text,
     async execute(args, exec) {
       const team = args.team === true
       const agent = exec.agent!
-      const work = await steward.background({ session: agent.session.id, label: args.title, task: args.task, team, wechatQuery: args.wechat_query })
+      const work = await steward.background({ session: agent.session.id, label: args.title, task: args.task, team, swarm: args.swarm, wechatQuery: args.wechat_query })
       if (spokeOnlyAsyncHandoff(agent)) exec.concludeTurn()
       return `交给后台异步去查了（帮手 ${work.id}），做完会把结果送回这段对话。`
     },
@@ -113,14 +115,17 @@ export function apply(ctx: Context) {
 
   ctx.tools.register(defineTool({
     name: 'kin_work_tell',
-    description: '跟一个帮手说句话：它在做时会在下一步看到；它已经停了，就让它带着这句话接着做。',
+    description: '跟一个帮手说句话：它在做时会在下一步看到；它已经停了，就让它带着这句话接着做。蜂群模式下可直接指导主调度，也可用 @成员名 向指定专家传话。',
     parameters: {
       worker: { type: 'string', required: true, description: '帮手的编号（kin_work 里列的）' },
       message: { type: 'string', required: true, description: '要说的话' },
     },
     output: text,
-    async execute(args) {
-      await steward.tell(args.worker, args.message)
+    async execute(args, exec) {
+      const agent = exec.agent
+      const words = agent && ownerSpoke(agent) ? lastTurn(agent).filter(e => e.type === 'user/message' && spoken(e.data)) : []
+      const ownerEventId = words.length === 1 && words[0].type === 'user/message' ? words[0].data.id : undefined
+      await steward.tell(args.worker, args.message, { ownerEventId })
       return '说了。'
     },
   }))

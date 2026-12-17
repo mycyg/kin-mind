@@ -6,8 +6,17 @@ export async function api<T>(route: string, body?: unknown): Promise<T> {
   const response = await fetch(route, body === undefined
     ? { headers: { accept: 'application/json' } }
     : { method: 'POST', headers: { accept: 'application/json', 'content-type': 'application/json' }, body: JSON.stringify(body) })
-  const value = await response.json().catch(() => ({}))
-  if (!response.ok) throw new Error(value.error ?? `${response.status} ${response.statusText}`)
+  let value
+  try {
+    if (response.text) {
+      const raw = await response.text()
+      value = raw.length ? JSON.parse(raw) : {}
+    } else value = await response.json()
+  } catch (cause) {
+    if (response.ok) throw new Error('服务器响应不完整，请重试。', { cause })
+  }
+  if (!response.ok) throw Object.assign(new Error(value?.error ?? `${response.status} ${response.statusText}`), { status: response.status })
+  if (route === 'api/kin/wechat-archive/purge') refEvents.dispatchEvent(new Event('purge'))
   return value as T
 }
 
@@ -30,32 +39,33 @@ export function invalidateApi(prefix?: string) {
 
 /** One route's latest answer, cached across unmounts, reloaded on demand and, when asked, every `everyMs`. */
 export function useApi<T>(route: string | undefined, everyMs?: number) {
-  const [data, setData] = useState<T | undefined>(() => (route ? (cache.get(route) as T | undefined) : undefined))
-  const [error, setError] = useState<string>()
-  // Only the latest request lands: a slower earlier one (last month's page, an older poll) is dropped.
+  const cached = () => ({ route, data: route ? cache.get(route) as T | undefined : undefined, error: undefined as string | undefined })
+  const [result, setResult] = useState(cached)
+  const routeRef = useRef(route)
   const latest = useRef(0)
+  routeRef.current = route
   useEffect(() => {
     latest.current++
-    setData(route ? (cache.get(route) as T | undefined) : undefined)
-    setError(undefined)
+    setResult(cached())
   }, [route])
   const reload = useCallback((overrideRoute?: unknown) => {
-    const target = typeof overrideRoute === 'string' ? overrideRoute : route
+    const target = routeRef.current
     if (!target) return Promise.resolve()
     const asked = ++latest.current
-    return api<T>(target)
+    return api<T>(typeof overrideRoute === 'string' ? overrideRoute : target)
       .then((value) => {
-        setCache(target, value)
-        if (asked === latest.current) {
-          if (route && target !== route) setCache(route, value)
-          setData(value)
-          setError(undefined)
+        if (target === routeRef.current && asked === latest.current) {
+          setCache(target, value)
+          setResult({ route: target, data: value, error: undefined })
         }
       })
       .catch((reason: unknown) => {
-        if (asked === latest.current) setError(reason instanceof Error ? reason.message : String(reason))
+        if (target === routeRef.current && asked === latest.current) {
+          const error = reason instanceof Error ? reason.message : String(reason)
+          setResult(previous => previous.route === target ? { ...previous, error } : previous)
+        }
       })
-  }, [route])
+  }, [])
   useEffect(() => {
     if (!route) return
     void reload()
@@ -72,7 +82,223 @@ export function useApi<T>(route: string | undefined, everyMs?: number) {
       document.removeEventListener('visibilitychange', refresh)
     }
   }, [route, reload, everyMs])
+  // During a filter change, the previous result is still in state until effects run.
+  const { data, error } = result.route === route ? result : cached()
   return { data, error, reload }
+}
+
+export function notifyVoiceConfigChanged() {
+  invalidateApi('api/kin/hear')
+  window.dispatchEvent(new Event('kin-voice-config'))
+}
+
+export type ApprovalMode = 'yolo' | 'auto' | 'kin-approve' | 'human-approve'
+
+export interface SpecialistProfile {
+  id: string
+  enabled: boolean
+  backend: 'claude-cli' | 'codex-cli' | 'agy-cli' | 'dsh-route' | 'kin-ephemeral'
+  binaryPath?: string
+  approvalMode?: ApprovalMode
+  model: string
+  reasoningEffort?: string
+  strengths: string
+  weaknesses: string
+  notes: string
+}
+export interface OrchestratorConfigData {
+  configVersion?: number
+  swarmEnabled: boolean
+  enableGitWorktrees: boolean
+  maxWorktreesPerWork: number
+  externalWorkRoot: string
+  applyToCreation: boolean
+  maxGlobalSlots: number
+  maxSlotsPerWork: number
+  backendSlots: Record<SpecialistProfile['backend'], number>
+  workTotalBudgetSec: number
+  maxBackendLaunchesPerWork: number
+  roomRelayLimit: number
+  maxRelayDepth: number
+  orchestrationPrinciple: string
+  specialists: SpecialistProfile[]
+  masterRoute: Route[]
+}
+export interface OrchestratorStatusData {
+  swarmEnabled: boolean
+  externalExecDisabled: boolean
+  recoveryState: 'pending' | 'ready' | 'conflict'
+  recoveryError?: string
+  activeProcs: number
+  activeWorktrees: number
+  specialists: Pick<SpecialistProfile, 'id' | 'backend' | 'model' | 'enabled' | 'reasoningEffort' | 'approvalMode'>[]
+}
+export interface SpecialistTestResult {
+  ok: boolean
+  id: string
+  backend: SpecialistProfile['backend']
+  health: string
+  detail?: string
+}
+export interface WorkRoomApprovalMeta {
+  reviewer: 'kin-approver' | 'human'
+  decision: 'allow' | 'deny'
+  targetSpecialistId?: string
+  reason?: string
+}
+export interface WorkRoomMessage {
+  seq: number
+  generation: number
+  runId: string
+  specialistId: string
+  kind: 'speech' | 'relay' | 'status'
+  message: string
+  target?: string
+  source_seq?: number
+  chain: string[]
+  artifact_ids: string[]
+  timestamp?: string
+  approval?: WorkRoomApprovalMeta
+}
+export interface WorkRoomResponse { workId: string; generation: number; messages: WorkRoomMessage[] }
+
+export interface ActiveSpecialistRun {
+  runId: string
+  specialistId: string
+  generation: number
+  role: 'work' | 'polish' | 'audit'
+  auditMode?: 'cross-specialist' | 'independent-session'
+  startedAt: string
+}
+export interface WorkSummaryCounts {
+  priorityWorkId?: string | null
+  running: number
+  waiting: number
+  issue: number
+  attention: number
+  total: number
+}
+export interface SpecialistModelOption {
+  id: string
+  name: string
+  provider?: string
+  group?: string
+  efforts?: string[]
+  defaultEffort?: string
+  embeddedEffort?: boolean
+  effortCapability?: 'model-declared' | 'cli-hint' | 'embedded' | 'kin-channel' | 'unsupported' | string
+}
+export interface CliCandidateOption {
+  path: string
+  label: string
+  isDefault?: boolean
+}
+export interface OrchestratorModelsData {
+  models: Record<SpecialistProfile['backend'], SpecialistModelOption[]>
+  claudeReference: SpecialistModelOption[]
+  cliCandidates: Record<'codex-cli' | 'claude-cli' | 'agy-cli', CliCandidateOption[]>
+  dshProviders?: {
+    id: string
+    name: string
+    models: { id: string; name: string; efforts: string[]; defaultEffort?: string }[]
+  }[]
+  ok?: boolean
+  warnings?: string[]
+}
+
+export type ThemePresetId = 'sakura' | 'glacier' | 'sage' | 'terracotta' | 'aurora' | 'graphite' | 'custom'
+export type ColorMode = 'system' | 'light' | 'dark'
+export type SurfaceMode = 'glass' | 'frosted' | 'solid'
+export type DefaultSection = 'now' | 'swarm' | 'chat'
+export interface AppearanceData {
+  preset: ThemePresetId
+  colorMode: ColorMode
+  surface: SurfaceMode
+  defaultSection: DefaultSection
+  customColors?: { accent: string; secondary: string; sky: string }
+  wallpaperDisplay: { blur: number; scrim: number; position: string }
+  wallpaper: { version: string; mime: string } | null
+}
+export type FsPurpose = 'browse-dir' | 'project-folder' | 'wechat-db' | 'audio' | 'binary'
+export interface FsEntry { name: string; path: string; kind: 'directory' | 'file'; isGit?: boolean }
+export interface FsListData {
+  current: string
+  parent: string | null
+  home: string
+  hostLabel: string
+  shortcuts: { label: string; path: string; isGit?: boolean }[]
+  entries: FsEntry[]
+}
+export interface FsPickResult {
+  unsupported?: boolean
+  cancelled?: boolean
+  mode: 'native' | 'browse'
+  path?: string
+  isGitRepo?: boolean
+  overlapsDataDir?: boolean
+  error?: string
+}
+export interface DetectedToolsData {
+  python: CliCandidateOption[]
+  ffmpeg: CliCandidateOption[]
+}
+
+export const KIN_REF_RE = /@kin-ref:[A-Za-z0-9_-]+/g
+export function extractClientKinRefs(text: string): string[] {
+  return [...new Set(text.match(KIN_REF_RE))]
+}
+export async function resolveSensitiveRefs(refs: string[]): Promise<Record<string, string>> {
+  if (!refs.length) return {}
+  const { resolved } = await api<{ resolved: Record<string, string> }>('api/kin/sensitive-ref', { refs })
+  return resolved
+}
+export function replaceSensitiveRefs(text: string, resolved: Readonly<Record<string, string>>, fallback = '（内容已撤回）'): string {
+  return text.replace(KIN_REF_RE, ref => resolved[ref] ?? fallback)
+}
+
+// Only the purge signal is shared. Each mounted view owns its plaintext and drops unused entries.
+const refEvents = new EventTarget()
+export function useSensitiveRefs(texts: readonly (string | undefined)[]) {
+  const key = [...new Set(texts.flatMap(text => text ? extractClientKinRefs(text) : []))].sort().join(' ')
+  const [resolved, setResolved] = useState<Record<string, string>>({})
+  useEffect(() => {
+    const refs = key ? key.split(' ') : []
+    const active = new Set(refs)
+    if (Object.keys(resolved).some(ref => !active.has(ref))) {
+      setResolved(Object.fromEntries(refs.filter(ref => ref in resolved).map(ref => [ref, resolved[ref]])))
+    }
+    if (!refs.length) return
+    let latest = 0
+    const load = async (requested: string[]) => {
+      if (!requested.length) return
+      const asked = ++latest
+      let result: Record<string, string>
+      try {
+        result = await resolveSensitiveRefs(requested)
+      } catch {
+        result = Object.fromEntries(requested.map(ref => [ref, '（内容暂时无法读取）']))
+      }
+      if (asked !== latest) return
+      const updates = Object.fromEntries(requested.map(ref => [ref, result[ref] ?? '（内容已撤回）']))
+      setResolved(previous => ({ ...previous, ...updates }))
+    }
+    void load(refs.filter(ref => !(ref in resolved)))
+    const refresh = () => { if (!document.hidden) void load(refs) }
+    const purge = () => { setResolved({}); void load(refs) }
+    refEvents.addEventListener('purge', purge)
+    window.addEventListener('focus', refresh)
+    document.addEventListener('visibilitychange', refresh)
+    const timer = setInterval(refresh, 30_000)
+    return () => {
+      latest++
+      clearInterval(timer)
+      refEvents.removeEventListener('purge', purge)
+      window.removeEventListener('focus', refresh)
+      document.removeEventListener('visibilitychange', refresh)
+    }
+  }, [key])
+  const resolve = useCallback((text: string) => replaceSensitiveRefs(text, resolved, '…'), [resolved])
+  return { resolved, resolve }
 }
 
 export interface Dimension { label: string; group: string; value: number; baseline: number; reason?: string }

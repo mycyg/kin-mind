@@ -24,6 +24,12 @@ MAX_TEXT = 4000
 MAX_SOURCES = 2000
 
 
+def _sources(data):
+    # Host linkage is separate from model evidence. A note is never evidence itself.
+    return list(dict.fromkeys(i for key in ('evidence_ids', 'rests_on', 'source_ids')
+                              for i in data.get(key, []) if isinstance(i, str) and i.startswith(('src_', 'mem_'))))
+
+
 class PrivateNotes:
     def __init__(self, mind):
         self.mind, self.engine, self.scope = mind, mind.engine, mind.scope.key()
@@ -94,9 +100,13 @@ class PrivateNotes:
             # Queries stay local. A bounded semantic rerank is optional and never a paid chat call.
             exists = conn.execute("SELECT 1 FROM sqlite_master WHERE name='mind_private_notes'").fetchone()
             rows = conn.execute('SELECT * FROM mind_private_notes WHERE '+' AND '.join(where)+' ORDER BY at DESC,id DESC', args).fetchall() if exists else []
-        entries = [{**{k: v for k, v in json.loads(r['data']).items()
-                       if k not in {'rests_on', 'conversation_key', 'session', 'provider', 'model'}},
-                    'id': r['id'], 'at': r['at'], 'input_id': r['input_id'], 'group_id': r['group_id']} for r in rows]
+        entries = []
+        for r in rows:
+            data = json.loads(r['data'])
+            entries.append({**{k: v for k, v in data.items()
+                               if k not in {'rests_on', 'conversation_key', 'session', 'provider', 'model'}},
+                            'source_ids': _sources(data), 'id': r['id'], 'at': r['at'],
+                            'input_id': r['input_id'], 'group_id': r['group_id']})
         state = 'not-needed'
         if query:
             from .memory import tokenize
@@ -124,6 +134,12 @@ class PrivateNotes:
                 state = 'lexical'
         selected = entries[cursor:cursor+limit]
         with self.engine.db.connect() as conn:
+            from .decision_context import SourceGraph
+            graph = SourceGraph(conn, self.scope)
+
+            def linked(ids):
+                return sorted(graph.resolve(ids) or {i for i in ids if i.startswith('src_')})
+
             has_shares = conn.execute("SELECT 1 FROM sqlite_master WHERE name='mind_memory_nodes'").fetchone()
             for entry in selected:
                 # Preserve what was felt then, and expose nearby later context without
@@ -131,9 +147,20 @@ class PrivateNotes:
                 later_where = 'scope=? AND at>?' if all_recipients else ('scope=? AND at>? AND ' + recipient.predicate())
                 later = conn.execute('SELECT id,at,input_id,data FROM mind_private_notes WHERE ' + later_where
                                      + ' ORDER BY at,id LIMIT 2', (self.scope, entry['at'])).fetchall()
-                entry['later_notes'] = [{'id': r['id'], 'at': r['at'], 'input_id': r['input_id'], 'text': json.loads(r['data'])['text']} for r in later]
+                entry['source_ids'] = linked(entry['source_ids'])
+                entry['later_notes'] = []
+                for r in later:
+                    data = json.loads(r['data'])
+                    entry['later_notes'].append({'id': r['id'], 'at': r['at'], 'input_id': r['input_id'],
+                                                 'text': data['text'], 'source_ids': linked(_sources(data))})
                 shares = conn.execute("SELECT data FROM mind_memory_nodes WHERE scope=? AND kind='share' AND json_extract(data,'$.delivery_id')=?", (self.scope, entry['group_id'])).fetchall() if has_shares else []
-                entry['delivery'] = [{'state': d.get('state'), 'channel': d.get('channel'), 'bubbles': list(d.get('bubbles', {}).values())} for d in (json.loads(r['data']) for r in shares)]
+                entry['delivery'] = []
+                for row in shares:
+                    share = json.loads(row['data'])
+                    bubbles = list(share.get('bubbles', {}).values())
+                    ids = _sources(share) + [sid for b in bubbles for sid in _sources(b)]
+                    entry['delivery'].append({'state': share.get('state'), 'channel': share.get('channel'),
+                                              'bubbles': bubbles, 'source_ids': linked(ids)})
                 if not shares: entry['delivery_state'] = 'not-confirmed'
         return {'notes': selected, 'cursor': cursor+limit if len(entries)>cursor+limit else None,
                 'recall': state, 'notice': PROMPT, 'retention': {'max_notes': MAX_NOTES}}

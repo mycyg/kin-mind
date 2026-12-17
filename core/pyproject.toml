@@ -5,6 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "kin-mind"
 version = "0.1.132"
+license = { text = "AGPL-3.0-only" }
 description = "Kin Mind: source-backed memory, affect, desires and personality"
 requires-python = ">=3.10"
 dependencies = [

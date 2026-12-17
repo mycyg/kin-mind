@@ -1,5 +1,7 @@
 """Shared appraisal/worker context. Memory is read by the assessment fork's own read-only tools."""
 
+import json
+
 from eventmem.core.db import Conflict, Missing, digest
 
 
@@ -53,7 +55,7 @@ def execution_brief(mind, *, question, evidence_ids, plan=None, step=None, shown
             "completion": step.get("completion") if step else None,
             "known_evidence": evidence, "missing_or_uncertain": gaps,
             "recent_dialogue": recent_dialogue(mind),
-            "previous_explorations": [{k: v for k, v in e.items() if k in {"id", "state", "result", "created_at"}} for e in previous],
+            "previous_explorations": [{k: v for k, v in e.items() if k in {"id", "state", "result", "created_at"} or (plan and step and k == "source_id")} for e in previous],
             "work_history": memory.history("work", query=question, limit=4),
             "share_history": memory.history("share", query=question, limit=4),
             "procedure_candidates": Procedures(mind).read(question, limit=8),
@@ -126,6 +128,164 @@ def sources_named(value):
     return found
 
 
+class SourceGraph:
+    """One scoped snapshot. Cache edges across items so a bad branch can be excluded
+    without losing independent items or reading a shared ancestor twice."""
+    def __init__(self, conn, scope):
+        self.conn, self.scope = conn, scope
+        self.edges, self.namespaces, self.artifacts, self.runs = {}, {}, {}, {}
+
+    def _edges(self, identifier):
+        conn = self.conn
+        if conn.execute("SELECT 1 FROM tombstones WHERE key=?", (identifier,)).fetchone():
+            return None
+        if identifier.startswith("src_"):
+            row = conn.execute("SELECT namespace,data FROM sources WHERE id=? AND scope=? AND deleted=0",
+                               (identifier, self.scope)).fetchone()
+            if not row:
+                return None
+            self.namespaces[identifier] = row["namespace"]
+            parents = set()
+            derived = json.loads(row["data"]).get("derived_from", [])
+            if not isinstance(derived, list):
+                return None
+            for ref in derived:
+                keys = [ref] if isinstance(ref, str) else [
+                    ref[k] for k in ("record_id", "source_id") if isinstance(ref, dict) and ref.get(k)]
+                if not keys or not all(isinstance(k, str) and k for k in keys):
+                    return None
+                parents.update(keys)
+            root = "mem_" + digest([identifier, "root"])[:32]
+            if conn.execute("SELECT 1 FROM records WHERE id=?", (root,)).fetchone():
+                parents.add(root)
+            return parents
+        row = conn.execute("SELECT parent_id FROM records WHERE id=? AND scope=? AND deleted=0",
+                           (identifier, self.scope)).fetchone()
+        if not row:
+            return None
+        parents = {r[0] for r in conn.execute("SELECT source_id FROM evidence WHERE record_id=? UNION "
+            "SELECT evidence_id FROM dependencies WHERE record_id=?", (identifier, identifier))}
+        if row[0]:
+            parents.add(row[0])
+        return parents or None
+
+    def resolve(self, ids):
+        pending, visited, sources = set(ids), set(), set()
+        while pending:
+            key = pending.pop()
+            if key in visited:
+                continue
+            visited.add(key)
+            if key not in self.edges:
+                if len(self.edges) >= 16384:
+                    return None
+                self.edges[key] = self._edges(key)
+            if self.edges[key] is None:
+                return None
+            pending.update(self.edges[key] - visited)
+            if key in self.namespaces:
+                sources.add(key)
+        return sources if sources or not visited else None
+
+    def named(self, value):
+        keys = {ref[k] for ref in sources_named(value) for k in ("source_id", "record_id") if ref.get(k)}
+        stack = [value]
+        while stack:
+            item = stack.pop()
+            if isinstance(item, list):
+                stack.extend(item)
+            elif isinstance(item, dict):
+                stack.extend(v for v in item.values() if isinstance(v, (dict, list)))
+                for field in ("source_id", "record_id", "artifact_source_id"):
+                    if isinstance(item.get(field), str) and item[field]:
+                        keys.add(item[field])
+                if isinstance(item.get("id"), str) and item["id"].startswith(("src_", "mem_")):
+                    keys.add(item["id"])
+                for field in ("runtime_source_ids", "input_source_ids", "rests_on"):
+                    keys.update(k for k in item.get(field) or [] if isinstance(k, str) and k.startswith(("src_", "mem_")))
+                # A past receipt may only point to the original run. Read its
+                # recorded inputs, without stretching an isolated artifact to all siblings.
+                rid = item.get("run_id")
+                if isinstance(rid, str) and rid.startswith("plan_run_") and "actor" not in item:
+                    if rid not in self.runs:
+                        row = self.conn.execute("SELECT data FROM mind_plan_runs WHERE id=? AND scope=?",
+                                                (rid, self.scope)).fetchone()
+                        if row:
+                            run = json.loads(row[0])
+                            result = run.get("result") or {}
+                            self.runs[rid] = set()
+                            self.runs[rid] = self.named([{"source_ids": run.get("source_ids", [])},
+                                run.get("shown"), result.get("evaluated_sources"), result.get("artifacts")])
+                        else:
+                            self.runs[rid] = {rid}
+                    keys.update(self.runs[rid])
+                # Older manifests may only identify the version, without inline sources.
+                aid = item.get("artifact_id")
+                if isinstance(aid, str) and not item.get("artifact_source_id") and "source_ids" not in item:
+                    if aid not in self.artifacts:
+                        row = self.conn.execute("SELECT scope,data FROM mind_memory_nodes WHERE id=? AND kind='artifact'",
+                                                (aid,)).fetchone()
+                        self.artifacts[aid] = (json.loads(row["data"]).get("source_ids", [])
+                                               if row and row["scope"] == self.scope else [aid])
+                    keys.update(self.artifacts[aid])
+        return keys
+
+
+def claim_provenance(mind, claim, shown):
+    plan, run, step, brief = (claim[k] for k in ("plan", "run", "step", "brief"))
+    stripped, rejected = [], set()
+    with mind.engine.db.connect() as conn:
+        graph = SourceGraph(conn, mind.scope.key())
+        required = [plan["evidence"], run["decision"]["evidence"]]
+        aborted = {"input_source_ids": [], "sensitive_source_ids": [], "requires_erasable_storage": False,
+                   "anomalous_required_evidence": True}
+        if graph.resolve(graph.named(required)) is None:
+            return aborted
+
+        def clean(items, label):
+            kept = []
+            for item in items:
+                ids = graph.named(item)
+                if graph.resolve(ids) is None:
+                    rejected.update(ids)
+                    stripped.append(label)
+                else:
+                    kept.append(item)
+            return kept
+
+        for key, value in brief.items():
+            if isinstance(value, list):
+                brief[key] = clean(value, key)
+            elif isinstance(value, dict):
+                for field in ("items", "procedures"):
+                    if isinstance(value.get(field), list):
+                        value[field] = clean(value[field], key)
+                if graph.resolve(graph.named(value)) is None:
+                    stripped.append(key)
+                    brief[key] = {}
+        for saved in plan["steps"]:
+            for field in ("receipts", "delivery_artifacts"):
+                if field in saved:
+                    saved[field] = clean(saved[field], field)
+        # The selected step is also present in the returned plan. Never let a second
+        # projection reintroduce a discarded receipt or an unrelated anomalous step.
+        plan["steps"] = clean(plan["steps"], "steps")
+        if step not in plan["steps"]:
+            return aborted
+        roots = graph.named([run, plan, step, brief])
+        inputs = graph.resolve(roots)
+        if inputs is None:
+            return aborted
+        shown[:] = clean([r for r in shown if not (graph.named(r) & (rejected - roots))], "shown")
+        inputs.update(graph.resolve(graph.named(shown)))
+        for entry in brief.get("previous_explorations", []):
+            entry.pop("source_id", None)
+        sensitive = sorted(s for s in inputs if graph.namespaces[s] == "kin-wechat-observation")
+        return {"input_source_ids": sorted(inputs), "sensitive_source_ids": sensitive,
+                "requires_erasable_storage": bool(sensitive),
+                **({"stripped_anomalous_items": stripped} if stripped else {})}
+
+
 def compact_plan(plan):
     """Keep current conditions and real outcomes; leave transport logs in history."""
     result = {k:v for k,v in plan.items() if k not in {"steps", "history", "decision_receipt"}}
@@ -135,6 +295,8 @@ def compact_plan(plan):
         step["receipts"] = []
         for r in original.get("receipts", [])[-2:]:
             value = {k:v for k,v in r.items() if k in {"id", "run_id", "state", "kind", "status", "verified", "source_id", "complete", "message_id", "reason", "waiting_reason", "summary", "phase", "verification_gaps", "resume_action", "checkpoint", "checkpoint_retained"}}
+            if r.get("review_gaps"):
+                value["verification_gaps"] = [*r.get("verification_gaps", []), *r["review_gaps"]]
             if r.get("completion_review"):
                 value["completion_review"] = {k:v for k,v in r["completion_review"].items()
                     if k in {"complete", "reason", "remaining", "step_remaining", "downstream", "advisory"}}

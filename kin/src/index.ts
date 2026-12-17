@@ -10,13 +10,16 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSyn
 import { homedir } from 'node:os'
 import { extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { registerAppearanceRoutes } from './appearance.js'
 import { startBridge, writeModelFile, type Bridge } from './bridge.js'
 import { calendar } from './calendar.js'
 import { channels } from './channels/index.js'
 import type { Address } from './channels/transport.js'
 import { contact } from './contact/index.js'
 import { callOf, EMPTY, nameOf as personNameOf, OWNER, ownerAliasesOf, peopleAliasesOf, rosterOf, type People } from './contact/people.js'
+import { registerFsPickerRoutes, sanitizeExploreRoots, validateExploreWorkspaceRoot } from './fs-picker.js'
 import { health } from './health/index.js'
+import { SensitiveRefStore, isKinRef } from './sensitive-refs.js'
 import { Heartbeat } from './heartbeat.js'
 import { createRotatingLog } from './log.js'
 import { mcpBridges } from './mcp-bridges/index.js'
@@ -27,6 +30,7 @@ import { KIN, memoriesOf, RECALL, type Dimension } from './render.js'
 import type { ReplyTarget } from './reply-output.js'
 import { DEFAULT_PERSONA, personaText } from './persona.js'
 import { steward } from './steward/index.js'
+import { canonicalPath } from './steward/workspace.js'
 import { DEFAULT_WORKSPACE_WATCH, normalizeWorkspaceConfig, rootStatus, scanWorkspaceActivity, WORKSPACE_WATCH_FILE, type WorkspaceWatchConfig } from './steward/workspace-watch.js'
 import { talk } from './talk/index.js'
 import { Timeline } from './timeline.js'
@@ -68,7 +72,10 @@ export interface Kin {
   /** Memories and sources found deleted since she was shown them, and when: her lanes leave out the context blocks that rest on them. */
   readonly erased: ReadonlyMap<string, number>
   /** Core says these are deleted: kept with the moment it was learned, across restarts. */
-  forgot(ids: readonly string[]): void
+  forgot(ids: readonly string[]): Promise<void>
+  readonly sensitiveRefs: SensitiveRefStore
+  readonly sensitiveSourceIds: Map<string, Set<string>>
+  onForgot: Host['onForgot']
   /** Source and memory ids this session's context blocks rest on (also keeps `summaries` indexed). */
   restsOf(session: Session): ReadonlySet<string>
   /** Ask Core which of this session's resting memories/sources were deleted and record them in `erased`. */
@@ -86,7 +93,34 @@ export interface Kin {
  * What KIN's feature modules (steward, contact, channels, health…) work with. Each module is a
  * `(host: Host) => void` listed in MODULES below; preset-side code that needs one provides its own service.
  */
+export interface CatalogModel {
+  id: string
+  name: string
+  description?: string
+  reasoning?: {
+    efforts: { id: string; name: string; description?: string }[]
+    defaultEffort?: string
+  }
+  badge?: unknown
+}
+export interface CatalogGroup {
+  id: string
+  name: string
+  models: CatalogModel[]
+}
+export interface ModelCatalog {
+  default: { provider: string; model: string; reasoningEffort?: string } | null
+  groups: CatalogGroup[]
+}
+
+interface CatalogRefresh { ok: boolean; catalog: ModelCatalog | null; failedProviders: string[] }
+
 export interface Host {
+  readonly sensitiveRefs: SensitiveRefStore
+  forgot(ids: readonly string[]): Promise<void>
+  onForgot(handler: (ids: string[]) => Promise<void> | void): () => void
+  setSwarmRecoveryReady(promise: Promise<void>): void
+  swarmRecoveryReady(): Promise<void>
   readonly ctx: Context
   readonly config: Config
   readonly mind: Mind
@@ -115,7 +149,11 @@ export interface Host {
   savePersona(text: string): Promise<void>
   /** The people and groups the owner set up (contact/): her persona names them, Core's copy included. */
   introduce(people: People): void
-  route(path: string, handlers: Partial<Record<'GET' | 'POST', Handler>>, options?: { allowBeforeReady?: boolean }): void
+  route(path: string, handlers: Partial<Record<'GET' | 'POST', Handler>>, options?: { allowBeforeReady?: boolean; requestBody?: 'buffered' | 'streaming' }): void
+  /** Read-only snapshot of the DSH model catalog cache (never triggers upstream probes). */
+  getCachedCatalog?(): ModelCatalog | null
+  /** Explicit refresh of the DSH model catalog from registered upstream providers. */
+  refreshCatalog?(signal?: AbortSignal): Promise<CatalogRefresh>
   body<T>(request: Request): Promise<Partial<T>>
   /** A path in her data directory. */
   file(name: string): string
@@ -146,7 +184,7 @@ export interface Scope {
 type Handler = (request: Request) => Promise<unknown>
 
 /** Her feature modules, each applied once with the host. */
-const MODULES: ((host: Host) => void)[] = [channels, health, talk, wechatArchive, steward, contact, calendar, mcpBridges]
+const MODULES: ((host: Host) => void)[] = [channels, health, talk, wechatArchive, steward, contact, calendar, mcpBridges, registerFsPickerRoutes, registerAppearanceRoutes]
 
 export interface Config {
   dataDir: string
@@ -292,6 +330,116 @@ export function writeAtomic(target: string, content: string, mode?: number) {
   renameSync(tmp, target)
 }
 
+export function createModelCatalog(ctx: Context) {
+  const buildModelCatalog = async (signal: AbortSignal): Promise<CatalogRefresh> => {
+    const failedProviders: string[] = []
+    const defaultSelection = ctx.get('agentDefaultModel')?.currentSelection() ?? null
+    const providers = ctx.llm.listProviders().filter((provider) => provider.id !== PROVIDER)
+    const settled = await Promise.all(providers.map(async (provider): Promise<CatalogGroup | null> => {
+      try {
+        const models = await ctx.llm.listModels(provider.id)
+        signal.throwIfAborted()
+        const previous = cache?.groups.find(group => group.id === provider.id)
+        if (!models.length) {
+          failedProviders.push(provider.id)
+          return previous?.models.length ? previous : null
+        }
+        const entries = await Promise.all(models.map(async (entry): Promise<CatalogModel> => {
+          const resolved = await ctx.llm.resolveModelInfo(provider.id, entry.id, signal)
+          const reasoning = resolved.reasoning === undefined ? undefined : {
+            efforts: resolved.reasoning.efforts.map((effort) => ({
+              id: effort.id,
+              name: effort.name,
+              ...(effort.description === undefined ? {} : { description: effort.description }),
+            })),
+            ...(resolved.reasoning.defaultEffort === undefined ? {} : { defaultEffort: resolved.reasoning.defaultEffort }),
+          }
+          return {
+            id: entry.id,
+            name: entry.name,
+            ...(entry.description === undefined ? {} : { description: entry.description }),
+            ...(reasoning === undefined ? {} : { reasoning }),
+            ...(entry.badge === undefined ? {} : { badge: entry.badge }),
+          }
+        }))
+        return entries.length ? { id: provider.id, name: provider.name, models: entries } : null
+      } catch {
+        signal.throwIfAborted()
+        failedProviders.push(provider.id)
+        return cache?.groups.find(group => group.id === provider.id) ?? null
+      }
+    }))
+    const catalog = {
+      default: defaultSelection ? { ...defaultSelection } : null,
+      groups: settled.filter((group): group is CatalogGroup => group !== null),
+    }
+    return { ok: !failedProviders.length, catalog, failedProviders }
+  }
+
+  let cache: ModelCatalog | null = null
+  let updated = 0
+  let pending: Promise<CatalogRefresh> | undefined
+  function refreshCatalog(parent?: AbortSignal) {
+    const timeout = AbortSignal.timeout(30_000)
+    const signal = parent ? AbortSignal.any([parent, timeout]) : timeout
+    signal.throwIfAborted()
+    let abort: () => void
+    const cancelled = new Promise<never>((_, reject) => {
+      abort = () => reject(signal.reason)
+      signal.addEventListener('abort', abort, { once: true })
+    })
+    const job: Promise<CatalogRefresh> = Promise.race([buildModelCatalog(signal), cancelled])
+      .then(result => {
+        if (pending === job && !signal.aborted) {
+          cache = result.catalog
+          updated = Date.now()
+        }
+        return result
+      })
+      .catch(() => ({ ok: false, catalog: cache, failedProviders: [] }))
+      .finally(() => {
+        signal.removeEventListener('abort', abort)
+        if (pending === job) pending = undefined
+      })
+    pending = job
+    return job
+  }
+  async function getCatalog(refresh = false) {
+    if (refresh) return (await refreshCatalog()).catalog
+    if (cache && Date.now() - updated < 5 * 60_000) return cache
+    const job = pending ?? refreshCatalog()
+    return cache ?? (await job).catalog
+  }
+  return { getCatalog, refreshCatalog, getCachedCatalog: () => cache }
+}
+
+export function validateExploreRoots(entries: unknown, existing: string[], dataDir: string, preserveRedirected = false) {
+  if (!Array.isArray(entries)) throw new BadRequestError('探索目录列表格式不正确。')
+  const existingSet = new Set(existing.map(path => resolve(path)))
+  return entries.map(entry => {
+    if (typeof entry !== 'string') throw new BadRequestError('探索目录必须是路径字符串。')
+    const normalized = resolve(entry)
+    const saved = existingSet.has(normalized)
+    const valid = validateExploreWorkspaceRoot(entry, dataDir, saved)
+    // Never silently re-authorize a previously saved root (online or offline under a redirected parent) via symlink.
+    if (saved && valid !== normalized) {
+      if (preserveRedirected) return normalized
+      throw new BadRequestError('探索目录已被重定向，请重新选择真实目录。')
+    }
+    return valid
+  })
+}
+
+function exploreWorkspace(watch: WorkspaceWatchConfig, dataDir: string) {
+  const config = { ...watch, roots: sanitizeExploreRoots(watch.roots, dataDir) }
+  const activity = scanWorkspaceActivity(config, { blockedDirs: [canonicalPath(dataDir)] })
+  return { config, activity }
+}
+
+export function scanExploreWorkspace(watch: WorkspaceWatchConfig, dataDir: string) {
+  return exploreWorkspace(watch, dataDir).activity
+}
+
 export function apply(ctx: Context, config: Config) {
   mkdirSync(config.dataDir, { recursive: true, mode: 0o700 })
   try { chmodSync(config.dataDir, 0o700) } catch {}
@@ -325,9 +473,31 @@ export function apply(ctx: Context, config: Config) {
 
   // KIN's conversations ask for `kin/chat` (preset.ts) and her helpers for `kin/task` (cordis.patch.yml);
   // this is where each walks its own route list.
-  const model = new KinModel(ctx, (lane) => routes[lane] ?? [])
+  const sensitiveRefs = new SensitiveRefStore(config.dataDir)
+  const model = new KinModel(ctx, (lane) => routes[lane] ?? [], sensitiveRefs)
+  const forgetHandlers = new Set<Parameters<Host['onForgot']>[0]>()
+  const onForgot: Host['onForgot'] = handler => {
+    forgetHandlers.add(handler)
+    return () => { forgetHandlers.delete(handler) }
+  }
+  let recovery = Promise.resolve()
+  const recoverTombstones = createRetryable(async () => {
+    const source_ids = sensitiveRefs.trackedSources()
+    const { deleted } = source_ids.length
+      ? await mind.call<{ deleted: string[] }>('deleted-sources', { source_ids }) : { deleted: [] }
+    await forgot([...new Set([...model.erased.keys(), ...deleted])])
+  })
+  const swarmRecoveryReady = async () => {
+    let current
+    do {
+      current = recovery
+      await current
+    } while (current !== recovery)
+    await recoverTombstones()
+  }
   // Deletions learned in an earlier run still hold: when each was learned says which summaries were written before it.
   for (const [id, at] of Object.entries(load<Record<string, number>>('erased.json', {}))) model.erased.set(id, at)
+  sensitiveRefs.markErased(model.erased.keys())
   ctx.llm.registerAdapter([PROVIDER], model)
 
   // Core's own model calls (reviews, diary, dreams, memory work) come back to the task lane through here.
@@ -341,11 +511,11 @@ export function apply(ctx: Context, config: Config) {
     async (eventId, changes) => { await ctx.get('kinCalendar')?.applyChanges(eventId, changes) },
     () => {
       const watchCfg = normalizeWorkspaceConfig(load<WorkspaceWatchConfig>(WORKSPACE_WATCH_FILE, DEFAULT_WORKSPACE_WATCH))
-      const activity = scanWorkspaceActivity(watchCfg)
+      const activity = scanExploreWorkspace(watchCfg, config.dataDir)
       return activity?.roots.length ? (activity as unknown as Record<string, unknown>) : null
     },
     async () => ((await ctx.get('kinMcpBridges')?.backgroundSnapshot()) ?? null) as unknown as Record<string, unknown> | null,
-    () => ctx.get('kinWechatArchive')?.pulseSnapshot() ?? null)
+    () => ctx.get('kinWechatArchive')?.pulseSnapshot() ?? null, swarmRecoveryReady)
   ctx.effect(() => () => heartbeat.close(), 'kin heartbeat')
 
   const RHYTHM_PRESETS = {
@@ -431,86 +601,11 @@ export function apply(ctx: Context, config: Config) {
     return opening.get(key)!
   }
 
-  interface CatalogModel {
-    id: string
-    name: string
-    description?: string
-    reasoning?: {
-      efforts: { id: string; name: string; description?: string }[]
-      defaultEffort?: string
-    }
-    badge?: unknown
-  }
-  interface CatalogGroup {
-    id: string
-    name: string
-    models: CatalogModel[]
-  }
-  interface ModelCatalog {
-    default: { provider: string; model: string; reasoningEffort?: string } | null
-    groups: CatalogGroup[]
-  }
-
-  const buildModelCatalog = async (): Promise<ModelCatalog> => {
-    const defaultSelection = ctx.get('agentDefaultModel')?.currentSelection() ?? null
-    const providers = ctx.llm.listProviders().filter((provider) => provider.id !== PROVIDER)
-    const settled = await Promise.all(providers.map(async (provider): Promise<CatalogGroup | null> => {
-      try {
-        const models = await ctx.llm.listModels(provider.id)
-        const entries = await Promise.all(models.map(async (entry): Promise<CatalogModel> => {
-          const resolved = await ctx.llm.resolveModelInfo(provider.id, entry.id)
-          const reasoning = resolved.reasoning === undefined ? undefined : {
-            efforts: resolved.reasoning.efforts.map((effort) => ({
-              id: effort.id,
-              name: effort.name,
-              ...(effort.description === undefined ? {} : { description: effort.description }),
-            })),
-            ...(resolved.reasoning.defaultEffort === undefined ? {} : { defaultEffort: resolved.reasoning.defaultEffort }),
-          }
-          return {
-            id: entry.id,
-            name: entry.name,
-            ...(entry.description === undefined ? {} : { description: entry.description }),
-            ...(reasoning === undefined ? {} : { reasoning }),
-            ...(entry.badge === undefined ? {} : { badge: entry.badge }),
-          }
-        }))
-        return entries.length ? { id: provider.id, name: provider.name, models: entries } : null
-      } catch {
-        return null
-      }
-    }))
-    return {
-      default: defaultSelection ? { ...defaultSelection } : null,
-      groups: settled.filter((group): group is CatalogGroup => group !== null),
-    }
-  }
-
-  const CATALOG_TTL_MS = 5 * 60_000
-  let catalogCache: { value: ModelCatalog | null; at: number } | undefined
-  let catalogPending: Promise<ModelCatalog | null> | undefined
-  const getCatalog = async (refresh = false) => {
-    const fresh = !refresh && catalogCache && Date.now() - catalogCache.at < CATALOG_TTL_MS
-    if (fresh) return catalogCache!.value
-    const fetchNow = () => {
-      if (catalogPending) return catalogPending
-      catalogPending = buildModelCatalog()
-        .then((value) => { catalogCache = { value, at: Date.now() }; return value })
-        .catch(() => catalogCache?.value ?? null)
-        .finally(() => { catalogPending = undefined })
-      return catalogPending
-    }
-    // Serve stale catalog immediately and refresh in the background so Settings never stalls on upstream model probes.
-    if (!refresh && catalogCache?.value) {
-      void fetchNow()
-      return catalogCache.value
-    }
-    return fetchNow()
-  }
+  const { getCatalog, refreshCatalog, getCachedCatalog } = createModelCatalog(ctx)
 
   let dimensions: Record<string, Dimension> = {}
   let mindInitialized = false
-  const ensureReady = createRetryable(async () => {
+  const mindReady = createRetryable(async () => {
     if (!mindInitialized) {
       await mind.gateInit(async () => {
         writeModelFile(mind.modelFile, await bridge.url, bridge.key)
@@ -527,6 +622,10 @@ export function apply(ctx: Context, config: Config) {
     for (const [key, entry] of Object.entries(load<Record<string, Omit<Conversation, 'sessionId'> & { title: string }>>('conversation-import.json', {}))) {
       if (!sessions[key]) await conversation(key, entry)
     }
+  }, (error) => logWarn('mind is not ready: ' + error.message))
+  // Steward recovery can await the resident mind while the heartbeat waits for Steward.
+  const ensureReady = createRetryable(async () => {
+    await mindReady()
     // What a previous run left half done is settled before her state is read and her minute starts.
     const loadDimensions = async () => {
       const { state } = await mind.call('read', { projection: 'page' })
@@ -545,19 +644,27 @@ export function apply(ctx: Context, config: Config) {
   // the session log. Deletion reaches these blocks and checkpoints too: Core is asked before turns and
   // before idle/manual/overflow compaction so erased memories are redacted before reaching any model.
   const scanned = new Map<string, { seq: number; ids: Set<string> }>()
+  const messageSources = (item: SessionEvent | undefined) => {
+    const message = item?.type === 'user/message' ? item.data
+      : item?.type === 'assistant/message' || item?.type === 'tool/result' ? item.data.message : undefined
+    if (!message) return []
+    const source = message.source
+    const from = source?.kind === 'kin-context' ? source.rests
+      : source?.kind === 'compact-checkpoint' ? model.summaries.get(source.compactionId)?.rests : undefined
+    return [...(from ?? []), ...sensitiveRefs.sourceIdsIn(message.content)]
+  }
   const rest = (ids: Set<string>, session: Session, event: SessionEvent | undefined) => {
-    if (event?.type === 'user/message' && event.data.source.kind === 'kin-context') {
-      for (const id of event.data.source.rests ?? []) ids.add(id)
-    } else if (event?.type === 'compaction/start') {
+    for (const id of messageSources(event)) ids.add(id)
+    if (event?.type === 'compaction/start') {
       model.summaries.set(event.data.compactionId, { at: new Date(event.time).getTime(), rests: new Set() })
     } else if (event?.type === 'compaction/summary') {
       const summary = model.summaries.get(event.data.compactionId)
-      for (const seq of summary ? event.data.shadowedSeqs : []) {
-        const replaced = session.eventAt(seq)
-        const source = replaced?.type === 'user/message' ? replaced.data.source : undefined
-        const from = source?.kind === 'kin-context' ? source.rests : source?.kind === 'compact-checkpoint' ? model.summaries.get(source.compactionId)?.rests : undefined
-        for (const id of from ?? []) summary!.rests.add(id)
+      if (!summary) return
+      for (const seq of event.data.shadowedSeqs) {
+        for (const id of messageSources(session.eventAt(seq))) summary.rests.add(id)
       }
+      for (const id of sensitiveRefs.sourceIdsIn(event.data.summary)) summary.rests.add(id)
+      for (const id of summary.rests) ids.add(id)
     }
   }
   const restsOf = (session: Session): ReadonlySet<string> => {
@@ -568,18 +675,24 @@ export function apply(ctx: Context, config: Config) {
     entry.seq = end
     return entry.ids
   }
-  const forgot = (ids: readonly string[]) => {
+  const forgot = async (ids: readonly string[]) => {
     if (!ids.length) return
     const at = Date.now()
-    for (const id of ids) model.erased.set(id, at)
+    for (const id of ids) if (!model.erased.has(id)) model.erased.set(id, at)
+    sensitiveRefs.markErased(ids)
     save('erased.json', Object.fromEntries(model.erased))
+    const completed = await Promise.allSettled([...forgetHandlers].map(async handler => handler([...ids])))
+    sensitiveRefs.purgeBySources(ids)
+    model.forgetSources(ids)
+    const failures = completed.flatMap(result => result.status === 'rejected' ? [result.reason] : [])
+    if (failures.length) throw new AggregateError(failures, '部分来源清理失败')
   }
   const forget = async (session: Session) => {
     const ids = [...restsOf(session)].filter((id) => !model.erased.has(id))
     if (!ids.length) return
     const { deleted } = await mind.call<{ deleted: string[] }>('deleted-sources', { source_ids: ids })
     if (deleted.length) {
-      forgot(deleted)
+      await forgot(deleted)
       // Ensure a compaction started immediately afterwards gets compaction/start.time > erasedAt
       // so the freshly built redacted checkpoint is not treated as stale.
       const at = Math.max(...deleted.map((id) => model.erased.get(id) ?? 0))
@@ -610,6 +723,7 @@ export function apply(ctx: Context, config: Config) {
     nudge: () => heartbeat.nudge(),
     timeline,
     seen: () => seen,
+    sensitiveRefs, onForgot, sensitiveSourceIds: model.sensitiveSourceIds,
     erased: model.erased,
     forgot,
     restsOf,
@@ -624,9 +738,9 @@ export function apply(ctx: Context, config: Config) {
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
     status, headers: { 'content-type': 'application/json; charset=utf-8' },
   })
-  const route = (path: string, handlers: Partial<Record<'GET' | 'POST', Handler>>, options?: { allowBeforeReady?: boolean }) =>
+  const route = (path: string, handlers: Partial<Record<'GET' | 'POST', Handler>>, options?: { allowBeforeReady?: boolean; requestBody?: 'buffered' | 'streaming' }) =>
     ctx.effect(() => ctx.connection.fetch.register({
-      path, methods: Object.keys(handlers) as ('GET' | 'POST')[], requestBody: 'buffered',
+      path, methods: Object.keys(handlers) as ('GET' | 'POST')[], requestBody: options?.requestBody ?? 'buffered',
       async fetch(request) {
         try {
           if (!options?.allowBeforeReady && !READY_EXEMPT_ROUTES.has(path)) await ensureReady()
@@ -652,6 +766,17 @@ export function apply(ctx: Context, config: Config) {
     }
     return parsed as Partial<T>
   }
+
+  route('/api/kin/sensitive-ref', {
+    POST: async request => {
+      const { refs } = await body<{ refs: string[] }>(request)
+      if (!Array.isArray(refs) || !refs.every(isKinRef)) throw new BadRequestError('请提供有效的引用列表。')
+      const resolved = Object.fromEntries(refs.map(ref => [ref, sensitiveRefs.resolveText(ref).text]))
+      const response = json({ resolved })
+      response.headers.set('cache-control', 'no-store')
+      return response
+    },
+  })
 
   // 此刻: how she is, what is on her mind, what she wants, and the conversation with her.
   route('/api/kin/home', {
@@ -1318,7 +1443,7 @@ export function apply(ctx: Context, config: Config) {
         cleanId,
         ...(Array.isArray(erasedResult?.source_ids) ? erasedResult!.source_ids.filter((v): v is string => typeof v === 'string' && Boolean(v)) : []),
       ]
-      forgot(erasedIds)
+      await forgot(erasedIds)
       heartbeat.nudge()
       return { ok: true, action: 'delete', id: cleanId, deleted: true }
     },
@@ -1341,28 +1466,23 @@ export function apply(ctx: Context, config: Config) {
   route('/api/kin/explore/workspace', {
     GET: async () => {
       const watchCfg = normalizeWorkspaceConfig(load<WorkspaceWatchConfig>(WORKSPACE_WATCH_FILE, DEFAULT_WORKSPACE_WATCH))
-      const activity = scanWorkspaceActivity(watchCfg)
-      return {
-        ...watchCfg,
-        rootStatus: watchCfg.roots.map(rootStatus),
-        activity,
-      }
+      const { activity } = exploreWorkspace(watchCfg, config.dataDir)
+      return { ...watchCfg, rootStatus: watchCfg.roots.map(rootStatus), activity }
     },
     POST: async (request) => {
       const current = normalizeWorkspaceConfig(load<WorkspaceWatchConfig>(WORKSPACE_WATCH_FILE, DEFAULT_WORKSPACE_WATCH))
       const patch = await body<Partial<WorkspaceWatchConfig>>(request)
+      const validatedRoots = validateExploreRoots(patch.roots === undefined ? current.roots : patch.roots,
+        current.roots, config.dataDir, patch.roots === undefined)
       const next = normalizeWorkspaceConfig({
         enabled: patch.enabled ?? current.enabled,
-        roots: patch.roots ?? current.roots,
+        roots: validatedRoots,
         windowHours: patch.windowHours ?? current.windowHours,
         allowWrite: patch.allowWrite ?? current.allowWrite,
       })
+      const { activity } = exploreWorkspace(next, config.dataDir)
       save(WORKSPACE_WATCH_FILE, next)
-      return {
-        ...next,
-        rootStatus: next.roots.map(rootStatus),
-        activity: scanWorkspaceActivity(next),
-      }
+      return { ...next, rootStatus: next.roots.map(rootStatus), activity }
     },
   })
   route('/api/kin/explore/controls', {
@@ -1678,7 +1798,12 @@ export function apply(ctx: Context, config: Config) {
   })
 
   const host: Host = {
-    ctx, config, mind, heartbeat, model, bridge, get ready() { return ensureReady() }, replying: () => replying.size > 0, timeline, conversation, conversations: () => sessions,
+    sensitiveRefs, forgot, onForgot, swarmRecoveryReady,
+    setSwarmRecoveryReady(promise) {
+      recovery = promise
+      void promise.catch(error => logWarn('swarm recovery failed: ' + String(error)))
+    },
+    ctx, config, mind, heartbeat, model, bridge, get ready() { return mindReady() }, replying: () => replying.size > 0, timeline, conversation, conversations: () => sessions,
     leave(key) {
       if (!sessions[key]?.address) return
       const { address: _left, ...kept } = sessions[key]
@@ -1686,6 +1811,7 @@ export function apply(ctx: Context, config: Config) {
       save('sessions.json', sessions)
     },
     persona: () => personaText(persona), savePersona, route, body, file, load, save, log, ms: (duration) => duration * config.pace,
+    getCachedCatalog, refreshCatalog,
     introduce(next) {
       people = next
       void ensureReady()
