@@ -70,6 +70,21 @@ const protectedArguments: Record<string, readonly string[]> = {
   kin_recall: ['about'],
 }
 
+function redactSensitiveFailure(failure: LlmFailure): LlmFailure {
+  const code = failure.code || 'ROUTE_FAILED'
+  const status = failure.status
+  if (code === 'ABORTED' || code === 'CONTEXT_WINDOW_EXCEEDED'
+    || code === 'INVALID_REPLY_ENVELOPE' || code === 'REPLY_NOTE_SAVE_FAILED') {
+    return failure
+  }
+  const tag = [status ? `HTTP ${status}` : '', code !== 'ROUTE_FAILED' ? code : ''].filter(Boolean).join(' · ')
+  return {
+    ...(status !== undefined ? { status } : {}),
+    code,
+    message: tag ? `敏感上下文请求失败（${tag}）` : '敏感上下文请求失败（上游报错）',
+  }
+}
+
 /** Rebuild deltas from the authoritative assembled blocks. Opaque replay data can repeat the entire answer. */
 async function* protectOutput(output: AsyncIterable<StreamChunk>, store: SensitiveRefStore,
   sources: string[], sensitiveSourceIds: string[]): AsyncIterable<StreamChunk> {
@@ -82,7 +97,7 @@ async function* protectOutput(output: AsyncIterable<StreamChunk>, store: Sensiti
   if (!terminal) throw new Error('敏感回复未收到结束确认')
   const { reason } = terminal
   if (reason.kind === 'error' || reason.kind === 'aborted') {
-    yield { type: 'finish', reason: { kind: reason.kind, failure: { code: reason.failure.code, message: '敏感请求未完成' } } }
+    yield { type: 'finish', reason: { kind: reason.kind, failure: redactSensitiveFailure(reason.failure) } }
     return
   }
   for (const [index, original] of assembled.blocks().entries()) {
@@ -567,8 +582,17 @@ export class KinModel extends LlmAdapter {
           return
         }
         if (sensitiveSourceIds.length) {
-          const code = (error as { code?: string }).code ?? 'ROUTE_FAILED'
-          error = LlmError.fromFailure({ code, message: '敏感请求未完成' })
+          const err = error as { code?: string; status?: number; message?: string }
+          const safeFailure = redactSensitiveFailure({
+            code: err.code ?? 'ROUTE_FAILED',
+            ...(typeof err.status === 'number' ? { status: err.status } : {}),
+            message: err.message ?? '',
+          })
+          this.ctx.logger?.('kin')?.warn(
+            'sensitive route failed on %s/%s (status=%s code=%s)',
+            route.provider, route.model, safeFailure.status ?? '-', safeFailure.code,
+          )
+          error = LlmError.fromFailure(safeFailure)
         }
         if (options.signal?.aborted) {
           failure = { code: 'ABORTED', message: (error as Error).message || '请求已取消' }

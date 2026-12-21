@@ -719,20 +719,18 @@ class Worker:
             policy = ReadPolicy.load(engine, scope, "experience_recall")
             if policy.enabled:
                 records = [r for r in records if policy.visible(r)]
+            revisions = {r["id"]: r["revision"] for r in records}
             result = Providers(engine).json(
                 "summary" if kind != "prediction" else "prediction",
                 '只返回 {"content":"...","evidence_ids":[id,...]}。只写来源支持的观察，保留不确定性；预测明确标为猜测，不编造感受或用户承诺。',
                 {"kind": kind, "records": records, "scope": scope.model_dump()},
             )
-            evidence = list(
-                dict.fromkeys(
-                    r
-                    for r in result.get("evidence_ids", [])
-                    if r in {d["id"] for d in records}
-                )
-            )
-            if not evidence:
+            cited = result.get("evidence_ids")
+            if not isinstance(cited, list) or not cited:
                 raise ValueError("Narrative has no valid evidence")
+            if any(not isinstance(rid, str) or rid not in revisions for rid in cited):
+                raise ValueError("Narrative cites unknown evidence")
+            evidence = list(dict.fromkeys(cited))
             source_ids = sorted(
                 {sid for r in records if r["id"] in evidence for sid in r["source_ids"]}
             )
@@ -748,7 +746,17 @@ class Worker:
                 confirmation="inferred",
                 attributes={"generated_at": now(), "model_role": "summary"},
             )
-            return lambda conn: engine._insert(conn, record)
+
+            def apply(conn):
+                for rid, revision in revisions.items():
+                    if not conn.execute(
+                        "SELECT 1 FROM records WHERE id=? AND deleted=0 AND status='active' AND revision=?",
+                        (rid, revision),
+                    ).fetchone():
+                        raise Conflict("Narrative evidence changed during generation")
+                engine._insert(conn, record)
+
+            return apply
         if kind == "prefetch":
             from .db import tokenize
             from .models import RecallRequest
@@ -1008,9 +1016,11 @@ class Worker:
             if not row:
                 raise Missing(jid)
             conn.execute(
-                "UPDATE jobs SET state=?,available=?,owner=NULL,lease_until=NULL,fence=fence+1,error=NULL,attempts=0 WHERE id=?",
-                ("canceled" if action == "cancel" else "pending", time.time(), jid),
+                "UPDATE jobs SET state=?,available=?,owner=NULL,lease_until=NULL,fence=fence+1,error=NULL,attempts=0,updated_at=? WHERE id=?",
+                ("canceled" if action == "cancel" else "pending", time.time(), now(), jid),
             )
+            if action == "cancel" and row["state"] not in {"complete", "canceled"}:
+                self.settled(conn, row, "canceled", "Canceled by operator")
         return {"id": jid, "status": "canceled" if action == "cancel" else "pending"}
 
     def recover(self, job_ids, *, command_id, target=None):

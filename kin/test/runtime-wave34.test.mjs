@@ -1,7 +1,7 @@
 import { describe, it, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { build } from 'esbuild'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, symlinkSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, realpathSync, symlinkSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -43,6 +43,8 @@ before(async () => {
       join(kinRoot, 'src/calendar-tools.ts'),
       join(kinRoot, 'src/compaction.ts'),
       join(kinRoot, 'src/health/index.ts'),
+      join(kinRoot, 'src/health/checks.ts'),
+      join(kinRoot, 'src/appearance.ts'),
       join(kinRoot, 'src/heartbeat.ts'),
       join(kinRoot, 'src/index.ts'),
       join(kinRoot, 'src/mind.ts'),
@@ -627,6 +629,9 @@ if (args.includes('worker')) {
       state: { dimensions: {}, desires: [], conversation_habits: { preferences: habits } },
       memory: { settings: { window_notes: true } },
     }
+    else if (req.action === 'deleted-sources') result = { deleted: (req.args.source_ids || []).filter(id => id === 'gone') }
+    else if (req.action === 'memory-config') result = { idle_min_minutes: 60, idle_max_minutes: 250, idle_quiet_minutes: 180,
+      coalesce_delivery: true, enrichment_settle_minutes: 90, concern_stale_days: 30 }
     else if (req.action === 'diary') result = { total: 4, entries: [{ at: '2026-12-01T08:00:00Z', text: 'd' }] }
     else if (req.action === 'dreams') result = { total: 2, dreams: [{ at: '2026-12-01T02:00:00Z', text: 'dr' }] }
     else if (req.action === 'letters') result = {
@@ -722,6 +727,40 @@ if (args.includes('worker')) {
       assert.deepEqual(sum.json.windowNotes, { count: 1, enabled: true })
       assert.deepEqual(sum.json.memes, { count: 2 })
 
+      const creations = join(dataDir, 'KIN', 'creations')
+      const folder = join(creations, 'samples')
+      mkdirSync(folder, { recursive: true })
+      const preview = name => routes.get('/api/kin/creations/file').fetch(
+        new Request('http://localhost/api/kin/creations/file?path=' + encodeURIComponent(name)))
+      const original = join(creations, 'sample.txt')
+      writeFileSync(original, 'readable')
+      symlinkSync(original, join(creations, 'alias.txt'))
+      linkSync(original, join(creations, 'copy.txt'))
+      assert.equal(await (await preview('alias.txt')).text(), 'readable')
+      assert.equal(await (await preview('copy.txt')).text(), 'readable')
+      const target = join(folder, 'withdrawn.txt')
+      writeFileSync(target, 'private-sample')
+      const refs = services.get('kin').sensitiveRefs
+      refs.registerCreationDir(folder, ['gone'], 'sample', { sensitive: false })
+      refs.registerCreationFile(folder, { absPath: target, relativePath: 'withdrawn.txt', sourceIds: ['gone'] })
+      const hidden = await preview('samples/withdrawn.txt')
+      assert.equal(hidden.ok, false)
+      assert.doesNotMatch(await hidden.text(), /private-sample/)
+      const rhythm = '/api/kin/rhythm'
+      assert.equal((await dispatch(rhythm, 'POST', { preset: 'balanced' })).status, 200)
+      assert.equal((await dispatch(rhythm)).json.preset, 'custom')
+      for (const patch of [{ idleMinMinutes: 300 }, { idleMaxMinutes: -1 }, { idleQuietMinutes: 1.5 },
+        { enrichmentSettleMinutes: 1441 }, { concernStaleDays: 0 }, { interactionSettleSeconds: null }]) {
+        assert.equal((await dispatch(rhythm, 'POST', patch)).status, 400)
+      }
+      assert.equal((await dispatch(rhythm, 'POST', { concernStaleDays: null })).status, 200)
+      assert.equal(JSON.parse(readFileSync(join(dataDir, 'rhythm.json'))).preset, 'custom')
+      const workspace = await dispatch('/api/kin/explore/workspace')
+      assert.equal(workspace.status, 200)
+      assert.ok(!('activity' in workspace.json))
+      const activity = await routes.get('/api/kin/explore/workspace').fetch(
+        new Request('http://localhost/api/kin/explore/workspace?includeActivity=1'))
+      assert.ok('activity' in await activity.json())
       const wn = await dispatch('/api/kin/window-notes')
       assert.equal(wn.status, 200)
       assert.equal(wn.json.enabled, true)
@@ -1370,4 +1409,69 @@ describe('Deferred replies and managed media after a deletion', () => {
     assert.equal(reopened.get(delivery.parts[0].text), null)
     assert.equal(reopened.get(note).text, 'note')
   })
+})
+
+it('merged proxy exclusions preserve both casings and local addresses', () => {
+  const saved = [process.env.NO_PROXY, process.env.no_proxy]
+  try {
+    process.env.NO_PROXY = 'first.invalid'
+    process.env.no_proxy = 'second.invalid, localhost'
+    const env = mindMod.Mind.prototype.env.call({ options: {} })
+    assert.equal(env.NO_PROXY, env.no_proxy)
+    for (const name of ['first.invalid', 'second.invalid', '127.0.0.1', 'localhost', '::1']) {
+      assert.ok(env.no_proxy.split(',').includes(name))
+    }
+  } finally {
+    for (const [i, name] of ['NO_PROXY', 'no_proxy'].entries()) {
+      if (saved[i] === undefined) delete process.env[name]
+      else process.env[name] = saved[i]
+    }
+  }
+})
+
+it('health checks continue after a missing volume and report unreadable MCP settings', async () => {
+  const checks = await import(pathToFileURL(join(outDir, 'health/checks.js')).href)
+  const host = {
+    config: { dataDir: join(tempRoot, 'missing') }, model: { last: {} }, heartbeat: { frozen: true, beats: {}, rounds: [] },
+    mind: { run: async () => ({ attempts: [] }), call: async () => null },
+    ctx: { get: name => name === 'kinMcpBridges' ? { ready: async () => { throw Error('bad file') }, statuses: () => [] } : undefined },
+  }
+  const { found, reviews } = await checks.daily(host)
+  assert.deepEqual(reviews, {})
+  assert.ok(found.some(f => f.key === 'disk') && found.some(f => f.key === 'data-dir'))
+  assert.ok((await checks.watch(host)).some(f => f.key === 'mcp-config' && f.level === 'error'))
+})
+
+it('appearance clears only custom colors and retains the wallpaper', async () => {
+  const appearance = await import(pathToFileURL(join(outDir, 'appearance.js')).href)
+  const dataDir = mkdtempSync(join(tempRoot, 'appearance-'))
+  const version = crypto.randomUUID()
+  const wallpaper = { version, file: 'wallpaper-' + version + '.png', mime: 'image/png' }
+  const path = join(dataDir, 'appearance.json')
+  writeFileSync(path, JSON.stringify({ ...appearance.DEFAULT_APPEARANCE, wallpaper,
+    customColors: { accent: '#666666', secondary: '#888888', sky: '#cccccc' } }))
+  const routes = new Map()
+  appearance.registerAppearanceRoutes({ config: { dataDir }, route: (key, value) => routes.set(key, value), body: body => body })
+  await routes.get('/api/kin/appearance').POST({ customColors: null })
+  const saved = JSON.parse(readFileSync(path))
+  assert.deepEqual(saved.wallpaper, wallpaper)
+  assert.ok(!('customColors' in saved))
+})
+
+it('creation previews reject pending sensitive output and withdrawn files without blocking unrelated work', () => {
+  const dir = mkdtempSync(join(tempRoot, 'creations-'))
+  const refs = new SensitiveRefStore(dir)
+  const folder = join(dir, 'plan', 'step')
+  mkdirSync(folder, { recursive: true })
+  const target = join(folder, 'demo.txt')
+  writeFileSync(target, 'demo')
+  refs.registerCreationDir(folder, ['sample-source'], 'run', { sensitive: false })
+  refs.registerCreationFile(folder, { sourceIds: ['sample-source'], absPath: target, relativePath: 'demo.txt' })
+  assert.deepEqual(refs.creationSources(target), ['sample-source'])
+  refs.markErased(['sample-source'])
+  assert.throws(() => refs.creationSources(target), /撤回/)
+  const pending = join(dir, '.kin-sensitive', 'next', 'step')
+  refs.registerCreationDir(pending, ['pending-source'], 'run', { begin: true, location: { root: dir, planId: 'next', stepId: 'step' } })
+  assert.throws(() => refs.creationSources(join(pending, 'work.txt')))
+  assert.deepEqual(refs.creationSources(join(dir, 'public.txt')), [])
 })

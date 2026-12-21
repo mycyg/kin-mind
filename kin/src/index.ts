@@ -1659,10 +1659,11 @@ export function apply(ctx: Context, config: Config) {
     },
   })
   route('/api/kin/explore/workspace', {
-    GET: async () => {
+    GET: async request => {
       const watchCfg = normalizeWorkspaceConfig(load<WorkspaceWatchConfig>(WORKSPACE_WATCH_FILE, DEFAULT_WORKSPACE_WATCH))
-      const { activity } = exploreWorkspace(watchCfg, config.dataDir)
-      return { ...watchCfg, rootStatus: watchCfg.roots.map(rootStatus), activity }
+      const settings = { ...watchCfg, rootStatus: watchCfg.roots.map(rootStatus) }
+      return new URL(request.url).searchParams.get('includeActivity') === '1'
+        ? { ...settings, activity: exploreWorkspace(watchCfg, config.dataDir).activity } : settings
     },
     POST: async (request) => {
       const current = normalizeWorkspaceConfig(load<WorkspaceWatchConfig>(WORKSPACE_WATCH_FILE, DEFAULT_WORKSPACE_WATCH))
@@ -1782,6 +1783,11 @@ export function apply(ctx: Context, config: Config) {
       const base = realpathSync(creationRoot)
       const target = realpathSync(resolve(base, rel))
       if (!target.startsWith(base + sep)) throw new Error('not a creation file')
+      const dependencies = sensitiveRefs.creationSources(target)
+      if (dependencies.length && (dependencies.some(id => model.erased.has(id)) ||
+          (await sources.verify(dependencies)).length || sensitiveRefs.isErased(dependencies))) {
+        throw new BadRequestError('作品来源已撤回')
+      }
       const stat = statSync(target)
       if (!stat.isFile() || stat.size > 16 * 1024 * 1024) throw new Error('file unavailable')
       const ext = extname(target).toLowerCase()
@@ -1794,7 +1800,7 @@ export function apply(ctx: Context, config: Config) {
       }
       return new Response(readFileSync(target), { headers })
     },
-  })
+  }, { allowBeforeReady: true })
   route('/api/kin/elsewhere', {
     GET: async () => {
       const memory = await mind.call('memory-context', {
@@ -1897,7 +1903,6 @@ export function apply(ctx: Context, config: Config) {
   route('/api/kin/rhythm', {
     GET: async () => {
       const cfg = await mind.call<Record<string, unknown>>('memory-config')
-      const stored = load<RhythmFile>('rhythm.json', {})
       const current = {
         interactionSettleSeconds: heartbeat.getDebounceSeconds(),
         idleMinMinutes: typeof cfg.idle_min_minutes === 'number' ? cfg.idle_min_minutes : 45,
@@ -1911,48 +1916,46 @@ export function apply(ctx: Context, config: Config) {
         const p = RHYTHM_PRESETS[k]
         return p.interactionSettleSeconds === current.interactionSettleSeconds
           && p.idleMinMinutes === current.idleMinMinutes
+          && p.idleMaxMinutes === current.idleMaxMinutes
+          && p.concernStaleDays === current.concernStaleDays
           && p.idleQuietMinutes === current.idleQuietMinutes
           && p.coalesceDelivery === current.coalesceDelivery
           && p.enrichmentSettleMinutes === current.enrichmentSettleMinutes
       })
-      return { preset: matchedPreset ?? stored.preset ?? 'custom', ...current, presets: RHYTHM_PRESETS }
+      return { preset: matchedPreset ?? 'custom', ...current, presets: RHYTHM_PRESETS }
     },
     POST: async (request) => {
-      const patch = await body<{
-        preset?: RhythmPreset
-        interactionSettleSeconds?: number
-        idleMinMinutes?: number
-        idleMaxMinutes?: number
-        idleQuietMinutes?: number
-        coalesceDelivery?: boolean
-        enrichmentSettleMinutes?: number
-        concernStaleDays?: number | null
-      }>(request)
-      const base = patch.preset && patch.preset in RHYTHM_PRESETS ? RHYTHM_PRESETS[patch.preset] : undefined
-      const settleSec = patch.interactionSettleSeconds ?? base?.interactionSettleSeconds
-      if (settleSec !== undefined) {
-        if (typeof settleSec !== 'number' || !Number.isFinite(settleSec) || settleSec < 10 || settleSec > 600) {
-          throw new BadRequestError('聊完防抖秒数需在 10 到 600 秒之间')
+      const minutes = schema.number().int().min(1).max(1440)
+      const parsed = schema.object({
+        preset: schema.enum(['active', 'balanced', 'saver', 'custom']),
+        interactionSettleSeconds: schema.number().int().min(10).max(600),
+        idleMinMinutes: minutes, idleMaxMinutes: minutes, idleQuietMinutes: minutes,
+        coalesceDelivery: schema.boolean(),
+        enrichmentSettleMinutes: schema.number().int().min(0).max(1440),
+        concernStaleDays: schema.number().int().min(1).max(3650).nullable(),
+      }).partial().safeParse(await body(request))
+      if (!parsed.success) throw new BadRequestError('节奏设置超出范围或类型不正确：' + parsed.error.issues[0]?.path.join('.'))
+      const { preset, ...overrides } = parsed.data
+      const base = preset && preset !== 'custom' ? RHYTHM_PRESETS[preset] : undefined
+      const next = { ...base, ...overrides }
+      if (next.idleMinMinutes !== undefined || next.idleMaxMinutes !== undefined) {
+        const cfg = next.idleMinMinutes === undefined || next.idleMaxMinutes === undefined
+          ? await mind.call<{ idle_min_minutes?: number; idle_max_minutes?: number }>('memory-config') : {}
+        if ((next.idleMinMinutes ?? cfg.idle_min_minutes ?? 45) > (next.idleMaxMinutes ?? cfg.idle_max_minutes ?? 240)) {
+          throw new BadRequestError('空闲最短时间不能超过最长时间')
         }
-        heartbeat.setDebounceSeconds(settleSec)
-        save('rhythm.json', { preset: patch.preset ?? 'custom', interactionSettleSeconds: heartbeat.getDebounceSeconds() })
       }
       const memPatch: Record<string, unknown> = {}
-      const idleMin = patch.idleMinMinutes ?? base?.idleMinMinutes
-      const idleMax = patch.idleMaxMinutes ?? base?.idleMaxMinutes
-      const idleQuiet = patch.idleQuietMinutes ?? base?.idleQuietMinutes
-      const coalesce = patch.coalesceDelivery ?? base?.coalesceDelivery
-      const enrichMin = patch.enrichmentSettleMinutes ?? base?.enrichmentSettleMinutes
-      const staleDays = patch.concernStaleDays !== undefined ? patch.concernStaleDays : base?.concernStaleDays
-      if (idleMin !== undefined) memPatch.idle_min_minutes = Math.round(idleMin)
-      if (idleMax !== undefined) memPatch.idle_max_minutes = Math.round(idleMax)
-      if (idleQuiet !== undefined) memPatch.idle_quiet_minutes = Math.round(idleQuiet)
-      if (coalesce !== undefined) memPatch.coalesce_delivery = Boolean(coalesce)
-      if (enrichMin !== undefined) memPatch.enrichment_settle_minutes = Math.round(enrichMin)
-      if (staleDays !== undefined) memPatch.concern_stale_days = staleDays === null ? null : Math.round(staleDays)
-      if (Object.keys(memPatch).length) {
-        await mind.call('configure-memory', memPatch)
-      }
+      if (next.idleMinMinutes !== undefined) memPatch.idle_min_minutes = next.idleMinMinutes
+      if (next.idleMaxMinutes !== undefined) memPatch.idle_max_minutes = next.idleMaxMinutes
+      if (next.idleQuietMinutes !== undefined) memPatch.idle_quiet_minutes = next.idleQuietMinutes
+      if (next.coalesceDelivery !== undefined) memPatch.coalesce_delivery = next.coalesceDelivery
+      if (next.enrichmentSettleMinutes !== undefined) memPatch.enrichment_settle_minutes = next.enrichmentSettleMinutes
+      if (next.concernStaleDays !== undefined) memPatch.concern_stale_days = next.concernStaleDays
+      if (Object.keys(memPatch).length) await mind.call('configure-memory', memPatch)
+      if (next.interactionSettleSeconds !== undefined) heartbeat.setDebounceSeconds(next.interactionSettleSeconds)
+      const exact = base && Object.entries(base).every(([key, value]) => next[key as keyof typeof next] === value)
+      save('rhythm.json', { preset: exact ? preset : 'custom', interactionSettleSeconds: heartbeat.getDebounceSeconds() })
       return { saved: true, interactionSettleSeconds: heartbeat.getDebounceSeconds(), ...memPatch }
     },
   })

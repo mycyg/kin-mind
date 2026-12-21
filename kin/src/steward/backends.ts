@@ -228,15 +228,17 @@ export function readActiveProcsStrict(dataDir: string): ActiveProc[] {
 }
 
 function group(pgid: number) {
-  const ps = spawnSync('/bin/ps', ['-g', String(pgid), '-o', 'pid=,pgid=,lstart='], {
+  const ps = spawnSync('/bin/ps', ['-e', '-o', 'pid=,pgid=,lstart='], {
     encoding: 'utf8', env: { LC_ALL: 'C', TZ: 'UTC' },
   })
   if (ps.error || ps.signal || ps.stderr || (ps.status !== 0 && ps.status !== 1)) throw Error('recovery-conflict')
   if (ps.status === 1 && !ps.stdout.trim()) return []
   if (ps.status !== 0 || !ps.stdout.trim()) throw Error('recovery-conflict')
-  return ps.stdout.trim().split('\n').map(row => {
+  return ps.stdout.trim().split('\n').flatMap(row => {
     const match = row.trim().match(/^(\d+)\s+(\d+)\s+(.+)$/)
-    if (!match || Number(match[2]) !== pgid || !Number.isFinite(Date.parse(match[3]))) throw Error('recovery-conflict')
+    if (!match) throw Error('recovery-conflict')
+    if (Number(match[2]) !== pgid) return []
+    if (!Number.isFinite(Date.parse(match[3]))) throw Error('recovery-conflict')
     return { pid: Number(match[1]), startTime: match[3] }
   })
 }

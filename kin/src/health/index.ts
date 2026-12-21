@@ -132,7 +132,7 @@ export function health(host: Host) {
         heartbeat.freeze(frozen)
         host.save('health.json', state)
         // The routines she set herself are DSH's to start, not her heartbeat's: they rest and resume with it.
-        void host.ctx.get('kinCalendar')?.rest()
+        void host.ctx.get('kinCalendar')?.rest().catch((error: Error) => host.log('calendar: freeze change: ' + error.message))
         host.log(frozen ? 'frozen by the owner: her heartbeat and memory worker rest' : 'thawed by the owner')
       }
       // If thawing right after a restart while startup recovery is still in flight, wait briefly for

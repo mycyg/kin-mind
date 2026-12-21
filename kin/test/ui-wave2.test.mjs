@@ -596,6 +596,7 @@ describe('Wave 2 UI: forms, SWR races, RichText, Chat labels/a11y, and CSS polis
     let recallSecond = deferred()
     let recallCount = 0
     let mdFail = true
+    let markdown = '## 标题\n- **重点**内容'
 
     globalThis.fetch = async (url, init) => {
       if (url === 'api/kin/dreams') {
@@ -615,7 +616,7 @@ describe('Wave 2 UI: forms, SWR races, RichText, Chat labels/a11y, and CSS polis
       }
       if (url.startsWith('api/kin/creations/file')) {
         if (mdFail) return { ok: false, status: 500, text: async () => '' }
-        return { ok: true, status: 200, text: async () => '## 标题\n- **重点**内容' }
+        return { ok: true, status: 200, text: async () => markdown }
       }
       if (url === 'api/kin/outing') return { ok: true, status: 200, json: async () => ({ exploration: { current: null, last: null, beat: null }, creation: { current: null, last: null, beat: null } }) }
       return { ok: true, status: 200, json: async () => ({}) }
@@ -685,6 +686,12 @@ describe('Wave 2 UI: forms, SWR races, RichText, Chat labels/a11y, and CSS polis
     findButton(cApp.tree, '查看源码').props.onClick()
     await cApp.flush()
     assert.ok(findOne(cApp.tree, (n) => hasClass(n, 'kin-creation-text')))
+    findButton(cApp.tree, 'note.md').props.onClick()
+    await cApp.flush()
+    markdown = '## 第二版'
+    findButton(cApp.tree, 'note.md').props.onClick()
+    await cApp.flush()
+    assert.equal(textOf(findOne(cApp.tree, (n) => hasClass(n, 'kin-creation-text'))), markdown)
     cApp.unmount()
   })
 

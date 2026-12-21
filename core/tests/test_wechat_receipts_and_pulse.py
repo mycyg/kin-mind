@@ -6,7 +6,6 @@ from unittest.mock import Mock
 from uuid import UUID
 
 import pytest
-
 from eventmem.core import Engine
 from eventmem.core.db import dumps
 from eventmem.core.models import Scope, SourceInput
@@ -110,7 +109,7 @@ def test_exchange_seals_only_the_item_read_by_the_helper(tmp_path, monkeypatch, 
     assert len(stored) == 2 and stored[evidence_id] == observed
     assert stored["wechat_" + UUID(int=2).hex]["version"] is None
     assert observed == {**CONTEXT, "evidence_id": evidence_id, "version": UUID(int=1).hex, "state": "observed",
-                        "locator": EVENT, "title": READ["title"], "adapter": "kin-wechat-reader-v1",
+                        "locator": EVENT, "targets": ["wxev_demo"], "title": READ["title"], "adapter": "kin-wechat-reader-v1",
                         "tool": "read_wechat_archive", "observed_at": READ["at"], "excerpt": text[:dsh.EXCERPT_CHARS]}
     assert observed["excerpt"] == text[:dsh.EXCERPT_CHARS]
     if url == UNREAD:
@@ -220,9 +219,21 @@ def test_exploration_stores_only_verified_observations_and_routes_pulse_to_compu
 
     def runner(executable, topic, directory, **options):
         seen.append((topic, options))
+        reads = []
+        if target == "computer":
+            from kin_mind.wechat_archive import service
+            store = service._archive(mind.engine.db.root)
+            cid = store.register_conversations([{"platform_key": "synthetic", "kind": "group", "display_name": "demo"}])[0].internal_id
+            store.set_tier(cid, "memory")
+            with store._connect() as db:
+                db.execute("""INSERT INTO wx_events(id,conv_id,title,summary,conv_ids_json)
+                              VALUES('wxev_demo',?,'fixture','excerpt',?)""", (cid, dumps([cid])))
+            original = service.observe(mind.engine, mind.scope, {"event_id": "wxev_demo", "text": READ["text"]},
+                                       session=directory.name)
+            reads.append({**READ, "source_ids": original["source_ids"]})
         answer = {"state": "complete", "session": "synthetic",
                   "text": dumps(findings(EVENT) if target == "computer" else {**findings(EVENT), "sources": []}),
-                  "wechat_reads": [READ] if target == "computer" else []}
+                  "wechat_reads": reads}
         output = dsh.run_exploration(topic, directory, exchange=relay_exchange(monkeypatch, directory, topic, answer),
                                      continuation={"attempt": 1}, **options)
         stale = dsh._wechat_receipt({**READ, "text": "unverified"}, {"execution_id": directory.name, "attempt": 1})
@@ -246,14 +257,16 @@ def test_exploration_stores_only_verified_observations_and_routes_pulse_to_compu
     assert report["result"]["sources"][0]["receipt"]["evidence_id"] == receipt["evidence_id"]
     assert READ["text"] not in (tmp_path / "jobs" / report["id"] / "wechat-observations.json").read_text()
     stored = mind.engine.source(sid)
-    assert stored["namespace"] == "kin-wechat-observation" and stored["key"] == receipt["evidence_id"]
+    assert stored["namespace"] == "kin-wechat-observation" and receipt["source_ids"] == [sid]
+    assert stored["key"] != receipt["evidence_id"] and stored["metadata"]["targets"] == ["wxev_demo"]
     assert origin_of(stored["namespace"]) == stored["evidence_label"] == "observation"
     assert stored["authority"] == "document" and stored["extract"] is False
     assert stored["session"] == report["id"] and stored["metadata"]["host_event"] == "wechat-observation"
     assert stored["metadata"]["knowledge_basis"] == "external_source"
     assert {"source_id": sid} in mind.engine.source(report["source_id"])["derived_from"]
-    assert json.loads(mind.engine.source(sid, content=True).read_text()) == {
-        k: receipt[k] for k in ("locator", "title", "version", "excerpt", "tool", "adapter")}
+    assert json.loads(mind.engine.source(sid, content=True).read_text()) == [
+        {"event_id": "wxev_demo", "text": READ["text"]}]
+    assert receipt["excerpt"] == READ["text"] and receipt["locator"] == EVENT
 
 
 def test_pulse_only_changes_the_volatile_block_after_workspace_activity():
@@ -467,3 +480,290 @@ def test_computer_exploration_allows_wechat_only_and_supports_actionable_work(wo
     assert out["state"] == "complete"
     assert seen["options"].get("wechat_archive_enabled") is True
     assert out["result"]["actionable_work"] == "生成核对表"
+
+
+@pytest.mark.parametrize("change", ["purge", "off", "delete_one", "missing_ids", "keep"])
+def test_exploration_reuses_all_query_observations_or_discards_late_output(world, tmp_path, change):
+    from test_wechat_events import GROUP, NOW, PEER, PRIVATE, _memory, _message
+
+    from kin_mind.wechat_archive import service
+
+    mind, source = world
+    root = mind.engine.db.root
+    store = _memory(root)
+    store.register_conversations([{"platform_key": PEER, "display_name": "other", "kind": "p2p"}])
+    store.set_tier(PRIVATE, "query")
+    marker = "discardedwxexcerpt"
+    for cid in (GROUP, PRIVATE):
+        store.upsert_messages(cid, [_message(1, NOW, marker if cid == GROUP else "other", conv_id=cid)])
+    mind.manage_desire(DesireChange(command_id="wish", agent_version="test-v1", expected_revision=1,
+        evidence_ids=[source("question")], action="create", kind="explore", exploration_target="computer",
+        content="Review", topic="synthetic", strength=80, reason="Review requested",
+        expires_at=(datetime.now(timezone.utc) + timedelta(days=1)).isoformat(), completion="Report"))
+    origins = {}
+
+    def runner(executable, topic, directory, **options):
+        result = service.query(root, {"op": "search", "record_observation": True,
+                                      "config": {"_scope": mind.scope.model_dump()}}, engine=mind.engine)
+        origins.update({o["conv_id"]: o["source_id"] for o in result["observations"]})
+        assert set(origins) == {GROUP, PRIVATE}
+        read = {**READ, "locator": f"wechat://thread/{GROUP}/latest", "text": dumps(result["hits"])}
+        if change != "missing_ids":
+            read["observation_source_ids"] = result["source_ids"]
+        receipt = dsh._wechat_receipt(read, {"execution_id": directory.name, "attempt": 1})
+        if change == "purge":
+            service.purge(root, engine=mind.engine, scope=mind.scope, conv_id=GROUP)
+        elif change == "off":
+            service.set_tier(root, GROUP, "off")
+        elif change == "delete_one":
+            mind.engine.delete(origins[GROUP])
+        if change in {"purge", "off"}:
+            assert not service.observe(mind.engine, mind.scope, {"hits": result["hits"]})["source_ids"]
+        return {"state": "complete", "result": {**findings(read["locator"]), "summary": marker},
+                "wechat_observations": [receipt], "checkpoint": {"partial_findings": marker}}
+
+    result = Explorations(mind).run(None, tmp_path / "jobs", "test-v1", runner=runner, wechat_archive_enabled=True)
+    with mind.engine.db.connect() as db:
+        live = {r[0] for r in db.execute("SELECT id FROM sources WHERE namespace='kin-wechat-observation' AND deleted=0")}
+        stored = db.execute("SELECT data FROM mind_explorations WHERE id=?", (result["id"],)).fetchone()[0]
+    assert live == (set(origins.values()) - ({origins[GROUP]} if change in {"purge", "delete_one"} else set()))
+    if change == "keep":
+        assert result["state"] == "complete" and set(result["observation_ids"]) == live
+        assert live <= {ref.get("source_id") for ref in mind.engine.source(result["source_id"])["derived_from"]}
+        deleted = service.purge(root, engine=mind.engine, scope=mind.scope, conv_id=GROUP)
+        assert result["source_id"] in deleted["deleted_source_ids"]
+        with mind.engine.db.connect() as db:
+            assert marker not in db.execute("SELECT data FROM mind_explorations WHERE id=?", (result["id"],)).fetchone()[0]
+    else:
+        assert result["state"] == "failed" and result["result"] is None
+        assert marker not in stored + dumps(result) + mind.engine.source(result["source_id"], content=True).read_text()
+
+
+def test_held_checkpoint_revalidates_wechat_before_resumed_report(world, tmp_path):
+    from test_wechat_events import GROUP, NOW, _memory, _message
+
+    from kin_mind.wechat_archive import service
+
+    mind, source = world
+    root = mind.engine.db.root
+    store = _memory(root)
+    marker = "checkpointfixture"
+    store.upsert_messages(GROUP, [_message(1, NOW, marker)])
+    mind.manage_desire(DesireChange(command_id="resume", agent_version="test-v1", expected_revision=1,
+        evidence_ids=[source("question")], action="create", kind="explore", exploration_target="computer",
+        content="Review", topic="synthetic", strength=80, reason="Review requested",
+        expires_at=(datetime.now(timezone.utc) + timedelta(days=1)).isoformat(), completion="Report"))
+
+    def runner(executable, topic, directory, **options):
+        if options.get("continuation"):
+            service.purge(root, engine=mind.engine, scope=mind.scope, conv_id=GROUP)
+            return {"state": "complete", "result": {**findings(EVENT), "summary": marker}}
+        result = service.query(root, {"op": "thread", "conv_id": GROUP, "record_observation": True,
+                                      "config": {"_scope": mind.scope.model_dump()}}, engine=mind.engine)
+        receipt = dsh._wechat_receipt({**READ, "locator": f"wechat://thread/{GROUP}/latest",
+                                      "source_ids": result["source_ids"], "text": marker},
+                                     {"execution_id": directory.name, "attempt": 1})
+        return {"state": "preempted", "wechat_observations": [receipt],
+                "checkpoint": {"attempt": 1, "partial_findings": {"summary": marker}, "gaps": [marker]}}
+
+    runner.wants_continuation = True
+    explorer = Explorations(mind)
+    first = explorer.run(None, tmp_path / "jobs", "test-v1", runner=runner, wechat_archive_enabled=True)
+    assert first["state"] == "preempted" and first["checkpoint"]["wechat_source_ids"] == first["observation_ids"]
+    with mind.engine.db.connect(write=True) as db:
+        db.execute("UPDATE mind_action_events SET state='complete' WHERE kind='exploration-result'")
+    second = explorer.run(None, tmp_path / "jobs", "test-v1", runner=runner, wechat_archive_enabled=True)
+    assert second["state"] == "failed" and second["result"] is None and marker not in dumps(second), second
+    with mind.engine.db.connect() as db:
+        assert all(marker not in row[0] for row in db.execute("SELECT data FROM mind_explorations"))
+
+
+@pytest.mark.parametrize("status", ["resolved", "archived"])
+def test_exploration_allows_resolved_and_archived_wechat_events(world, tmp_path, status):
+    from test_wechat_events import GROUP, _memory
+
+    from kin_mind.wechat_archive import service
+
+    mind, source = world
+    root = mind.engine.db.root
+    store = _memory(root)
+    store.ensure_event_schema()
+    event_id = f"wxev_{status}_hist"
+    with store._connect() as db:
+        db.execute(
+            """INSERT INTO wx_events(id,conv_id,title,summary,status,conv_ids_json)
+               VALUES(?,?,?,?,?,?)""",
+            (event_id, GROUP, f"历史事件-{status}", "已完成归档", status, dumps([GROUP])),
+        )
+    mind.manage_desire(DesireChange(
+        command_id=f"wish-{status}", agent_version="test-v1", expected_revision=1,
+        evidence_ids=[source("question")], action="create", kind="explore", exploration_target="computer",
+        content="Review historical event", topic="synthetic", strength=80, reason="Check history",
+        expires_at=(datetime.now(timezone.utc) + timedelta(days=1)).isoformat(), completion="Report",
+    ))
+
+    def runner(executable, topic, directory, **options):
+        queried = service.query(
+            root,
+            {"op": "event_detail", "event_id": event_id, "record_observation": True,
+             "config": {"_scope": mind.scope.model_dump()}},
+            engine=mind.engine,
+        )
+        locator = f"wechat://event/{event_id}"
+        receipt = dsh._wechat_receipt(
+            {**READ, "locator": locator, "title": queried["event"]["title"],
+             "text": dumps(queried["event"]), "source_ids": queried["source_ids"]},
+            {"execution_id": directory.name, "attempt": 1},
+        )
+        return {"state": "complete", "result": findings(locator), "wechat_observations": [receipt]}
+
+    report = Explorations(mind).run(None, tmp_path / "jobs", "test-v1", runner=runner, wechat_archive_enabled=True)
+    assert report["state"] == "complete", report
+    assert report["result"] is not None
+    assert len(report["observation_ids"]) == 1
+
+
+def test_standalone_observe_rejects_tombstoned_message_after_reauthorize(world):
+    from test_wechat_events import GROUP, NOW, _memory, _message
+
+    from kin_mind.wechat_archive import service
+
+    mind, _ = world
+    root = mind.engine.db.root
+    store = _memory(root)
+    store.upsert_messages(GROUP, [_message(7, NOW, "synthetic-secret-msg", conv_id=GROUP)])
+    stale_query = service.query(
+        root,
+        {"op": "thread", "conv_id": GROUP, "config": {"_scope": mind.scope.model_dump()}},
+        engine=mind.engine,
+    )
+    assert len(stale_query["messages"]) == 1
+    service.purge(root, engine=mind.engine, scope=mind.scope, conv_id=GROUP)
+    service.set_tier(root, GROUP, "query")
+    reobserved = service.observe(mind.engine, mind.scope, stale_query, session="late-observe")
+    assert reobserved == {"source_ids": [], "observations": []}
+    # Un-indexed temporary history message read before purge is also rejected after re-authorization.
+    stale_history = {"conv_id": GROUP, "messages": [{"conv_id": GROUP, "msg_id": "wxmsg_unindexed_hist", "text": "old-history"}]}
+    assert service.observe(mind.engine, mind.scope, stale_history, session="late-history") == {"source_ids": [], "observations": []}
+    # A freshly synced message after re-authorization is accepted.
+    store.upsert_messages(GROUP, [_message(8, NOW + 60, "fresh-post-purge", conv_id=GROUP)])
+    fresh_query = service.query(root, {"op": "thread", "conv_id": GROUP, "config": {"_scope": mind.scope.model_dump()}}, engine=mind.engine)
+    assert len(service.observe(mind.engine, mind.scope, fresh_query, session="fresh-observe")["source_ids"]) == 1
+    with mind.engine.db.connect() as db:
+        count = db.execute("SELECT count(*) FROM sources WHERE namespace='kin-wechat-observation' AND deleted=0").fetchone()[0]
+    assert count == 1
+
+
+def test_exploration_tracks_pulse_and_list_observations_for_erasure(world, tmp_path, monkeypatch):
+    from test_wechat_events import GROUP, _memory
+
+    from kin_mind.wechat_archive import service
+
+    mind, source = world
+    root = mind.engine.db.root
+    store = _memory(root)
+    store.ensure_event_schema()
+    with store._connect() as db:
+        db.execute(
+            """INSERT INTO wx_events(id,conv_id,title,summary,status,conv_ids_json)
+               VALUES('wxev_pulse_live',?,'脉搏事件','进行中核对','ongoing',?)""",
+            (GROUP, dumps([GROUP])),
+        )
+    live_pulse = {"active_events": [{"event_id": "wxev_pulse_live", "title": "脉搏事件", "status": "ongoing"}]}
+
+    # Case 1: Pulse event purged mid-run withholds exploration output even when helper made zero bridge calls.
+    mind.manage_desire(DesireChange(
+        command_id="wish-pulse-purge", agent_version="test-v1", expected_revision=1,
+        evidence_ids=[source("q-pulse")], action="create", kind="explore", exploration_target="computer",
+        content="Check pulse", topic="synthetic", strength=80, reason="Pulse check",
+        expires_at=(datetime.now(timezone.utc) + timedelta(days=1)).isoformat(), completion="Report",
+    ))
+
+    def runner_purge_pulse(executable, topic, directory, **options):
+        assert topic.get("wechat_events_pulse") == live_pulse
+        service.purge(root, engine=mind.engine, scope=mind.scope, event_id="wxev_pulse_live")
+        return {"state": "complete", "result": {**findings(EVENT), "summary": "pulseleaked", "sources": []}}
+
+    failed = Explorations(mind).run(
+        None, tmp_path / "jobs1", "test-v1", runner=runner_purge_pulse,
+        workspace_roots=[tmp_path], wechat_events_pulse=live_pulse,
+    )
+    assert failed["state"] == "failed" and failed["result"] is None
+    assert "pulseleaked" not in dumps(failed)
+
+    # Case 2: Non-citable list read still binds source_ids to derived_from without making wechat://list citable.
+    with mind.engine.db.connect(write=True) as db:
+        db.execute("UPDATE mind_action_events SET state='complete' WHERE kind='exploration-result'")
+    service.set_tier(root, GROUP, "query")
+    mind.manage_desire(DesireChange(
+        command_id="wish-list-dep", agent_version="test-v1", expected_revision=mind.read()["revision"],
+        evidence_ids=[source("q-list")], action="create", kind="explore", exploration_target="computer",
+        content="Check groups", topic="synthetic", strength=80, reason="List check",
+        expires_at=(datetime.now(timezone.utc) + timedelta(days=1)).isoformat(), completion="Report",
+    ))
+    list_marker = "listderivedexcerpt"
+
+    def runner_list(executable, topic, directory, **options):
+        queried = service.query(
+            root,
+            {"op": "list", "record_observation": True, "config": {"_scope": mind.scope.model_dump()}},
+            engine=mind.engine,
+        )
+        list_read = {
+            "call": "read-list", "locator": f"wechat://list/{GROUP}", "title": "demo",
+            "text": dumps(queried), "at": READ["at"], "source_ids": queried["source_ids"],
+        }
+        answer = {"state": "complete", "session": "synthetic",
+                  "text": dumps({**findings(EVENT), "summary": list_marker, "sources": []}),
+                  "wechat_reads": [list_read]}
+        out = dsh.run_exploration(topic, directory, exchange=relay_exchange(monkeypatch, directory, topic, answer), **options)
+        assert "wechat_observations" not in out
+        assert out["wechat_source_ids"] == queried["source_ids"]
+        assert "wechat" not in out["rejected_tool_receipts"]
+        return out
+
+    completed = Explorations(mind).run(
+        None, tmp_path / "jobs2", "test-v1", runner=runner_list, model=dsh.MODEL, wechat_archive_enabled=True,
+    )
+    assert completed["state"] == "complete", completed
+    purged = service.purge(root, engine=mind.engine, scope=mind.scope, conv_id=GROUP)
+    assert completed["source_id"] in purged["deleted_source_ids"]
+    with mind.engine.db.connect() as db:
+        row = db.execute("SELECT data FROM mind_explorations WHERE id=?", (completed["id"],)).fetchone()[0]
+    assert list_marker not in row
+
+
+def test_stale_pulse_with_closed_event_is_not_injected_into_exploration(world, tmp_path):
+    from test_wechat_events import GROUP, _memory
+
+    mind, source = world
+    root = mind.engine.db.root
+    store = _memory(root)
+    store.ensure_event_schema()
+    with store._connect() as db:
+        db.execute(
+            """INSERT INTO wx_events(id,conv_id,title,summary,status,conv_ids_json)
+               VALUES('wxev_closed_pulse',?,'已结束议题','已闭环','resolved',?)""",
+            (GROUP, dumps([GROUP])),
+        )
+    stale_pulse = {"active_events": [{"event_id": "wxev_closed_pulse", "title": "已结束议题", "status": "ongoing"}]}
+    mind.manage_desire(DesireChange(
+        command_id="wish-stale-pulse", agent_version="test-v1", expected_revision=1,
+        evidence_ids=[source("q-stale")], action="create", kind="explore", exploration_target="computer",
+        content="Check workspace", topic="synthetic", strength=80, reason="Workspace check",
+        expires_at=(datetime.now(timezone.utc) + timedelta(days=1)).isoformat(), completion="Report",
+    ))
+    seen = {}
+
+    def runner(executable, topic, directory, **options):
+        seen["topic"] = topic
+        seen["options"] = options
+        return {"state": "complete", "result": {**findings(EVENT), "sources": []}}
+
+    out = Explorations(mind).run(
+        None, tmp_path / "jobs", "test-v1", runner=runner,
+        workspace_roots=[tmp_path], wechat_events_pulse=stale_pulse,
+    )
+    assert out["state"] == "complete"
+    assert "wechat_events_pulse" not in seen["topic"]
+    assert "wechat_events_pulse" not in seen["options"]

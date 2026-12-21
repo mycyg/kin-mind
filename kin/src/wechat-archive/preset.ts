@@ -49,7 +49,7 @@ export function apply(ctx: Context) {
       parameters: {
         event_id: { type: 'string', description: '微信事件编号' },
         query: { type: 'string', description: '关键词或项目名' },
-        status: { type: 'string', enum: ['ongoing', 'pending', 'resolved', 'all'] },
+        status: { type: 'string', enum: ['ongoing', 'pending', 'resolved', 'archived', 'all'] },
         ...range,
       },
       output,

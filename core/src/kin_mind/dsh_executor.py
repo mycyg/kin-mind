@@ -44,6 +44,7 @@ from .source_ledger import (
     validate_continuation_sources,
     verified_sources,
     verify_citations,
+    wechat_targets,
 )
 from .source_ledger import summary as ledger_summary
 
@@ -353,11 +354,22 @@ def run_exploration(topic, directory, *, exchange, budget_seconds=1200, canceled
         entry, execution_id=directory.name, attempt=attempt)]
     rejected_computer_receipts -= len(computer_observations)
     # A run canceled before dispatch or before the relay answered has no host-attested reads.
-    wechat_observations = context.observations("wechat") if state != "preempted" or thread_id else []
-    rejected_wechat_receipts = len(wechat_observations)
-    wechat_observations = [entry for entry in wechat_observations if valid_wechat_receipt(
+    raw_wechat = context.observations("wechat") if state != "preempted" or thread_id else []
+    wechat_source_ids = sorted({
+        sid for entry in raw_wechat
+        for sid in (entry.get("source_ids") or ())
+        if isinstance(sid, str) and sid
+    })
+    wechat_observations = [entry for entry in raw_wechat if valid_wechat_receipt(
         entry, execution_id=directory.name, attempt=attempt)]
-    rejected_wechat_receipts -= len(wechat_observations)
+    rejected_wechat_receipts = sum(
+        1 for entry in raw_wechat
+        if entry not in wechat_observations
+        and not (
+            str(entry.get("locator") or "").startswith(("wechat://list/", "wechat://query/"))
+            and entry.get("source_ids")
+        )
+    )
     # The run's source ledger: citable receipts vs merely-mentioned locators.
     ledger = build_ledger(topic, web_observations=web_observations, computer_observations=computer_observations,
                           wechat_observations=wechat_observations, continuation=continuation,
@@ -528,6 +540,7 @@ def run_exploration(topic, directory, *, exchange, budget_seconds=1200, canceled
         **({"web_observations": web_observations} if web_observations else {}),
         **({"computer_observations": computer_observations} if computer_observations else {}),
         **({"wechat_observations": wechat_observations} if wechat_observations else {}),
+        **({"wechat_source_ids": wechat_source_ids} if wechat_source_ids else {}),
         **({"checkpoint": checkpoint} if checkpoint else {}),
         # The one text-only correction, paid or not, is part of this attempt's record (K2-08).
         **({"final_repair": final_repair} if final_repair else {}),
@@ -681,6 +694,9 @@ def _file_receipt(read, context):
 
 def _wechat_receipt(read, context):
     locator = str(read.get("locator") or "")
+    ids = read.get("source_ids", read.get("observation_source_ids"))
     return _capture("wechat", read, context, observed=bool(str(read.get("text") or "").strip() and valid_wechat_locator(locator)),
-                    locator=locator, adapter="kin-wechat-reader-v1", tool="read_wechat_archive",
+                    locator=locator, targets=wechat_targets(read),
+                    **({"source_ids": ids} if ids is not None else {}),
+                    adapter="kin-wechat-reader-v1", tool="read_wechat_archive",
                     title=str(read.get("title") or ""), observed_at=read.get("at"))

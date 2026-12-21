@@ -352,6 +352,7 @@ if (import.meta.main) describe('WeChat archive settings', () => {
         if (url === root + '/config') {
           const { keyHex, clearKey, ...fields } = body
           config = { ...config, ...fields, hasKey: clearKey ? false : !!keyHex || config.hasKey }
+          if (keyHex || clearKey) delete config.credentialError
           return ok({ saved: true, config })
         }
         if (url === root + '/tier') {
@@ -364,11 +365,13 @@ if (import.meta.main) describe('WeChat archive settings', () => {
         }
         if (url === root + '/event/update') {
           const event = events.find((item) => item.event_id === body.eventId)
-          Object.assign(event, {
-            title: body.title, status: body.status, summary: body.summary, revision: event.revision + 1,
-            open_items: body.openItems, key_decisions: body.keyDecisions, timeline: [...body.timeline],
-          })
-          if (body.addProgress) event.timeline.push({ at: '2026-06-12T08:30:00Z', ...body.addProgress })
+          if (body.expectedRevision !== event.revision) return { ok: false, status: 409, json: async () => ({ error: 'Conflict' }) }
+          for (const key of ['title', 'status', 'summary']) if (key in body) event[key] = body[key]
+          if (body.timeline) event.timeline = [...body.timeline]
+          if (body.openItems) event.open_items = body.openItems
+          if (body.keyDecisions) event.key_decisions = body.keyDecisions
+          event.revision++
+          if (body.addProgress) (event.timeline ??= []).push({ at: '2026-06-12T08:30:00Z', ...body.addProgress })
           return ok({ ok: true, event })
         }
         if (url === root + '/event/merge') {
@@ -380,7 +383,7 @@ if (import.meta.main) describe('WeChat archive settings', () => {
           status.last_eventize_at = at
           status.stats.pending_episodes = 0
           events[0].summary = '已整理出新进展'
-          return ok({ ok: true })
+          return ok({ ok: true, report: { events_updated: 1, warnings: [] } })
         }
         if (url === root + '/sync') return ok({ synced: true })
         if (url === root + '/backfill') return ok({ ok: true })
@@ -458,7 +461,7 @@ if (import.meta.main) describe('WeChat archive settings', () => {
     const secret = 'ab'.repeat(32)
     status.last_error = '示例错误 ' + secret
     await mount()
-    assert.match(textOf(app.tree), /密钥已配置（仅本地 0600 保存）/)
+    assert.match(textOf(app.tree), /系统凭据库.*环境凭据.*不会回显.*密钥已配置/s)
     assert.equal(password().props.value ?? password().props.defaultValue ?? password().hostObj.value, '')
     assert.ok(!textOf(app.tree).includes(secret))
     assert.deepEqual(gets, [root + '/config', root + '/status'])
@@ -569,7 +572,8 @@ if (import.meta.main) describe('WeChat archive settings', () => {
     assert.equal(field(app.tree, '事件整理间隔').props.value, 45)
   })
 
-  it('filters recent events by status and search together, and resets both filters', async () => {
+  it('filters recent events by status and search together, and resets both filters', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
     events.push({ ...events[0], event_id: 'e2', title: '打印样张', status: 'pending', summary: '测试纸张 & 色彩' })
     await mount()
     await click('近期微信事件')
@@ -577,14 +581,28 @@ if (import.meta.main) describe('WeChat archive settings', () => {
     await click('待处理')
     assert.ok(row('打印样张'))
     assert.equal(row('样刊校对'), undefined)
+    const before = gets.length
+    await change(search, '封')
+    t.mock.timers.tick(200)
     await change(search, '封面')
+    t.mock.timers.tick(299)
+    await app.flush()
+    assert.equal(search.props.value, '封面')
+    assert.equal(gets.length, before)
+    t.mock.timers.tick(1)
+    await app.flush()
+    assert.deepEqual(gets.slice(before), [root + '/events?limit=30&status=pending&query=' + encodeURIComponent('封面')])
     assert.match(textOf(app.tree), /没找到匹配的事件/)
     await click('全部')
     assert.ok(row('样刊校对'))
     assert.equal(row('打印样张'), undefined)
     await change(search, '纸张 & 色彩')
+    t.mock.timers.tick(300)
+    await app.flush()
     assert.ok(row('打印样张'))
     await change(search, '')
+    t.mock.timers.tick(300)
+    await app.flush()
     assert.ok(row('样刊校对'))
     assert.ok(row('打印样张'))
   })
@@ -624,7 +642,7 @@ if (import.meta.main) describe('WeChat archive settings', () => {
     assert.equal(posts.length, 0)
     await submit(form)
     assert.deepEqual(posts, [{ url: root + '/event/update', body: {
-      eventId: 'e1', title: '样刊复核', status: 'pending', summary: '等待复核。',
+      eventId: 'e1', expectedRevision: 3, title: '样刊复核', status: 'pending', summary: '等待复核。',
       keyDecisions: ['采用双栏', '换封底'], openItems: ['页码', '图注'], timeline: [timeline[0]],
       addProgress: { note: '已发复核稿' },
     } }])
@@ -647,7 +665,7 @@ if (import.meta.main) describe('WeChat archive settings', () => {
     assert.equal(posts.length, 0)
     await click('确认合并', form)
     assert.deepEqual(posts, [{ url: root + '/event/merge', body: {
-      sourceEventIds: ['e1'], targetEventId: 'e2', progressNote: '同一份校样',
+      sourceEventIds: ['e1'], targetEventId: 'e2', expectedRevision: 3, progressNote: '同一份校样',
     } }])
     assert.equal(row('样刊校对'), undefined)
     assert.ok(row('校样汇总'))
@@ -655,14 +673,16 @@ if (import.meta.main) describe('WeChat archive settings', () => {
   })
 
   it('organizes immediately and refreshes events and pending episode counters', async () => {
+    config.eventizeEnabled = false
     status.stats.pending_episodes = 4
     await mount()
     assert.match(textOf(app.tree), /待整理片段 4/)
     assert.doesNotMatch(textOf(app.tree), /上次整理/)
     await click('近期微信事件')
     await click('立即整理')
-    assert.deepEqual(posts, [{ url: root + '/eventize', body: {} }])
+    assert.deepEqual(posts, [{ url: root + '/eventize', body: { consolidate: true } }])
     assert.match(textOf(app.tree), /上次整理 .*已整理出新进展/s)
+    assert.match(textOf(app.tree), /更新 1 件/)
     assert.doesNotMatch(textOf(app.tree), /待整理片段/)
   })
 
@@ -684,5 +704,226 @@ if (import.meta.main) describe('WeChat archive settings', () => {
     await app.flush()
     assert.match(textOf(row('待印样张')), /刚整理的样张/)
     assert.equal(!!row('样刊校对'), false)
+  })
+
+  it('shows the image limit and keeps edits based on the last saved configuration', async () => {
+    await mount()
+    const limit = field(app.tree, '图片每日上限')
+    assert.deepEqual([limit.props.min, limit.props.max], [0, 200])
+    assert.match(textOf(app.tree), /图片每日上限（0–200 张）/)
+    await change(limit, '200')
+    await submit(findOne(app.tree, n => n.type === 'form'))
+    await change(field(app.tree, '同步间隔'), '12')
+    await submit(findOne(app.tree, n => n.type === 'form'))
+    assert.equal(posts[1].body.pollMinutes, 12)
+    assert.equal(posts[1].body.multimodal.imageDailyLimit, 200)
+    assert.equal(posts[1].body.dbDir, 'sample-db')
+    assert.ok(!('dbPath' in posts[1].body))
+  })
+
+  for (const clear of [false, true]) it('recovers an unreadable configured credential by ' + (clear ? 'clearing' : 'replacing') + ' it', async () => {
+    const secret = 'bc'.repeat(32)
+    config.credentialError = '示例凭据不可用 ' + secret
+    config.hasKey = false
+    if (clear) {
+      const original = globalThis.fetch
+      globalThis.fetch = async (url, init) => {
+        if (url === root + '/config' && !init.method) return { ok: false, status: 500, json: async () => ({ error: '凭据未配置' }) }
+        if (url === root + '/config?allowMissingKey=1') return ok({ config })
+        return original(url, init)
+      }
+    }
+    await mount()
+    assert.match(textOf(app.tree), /凭据无法读取/)
+    assert.ok(!textOf(app.tree).includes(secret))
+    assert.equal(field(app.tree, '同步间隔').props.value, 10)
+    assert.equal(password().hostObj.value, '')
+    if (clear) {
+      await click('清除密钥')
+      assert.equal(posts.length, 0)
+      await click('确认清除密钥')
+      assert.deepEqual(posts[0].body, { clearKey: true })
+    } else {
+      password().hostObj.value = secret
+      await submit(findOne(app.tree, n => n.type === 'form'))
+      assert.equal(posts[0].body.keyHex, secret)
+      assert.ok(!('credentialError' in posts[0].body))
+      assert.match(textOf(app.tree), /密钥已配置/)
+    }
+    assert.equal(password().hostObj.value, '')
+    assert.doesNotMatch(textOf(app.tree), /凭据无法读取/)
+    assert.ok(!textOf(app.tree).includes(secret))
+  })
+
+  it('can replace just the key when the configuration GET itself fails on credentials', async () => {
+    const original = globalThis.fetch
+    globalThis.fetch = async (url, init) => url.startsWith(root + '/config') && !init.method && !posts.length
+      ? { ok: false, status: 500, json: async () => ({ error: '系统凭据读取失败' }) } : original(url, init)
+    await mount()
+    assert.match(textOf(app.tree), /凭据无法读取/)
+    const secret = 'cd'.repeat(32)
+    password().hostObj.value = secret
+    await submit(findOne(app.tree, n => n.type === 'form'))
+    assert.deepEqual(posts, [{ url: root + '/config', body: { keyHex: secret } }])
+    assert.equal(password().hostObj.value, '')
+    assert.doesNotMatch(textOf(app.tree), /凭据读取失败|凭据无法读取/)
+    assert.equal(field(app.tree, '同步间隔').props.value, 10)
+  })
+
+  it('purges old messages without reauthorizing a disabled conversation', async () => {
+    conversations[0].tier = 'off'
+    await mount()
+    await click('会话白名单')
+    const chat = row('示例工作群')
+    assert.equal(findButton(chat, '补建历史'), undefined)
+    await click('清除', chat)
+    assert.deepEqual(posts, [])
+    await click('确认清除', chat)
+    assert.deepEqual(posts, [{ url: root + '/purge', body: { convId: 'c1' } }])
+  })
+
+  it('resolves and archives active events with the currently displayed revision only', async () => {
+    events.push({ ...events[0], event_id: 'e2', status: 'pending', title: '校样汇总' })
+    await mount()
+    await click('近期微信事件')
+    events[0].revision++
+    await click('展开详情', row('样刊校对'))
+    for (const name of ['样刊校对', '校样汇总']) {
+      assert.ok(findButton(row(name), '标为已解决'))
+      assert.ok(findButton(row(name), '归档'))
+    }
+    await click('标为已解决', row('样刊校对'))
+    await click('归档', row('校样汇总'))
+    assert.deepEqual(posts, [
+      { url: root + '/event/update', body: { eventId: 'e1', expectedRevision: 4, status: 'resolved' } },
+      { url: root + '/event/update', body: { eventId: 'e2', expectedRevision: 3, status: 'archived' } },
+    ])
+    assert.match(textOf(row('样刊校对')), /已解决/)
+    assert.match(textOf(row('校样汇总')), /已归档/)
+    for (const name of ['样刊校对', '校样汇总']) {
+      assert.equal(findButton(row(name), '标为已解决'), undefined)
+      assert.equal(findButton(row(name), '归档'), undefined)
+    }
+  })
+
+  it('refetches before editing, never falls back to old details and preserves a conflicted draft across refresh', async () => {
+    await mount()
+    await click('近期微信事件')
+    const item = () => row('样刊校对')
+    const form = () => findOne(item(), n => n.type === 'form')
+    await click('展开详情', item())
+    const original = globalThis.fetch
+    const detail = Promise.withResolvers()
+    globalThis.fetch = async () => detail.promise
+    await click('编辑', item())
+    assert.equal(form(), undefined)
+    detail.resolve({ ok: false, status: 503, json: async () => ({ error: '详情暂不可用' }) })
+    await app.flush()
+    assert.match(textOf(item()), /详情暂不可用/)
+    assert.equal(form(), undefined)
+    globalThis.fetch = original
+    events[0].revision++
+    events[0].summary = '新的批注'
+    await click('编辑', item())
+    assert.equal(field(form(), '摘要').props.value, '新的批注')
+    assert.equal(findButton(form(), '保存').props.disabled, true)
+    await submit(form())
+    assert.equal(posts.length, 0)
+    await change(field(form(), '标题'), '保留这份草稿')
+    events[0].revision++
+    await submit(form())
+    assert.deepEqual(posts[0], { url: root + '/event/update', body: {
+      eventId: 'e1', expectedRevision: 4, title: '保留这份草稿',
+    } })
+    assert.match(textOf(item()), /事件已更新.*草稿已保留/)
+    await click('立即同步')
+    assert.equal(field(form(), '标题').props.value, '保留这份草稿')
+    await click('取消', form())
+    await click('编辑', item())
+    await change(field(form(), '补充时间进展'), '更新进展')
+    await submit(form())
+    assert.deepEqual(posts.at(-1).body, { eventId: 'e1', expectedRevision: 5, addProgress: { note: '更新进展' } })
+  })
+
+  it('shows visible counts and warnings separately and reports skipped or partial manual organization', async () => {
+    config.eventizeEnabled = false
+    status.stats.events_visible = 0
+    status.warnings = ['事件整理未处理任何片段，已保留待整理内容']
+    const original = globalThis.fetch
+    let report = { eventize_skipped: true, warnings: ['模型暂不可用'] }
+    globalThis.fetch = (url, init) => url === root + '/eventize' ? ok({ report }) : original(url, init)
+    await mount()
+    assert.match(textOf(app.tree), /共 0 件/)
+    assert.match(textOf(app.tree), /已保留待整理内容/)
+    assert.doesNotMatch(textOf(app.tree), /上次同步出错了/)
+    await click('近期微信事件')
+    await click('立即整理')
+    assert.match(textOf(app.tree), /跳过.*模型暂不可用/)
+    assert.doesNotMatch(textOf(app.tree), /已整理/)
+    report = { events_created: 1, events_merged: 2, events_closed: 3, warnings: ['部分片段未处理'] }
+    await click('立即整理')
+    assert.match(textOf(app.tree), /新增 1 件.*合并 2 件.*关闭 3 件.*部分片段未处理/)
+  })
+
+  it('does not retry a corrupt config as a missing key or offer a replacement form', async () => {
+    const original = globalThis.fetch
+    const asked = []
+    globalThis.fetch = (url, init) => {
+      if (!url.startsWith(root + '/config')) return original(url, init)
+      asked.push(url)
+      return { ok: false, status: 500, json: async () => ({ error: '凭据配置损坏，请修复原文件后重载。' }) }
+    }
+    await mount()
+    assert.deepEqual(asked, [root + '/config'])
+    assert.match(textOf(app.tree), /凭据配置损坏/)
+    assert.equal(password(), undefined)
+    assert.ok(findButton(app.tree, '重试'))
+  })
+
+  it('reconfirms a new target revision and refreshes the list on merge conflict', async () => {
+    events.push({ ...events[0], event_id: 'e2', title: '目标', revision: 7 })
+    await mount()
+    await click('近期微信事件')
+    await click('合并到…', row('样刊校对'))
+    await click('合并')
+    events[1].revision++
+    await click('立即同步')
+    assert.equal(findButton(app.tree, '确认合并'), undefined)
+    await click('合并')
+    const original = globalThis.fetch
+    let sent
+    globalThis.fetch = (url, init) => {
+      if (url !== root + '/event/merge') return original(url, init)
+      sent = JSON.parse(init.body)
+      events[1].revision++
+      return { ok: false, status: 409, json: async () => ({ error: 'conflict' }) }
+    }
+    await click('确认合并')
+    assert.equal(sent.expectedRevision, 8)
+    assert.match(textOf(app.tree), /合并目标已更新.*刷新/)
+    assert.match(textOf(app.tree), /目标进行中第 9 版/)
+    assert.equal(findButton(app.tree, '确认合并'), undefined)
+  })
+
+  it('clears merge confirmation when a sync removes the selected target', async () => {
+    events.push({ ...events[0], event_id: 'e2', title: '样张' }, { ...events[0], event_id: 'e3', title: '印刷' })
+    await mount()
+    await click('近期微信事件')
+    await click('合并到…', row('样刊校对'))
+    const form = findOne(row('样刊校对'), n => n.type === 'form')
+    await change(field(form, '合并到'), 'e3')
+    await click('合并', form)
+    assert.ok(findButton(form, '确认合并'))
+    events.pop()
+    await click('立即同步')
+    assert.equal(field(form, '合并到').props.value, 'e2')
+    assert.equal(findButton(form, '确认合并'), undefined)
+    await click('合并', form)
+    events.pop()
+    await click('立即同步')
+    assert.equal(field(form, '合并到').props.value, '')
+    assert.equal(findButton(form, '确认合并'), undefined)
+    assert.equal(findButton(form, '合并').props.disabled, true)
+    assert.ok(posts.every(post => post.url === root + '/sync'))
   })
 })

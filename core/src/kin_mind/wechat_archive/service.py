@@ -4,21 +4,21 @@ from __future__ import annotations
 
 import fcntl
 import json
-from contextlib import contextmanager
-from functools import wraps
 import re
 import shutil
-import sys
 import time
+from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timezone
 from datetime import time as day_time
+from functools import wraps
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from eventmem.core.models import Scope
 
-from .adapters import create_adapter
+from .adapters import Wx4DirAdapter, _sort_key, create_adapter
 from .events import (
+    _VISIBLE,
     WeChatVectorIndex,
     build_episodes_for_conversation,
     build_pulse,
@@ -29,11 +29,13 @@ from .events import (
     search_events,
     update_event_manual,
 )
-from .models import WeChatSourceConfig, sanitize_platform_ids
+from .models import WeChatSourceConfig, message_id, sanitize_platform_ids
 from .multimodal import MultimodalEnricher
-from .store import WeChatArchiveStore
+from .sqlcipher4 import shadow_lock
+from .store import _UNSET, WeChatArchiveStore
 
-_PRIVATE = {"platform_key", "media_key", "local_id", "shard", "key_hex", "config"}
+_PRIVATE = {"platform_key", "media_key", "local_id", "shard", "key_hex", "config",
+            "media_locator", "_media_locator", "raw_msg_id", "raw_local_path", "server_id"}
 
 
 @contextmanager
@@ -101,7 +103,8 @@ def _public(value):
     if isinstance(value, str):
         return sanitize_platform_ids(value)
     if isinstance(value, dict):
-        return {_public(k): _public(v) for k, v in value.items() if k not in _PRIVATE}
+        return {_public(k): _public(v) for k, v in value.items() if k not in _PRIVATE
+                and not (k == "file_path" and value.get("kind") == "image" and v)}
     if isinstance(value, (list, tuple)):
         return [_public(v) for v in value]
     return value
@@ -163,7 +166,6 @@ def _conversation(c):
 
 
 def status(data_dir, config):
-    store = _archive(data_dir)
     options = _options(config)
     source = _source(options)
     enabled = options.get("enabled", True)
@@ -181,31 +183,46 @@ def status(data_dir, config):
                 and (Path(source.db_dir) / "export/wechat.db").is_file()
             )
         )
-    with store._connect() as db:
-        stats = dict(
-            db.execute("""SELECT
-            (SELECT count(*) FROM wx_conversations) conversations_total,
-            (SELECT count(*) FROM wx_conversations WHERE tier='query') conversations_query,
-            (SELECT count(*) FROM wx_conversations WHERE tier='memory') conversations_memory,
-            (SELECT count(*) FROM wx_messages) messages_indexed,
-            (SELECT count(*) FROM wx_episodes) episodes_total,
-            (SELECT count(*) FROM wx_events) events_total,
-            (SELECT count(*) FROM wx_events WHERE status IN ('ongoing','pending')) events_ongoing,
-            (SELECT count(*) FROM wx_file_links) file_links_total""").fetchone()
-        )
-    stats["pending_episodes"] = store.pending_episode_count()
+    store = _archive(data_dir) if (Path(data_dir) / "wechat-archive.sqlite3").is_file() else None
+    if store:
+        with store._connect() as db:
+            stats = dict(
+                db.execute(f"""SELECT
+                (SELECT count(*) FROM wx_conversations) conversations_total,
+                (SELECT count(*) FROM wx_conversations WHERE tier='query') conversations_query,
+                (SELECT count(*) FROM wx_conversations WHERE tier='memory') conversations_memory,
+                (SELECT count(*) FROM wx_messages) messages_indexed,
+                (SELECT count(*) FROM wx_episodes) episodes_total,
+                (SELECT count(*) FROM wx_events) events_total,
+                (SELECT count(*) FROM wx_events e WHERE {_VISIBLE}) events_visible,
+                (SELECT count(*) FROM wx_events e WHERE status IN ('ongoing','pending') AND {_VISIBLE}) events_ongoing,
+                (SELECT count(*) FROM wx_messages m JOIN wx_conversations c ON c.internal_id=m.conv_id
+                 WHERE c.tier!='off') messages_visible,
+                (SELECT count(*) FROM wx_episodes p JOIN wx_conversations c ON c.internal_id=p.conv_id
+                 WHERE c.tier='memory') episodes_visible,
+                (SELECT count(*) FROM wx_file_links f JOIN wx_conversations c ON c.internal_id=f.conv_id
+                 WHERE c.tier!='off') file_links_visible,
+                (SELECT count(*) FROM wx_file_links) file_links_total""").fetchone()
+            )
+        stats["pending_episodes"] = store.pending_episode_count()
+    else:
+        stats = dict.fromkeys(("conversations_total", "conversations_query", "conversations_memory",
+                              "messages_indexed", "messages_visible", "episodes_total", "episodes_visible",
+                              "events_total", "events_visible", "events_ongoing", "file_links_total",
+                              "file_links_visible", "pending_episodes"), 0)
     return _public(
         {
             "enabled": enabled,
             "adapter": source.adapter,
             "ready": enabled and ready,
             "key_configured": key,
-            "last_sync_at": store.meta("last_sync_at"),
-            "last_eventize_at": store.meta("last_eventize_at"),
-            "last_consolidate_at": store.meta("last_consolidate_at"),
-            "last_error": store.meta("last_error") or None,
+            "last_sync_at": store and store.meta("last_sync_at"),
+            "last_eventize_at": store and store.meta("last_eventize_at"),
+            "last_consolidate_at": store and store.meta("last_consolidate_at"),
+            "last_error": store and store.meta("last_error") or None,
+            "warnings": json.loads(store.meta("last_warnings") or "[]") if store else [],
             "stats": stats,
-            "pulse": build_pulse(store),
+            "pulse": store and build_pulse(store),
         }
     )
 
@@ -219,33 +236,50 @@ def discover(data_dir, config):
 
 
 @_serialized
-def set_tier(data_dir, conv_id, tier, linked_person_id=None):
+def set_tier(data_dir, conv_id, tier, linked_person_id=_UNSET):
     _archive(data_dir).set_tier(conv_id, tier, linked_person_id)
     return _public({"ok": True, "conv_id": conv_id, "tier": tier})
 
 
-def _import(store, adapter, conv_id, options, window, *, now_ts=None):
-    key = store.get_platform_key(conv_id)
-    cursor = store.get_cursor(conv_id)
+def _import(store, adapter, conv_id, options, window, *, now_ts, commit_lock):
+    with commit_lock():
+        key = store.get_platform_key(conv_id)
+        cursor = store.get_cursor(conv_id)
+        since = _bound(store.history_start(conv_id), options)
+    added = 0
     if window:
         start, end = window
-        history = adapter.search_history(key, conv_id, start_ts=start, end_ts=end, limit=sys.maxsize)
-        added = store.upsert_messages(conv_id, store.unpurged(conv_id, history, new_only=True))
-        # A disjoint backfill is not proof that the gap after it has been indexed.
-        boundary = _bound(store.history_start(conv_id), options)
-        if boundary is not None and start < boundary <= end + 1:
-            store.update_cursor(conv_id, cursor, _iso(start))
+        with closing(adapter.history_pages(key, conv_id, start_ts=start, end_ts=end)) as pages:
+            while True:
+                with commit_lock(shared=True):
+                    page = next(pages, None)
+                if page is None:
+                    break
+                with commit_lock():
+                    store.fill_file_locators(conv_id, page)
+                    added += store.upsert_messages(conv_id, store.unpurged(conv_id, page, new_only=True))
+        # Only a fully imported, contiguous window extends the history boundary.
+        if since is not None and start < since <= end + 1:
+            with commit_lock():
+                store.update_cursor(conv_id, cursor, _iso(start))
         return added
-    since = _bound(store.history_start(conv_id), options)
     if since is None:
-        since = (
-            int(time.time() if now_ts is None else now_ts) - int(options.get("backfill_days", 30)) * 86400
-        )
-    added = 0
+        since = int(time.time() if now_ts is None else now_ts) - int(options.get("backfill_days", 30)) * 86400
+    with commit_lock():
+        # Old files may already be behind the incremental cursor.
+        missing = store.missing_file_locators(conv_id)
+    if missing:
+        with commit_lock(shared=True):
+            located = list(adapter.locate_files(key, conv_id, missing))
+        with commit_lock():
+            store.fill_file_locators(conv_id, located)
     while True:
-        messages, updated = adapter.fetch_incremental(key, cursor, since_ts=since, limit=500)
-        added += store.upsert_messages(conv_id, store.unpurged(conv_id, messages, new_only=True))
-        store.update_cursor(conv_id, updated, _iso(since) if not cursor else None)
+        with commit_lock():
+            messages, updated = adapter.fetch_incremental(key, cursor, since_ts=since, limit=500)
+            if missing:
+                store.fill_file_locators(conv_id, messages)
+            added += store.upsert_messages(conv_id, store.unpurged(conv_id, messages, new_only=True))
+            store.update_cursor(conv_id, updated, _iso(since) if not cursor else None)
         if len(messages) < 500 or cursor == updated:
             return added
         cursor = updated
@@ -270,10 +304,11 @@ def _eventize_archive(
     conv_id=None,
     consolidate=None,
     commit_lock=None,
+    media_warnings=(),
 ):
     minutes = max(0, int(options.get("eventize_minutes", 30)))
-    if not options.get("eventize_enabled", True) or (
-        not force and not _due(store.meta("last_eventize_at"), now, minutes)
+    if not force and (
+        not options.get("eventize_enabled", True) or not _due(store.meta("last_eventize_at"), now, minutes)
     ):
         return {
             "eventize_skipped": True,
@@ -299,32 +334,43 @@ def _eventize_archive(
     )
     result.update(eventize_skipped=False, events_closed=0)
     stamp = _iso(now)
-    store.set_meta(last_eventize_at=stamp)
-    automatic = options.get("auto_consolidate", True)
-    if not automatic and not consolidate:
-        return result
-    created = int(store.meta("events_since_consolidate") or 0) + result["events_created"]
-    store.set_meta(events_since_consolidate=str(created))
-    if consolidate is False or (consolidate_fn is None and (engine is None or propose_fn is not None)):
-        return result
-    interval = max(0, int(options.get("consolidate_minutes", 240)))
-    if not (consolidate or created >= 6 or _due(store.meta("last_consolidate_at"), now, interval)):
-        return result
-    if len(search_events(store, status="active", limit=2)) < 2:
-        return result
-    merged = consolidate_events(
-        store,
-        engine=engine,
-        propose_fn=consolidate_fn,
-        vector_index=vectors,
-        commit_lock=commit_lock,
-    )
-    result["events_merged"] += merged["events_merged"]
-    result["events_closed"] = merged["events_closed"]
-    result["warnings"].extend(merged["warnings"])
-    if not merged["warnings"]:
-        store.set_meta(last_consolidate_at=stamp, events_since_consolidate="0")
+    meta = {}
+    if options.get("auto_consolidate", True) or consolidate:
+        created = int(store.meta("events_since_consolidate") or 0) + result["events_created"]
+        meta["events_since_consolidate"] = str(created)
+        interval = max(0, int(options.get("consolidate_minutes", 240)))
+        available = consolidate_fn is not None or (engine is not None and propose_fn is None)
+        if available and consolidate is not False and (
+            consolidate or created >= 6 or _due(store.meta("last_consolidate_at"), now, interval)
+        ) and search_events(store, status="active", limit=1):
+            merged = consolidate_events(
+                store, engine=engine, propose_fn=consolidate_fn, vector_index=vectors,
+                commit_lock=commit_lock,
+            )
+            result["events_merged"] += merged["events_merged"]
+            result["events_closed"] = merged["events_closed"]
+            result["warnings"].extend(merged["warnings"])
+            if not merged["warnings"]:
+                meta.update(last_consolidate_at=stamp, events_since_consolidate="0")
+    if not result["warnings"] and not media_warnings:
+        meta["last_eventize_at"] = stamp
+    if meta:
+        with commit_lock() if commit_lock else nullcontext():
+            store.set_meta(**meta)
     return result
+
+
+def _batch_lock(store, engine):
+    generation = store.meta("purge_generation")
+
+    @contextmanager
+    def commit(*, shared=False):
+        with _archive_lock(store.path.parent, shared=shared, engine=engine):
+            if store.meta("purge_generation") != generation:
+                raise ValueError("Archive purged during sync")
+            yield
+
+    return commit
 
 
 def _run(
@@ -342,32 +388,40 @@ def _run(
     consolidate_fn=None,
     now_ts=None,
 ):
-    commit_lock = lambda: _archive_lock(data_dir, shared=False, engine=engine)
-    shadow_lock = lambda: _archive_lock(data_dir, shared=True, resume_purges=False)
-    with commit_lock():
+    def read_shadow():
+        return commit_lock(shared=True)
+
+    with _archive_lock(data_dir, engine=engine):
         store = _archive(data_dir)
+        commit_lock = _batch_lock(store, engine)
         conversations = store.list_conversations()
     now = time.time() if now_ts is None else now_ts
     if conv_id is not None:
         conversations = [c for c in conversations if c.internal_id == conv_id]
         if not conversations:
             raise PermissionError("会话未授权")
-    enricher = MultimodalEnricher(engine, asr_fn=asr_fn, vision_fn=vision_fn)
+    limits = {**options, **(options.get("multimodal") or {})}
+    enricher = MultimodalEnricher(
+        engine, asr_fn=asr_fn, vision_fn=vision_fn,
+        max_asr_per_tick=int(limits.get("max_asr_per_tick", 8)),
+        max_vision_per_tick=int(limits.get("max_vision_per_tick", 6)),
+        max_duration_sec=int(limits.get("max_duration_sec", 120)),
+    )
     processed = {"asr": 0, "vision": 0, "files": 0}
     added = episodes = 0
     try:
         adapter = _adapter(data_dir, options)
         for conversation in conversations:
             cid = conversation.internal_id
-            with commit_lock():
-                try:
-                    added += _import(store, adapter, cid, options, window, now_ts=now)
-                except PermissionError:
-                    # Conversation was turned off or purged between listing and import.
-                    continue
+            try:
+                added += _import(store, adapter, cid, options, window, now_ts=now, commit_lock=commit_lock)
                 if conversation.tier != "memory":
                     continue
-                pending = store.pending_media(cid)
+                with commit_lock():
+                    pending = store.pending_media(cid, enricher.duration_limit)
+            except PermissionError:
+                # Conversation was turned off or purged between pages.
+                continue
             enriched, counts = enricher.enrich_messages(
                 store,
                 adapter,
@@ -376,11 +430,13 @@ def _run(
                 tier="memory",
                 config=options,
                 temp_dir=Path(data_dir) / "wechat-tmp",
-                shadow_lock=shadow_lock,
+                shadow_lock=read_shadow,
+                commit_lock=commit_lock,
             )
             for key, count in counts.items():
                 processed[key] += count
-            changed = [m.msg_id for m, before in zip(enriched, pending) if m != before]
+            before = {m.msg_id: m for m in pending}
+            changed = [m.msg_id for m in enriched if m != before.get(m.msg_id)]
             with commit_lock():
                 episodes += build_episodes_for_conversation(
                     store,
@@ -397,17 +453,19 @@ def _run(
             propose_fn=propose_fn,
             consolidate_fn=consolidate_fn,
             now=now,
-            force=force_eventize or window is not None,
+            force=bool(options.get("eventize_enabled", True) and (force_eventize or window is not None)),
             conv_id=conv_id,
             commit_lock=commit_lock,
+            media_warnings=enricher.warnings,
         )
     except Exception as exc:
-        store.set_meta(last_error=f"微信归档处理失败（{type(exc).__name__}）")
+        with commit_lock():
+            store.set_meta(last_error=f"微信归档处理失败（{type(exc).__name__}）", last_warnings="[]")
         raise
     stamp = _iso(now)
     warnings = list(dict.fromkeys([*enricher.warnings, *result.pop("warnings")]))
     with commit_lock():
-        store.set_meta(last_sync_at=stamp, last_error="，".join(warnings))
+        store.set_meta(last_sync_at=stamp, last_error="", last_warnings=json.dumps(warnings, ensure_ascii=False))
         pulse = build_pulse(store)
     report = dict(
         synced_at=stamp,
@@ -498,9 +556,9 @@ def eventize(
     propose_fn=None,
     consolidate_fn=None,
 ):
-    commit_lock = lambda: _archive_lock(data_dir, shared=False, engine=engine)
-    with commit_lock():
+    with _archive_lock(data_dir, engine=engine):
         store = _archive(data_dir)
+        commit_lock = _batch_lock(store, engine)
     result = _eventize_archive(
         store,
         _options(config),
@@ -516,19 +574,31 @@ def eventize(
     return _public({**result, "pulse": build_pulse(store)})
 
 
+def _edit_revision(patch, expected_revision):
+    if isinstance(patch, dict) and "expected_revision" in patch:
+        patch = dict(patch)
+        revision = patch.pop("expected_revision")
+        if expected_revision is not None and revision != expected_revision:
+            raise ValueError("Event revision conflict")
+        expected_revision = revision
+    return patch, expected_revision
+
+
 @_serialized
-def update_event(data_dir, event_id, patch, *, engine=None, config=None):
+def update_event(data_dir, event_id, patch, *, engine=None, config=None, expected_revision=None):
     store = _archive(data_dir)
+    patch, expected_revision = _edit_revision(patch, expected_revision)
     event = update_event_manual(
-        store, event_id, patch, vector_index=_vectors(data_dir, engine, _options(config))
+        store, event_id, patch, expected_revision=expected_revision, vector_index=_vectors(data_dir, engine, _options(config))
     )
     return _public({"event": event, "pulse": build_pulse(store)})
 
 
 @_serialized
-def merge_events(data_dir, target_event_id, source_event_ids, *, patch=None, engine=None, config=None):
+def merge_events(data_dir, target_event_id, source_event_ids, *, patch=None, engine=None, config=None, expected_revision=None):
     store = _archive(data_dir)
     patch = {} if patch is None else patch
+    patch, expected_revision = _edit_revision(patch, expected_revision)
     if not isinstance(patch, dict) or patch.keys() - {
         "title",
         "summary",
@@ -544,6 +614,7 @@ def merge_events(data_dir, target_event_id, source_event_ids, *, patch=None, eng
         target_event_id,
         source_event_ids,
         vector_index=_vectors(data_dir, engine, _options(config)),
+        expected_revision=expected_revision,
         **patch,
     )
     return _public({"event": event, "pulse": build_pulse(store)})
@@ -553,6 +624,8 @@ def _lookup(store, data_dir, request, options, start, end, limit):
     cid = request.get("conv_id")
     thread = request["op"] == "thread"
     around = request.get("around_msg_id") if thread else None
+    if around and cid:
+        around = message_id(cid, around)
     query = request.get("query") or ""
     sender = request.get("sender") or ""
     conversations = {
@@ -574,12 +647,13 @@ def _lookup(store, data_dir, request, options, start, end, limit):
             history_convs.append(conv)
     adapter = None
     if history_convs:
-        with _archive_lock(data_dir, shared=True, resume_purges=False):
+        with nullcontext() if request.get("record_observation") is True else _archive_lock(data_dir, shared=True, resume_purges=False):
             for conv in history_convs:
                 if adapter is None:
                     if not (options.keys() - {"_scope"}) and (Path(data_dir) / "wechat-shadow/message").is_dir():
-                        options = {"adapter": "wx4_dir", "db_dir": str(Path(data_dir) / "wechat-shadow")}
-                    adapter = _adapter(data_dir, options)
+                        adapter = Wx4DirAdapter(Path(data_dir) / "wechat-shadow", immutable=True)
+                    else:
+                        adapter = _adapter(data_dir, options)
                 key = store.get_platform_key(conv)
                 with store._connect() as db:
                     erased = db.execute(
@@ -591,8 +665,7 @@ def _lookup(store, data_dir, request, options, start, end, limit):
                     if around and not center:
                         if store.is_tombstoned("message", f"{conv}:{around}"):
                             continue
-                        records = adapter.search_history(key, conv, start_ts=start, end_ts=end, limit=sys.maxsize)
-                        center = next((m for m in records if m.msg_id == around), None)
+                        center = adapter.find_history_message(key, conv, around, start_ts=start, end_ts=end)
                         if not center:
                             continue
                         found[(conv, around)] = center
@@ -604,7 +677,7 @@ def _lookup(store, data_dir, request, options, start, end, limit):
                 for msg in store.unpurged(conv, history):
                     found.setdefault((conv, msg.msg_id), msg)
     ordered = sorted(
-        found.values(), key=lambda m: (m.create_time, m.shard, m.local_id, m.msg_id), reverse=not thread
+        found.values(), key=_sort_key, reverse=not thread
     )
     if around and ordered:
         anchor = next((i for i, m in enumerate(ordered) if m.msg_id == around), None)
@@ -625,13 +698,31 @@ def _lookup(store, data_dir, request, options, start, end, limit):
 
 def query(data_dir, request, *, engine=None):
     directory = Path(data_dir)
-    if (directory / "wechat-archive.sqlite3").is_file():
-        store = _archive(directory)
-        if any(not task["complete"] for task in store.pending_purges()):
-            with _archive_lock(directory, shared=False, engine=engine, resume_purges=True):
-                pass
-    else:
-        store = _archive(directory)
+    if not (directory / "wechat-archive.sqlite3").is_file():
+        empty = {"pulse": {"pulse": None}, "list": {"conversations": []}, "events": {"events": []},
+                 "file_context": {"events": [], "matches": []}, "event_detail": {"event": None},
+                 "search": {"hits": [], "history_scanned": False},
+                 "thread": {"messages": [], "conv_id": request.get("conv_id"), "history_scanned": False}}
+        if request["op"] not in empty:
+            raise ValueError("未知微信归档查询")
+        result = empty[request["op"]]
+        if request.get("record_observation") is True:
+            result.update(source_ids=[], observations=[])
+        return _public(result)
+    store = _archive(directory)
+    if request.get("record_observation") is True:
+        with _archive_lock(directory, shared=True, engine=engine):
+            result = _query(store, directory, request, engine)
+            scope = Scope.model_validate(_options(request.get("config"))["_scope"])
+            receipt = _observe(engine, scope, result, session=request.get("run_id") or "host")
+            return {**result, **receipt}
+    if any(not task["complete"] for task in store.pending_purges()):
+        with _archive_lock(directory, engine=engine):
+            pass
+    return _query(store, directory, request, engine)
+
+
+def _query(store, data_dir, request, engine):
     options = _options(request.get("config"))
     op = request["op"]
     limit = max(0, int(request.get("limit", {"thread": 40, "search": 30, "pulse": 6}.get(op, 20))))
@@ -669,33 +760,118 @@ def query(data_dir, request, *, engine=None):
         result = _lookup(store, data_dir, request, options, start, end, limit)
     else:
         raise ValueError("未知微信归档查询")
-    result = _public(result)
-    if request.get("record_observation") is True:
-        with _archive_lock(directory, shared=True, engine=engine, resume_purges=True):
-            receipt = _observe(engine, Scope.model_validate(options["_scope"]), result,
-                               session=request.get("run_id") or "host")
-        return {**result, **receipt}
-    return result
+    return _public(result)
 
 
-def observe(engine, scope, result, *, session="host", data_dir=None):
+def observe(engine, scope, result, *, session="host", data_dir=None, active_events_only=False):
     root = engine.db.root
     directory = data_dir or (root.parent if root.name == "db" else root)
-    return _locked_observe(directory, engine=engine, scope=scope, result=result, session=session)
+    return _locked_observe(
+        directory, engine=engine, scope=scope, result=result, session=session,
+        active_events_only=active_events_only,
+    )
 
 
 @_serialized
-def _locked_observe(data_dir, *, engine, scope, result, session):
-    return _observe(engine, scope, result, session=session)
+def _locked_observe(data_dir, *, engine, scope, result, session, active_events_only=False):
+    if not (Path(data_dir) / "wechat-archive.sqlite3").is_file():
+        return {"source_ids": [], "observations": []}
+    return _observe(
+        engine, scope, result, session=session, store=_archive(data_dir),
+        active_events_only=active_events_only,
+    )
 
 
-def _observe(engine, scope, result, *, session):
+def _live_targets(store, targets, *, messages=(), active_events_only=False):
+    if not targets or store is None:
+        return False
+    status_clause = "AND e.status IN ('ongoing','pending')" if active_events_only else ""
+    with store._connect() as db:
+        for key in targets:
+            if not isinstance(key, str):
+                return False
+            if key.startswith("wxconv_"):
+                live = db.execute("""SELECT 1 FROM wx_conversations WHERE internal_id=? AND tier!='off'
+                    AND NOT EXISTS (SELECT 1 FROM wx_tombstones WHERE kind='conversation' AND key=?)""",
+                    (key, key)).fetchone()
+            else:
+                live = db.execute(f"""SELECT 1 FROM wx_events e JOIN wx_conversations c ON c.internal_id=e.conv_id
+                    WHERE e.id=? AND {_VISIBLE} AND c.tier='memory' {status_clause}
+                    AND NOT EXISTS (SELECT 1 FROM wx_tombstones WHERE kind='conversation'
+                                    AND (key=e.conv_id OR key IN (SELECT value FROM json_each(e.conv_ids_json))))""",
+                    (key,)).fetchone()
+            if not live:
+                return False
+        purged_all = db.execute("SELECT 1 FROM wx_meta WHERE key='purge_generation'").fetchone() is not None
+        purged_convs: dict[str, bool] = {}
+        for cid, mid in messages:
+            if not isinstance(cid, str) or not isinstance(mid, str):
+                return False
+            internal = message_id(cid, mid)
+            tomb = db.execute(
+                "SELECT 1 FROM wx_tombstones WHERE kind='message' AND key IN (?,?)",
+                (f"{cid}:{mid}", f"{cid}:{internal}"),
+            ).fetchone()
+            if tomb:
+                return False
+            if cid not in purged_convs:
+                purged_convs[cid] = purged_all or (
+                    db.execute("SELECT 1 FROM wx_meta WHERE key=?", ("conv_purged_at:" + cid,)).fetchone() is not None
+                )
+            if purged_convs[cid]:
+                present = db.execute(
+                    "SELECT 1 FROM wx_messages WHERE conv_id=? AND (msg_id=? OR msg_id=? OR raw_msg_id=?)",
+                    (cid, mid, internal, mid),
+                ).fetchone()
+                if not present:
+                    return False
+    return True
+
+
+@contextmanager
+def exploration_sources(engine, scope, receipts, data_dir=None):
+    """Keep the archive stable until the derived report commits in the memory store."""
+    from eventmem.core.db import Conflict
+
+    if not receipts:
+        yield []
+        return
+    root = engine.db.root
+    directory = Path(data_dir or (root.parent if root.name == "db" else root))
+    with _archive_lock(directory, shared=True, engine=engine):
+        ids, targets = set(), set()
+        for receipt in receipts:
+            sources = receipt.get("source_ids", receipt.get("observation_source_ids"))
+            if not isinstance(sources, list) or not sources or not all(isinstance(s, str) and s for s in sources):
+                raise Conflict("Missing WeChat observation", code="derived-from-deleted")
+            ids.update(sources)
+            targets.update(receipt.get("targets") or ())
+        with engine.db.connect() as db:
+            for sid in ids:
+                row = db.execute("""SELECT data FROM sources WHERE id=? AND scope=? AND deleted=0
+                                    AND namespace='kin-wechat-observation'""", (sid, scope.key())).fetchone()
+                if not row:
+                    raise Conflict("Missing WeChat observation", code="derived-from-deleted")
+                original = json.loads(row[0]).get("metadata", {}).get("targets")
+                if not original:
+                    raise Conflict("Missing WeChat target", code="derived-from-changed")
+                targets.update(original)
+            engine._derivable(db, sorted(ids), scope)
+        store = _archive(directory) if (directory / "wechat-archive.sqlite3").is_file() else None
+        if not _live_targets(store, targets):
+            raise Conflict("WeChat target unavailable", code="derived-from-changed")
+        yield sorted(ids)
+
+
+def _observe(engine, scope, result, *, session, store=None, active_events_only=False):
     """Keep separate observations for independent conversations, including every search hit."""
     from uuid import uuid4
+
     from eventmem.core.db import dumps
     from eventmem.core.models import SourceInput
 
     groups = {}
+    seen_messages = set()
 
     def collect(item, inherited=()):
         if isinstance(item, list):
@@ -706,9 +882,14 @@ def _observe(engine, scope, result, *, session):
             for field in ("conv_id", "event_id", "conv_ids", "event_ids"):
                 value = item.get(field)
                 keys.update(i for i in (value if isinstance(value, list) else [value]) if isinstance(i, str) and i)
+            mid = item.get("msg_id")
+            if isinstance(mid, str) and mid:
+                for cid in keys:
+                    if cid.startswith("wxconv_"):
+                        seen_messages.add((cid, mid))
             children = {k: v for k, v in item.items() if isinstance(v, (list, dict))
                         and k in {"messages", "hits", "matches", "events", "conversations", "active_events",
-                                  "pulse", "event", "results", "items", "observations", "result"}}
+                                  "file", "context", "pulse", "event", "results", "items", "observations", "result"}}
             if children:
                 for child in children.values():
                     collect(child, keys)
@@ -717,7 +898,7 @@ def _observe(engine, scope, result, *, session):
                 groups.setdefault(tuple(sorted(keys)), []).append(item)
 
     public = _public(result)
-    if isinstance(public, dict) and public.get("conv_ids") and not public.get("event_id"):
+    if isinstance(public, dict) and public.get("conv_ids") and not (public.get("event_id") or public.get("event_ids")):
         # A host observing several conversations at once may send only their locators.
         # No one of those independent sources may contain a joint excerpt.
         for cid in dict.fromkeys(public["conv_ids"]):
@@ -725,6 +906,11 @@ def _observe(engine, scope, result, *, session):
     else:
         collect(public)
     observations = []
+    if store is not None and (
+        not all(groups)
+        or not _live_targets(store, set().union(*groups), messages=seen_messages, active_events_only=active_events_only)
+    ):
+        return {"source_ids": [], "observations": []}
     for targets, entries in groups.items():
         observed = engine.receive(SourceInput(namespace="kin-wechat-observation", key=uuid4().hex,
             scope=scope, session=session, authority="document", kind="observation", extract=False,
@@ -749,7 +935,7 @@ def _observations(engine, scope, targets, all_data):
             ids.append(row["id"])
             continue
         metadata = json.loads(row["data"]).get("metadata", {})
-        if "targets" in metadata and metadata["targets"]:
+        if metadata.get("targets"):
             if targets.intersection(metadata["targets"]):
                 ids.append(row["id"])
             continue
@@ -777,7 +963,8 @@ def _resume(store, engine, task):
     if not task.get("shadow_done"):
         shadow = store.path.parent / "wechat-shadow"
         if (task["conv_id"] or task["all"]) and shadow.is_dir() and not shadow.is_symlink():
-            shutil.rmtree(shadow)
+            with shadow_lock(shadow):
+                shutil.rmtree(shadow)
         task["shadow_done"] = True
         store.save_purge(task)
     while task["observations"]:

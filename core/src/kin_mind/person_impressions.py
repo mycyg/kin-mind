@@ -388,7 +388,11 @@ def mark_dirty(conn, scope: str, person_id: str, *, immediate: bool = False, now
         (scope, person_id),
     ).fetchone()
     if row is None:
-        data = {"force_reason": reason} if (immediate and reason) else {}
+        data = {"dirty_version": 1}
+        if immediate:
+            data["urgent_dirty"] = True
+            if reason:
+                data["force_reason"] = reason
         # No prior refresh yet -> no 6h cooldown yet; eligible on next idle background tick.
         conn.execute(
             "INSERT INTO mind_person_impressions VALUES(?,?,?,?,?,?,?,?,?)",
@@ -397,6 +401,7 @@ def mark_dirty(conn, scope: str, person_id: str, *, immediate: bool = False, now
         return
 
     data = json.loads(row["data"]) if row["data"] else {}
+    data["dirty_version"] = data.get("dirty_version", 0) + 1
     if immediate:
         if reason:
             data["force_reason"] = reason
@@ -636,6 +641,7 @@ def _collect_material(
     *,
     last_source_at: str | None,
     last_event_seq: int = 0,
+    resume: dict | None = None,
     is_bootstrap: bool,
     current_items: list[dict],
     today_str: str,
@@ -657,6 +663,14 @@ def _collect_material(
     explicit_user_times: dict[str, str] = {}
     max_seen_at = last_source_at
     max_seen_seq = int(last_event_seq or 0)
+    resume = resume or {}
+    remaining = {}
+    # A cold seed favours recent dialogue and salient facts. Their order is
+    # not the order of the incremental cursors.
+    seed_tail = {}
+    turn_positions = []
+    graph_positions = []
+    more_turns = False
 
     def bump_seen(ts: str | None):
         nonlocal max_seen_at
@@ -666,7 +680,7 @@ def _collect_material(
     # 1. Dialogue turns from mind_runtime_events
     turns_out: list[dict] = []
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mind_runtime_events'").fetchone():
-        if is_bootstrap or not last_source_at:
+        if is_bootstrap:
             raw_rows = conn.execute(
                 "SELECT seq, occurred_at, data FROM mind_runtime_events"
                 " WHERE scope=? AND kind IN ('owner-message','assistant-message','delivery')"
@@ -678,16 +692,16 @@ def _collect_material(
             raw_rows = conn.execute(
                 "SELECT seq, occurred_at, data FROM mind_runtime_events"
                 " WHERE scope=? AND kind IN ('owner-message','assistant-message','delivery')"
-                " AND (occurred_at>? OR seq>?)"
-                " ORDER BY julianday(occurred_at) ASC, seq ASC LIMIT 120",
-                (scope, last_source_at, max_seen_seq),
+                " AND seq>? ORDER BY seq LIMIT 121",
+                (scope, max_seen_seq),
             ).fetchall()
+            more_turns = len(raw_rows) > 120
+            raw_rows = raw_rows[:120]
 
         parsed_events = []
         turn_sids = []
         for row in raw_rows:
-            if int(row["seq"]) > max_seen_seq:
-                max_seen_seq = int(row["seq"])
+            max_seen_seq = max(max_seen_seq, int(row["seq"]))
             try:
                 ev = json.loads(row["data"])
             except ValueError:
@@ -697,11 +711,11 @@ def _collect_material(
             sid = ev.get("source_id")
             if not isinstance(sid, str) or not sid.startswith("src_"):
                 continue
-            parsed_events.append((row["occurred_at"], ev))
+            parsed_events.append((row["seq"], row["occurred_at"], ev))
             turn_sids.append(sid)
 
         src_map = _load_source_meta_map(conn, scope, turn_sids)
-        for occurred_at, ev in parsed_events:
+        for seq, occurred_at, ev in parsed_events:
             sid = ev["source_id"]
             src_info = src_map.get(sid)
             if src_info is None:
@@ -714,7 +728,7 @@ def _collect_material(
             role = "user" if ev.get("kind") == "owner-message" else "assistant"
             speaker = ev.get("speaker_person_id") or (person_a if role == "user" else "agent:kin")
             ts = utc_time(ev.get("at") or occurred_at) or occurred_at
-            bump_seen(ts)
+            turn_positions.append(seq)
             allowed_ids.add(sid)
             if role == "user" and src_info.get("authority") == "explicit":
                 explicit_user_times[sid] = ts
@@ -727,11 +741,12 @@ def _collect_material(
             })
         if is_bootstrap and len(turns_out) > 24:
             turns_out = turns_out[-24:]
+            turn_positions = turn_positions[-24:]
 
     # 2. Structured memory records from `records`
     records_out: list[dict] = []
     corrections_out: list[dict] = []
-    if is_bootstrap or not last_source_at:
+    if is_bootstrap:
         stable_rows = conn.execute(
             "SELECT id, kind, updated_at, valid_from, revision, importance, data FROM records"
             " WHERE scope=? AND deleted=0 AND status='active'"
@@ -751,11 +766,13 @@ def _collect_material(
         rec_rows = conn.execute(
             "SELECT id, kind, updated_at, valid_from, revision, importance, data FROM records"
             " WHERE scope=? AND deleted=0 AND status='active'"
-            " AND kind IN ('fact','preference','commitment','observation','relationship','episode','self_narrative')"
-            " AND updated_at>?"
-            " ORDER BY updated_at DESC LIMIT 80",
-            (scope, last_source_at),
+            " AND kind IN ('fact','preference','commitment','observation','relationship','episode','self_narrative','knowledge')"
+            " AND (updated_at,id)>=(?,?) ORDER BY updated_at,id LIMIT 81",
+            (scope, *resume.get("records", (last_source_at or "", None))),
         ).fetchall()
+        if len(rec_rows) > 80:
+            tail = rec_rows.pop()
+            remaining["records"] = (tail["updated_at"], tail["id"])
 
     # Load evidence source_ids for candidate records in batch
     rec_ids = [r["id"] for r in rec_rows]
@@ -795,7 +812,6 @@ def _collect_material(
         src_infos = [rec_src_map[sid] for sid in linked_sids]
         if not _matches_person_record(rec, src_infos, person_id, display_name, aliases=aliases):
             continue
-        bump_seen(row["updated_at"])
         allowed_ids.add(rid)
         for sid in linked_sids:
             allowed_ids.add(sid)
@@ -835,10 +851,13 @@ def _collect_material(
     ).fetchone():
         grows = conn.execute(
             "SELECT id, updated_at, data FROM mind_graph_nodes"
-            " WHERE scope=? AND state!='deleted' AND updated_at>? AND instr(data,'更正：')>0"
-            " ORDER BY updated_at DESC LIMIT 20",
-            (scope, last_source_at),
+            " WHERE scope=? AND state!='deleted' AND (updated_at,id)>=(?,?) AND instr(data,'更正：')>0"
+            " ORDER BY updated_at,id LIMIT 21",
+            (scope, *resume.get("graph", (last_source_at, None))),
         ).fetchall()
+        if len(grows) > 20:
+            tail = grows.pop()
+            remaining["graph"] = (tail["updated_at"], tail["id"])
         g_sids = []
         parsed_g = []
         for grow in grows:
@@ -848,13 +867,12 @@ def _collect_material(
                 continue
             sids = [s for s in (gdata.get("source_ids") or []) if isinstance(s, str) and s.startswith("src_")]
             g_sids.extend(sids)
-            parsed_g.append((grow["updated_at"], gdata, sids))
+            parsed_g.append((grow["updated_at"], grow["id"], gdata, sids))
         g_src_map = _load_source_meta_map(conn, scope, g_sids)
-        for updated_at, gdata, sids in parsed_g:
+        for updated_at, gid, gdata, sids in parsed_g:
             live_sids = [s for s in sids if s in g_src_map]
             if not live_sids:
                 continue
-            bump_seen(updated_at)
             for s in live_sids:
                 allowed_ids.add(s)
                 explicit_user_times[s] = updated_at
@@ -865,6 +883,7 @@ def _collect_material(
                 "updated_at": updated_at,
                 "source_ids": live_sids[:4],
             })
+            graph_positions.append((updated_at, gid))
 
     # 4. Also allow existing active items' live evidence IDs so the model can merge/reword existing items cleanly.
     existing_eids = [eid for item in current_items for eid in item.get("evidence_ids") or ()]
@@ -890,6 +909,10 @@ def _collect_material(
         for item in current_items
     ]
 
+    # Keep at least half the input available for new evidence and the request envelope.
+    while shown_current and tokens(dumps(shown_current)) > INPUT_TOKEN_CAP // 2:
+        shown_current.pop()
+
     def build_payload():
         return {
             "prompt_version": PROMPT_VERSION,
@@ -906,19 +929,52 @@ def _collect_material(
 
     payload = build_payload()
     while tokens(dumps(payload)) > INPUT_TOKEN_CAP:
-        if len(records_out) > 4:
-            records_out.pop()
-        elif len(turns_out) > 4:
-            turns_out.pop(0)
-        elif records_out:
-            records_out.pop()
-        elif turns_out:
-            turns_out.pop(0)
-        elif len(corrections_out) > 2:
+        if shown_current and len(turns_out) + len(records_out) + len(corrections_out) <= 1:
+            shown_current.pop()
+            continue
+        if is_bootstrap:
+            if len(records_out) > 4 or (records_out and len(turns_out) <= 4):
+                item = records_out.pop()
+            elif turns_out:
+                turns_out.pop(0)
+                position = turn_positions.pop(0) - 1
+                seed_tail["seq"] = min(position, seed_tail.get("seq", position))
+                payload = build_payload()
+                continue
+            elif corrections_out:
+                item = corrections_out.pop()
+            else:
+                break
+            position = (item["updated_at"], item["record_id"])
+            seed_tail["records"] = min(position, seed_tail.get("records", position))
+        elif turns_out and len(turns_out) >= len(records_out) + len(corrections_out):
+            turns_out.pop()
+            max_seen_seq = turn_positions.pop() - 1
+            more_turns = True
+        elif graph_positions:
             corrections_out.pop()
+            remaining["graph"] = graph_positions.pop()
+        elif records_out or corrections_out:
+            # Both lists come from the same ordered query. Resume at the first
+            # omitted record, including ties on updated_at.
+            lane = max((items for items in (records_out, corrections_out) if items),
+                       key=lambda items: (items[-1]["updated_at"], items[-1]["record_id"]))
+            item = lane.pop()
+            remaining["records"] = (item["updated_at"], item["record_id"])
         else:
             break
         payload = build_payload()
+
+    for turn in turns_out:
+        bump_seen(turn["at"])
+    for item in (*records_out, *corrections_out):
+        bump_seen(item["updated_at"])
+    if seed_tail:
+        seed_tail["scanned_at"] = max((row["updated_at"] for row in rec_rows), default=last_source_at)
+        remaining["seed"] = seed_tail
+    if not is_bootstrap and "records" not in remaining and rec_rows:
+        # An exhausted page includes rows safely filtered out for other people.
+        bump_seen(rec_rows[-1]["updated_at"])
 
     # Recompute exact allowed_ids from what is actually shown in the trimmed payload + live existing evidence.
     shown_ids: set[str] = set()
@@ -929,7 +985,7 @@ def _collect_material(
             shown_ids.add(r["record_id"])
         for sid in r.get("source_ids") or ():
             shown_ids.add(sid)
-    for item in current_items:
+    for item in shown_current:
         for eid in item.get("evidence_ids") or ():
             if eid in allowed_ids:
                 shown_ids.add(eid)
@@ -943,11 +999,21 @@ def _collect_material(
         "evaluated_ids": sorted(shown_ids),
         "max_seen_at": max_seen_at,
         "max_seen_seq": max_seen_seq,
+        "resume": remaining,
+        "more": more_turns or bool(remaining),
         "has_material": has_material,
     }
 
 
 # --- background incremental synthesis -------------------------------------------------------------
+
+def _advance(data, material):
+    data["last_event_seq"] = material["max_seen_seq"]
+    if material["resume"]:
+        data["resume"] = material["resume"]
+    else:
+        data.pop("resume", None)
+
 
 def _backoff(attempts: int) -> float:
     return min(BACKOFF_CAP_SECONDS, BACKOFF_SECONDS * (2 ** max(0, attempts - 1)))
@@ -1175,6 +1241,18 @@ def _run_one_person(mind, provider, person_id: str, person_name: str, *, force: 
 
         is_bootstrap = meta["refreshed_at"] is None
         last_seq = int(meta["data"].get("last_event_seq") or 0)
+        resume = dict(meta["data"].get("resume") or {})
+        seed = resume.pop("seed", {})
+        # Urgent corrections look for new evidence immediately. The historical
+        # remainder still gets its regular refresh even if that look is empty.
+        seed_due = _epoch(meta["refreshed_at"]) + REFRESH_COOLDOWN_SECONDS
+        if seed and (force or not meta["data"].get("urgent_dirty") or now_ts >= seed_due):
+            last_seq = min(last_seq, seed.get("seq", last_seq))
+            if "records" in seed:
+                resume["records"] = seed["records"]
+            seed = {}
+        elif seed and seed.get("scanned_at"):
+            resume.setdefault("records", (seed["scanned_at"], None))
         mark = erasure.tombstone_mark(conn)
         material = _collect_material(
             mind,
@@ -1183,12 +1261,16 @@ def _run_one_person(mind, provider, person_id: str, person_name: str, *, force: 
             person_name,
             last_source_at=meta["last_source_at"],
             last_event_seq=last_seq,
+            resume=resume,
             is_bootstrap=is_bootstrap,
             current_items=live_items,
             today_str=today_str,
         )
+        if seed:
+            material["resume"]["seed"] = seed
+            material["more"] = True
         # If forced manual refresh found no new incremental delta, re-seed from historical records.
-        if force and not is_bootstrap and not material["has_material"]:
+        if force and not is_bootstrap and not material["has_material"] and not material["more"]:
             material = _collect_material(
                 mind,
                 conn,
@@ -1204,12 +1286,20 @@ def _run_one_person(mind, provider, person_id: str, person_name: str, *, force: 
         # Short-circuit with 0 LLM calls when nothing meaningful changed.
         if not material["has_material"]:
             meta_data = {k: v for k, v in meta["data"].items() if k not in ("urgent_dirty", "erased_dirty", "force_reason", "error")}
-            if material["max_seen_seq"] > last_seq:
-                meta_data["last_event_seq"] = material["max_seen_seq"]
+            _advance(meta_data, material)
+            next_at = seed_due if seed else 0
+            # A bootstrap without a model call will seed the same rows again.
+            stalled = is_bootstrap or (
+                material["max_seen_seq"] == int(meta["data"].get("last_event_seq") or 0)
+                and material["max_seen_at"] == meta["last_source_at"]
+                and dumps(material["resume"]) == dumps(meta["data"].get("resume") or {})
+            )
+            if material["more"] and stalled:
+                next_at = max(next_at, now_ts + BACKOFF_SECONDS)
             conn.execute(
-                "UPDATE mind_person_impressions SET dirty=0, last_source_at=COALESCE(?, last_source_at),"
-                " attempts=0, data=? WHERE scope=? AND person_id=?",
-                (material["max_seen_at"], dumps(meta_data), scope, person_id),
+                "UPDATE mind_person_impressions SET dirty=?, last_source_at=COALESCE(?, last_source_at),"
+                " attempts=0, next_at=?, data=? WHERE scope=? AND person_id=?",
+                (material["more"], material["max_seen_at"], next_at, dumps(meta_data), scope, person_id),
             )
             return {
                 "person_id": person_id,
@@ -1220,6 +1310,7 @@ def _run_one_person(mind, provider, person_id: str, person_name: str, *, force: 
             }
 
         # Lease this person so concurrent background workers don't duplicate the call.
+        claimed_version = meta["data"].get("dirty_version", 0)
         new_attempts = meta["attempts"] + 1
         conn.execute(
             "UPDATE mind_person_impressions SET attempts=?, next_at=? WHERE scope=? AND person_id=?",
@@ -1292,6 +1383,14 @@ def _run_one_person(mind, provider, person_id: str, person_name: str, *, force: 
                 for k in ("provider", "model", "reasoning", "request_id", "usage", "usage_status", "verified_at", "elapsed_ms")
             }
 
+        cur_row = conn.execute(
+            "SELECT revision, next_at, data FROM mind_person_impressions WHERE scope=? AND person_id=?",
+            (scope, person_id),
+        ).fetchone()
+        cur_data = json.loads(cur_row["data"])
+        urgent = cur_row["next_at"] == 0 and (cur_data.get("urgent_dirty") or cur_data.get("erased_dirty"))
+        requested = bool(urgent) or cur_data.get("dirty_version", 0) != claimed_version
+
         # Check whether any shown evidence was erased while the LLM call was in flight.
         gone_during_call = erasure.tombstoned_since(conn, material["evaluated_ids"], mark)
         if update_obj is not None and gone_during_call:
@@ -1300,7 +1399,7 @@ def _run_one_person(mind, provider, person_id: str, person_name: str, *, force: 
                 "UPDATE mind_person_impression_runs SET state='withheld', data=? WHERE scope=? AND id=?",
                 (dumps(run_data), scope, run_id),
             )
-            meta_data = {**meta["data"], "erased_dirty": True, "error": "evidence-erased-during-run"}
+            meta_data = {**cur_data, "erased_dirty": True, "error": "evidence-erased-during-run"}
             conn.execute(
                 "UPDATE mind_person_impressions SET dirty=1, next_at=0.0, attempts=0, data=? WHERE scope=? AND person_id=?",
                 (dumps(meta_data), scope, person_id),
@@ -1320,7 +1419,9 @@ def _run_one_person(mind, provider, person_id: str, person_name: str, *, force: 
             )
             next_attempts = max(0, new_attempts - 1) if transient_wait else new_attempts
             next_at = now_ts + (BACKOFF_SECONDS if transient_wait else _backoff(new_attempts))
-            meta_data = {**meta["data"], "error": run_data["error"]}
+            if urgent:
+                next_attempts, next_at = 0, cur_row["next_at"]
+            meta_data = {**cur_data, "error": run_data["error"]}
             conn.execute(
                 "UPDATE mind_person_impressions SET dirty=1, attempts=?, next_at=?, data=? WHERE scope=? AND person_id=?",
                 (next_attempts, next_at, dumps(meta_data), scope, person_id),
@@ -1363,28 +1464,25 @@ def _run_one_person(mind, provider, person_id: str, person_name: str, *, force: 
         )
 
         # Bump revision if anything changed (or if this was the first refresh).
-        cur_row = conn.execute(
-            "SELECT revision, data FROM mind_person_impressions WHERE scope=? AND person_id=?",
-            (scope, person_id),
-        ).fetchone()
-        cur_rev = int(cur_row["revision"]) if cur_row else meta["revision"]
-        cur_data = json.loads(cur_row["data"]) if (cur_row and cur_row["data"]) else {}
+        cur_rev = int(cur_row["revision"])
         new_rev = cur_rev + 1 if (applied["changed"] or expired_items) else cur_rev
-        for k in ("urgent_dirty", "erased_dirty", "force_reason", "error"):
-            cur_data.pop(k, None)
+        cur_data.pop("error", None)
+        if not urgent:
+            for k in ("urgent_dirty", "erased_dirty", "force_reason"):
+                cur_data.pop(k, None)
         cur_data["last_run_id"] = run_id
-        if material["max_seen_seq"] > int(cur_data.get("last_event_seq") or 0):
-            cur_data["last_event_seq"] = material["max_seen_seq"]
+        _advance(cur_data, material)
 
         conn.execute(
-            "UPDATE mind_person_impressions SET revision=?, dirty=0, last_source_at=COALESCE(?, last_source_at),"
+            "UPDATE mind_person_impressions SET revision=?, dirty=?, last_source_at=COALESCE(?, last_source_at),"
             " refreshed_at=?, next_at=?, attempts=0, data=?"
             " WHERE scope=? AND person_id=?",
             (
                 new_rev,
+                requested or material["more"],
                 material["max_seen_at"],
                 now_iso,
-                now_ts + REFRESH_COOLDOWN_SECONDS,
+                cur_row["next_at"] if requested else now_ts + REFRESH_COOLDOWN_SECONDS,
                 dumps(cur_data),
                 scope,
                 person_id,

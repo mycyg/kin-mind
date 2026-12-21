@@ -635,7 +635,7 @@ class EventLifecycle:
         value = dict(row)
         value.pop("input_hash", None)
         value["data"] = json.loads(value["data"])
-        value["pending"] = value["state"] not in {"ready", "excluded"}
+        value["pending"] = value["state"] not in {"ready", "excluded", "canceled"}
         return value
 
     def archive(self, conn, kind, identifier):
@@ -651,7 +651,7 @@ class EventLifecycle:
                      (self.scope.key(), kind, identifier, row["revision"], RULES_VERSION, self.mind.clock(), row["data"]))
         return True
 
-    def prepare_digest(self, identifier, provider=None):
+    def prepare_digest(self, identifier, provider=None, *, job=None):
         from eventmem.core.read_policy import ReadPolicy
         from eventmem.core.retrieval import tokens
 
@@ -660,12 +660,23 @@ class EventLifecycle:
         from .erasure import ERASED
 
         with self.engine.db.connect(write=True) as conn:
+            row = conn.execute("SELECT generation,dirty_at FROM mind_event_digests WHERE scope=? AND event_id=?",
+                               (self.scope.key(), identifier)).fetchone()
+            if not row:
+                raise Conflict("Event digest is no longer scheduled")
+            generation, dirty_at = row
+            if job is not None:
+                expected = _digest_generation(job, json.loads(job["payload"]))
+                if expected is not None and generation != expected:
+                    return lambda conn: None
+                # A cancel between claim and preparation has already settled this digest.
+                if "fence" in job and not conn.execute(
+                    "SELECT 1 FROM jobs WHERE id=? AND state='running' AND fence=?",
+                    (job["id"], job["fence"])).fetchone():
+                    return lambda conn: None
             policy = ReadPolicy.load(self.engine, self.scope, "experience_recall", conn=conn)
             snapshot = self.snapshot(conn, identifier, policy=policy)
             event_visible = bool(self.graph.visible(conn, [snapshot["event"]], policy))
-            row = conn.execute("SELECT generation,dirty_at FROM mind_event_digests WHERE scope=? AND event_id=?", (self.scope.key(), identifier)).fetchone()
-            generation = row[0] if row else 0
-            dirty_at = row[1] if row else self.mind.clock()
             conn.execute("UPDATE mind_event_digests SET state='refreshing' WHERE scope=? AND event_id=?", (self.scope.key(), identifier))
         if not snapshot["records"]:
             event = snapshot["event"]
@@ -885,6 +896,12 @@ class EventLifecycle:
         def apply(conn):
             if configured(conn, self.scope.key(), "temperature_shadow"):
                 conn.executemany("INSERT INTO mind_memory_temperature VALUES(?,?,?,?,?,?) ON CONFLICT(scope,identifier) DO UPDATE SET tier=excluded.tier,protected=excluded.protected,updated_at=excluded.updated_at,data=excluded.data", values)
+            conn.execute(
+                "DELETE FROM mind_memory_temperature AS t WHERE t.scope=? "
+                "AND NOT EXISTS (SELECT 1 FROM records r WHERE r.id=t.identifier AND r.scope=t.scope "
+                "AND r.deleted=0 AND r.status='active') "
+                "AND NOT EXISTS (SELECT 1 FROM mind_graph_nodes n WHERE n.id=t.identifier AND n.scope=t.scope "
+                "AND n.kind IN ('event','thread') AND n.state='active')", (self.scope.key(),))
             from .reinforcement import observe
             ranking_active = configured(conn, self.scope.key(), "reinforcement_ranking")
             nonzero = conn.execute(
@@ -900,7 +917,8 @@ class EventLifecycle:
 
     def status(self):
         with self.engine.db.connect() as conn:
-            config = json.loads(conn.execute("SELECT data FROM mind_memory_config WHERE scope=?", (self.scope.key(),)).fetchone()[0])
+            row = conn.execute("SELECT data FROM mind_memory_config WHERE scope=?", (self.scope.key(),)).fetchone()
+            config = json.loads(row[0]) if row else {}
             started = config.get("temperature_shadow_started_at")
             days = max(0, (timestamp(self.mind.clock()) - timestamp(started)).total_seconds() / 86400) if started else 0
             observed = observation_days(conn, self.scope.key(), started, self.mind.clock())
@@ -980,16 +998,19 @@ def schedule(engine, conn, at):
                 (raw_scope, at))]
             mark_dirty(conn, raw_scope, expired, at, "source-expired")
             retry_failed(conn, raw_scope, at)
-            for row in conn.execute("SELECT event_id,generation,data FROM mind_event_digests WHERE scope=? AND state='dirty' AND due_at<=? ORDER BY dirty_at LIMIT 20", (raw_scope, timestamp(at).timestamp())).fetchall():
-                # The payload's scope was written with sorted keys; compared in that same form,
-                # or a job already on its way is never seen and a second one is queued (K4-05).
-                active = conn.execute("SELECT 1 FROM jobs WHERE kind='event_digest' AND state IN ('pending','retry','running','waiting_config') AND json_extract(payload,'$.event_id')=? AND json_extract(payload,'$.scope')=json(?)",
-                                      (row["event_id"], dumps(scope))).fetchone()
-                if not active:
-                    reason = json.loads(row["data"]).get("dirty_reason")
-                    priority = DIGEST_PRIORITIES.get(reason, 40)
-                    engine.enqueue("event_digest", {"scope": scope, "event_id": row["event_id"]},
-                                   f"event-digest:{digest(raw_scope)}:{row['event_id']}:{row['generation']}", conn=conn, priority=priority)
+            due = conn.execute(
+                "SELECT d.event_id,d.generation,COALESCE(p.value,40) AS priority "
+                "FROM mind_event_digests d LEFT JOIN json_each(?) p ON p.key=json_extract(d.data,'$.dirty_reason') "
+                "WHERE d.scope=? AND d.state='dirty' AND d.due_at<=? AND d.event_id NOT IN ("
+                "SELECT json_extract(payload,'$.event_id') FROM jobs WHERE kind='event_digest' "
+                "AND state IN ('pending','retry','running','waiting_config') "
+                "AND json_extract(payload,'$.scope')=json(?) AND json_extract(payload,'$.event_id') IS NOT NULL) "
+                "ORDER BY priority,d.dirty_at,d.event_id LIMIT 20",
+                (dumps(DIGEST_PRIORITIES), raw_scope, timestamp(at).timestamp(), dumps(scope))).fetchall()
+            for row in due:
+                engine.enqueue("event_digest", {"scope": scope, "event_id": row["event_id"]},
+                               f"event-digest:{digest(raw_scope)}:{row['event_id']}:{row['generation']}",
+                               conn=conn, priority=row["priority"])
         for kind, flags, priority in (
             ("volumes", ("auto_volumes",), 150),
             ("temperature", ("temperature_shadow", "usage_reinforcement"), 180),
@@ -1009,6 +1030,17 @@ def schedule(engine, conn, at):
             if not unchanged:
                 engine.enqueue("lifecycle_" + kind, {"scope": scope, "slot": slot},
                                f"lifecycle:{kind}:{digest(raw_scope)}:{slot}", conn=conn, priority=priority)
+
+
+def _digest_generation(job, payload):
+    if "generation" in payload:
+        return payload["generation"]
+    # The scheduler has always stored the generation in its unique key.
+    key = dict(job).get("unique_key", "")
+    generation = key.rsplit(":", 1)[-1]
+    if key.startswith("event-digest:") and generation.isdecimal():
+        return int(generation)
+    return None
 
 
 def prepare_job(engine, job, payload):
@@ -1039,7 +1071,7 @@ def prepare_job(engine, job, payload):
                           result["processed"], lifecycle.mind.clock(), lifecycle.scope.key()))
         return commit_backfill
     if job["kind"] == "event_digest":
-        apply = lifecycle.prepare_digest(payload["event_id"])
+        apply = lifecycle.prepare_digest(payload["event_id"], job=job)
         def commit_digest(conn):
             check(conn)
             apply(conn)
@@ -1061,12 +1093,13 @@ def retry_failed(conn, scope, at, *, cooldown=DIGEST_RETRY_COOLDOWN, limit=DIGES
     digest itself: nothing it is part of is made dirty by its retry (K4-04, K4-05)."""
     now = timestamp(at).timestamp()
     retried = []
-    for row in conn.execute("SELECT event_id,data FROM mind_event_digests WHERE scope=? AND state='failed' LIMIT 50",
-                            (scope,)).fetchall():
-        data = json.loads(row["data"])
-        tries, failed_at = data.get("failed_retries", 0), data.get("failed_at")
-        if tries >= limit or (failed_at and now - timestamp(failed_at).timestamp() < cooldown):
-            continue
+    for row in conn.execute(
+        "SELECT event_id,COALESCE(json_extract(data,'$.failed_retries'),0) AS tries "
+        "FROM mind_event_digests WHERE scope=? AND state='failed' "
+        "AND COALESCE(json_extract(data,'$.failed_retries'),0)<? "
+        "AND COALESCE(julianday(json_extract(data,'$.failed_at')),0)<=julianday(?,'unixepoch') "
+        "ORDER BY dirty_at,event_id LIMIT 50", (scope, limit, now - cooldown)).fetchall():
+        tries = row["tries"]
         conn.execute("UPDATE mind_event_digests SET state='dirty',generation=generation+1,dirty_at=?,due_at=?,"
                      "data=json_set(data,'$.failed_retries',?,'$.dirty_reason','failed-retry') WHERE scope=? AND event_id=?",
                      (at, now, tries + 1, scope, row["event_id"]))
@@ -1078,9 +1111,14 @@ def job_failed(conn, job, state, reason):
     payload = json.loads(job["payload"])
     if job["kind"] == "event_digest":
         from eventmem.core.models import now
-        conn.execute("UPDATE mind_event_digests SET state=?,data=json_set(data,'$.last_error',?,'$.failed_at',?) WHERE scope=? AND event_id=?",
-                     ("failed" if state in {"failed", "canceled", "waiting_config"} else "dirty",
-                      reason[:200], now(), Scope(**payload["scope"]).key(), payload["event_id"]))
+        generation = _digest_generation(job, payload)
+        target = state if state in {"failed", "canceled"} else "dirty"
+        conn.execute(
+            "UPDATE mind_event_digests SET state=?,data=CASE WHEN ?='failed' THEN "
+            "json_set(data,'$.last_error',?,'$.failed_at',?) ELSE data END "
+            "WHERE scope=? AND event_id=? AND generation=COALESCE(?,generation) "
+            "AND state IN ('dirty','refreshing','failed')",
+            (target, target, reason[:200], now(), Scope(**payload["scope"]).key(), payload["event_id"], generation))
     elif job["kind"] != "lifecycle_backfill" and job["kind"].startswith("lifecycle_") and state in {"failed", "canceled", "waiting_config"}:
         conn.execute("UPDATE mind_lifecycle_runs SET state=? WHERE scope=? AND kind=? AND slot=?",
                      (state, Scope(**payload["scope"]).key(), job["kind"].removeprefix("lifecycle_"), payload["slot"]))

@@ -1,6 +1,8 @@
 import { describe, it, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { build } from 'esbuild'
+import fs from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import { createServer } from 'node:http'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
@@ -847,4 +849,361 @@ describe('Wave 2 Proactive chime, Deliveries readiness/backoff, People/Look/Rule
     assert.match(wxReceived[0].text, /暂不支持的类型 99/)
     await wx.close()
   })
+})
+
+it('keeps Feishu deduplication metadata but erases requests for settled, in-flight and offline deliveries', async () => {
+  const { host } = makeHost()
+  const dir = host.file('channels/feishu')
+  const transport = new feishuMod.Feishu({}, dir, host.log)
+  const disk = () => JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8')).sent
+  const to = { chat: 'room', kind: 'direct' }, part = { text: 'synthetic-body' }
+  transport.tenant = async () => 'synthetic'
+  transport.submit = async () => ({ state: 'accepted', platformId: 'receipt' })
+  await transport.send(to, part, 'ok:0')
+  assert.equal(disk()['ok:0'].platformId, 'receipt')
+  assert.equal(disk()['ok:0'].request, undefined)
+  transport.submit = async () => ({ state: 'failed', reason: 'refused' })
+  await transport.send(to, part, 'no:0')
+  assert.equal(disk()['no:0'].request, undefined)
+  assert.equal((await transport.check(to, 'missing:0')).expired, true)
+  transport.submit = async () => ({ state: 'unknown' })
+  await transport.send(to, part, 'retry:0')
+  const at = disk()['retry:0'].at
+  transport.submit = async () => ({ state: 'failed', reason: 'refused' })
+  await transport.send(to, part, 'retry:0', true)
+  assert.equal((await transport.check(to, 'retry:0')).state, 'unknown')
+  assert.equal(disk()['retry:0'].at, at)
+  assert.ok(disk()['retry:0'].request)
+  const sent = Promise.withResolvers(), finish = Promise.withResolvers()
+  transport.submit = () => { sent.resolve(); return finish.promise }
+  const live = new deliveriesMod.Deliveries(host, () => transport, async () => {})
+  live.open({ id: 'draft', kind: 'reply', key: 'channel', recipient: 'sample', transport: 'feishu', to, parts: [part], sourceIds: ['source'] })
+  const sending = transport.send(to, part, 'draft:0')
+  await sent.promise
+  await live.eraseDeleted(['source'])
+  finish.resolve({ state: 'unknown' })
+  await sending
+  assert.equal(disk()['draft:0'].request, undefined)
+  assert.ok(disk()['retry:0'].request)
+  await transport.close()
+  const offline = new deliveriesMod.Deliveries(host, () => undefined, async () => {})
+  await offline.eraseDeleted(['retry'])
+  assert.equal(disk()['retry:0'].state, 'unknown')
+  assert.doesNotMatch(JSON.stringify(disk()), /synthetic-body/)
+})
+
+it('advances Feishu catch-up past malformed content and backs off inaccessible groups', async () => {
+  const { host, logs } = makeHost()
+  const f = new feishuMod.Feishu({}, host.file('channels/feishu'), host.log)
+  const received = []
+  f.inbound = message => received.push(message.text)
+  f.store.value.chats = { removed: { kind: 'group', covered: 1 }, valid: { kind: 'group', covered: 1 } }
+  let refused = 0
+  f.api = async (_, url) => {
+    if (url.includes('container_id=removed')) { refused++; throw Error('bot not in chat') }
+    return { items: ['{private-body', '{"text":"tail"}'].map((content, i) => ({
+      message_id: 'sample-' + i, mentions: i ? [null, {}, 4] : {}, msg_type: 'text', sender: { sender_type: 'user' }, body: { content },
+    })) }
+  }
+  await f.catchUp()
+  await f.catchUp()
+  assert.ok(f.store.value.chats.valid.covered > 1)
+  assert.deepEqual(received, ['[消息内容无法解析]', 'tail'])
+  assert.equal(refused, 1)
+  assert.equal(f.problem, undefined)
+  assert.doesNotMatch(JSON.stringify(logs), /private-body/)
+  await f.close()
+})
+
+it('rollback holder retains audio when both the trash move and restore fail', t => {
+  const { dir } = makeHost()
+  const original = join(dir, 'clip.ogg')
+  writeFileSync(original, 'audio')
+  const move = fs.renameSync
+  const rename = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (from === original) return move(from, to)
+    throw Error('move failed')
+  })
+  syncBuiltinESMExports()
+  t.after(() => { rename.mock.restore(); syncBuiltinESMExports() })
+  assert.throws(() => voiceMod.sweepVoice(dir, { days: 0, now: Date.now() + 1000, trash: join(dir, 'trash') }), /已保留在/)
+  const holder = fs.readdirSync(dir).find(item => item.startsWith('kin-voice-'))
+  assert.equal(readFileSync(join(dir, holder, 'clip.ogg'), 'utf8'), 'audio')
+})
+
+it('poll timeout ignores invalid values after accepting a valid server update', async () => {
+  const { dir } = makeHost()
+  const wx = new wechatMod.WeChat({}, dir, () => {}, () => {})
+  const waits = []
+  wx.post = async (_, __, timeout) => {
+    waits.push(timeout)
+    if (waits.length === 5) wx.stop()
+    return { longpolling_timeout_ms: [15000, -20, 1e12, 'bad'][waits.length - 1] }
+  }
+  await wx.poll()
+  assert.deepEqual(waits, [40000, 20000, 20000, 20000, 20000])
+  await wx.close()
+})
+
+it('uses XDG trash when the owner has no macOS trash directory', t => {
+  const { dir } = makeHost()
+  const saved = [process.env.HOME, process.env.XDG_DATA_HOME]
+  process.env.HOME = dir
+  process.env.XDG_DATA_HOME = join(dir, 'xdg')
+  t.after(() => {
+    for (const [i, name] of ['HOME', 'XDG_DATA_HOME'].entries()) {
+      if (saved[i] === undefined) delete process.env[name]
+      else process.env[name] = saved[i]
+    }
+  })
+  const path = join(dir, 'sample.ogg')
+  writeFileSync(path, 'clip')
+  const trash = join(dir, 'xdg', 'Trash')
+  assert.equal(voiceMod.sweepVoice(dir, { days: 0, now: Date.now() + 1000 }), 1)
+  const [folder] = fs.readdirSync(join(trash, 'files'))
+  assert.equal(readFileSync(join(trash, 'files', folder, 'sample.ogg'), 'utf8'), 'clip')
+  assert.match(readFileSync(join(trash, 'info', folder + '.trashinfo'), 'utf8'), /DeletionDate=/)
+})
+
+function pendingFeishu(parts = [{ text: 'synthetic-body' }]) {
+  const { host } = makeHost()
+  const dir = host.file('channels/feishu')
+  const transport = new feishuMod.Feishu({ domain: 'https://demo.invalid' }, dir, host.log)
+  transport.status = () => ({ state: 'connected' })
+  const deliveries = new deliveriesMod.Deliveries(host, () => transport, async () => {})
+  const delivery = deliveries.open({ id: 'sample', kind: 'contact', key: 'channel', recipient: 'sample',
+    transport: 'feishu', to: { chat: 'room', kind: 'direct' }, parts, sourceIds: ['source'] })
+  const file = join(dir, 'state.json')
+  return { host, dir, transport, deliveries, delivery, file, receipt: () => JSON.parse(readFileSync(file, 'utf8')).sent['sample:0'] }
+}
+
+it('erases the Feishu request at review and before dismissal even for previously saved review items', async () => {
+  const { transport, deliveries, receipt } = pendingFeishu()
+  transport.tenant = async () => 'synthetic'
+  transport.submit = async () => ({ state: 'unknown' })
+  await deliveries.send('sample')
+  const first = receipt()
+  assert.ok(first.request)
+  for (let i = 0; i < 3; i++) {
+    deliveries.mark('sample', { checkAt: new Date(0).toISOString() })
+    await deliveries.tick(() => true)
+  }
+  assert.equal(deliveries.get('sample').state, 'needs-review')
+  assert.equal(receipt().request, undefined)
+  transport.store.settle('sample:0', first)
+  assert.ok(deliveries.dismiss('sample'))
+  assert.equal(receipt().request, undefined)
+  await deliveries.eraseDeleted(['source'])
+  assert.equal(receipt().at, first.at)
+  assert.equal(receipt().state, 'unknown')
+  assert.doesNotMatch(JSON.stringify(receipt()), /synthetic-body/)
+  await transport.close()
+})
+
+it('recovers a pending delivery eight days after Feishu submission without posting it again', async () => {
+  const { host, dir, transport, file, receipt } = pendingFeishu()
+  await transport.close()
+  const at = Date.now() - 8 * 86400000
+  writeFileSync(file, JSON.stringify({ sent: { 'sample:0': { chat: 'room', at, state: 'unknown', request: { content: 'synthetic-body' } } } }))
+  const resumed = new feishuMod.Feishu({}, dir, host.log)
+  resumed.status = () => ({ state: 'connected' })
+  let attempts = 0
+  resumed.tenant = async () => { attempts++; return 'synthetic' }
+  resumed.submit = async () => ({ state: 'accepted' })
+  const ledger = new deliveriesMod.Deliveries(host, () => resumed, async () => {})
+  assert.equal(ledger.get('sample').state, 'pending')
+  await ledger.tick(() => true)
+  assert.equal(ledger.get('sample').state, 'needs-review')
+  assert.equal(ledger.get('sample').sent[0].expired, true)
+  assert.deepEqual(receipt(), { chat: 'room', at, state: 'unknown', expired: true })
+  assert.equal(attempts, 0)
+  await resumed.close()
+})
+
+it('stops the second message POST when a source is erased during tenant token refresh', async t => {
+  const { transport, deliveries, receipt } = pendingFeishu()
+  const refreshing = Promise.withResolvers(), release = Promise.withResolvers()
+  let tokens = 0, posts = 0
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (String(url).includes('/auth/')) {
+      if (++tokens === 2) { refreshing.resolve(); await release.promise }
+      return Response.json({ code: 0, tenant_access_token: 'synthetic', expire: 3600 })
+    }
+    posts++
+    return Response.json({ code: 99991663 }, { status: 401 })
+  })
+  const sending = deliveries.send('sample')
+  await refreshing.promise
+  await deliveries.eraseDeleted(['source'])
+  release.resolve()
+  assert.equal((await sending).state, 'cancelled')
+  assert.equal(posts, 1)
+  assert.equal(receipt().request, undefined)
+  await transport.close()
+})
+
+it('preserves a platform acceptance during erasure and cancels the remaining segments', async () => {
+  const { transport, deliveries, host } = pendingFeishu([{ text: 'synthetic-first' }, { text: 'synthetic-last' }])
+  const started = Promise.withResolvers(), response = Promise.withResolvers()
+  let count = 0
+  transport.send = () => { count++; started.resolve(); return response.promise }
+  const sending = deliveries.send('sample')
+  await started.promise
+  await deliveries.eraseDeleted(['source'])
+  response.resolve({ state: 'accepted', platformId: 'receipt', reason: 'synthetic-first' })
+  const result = await sending
+  assert.equal(count, 1)
+  assert.equal(result.state, 'cancelled')
+  assert.equal(result.sent[0].platformId, 'receipt')
+  assert.equal(result.sent[0].state, 'accepted')
+  assert.ok(result.acceptedAt && result.withdrawn)
+  assert.equal(result.parts.length, 2)
+  assert.doesNotMatch(JSON.stringify(host.load('deliveries.json')), /synthetic-first|synthetic-last/)
+  await transport.close()
+})
+
+it('recovers a pending delivery eight days after Feishu acceptance without posting it again', async () => {
+  const { host, dir, transport, file, receipt } = pendingFeishu()
+  await transport.close()
+  const at = Date.now() - 8 * 86400000
+  writeFileSync(file, JSON.stringify({
+    sent: { 'sample:0': { chat: 'room', at, state: 'accepted', platformId: 'om_confirmed', request: { content: 'synthetic-body' } } },
+  }))
+  const resumed = new feishuMod.Feishu({}, dir, host.log)
+  resumed.status = () => ({ state: 'connected' })
+  let attempts = 0
+  resumed.tenant = async () => { attempts++; return 'synthetic' }
+  resumed.submit = async () => { attempts++; return { state: 'accepted', platformId: 'om_duplicate' } }
+  resumed.store.save()
+  assert.deepEqual(receipt(), { chat: 'room', at, state: 'accepted', platformId: 'om_confirmed' })
+  const ledger = new deliveriesMod.Deliveries(host, () => resumed, async () => {})
+  assert.equal(ledger.get('sample').state, 'pending')
+  await ledger.tick(() => true)
+  assert.equal(ledger.get('sample').state, 'accepted')
+  assert.equal(ledger.get('sample').sent[0].platformId, 'om_confirmed')
+  assert.equal(attempts, 0)
+  await resumed.close()
+})
+
+it('stops Feishu attachment upload when a source is erased during initial auth or 401 token refresh', async t => {
+  for (const mode of ['initial', 'refresh']) {
+    const { host, transport, deliveries } = pendingFeishu([])
+    const img = join(host.config.dataDir, `pic-${mode}.png`)
+    writeFileSync(img, PNG_1X1)
+    const id = `upload-${mode}`
+    deliveries.open({
+      id, kind: 'contact', key: 'channel', recipient: 'sample',
+      transport: 'feishu', to: { chat: 'room', kind: 'direct' },
+      parts: [{ kind: 'image', file: img, named: true }], sourceIds: [`src-${mode}`],
+    })
+    const gate = Promise.withResolvers(), release = Promise.withResolvers()
+    let authCalls = 0, uploadCalls = 0
+    const mock = t.mock.method(globalThis, 'fetch', async url => {
+      const target = String(url)
+      if (target.includes('/auth/')) {
+        authCalls++
+        if ((mode === 'initial' && authCalls === 1) || (mode === 'refresh' && authCalls === 2)) {
+          gate.resolve()
+          await release.promise
+        }
+        return Response.json({ code: 0, tenant_access_token: 'synthetic', expire: 3600 })
+      }
+      if (target.includes('/im/v1/images')) {
+        uploadCalls++
+        return Response.json({ code: 99991663 }, { status: 401 })
+      }
+      throw Error('unexpected fetch: ' + target)
+    })
+    const sending = deliveries.send(id)
+    await gate.promise
+    await deliveries.eraseDeleted([`src-${mode}`])
+    release.resolve()
+    const outcome = await sending
+    mock.mock.restore()
+    assert.equal(outcome.state, 'cancelled')
+    assert.deepEqual(outcome.sent, [])
+    assert.equal(uploadCalls, mode === 'initial' ? 0 : 1)
+    await transport.close()
+  }
+})
+
+it('preserves mid-send unknown and mid-retry accepted receipts without plaintext when a source is erased', async () => {
+  // 1) Mid-send erasure preserves an unknown receipt without plaintext reason.
+  const firstEnv = pendingFeishu([{ text: 'synthetic-uncertain' }])
+  const started1 = Promise.withResolvers(), finish1 = Promise.withResolvers()
+  firstEnv.transport.send = () => { started1.resolve(); return finish1.promise }
+  const sending1 = firstEnv.deliveries.send('sample')
+  await started1.promise
+  await firstEnv.deliveries.eraseDeleted(['source'])
+  finish1.resolve({ state: 'unknown', reason: 'synthetic-uncertain network drop' })
+  const res1 = await sending1
+  assert.equal(res1.state, 'cancelled')
+  assert.deepEqual(res1.sent, [{ state: 'unknown' }])
+  assert.doesNotMatch(JSON.stringify(firstEnv.host.load('deliveries.json')), /synthetic-uncertain/)
+  await firstEnv.transport.close()
+
+  // 2) Mid-retry erasure settles as unconfirmed (not canceled) and re-settles as accepted when late acceptance arrives.
+  const settlements = []
+  const secondHost = makeHost({
+    mindCall: async (action, args) => {
+      if (action === 'settle') settlements.push(args)
+      return {}
+    },
+  })
+  const secondDir = secondHost.host.file('channels/feishu')
+  const secondTransport = new feishuMod.Feishu({ domain: 'https://demo.invalid' }, secondDir, secondHost.host.log)
+  secondTransport.status = () => ({ state: 'connected' })
+  secondTransport.send = async () => ({ state: 'unknown', reason: 'timeout' })
+  secondTransport.check = async () => ({ state: 'unknown' })
+  const channels = { transport: () => secondTransport, status: () => ({}), onInbound: () => () => {} }
+  secondHost.provided.set('kinChannels', channels)
+  const contact = contactIndexMod.contact(secondHost.host)
+  const secondDeliveries = secondHost.provided.get('kinDeliveries') ?? new deliveriesMod.Deliveries(secondHost.host, () => secondTransport, async delivery => {
+    const accepted = delivery.sent.filter(s => s.state === 'accepted')
+    const hasUnknown = delivery.sent.some(s => s.state === 'unknown')
+    const state = {
+      accepted: 'accepted',
+      'needs-review': accepted.length ? 'accepted' : 'unconfirmed',
+      unknown: 'unconfirmed',
+      cancelled: accepted.length ? 'accepted' : hasUnknown ? 'unconfirmed' : 'canceled',
+      pending: '',
+    }[delivery.state]
+    await secondHost.host.mind.call('settle', {
+      attempt_id: delivery.id, state,
+      ...(state === 'accepted' ? { message_id: accepted[0].platformId } : {}),
+      ...(state === 'canceled' ? { aborted_before_send: true } : {}),
+    })
+  })
+  void contact
+  secondDeliveries.open({
+    id: 'sample-retry', kind: 'contact', key: 'channel', recipient: 'person:friend_a',
+    transport: 'feishu', to: { chat: 'room', kind: 'direct' }, parts: [{ text: 'synthetic-retry' }], sourceIds: ['source'],
+  })
+  await secondDeliveries.send('sample-retry')
+  assert.equal(secondDeliveries.get('sample-retry').state, 'unknown')
+  const started2 = Promise.withResolvers(), finish2 = Promise.withResolvers()
+  secondTransport.send = (_to, _part, _id, retry) => {
+    assert.equal(retry, true)
+    started2.resolve()
+    return finish2.promise
+  }
+  secondDeliveries.mark('sample-retry', { checkAt: new Date(0).toISOString() })
+  const ticking = secondDeliveries.tick(() => true)
+  await started2.promise
+  await secondDeliveries.eraseDeleted(['source'])
+  // Erasure while unknown segment exists must settle Core as unconfirmed (never aborted_before_send/canceled).
+  assert.equal(settlements.at(-1).state, 'unconfirmed')
+  assert.equal(settlements.at(-1).aborted_before_send, undefined)
+  finish2.resolve({ state: 'accepted', platformId: 'om_late_ok', reason: 'synthetic-retry' })
+  await ticking
+  const res2 = secondDeliveries.get('sample-retry')
+  assert.equal(res2.state, 'cancelled')
+  assert.equal(res2.sent[0].state, 'accepted')
+  assert.equal(res2.sent[0].platformId, 'om_late_ok')
+  assert.ok(res2.acceptedAt)
+  // Late acceptance re-settles Core from unconfirmed -> accepted!
+  assert.equal(settlements.at(-1).state, 'accepted')
+  assert.equal(settlements.at(-1).message_id, 'om_late_ok')
+  assert.doesNotMatch(JSON.stringify(secondHost.host.load('deliveries.json')), /synthetic-retry/)
+  await secondTransport.close()
 })

@@ -191,6 +191,7 @@ class AdaptiveRecall:
 
         started = time.monotonic()
         record = record and recording()
+        allow_model = allow_model and record
         # One policy for every lane. A caller that already loaded one hands it down; its purpose wins.
         policy = policy or ReadPolicy.load(self.engine, self.mind.scope, recall_purpose)
         # Envelopes used to be dropped here by prefix alone. The policy decides now, so an audit
@@ -328,8 +329,8 @@ class AdaptiveRecall:
                             info["degraded_reasons"].append("embedding:" + type(error).__name__)
                 info.setdefault("candidate_wait_ms", []).append(round((time.monotonic()-channel_started)*1000, 3))
             eligible = [r for r in docs if not concealed(r)]
-            for rank, record in enumerate(eligible[:40]):
-                add_record(record, 1 / (60 + rank))
+            for rank, candidate in enumerate(eligible[:40]):
+                add_record(candidate, 1 / (60 + rank))
             if date_bounds and not continuing:
                 with self.engine.db.connect() as conn:
                     rows = conn.execute("SELECT data FROM records WHERE scope=? AND deleted=0 AND status='active' "
@@ -340,9 +341,9 @@ class AdaptiveRecall:
                 wanted = set(query_terms(query)) - GENERIC_TERMS - set(names)
                 dated = [json.loads(row[0]) for row in rows]
                 dated.sort(key=lambda r: (-len(wanted.intersection(tokenize(r["content"]).split())), r["id"]))
-                for rank, record in enumerate(dated[:12]):
-                    if valid(record, request, policy) is None:
-                        add_record(record, 2 / (60 + rank))
+                for rank, candidate in enumerate(dated[:12]):
+                    if valid(candidate, request, policy) is None:
+                        add_record(candidate, 2 / (60 + rank))
             # Questions about the owner's actual words need an original-source
             # lane. Large model-authored summaries must not crowd these out.
             if not continuing and (owner_question(query, names) or mode_used == "deep"):
@@ -368,9 +369,9 @@ class AdaptiveRecall:
                             (match, self.mind.scope.key(), *(p + '%' for p in prefixes))).fetchall()
                     originals = [json.loads(row[0]) for row in rows]
                     originals = [r for r in originals if not concealed(r)]
-                    for rank, record in enumerate(originals[:24]):
-                        if valid(record, request, policy) is None:
-                            add_record(record, 1.4 / (60 + rank))
+                    for rank, candidate in enumerate(originals[:24]):
+                        if valid(candidate, request, policy) is None:
+                            add_record(candidate, 1.4 / (60 + rank))
             for rank, node in enumerate(graph["nodes"][:40]):
                 add_graph(node, graph["edges"], .8 / (60 + rank))
             if vector_hits:
@@ -381,16 +382,19 @@ class AdaptiveRecall:
                     records = {r["id"]: json.loads(r["data"]) for r in conn.execute(
                         f"SELECT id,data FROM records WHERE scope=? AND deleted=0 AND id IN ({marks})", [self.mind.scope.key(), *ids])}
                     for rank, hit in enumerate(vector_hits):
-                        record = records.get(hit["id"])
-                        if record and record["revision"] == hit["revision"] and valid(record, request, policy) is None:
-                            add_record(record, 1 / (60 + rank))
+                        candidate = records.get(hit["id"])
+                        if candidate and candidate["revision"] == hit["revision"] and valid(candidate, request, policy) is None:
+                            add_record(candidate, 1 / (60 + rank))
             neighbors = []
             if requested_neighbors:
                 # DeepSeek chooses the source and direction. The host fetches
                 # whole adjacent turns without guessing their semantic meaning.
                 with self.engine.db.connect() as conn:
                     for rid, requested_direction in requested_neighbors:
-                        record = self.engine._get(conn, rid)
+                        try:
+                            candidate = self.engine._get(conn, rid)
+                        except Missing:
+                            continue
                         directions = [(">", "ASC")] if requested_direction == "after" else [("<", "DESC")] if requested_direction == "before" else [(">", "ASC"), ("<", "DESC")]
                         for direction, order in directions:
                             rows = conn.execute(
@@ -398,7 +402,7 @@ class AdaptiveRecall:
                                 "AND json_extract(data,'$.attributes.role')='user' "
                                 "AND COALESCE(json_extract(data,'$.generated'),0)=0 "
                                 f"AND valid_from{direction}? ORDER BY valid_from {order} LIMIT 8",
-                                (self.mind.scope.key(), record["valid_from"])).fetchall()
+                                (self.mind.scope.key(), candidate["valid_from"])).fetchall()
                             for row in rows:
                                 neighbor = json.loads(row[0])
                                 if valid(neighbor, request, policy) is None:
@@ -466,8 +470,9 @@ class AdaptiveRecall:
             if mode_used != "deep" or not allow_model or not ordered:
                 break
             selected, key_to_id = [], {}
-            for position, identifier in enumerate(ordered[:24]):
-                item = self.contexts._overview(pool[identifier])
+            overviews = self.contexts._overviews([pool[i] for i in ordered[:24]], policy)
+            for position, item in enumerate(overviews):
+                identifier = ordered[position]
                 excerpt, partial = evidence_excerpt(item["text"], query, budget=320 if round_no == 0 else 220)
                 key = f"c{position + 1}"
                 key_to_id[key] = identifier
@@ -583,8 +588,9 @@ class AdaptiveRecall:
             info["usage"]["known_totals"] = {k: info["usage"][k] for k in ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")}
             for key in info["usage"]["known_totals"]:
                 info["usage"][key] = None
-        self.engine.db.metric("adaptive_recall_ms", info["elapsed_ms"],
-                              {k: info[k] for k in ("mode_used", "rounds", "candidate_count", "degraded_reasons", "model_requests", "usage")})
+        if record:
+            self.engine.db.metric("adaptive_recall_ms", info["elapsed_ms"],
+                                  {k: info[k] for k in ("mode_used", "rounds", "candidate_count", "degraded_reasons", "model_requests", "usage")})
         return selected, info
 
     def temperature_order(self, items, *, explicit=False):

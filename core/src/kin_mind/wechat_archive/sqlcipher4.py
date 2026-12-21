@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import hmac
+import json
 import os
 import re
 import shutil
 import struct
 import subprocess
 import sys
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -147,6 +150,55 @@ def _copy(src: Path, dest: Path) -> None:
     dest.chmod(0o600)
 
 
+@contextmanager
+def shadow_lock(directory):
+    """Always acquired after the archive lock when both are needed."""
+    path = directory / ".shadow.lock"
+    while True:
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            handle = path.open("a+b")
+        except FileNotFoundError:
+            continue
+        with handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            # A purge may have unlinked the lock while this process waited.
+            try:
+                if path.stat().st_ino != os.fstat(handle.fileno()).st_ino:
+                    continue
+            except FileNotFoundError:
+                continue
+            try:
+                yield
+            finally:
+                if directory.exists() and list(directory.iterdir()) == [path]:
+                    path.unlink(missing_ok=True)
+            return
+
+
+def _stat(path, prefix):
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return {}
+    return {
+        prefix + "_ino": stat.st_ino,
+        prefix + "_size": stat.st_size,
+        prefix + "_mtime_ns": stat.st_mtime_ns,
+        prefix + "_ctime_ns": stat.st_ctime_ns,
+    }
+
+
+def _source_state(path):
+    with path.open("rb") as stream:
+        salt = stream.read(SALT_SIZE)
+    return {**_stat(path, "src"), "salt": salt.hex()}
+
+
+class _CheckpointRace(Exception):
+    pass
+
+
 class IncrementalShadowStore:
     def __init__(self, shadow_dir: Path):
         self.shadow_dir = Path(shadow_dir).resolve()
@@ -156,6 +208,15 @@ class IncrementalShadowStore:
         self._key32: bytes | None = None
 
     def sync_db(self, src_db: Path, rel_name: str, key32: bytes) -> ShadowSyncResult:
+        with shadow_lock(self.shadow_dir):
+            for _ in range(3):
+                try:
+                    return self._sync(src_db, rel_name, key32)
+                except _CheckpointRace:
+                    continue
+            raise RuntimeError("Database changed during snapshot")
+
+    def _sync(self, src_db, rel_name, key32):
         dest = self.shadow_dir / rel_name
         if (
             Path(rel_name).is_absolute()
@@ -168,71 +229,95 @@ class IncrementalShadowStore:
         base = Path(str(dest) + ".base")
         tags = Path(str(dest) + ".hmacs.bin")
         wal_src = Path(str(src_db) + "-wal")
+        meta = Path(str(dest) + ".meta.json")
+        try:
+            previous = json.loads(meta.read_text())
+        except (FileNotFoundError, ValueError):
+            previous = {}
+        state = _source_state(src_db)
+        wal_state = _stat(wal_src, "wal")
+        salt = bytes.fromhex(state["salt"])
+        size = state["src_size"]
+        if not size or size % PAGE_SIZE:
+            raise ValueError("Incomplete SQLCipher database")
+        total = size // PAGE_SIZE
+        if self._key32 != key32:
+            self._keys.clear()
+            self._key32 = key32
+        if (rel_name, salt) not in self._keys:
+            keys = derive_keys(key32, salt)
+            # A metadata hit alone cannot authenticate a new caller's key.
+            with src_db.open("rb") as src:
+                _authenticate(src.read(PAGE_SIZE), 1, keys[1])
+            self._keys[rel_name, salt] = keys
+        keys = self._keys[rel_name, salt]
+        reusable = (
+            previous.get("source") == state
+            and base.is_file()
+            and tags.is_file()
+            and base.stat().st_size == size
+            and tags.stat().st_size == SALT_SIZE + total * HMAC_SIZE
+        )
+        if reusable and previous.get("wal") == wal_state and dest.is_file():
+            return ShadowSyncResult(total, 0, total, 0, dest)
         with TemporaryDirectory(dir=self.shadow_dir) as staging:
             stage = Path(staging)
             snapshot = stage / "source"
             wal = stage / "wal"
-            _copy(src_db, snapshot)
-            if wal_src.exists():
+            if not reusable:
+                _copy(src_db, snapshot)
+            if wal_state:
                 try:
                     _copy(wal_src, wal)
-                except FileNotFoundError:
-                    # A checkpoint removed the WAL between stat and copy.
-                    wal.unlink(missing_ok=True)
-                    _copy(src_db, snapshot)
-            size = snapshot.stat().st_size
-            if not size or size % PAGE_SIZE:
-                raise ValueError("Incomplete SQLCipher database")
-            with snapshot.open("rb") as source:
-                salt = source.read(SALT_SIZE)
-            if self._key32 != key32:
-                self._keys.clear()
-                self._key32 = key32
-            if (rel_name, salt) not in self._keys:
-                self._keys[rel_name, salt] = derive_keys(key32, salt)
-            keys = self._keys[rel_name, salt]
-
-            cached = b""
-            if dest.is_file() and tags.is_file() and base.is_file():
-                data = tags.read_bytes()
-                base_size = base.stat().st_size
-                if (
-                    data[:SALT_SIZE] == salt
-                    and base_size % PAGE_SIZE == 0
-                    and len(data) == SALT_SIZE + base_size // PAGE_SIZE * HMAC_SIZE
-                ):
-                    cached = data[SALT_SIZE:]
-            total = size // PAGE_SIZE
-            updated = stage / "base"
-            if cached:
-                _copy(base, updated)
-            else:
-                updated.touch(mode=0o600)
-            new_tags = bytearray(salt)
+                except FileNotFoundError as exc:
+                    raise _CheckpointRace from exc
+            if wal_state != _stat(wal_src, "wal") or state != _source_state(src_db):
+                raise _CheckpointRace
             decrypted = 0
-            with snapshot.open("rb") as source, updated.open("r+b") as out:
-                for pgno in range(1, total + 1):
-                    page = source.read(PAGE_SIZE)
-                    tag = page[_TAG:]
-                    new_tags.extend(tag)
-                    i = (pgno - 1) * HMAC_SIZE
-                    if hmac.compare_digest(cached[i : i + HMAC_SIZE], tag):
-                        # A modified ciphertext may still carry its old, cached tag.
-                        _authenticate(page, pgno, keys[1])
-                        continue
-                    out.seek((pgno - 1) * PAGE_SIZE)
-                    out.write(verify_and_decrypt_page(page, pgno, *keys))
-                    decrypted += 1
-                out.truncate(size)
-            tag_file = stage / "tags"
-            tag_file.write_bytes(new_tags)
-            tag_file.chmod(0o600)
+            updated = base
+            if not reusable:
+                with snapshot.open("rb") as source:
+                    if source.read(SALT_SIZE) != salt or snapshot.stat().st_size != size:
+                        raise _CheckpointRace
+                cached = b""
+                if dest.is_file() and tags.is_file() and base.is_file():
+                    data = tags.read_bytes()
+                    base_size = base.stat().st_size
+                    if (
+                        data[:SALT_SIZE] == salt
+                        and base_size % PAGE_SIZE == 0
+                        and len(data) == SALT_SIZE + base_size // PAGE_SIZE * HMAC_SIZE
+                    ):
+                        cached = data[SALT_SIZE:]
+                updated = stage / "base"
+                if cached:
+                    _copy(base, updated)
+                else:
+                    updated.touch(mode=0o600)
+                new_tags = bytearray(salt)
+                with snapshot.open("rb") as source, updated.open("r+b") as out:
+                    for pgno in range(1, total + 1):
+                        page = source.read(PAGE_SIZE)
+                        tag = page[_TAG:]
+                        new_tags.extend(tag)
+                        i = (pgno - 1) * HMAC_SIZE
+                        if hmac.compare_digest(cached[i : i + HMAC_SIZE], tag):
+                            # A modified ciphertext may still carry its old, cached tag.
+                            _authenticate(page, pgno, keys[1])
+                            continue
+                        out.seek((pgno - 1) * PAGE_SIZE)
+                        out.write(verify_and_decrypt_page(page, pgno, *keys))
+                        decrypted += 1
+                    out.truncate(size)
+                tag_file = stage / "tags"
+                tag_file.write_bytes(new_tags)
+                tag_file.chmod(0o600)
 
             pages, final_size = parse_committed_wal_frames(wal.read_bytes()) if wal.exists() else ({}, None)
             readable = stage / "readable"
             _copy(updated, readable)
             if final_size is not None:
-                if final_size > total + len(pages):
+                if not all(p in pages for p in range(total + 1, final_size + 1)):
                     raise ValueError("Missing pages in WAL snapshot")
                 with readable.open("r+b") as out:
                     for pgno, page in pages.items():
@@ -241,10 +326,16 @@ class IncrementalShadowStore:
                     out.truncate(final_size * PAGE_SIZE)
 
             # A crash between replacements must leave a cache miss, never stale tags.
-            tags.unlink(missing_ok=True)
-            updated.replace(base)
-            tag_file.replace(tags)
+            metadata = stage / "meta"
+            metadata.write_text(json.dumps({"source": state, "wal": wal_state}))
+            metadata.chmod(0o600)
+            meta.unlink(missing_ok=True)
+            if not reusable:
+                tags.unlink(missing_ok=True)
+                updated.replace(base)
+                tag_file.replace(tags)
             readable.replace(dest)
+            metadata.replace(meta)
             return ShadowSyncResult(total, decrypted, total - decrypted, len(pages), dest)
 
 

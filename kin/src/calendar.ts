@@ -12,7 +12,7 @@
  * DSH schedules into her own conversation made with kin_routine (calendar-tools.ts). She reads the same
  * gathering (`kinCalendar`, `agenda`, `reviewContext`), so she and the owner look at one calendar.
  */
-import type { ScheduleCatalogEntry } from '@deepseek-ai/dsh-schedule'
+import type { ScheduleCatalogEntry, ScheduleCreateRequest } from '@deepseek-ai/dsh-schedule'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { Delivery } from './contact/deliveries.js'
 import type { People } from './contact/people.js'
@@ -220,6 +220,8 @@ export interface RoutineView {
   rule: string
   label?: string
   active: boolean
+  desiredActive: boolean
+  frozen: boolean
   recipient?: string
   recipientLabel?: string
   nextAt?: number
@@ -228,7 +230,7 @@ export interface RoutineView {
 interface CalendarBook {
   marks: Mark[]
   routines: string[]
-  routineMeta?: Record<string, { recipient?: string; rule?: string }>
+  routineMeta?: Record<string, { recipient?: string; rule?: string; pausedByFreeze?: boolean }>
   daily: DailyPlan[]
   reminders: CalendarReminder[]
   cycles: CycleTracker[]
@@ -289,7 +291,7 @@ const WEEK = '一二三四五六日'
 const RRULE_DAYS = ['MO', 'TU', 'WE', 'TH', 'FR', 'SA', 'SU']
 const pad = (n: number) => String(n).padStart(2, '0')
 /** YYYY-MM-DD of a date, in local time. */
-const dayKey = (date: Date) => `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+export const dayKey = (date: Date) => `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
 const midnight = (day: string) => new Date(day + 'T00:00:00')
 const isValidCalendarDate = (day: string) => {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(day)
@@ -402,9 +404,16 @@ export function parseRoutineRule(raw: string): { time: string; weekdays?: number
     const parts: Record<string, string> = {}
     for (const segment of rruleLine.replace(/^RRULE:/i, '').split(';')) {
       const eq = segment.indexOf('=')
-      if (eq <= 0) continue
-      parts[segment.slice(0, eq).trim().toUpperCase()] = segment.slice(eq + 1).trim()
+      if (!segment.trim()) continue
+      const key = segment.slice(0, eq).trim().toUpperCase()
+      const value = segment.slice(eq + 1).trim()
+      if (eq <= 0 || !['FREQ', 'BYHOUR', 'BYMINUTE', 'BYDAY', 'INTERVAL'].includes(key) ||
+          !value || key in parts || (key === 'INTERVAL' && Number(value) !== 1)) {
+        throw badRequest('不支持的重复规则参数：' + segment)
+      }
+      parts[key] = value
     }
+    if (parts.BYMINUTE && !parts.BYHOUR) throw badRequest('指定 BYMINUTE 时请同时指定 BYHOUR')
     const freq = (parts.FREQ ?? '').toUpperCase()
     if (freq !== 'DAILY' && freq !== 'WEEKLY') throw badRequest(`不支持的重复频率：「${text}」`)
     let time: string
@@ -660,7 +669,7 @@ export function calendar(host: Host) {
    * Kin-owned schedules brought in line with the owner's freeze, one change at a time. Each reads the freeze when
    * its turn comes, not when it was asked: a thaw that follows a freeze closely is what holds.
    */
-  const align = (ids: () => readonly string[]) => (resting = resting.then(async () => {
+  const align = (ids: () => readonly string[]) => (resting = resting.catch(() => {}).then(async () => {
     const schedule = host.ctx.get('schedule')
     if (!schedule) return
     const frozen = host.heartbeat.frozen
@@ -668,8 +677,11 @@ export function calendar(host: Host) {
     const byId = catalog ? new Map(catalog.map((task) => [String(task.id), task])) : null
     let changed = false
     const retirePastDue = async (id: string) => {
-      await schedule.edit({ id: id as ScheduleCatalogEntry['id'], action: 'delete' })
-        .catch((error: Error) => host.log(`calendar: past-due schedule not deleted on thaw: ${error.message}`))
+      try { await deleteSchedule(id) }
+      catch (error) {
+        host.log('calendar: past-due schedule not deleted on thaw: ' + (error as Error).message)
+        return
+      }
       for (const entry of book.daily) {
         if (entry.scheduleId === id) {
           entry.scheduleId = undefined
@@ -690,8 +702,19 @@ export function calendar(host: Host) {
         await retirePastDue(id)
         continue
       }
+      const routine = ours(id)
+      if (routine) {
+        // Only thaw routines we actually paused. A pre-existing pause belongs to the user.
+        if (frozen ? existing?.status !== 'active' : !book.routineMeta?.[id]?.pausedByFreeze) continue
+      }
       try {
-        await schedule.edit({ id: id as ScheduleCatalogEntry['id'], action: 'update', patch: { active: !frozen } })
+        const result = await schedule.edit({ id: id as ScheduleCatalogEntry['id'], action: 'update', patch: { active: !frozen } })
+        if (result && 'code' in result) throw new Error(result.code)
+        if (routine) {
+          const meta = (book.routineMeta ??= {})[id] ??= {}
+          meta.pausedByFreeze = frozen
+          changed = true
+        }
       } catch (error) {
         const err = error as Error & { code?: string }
         if (!frozen && (err.code === 'not_future' || /not_future|in the past|must be in the future/i.test(err.message))) {
@@ -727,10 +750,41 @@ export function calendar(host: Host) {
     return schedule
   }
 
-  const deleteScheduleSilently = async (scheduleId: string | undefined, what: string) => {
-    if (!scheduleId) return
-    await host.ctx.get('schedule')?.edit({ id: scheduleId as ScheduleCatalogEntry['id'], action: 'delete' })
-      .catch((error: Error) => host.log(`calendar: ${what} schedule not deleted: ${error.message}`))
+  async function deleteSchedule(id?: string) {
+    if (!id) return
+    try {
+      const schedule = scheduler()
+      const result = await schedule.edit({ id: id as ScheduleCatalogEntry['id'], action: 'delete' })
+      if (result && 'code' in result) {
+        if (result.code === 'schedule_not_found') return
+        throw new Error(result.code)
+      }
+      if (result && 'deleted' in result && result.deleted) return
+      if ((await schedule.catalog()).some(task => task.id === id)) throw new Error('未确认删除')
+    } catch (error) {
+      if ((error as { code?: string }).code === 'schedule_not_found') return
+      throw new Error('取消原定时提醒失败：' + (error as Error).message)
+    }
+  }
+
+  async function saveTimedTask(id: string | undefined, patch: ScheduleCreateRequest, active?: boolean) {
+    const schedule = scheduler()
+    if (id) {
+      const updatePatch = active === undefined ? patch : { ...patch, active }
+      const result = await schedule.edit({ id: id as ScheduleCatalogEntry['id'], action: 'update', patch: updatePatch })
+      if ('deleted' in result) throw new Error('原定时提醒已删除')
+      if (!('code' in result)) return result
+      if (result.code !== 'schedule_not_found') throw new Error('更新定时提醒失败：' + result.code)
+    }
+    return schedule.create(patch)
+  }
+
+  async function disarm(entry: DailyPlan | CalendarReminder) {
+    if (!entry.scheduleId) return
+    await deleteSchedule(entry.scheduleId)
+    delete entry.scheduleId
+    keep()
+    invalidateCalendar()
   }
 
   /**
@@ -770,10 +824,13 @@ export function calendar(host: Host) {
   async function armDailySchedule(entry: DailyPlan): Promise<void> {
     if (!entry.time || entry.done) return
     const schedule = host.ctx.get('schedule')
-    if (!schedule) return
+    if (!schedule && !entry.scheduleId) return
     const eventDate = new Date(`${entry.day}T${entry.time}:00`)
     const now = Date.now()
-    if (eventDate.getTime() <= now + 1_000) return
+    if (eventDate.getTime() <= now + 1_000) {
+      if (entry.scheduleId) throw new Error('提醒时间要在未来')
+      return
+    }
     const desiredFire = eventDate.getTime() - (entry.remindBeforeMinutes ?? 0) * 60_000
     const fireMs = desiredFire > now + 1_000 ? desiredFire : Math.min(eventDate.getTime(), now + 5_000)
     const own = await host.conversation('own', { channel: 'own', title: 'KIN 自己的事：出门和创作' })
@@ -785,7 +842,7 @@ export function calendar(host: Host) {
       ? '这是你自己的对话，不是谁发来的消息；在这里说的话不会发给任何人，想告诉谁用 kin_tell。'
       : `这件事的对象是「${labelOf(recipient, true)}」（${recipient}）。这是你自己的对话，在这里直接说话不会发给任何人；需要联系或提醒对方时，请核对对象后用 kin_tell（to 填 "${recipient}"），别发错人。`
     const prompt = `你日程上的今日打算快到时间了${leadNote}：「${entry.text}」（编号 ${entry.id}）。${whoNote}做完后可以用 kin_daily_plan 把它勾选完成（action: "done", id: "${entry.id}"）。`
-    const task = await schedule.create({
+    const task = await saveTimedTask(entry.scheduleId, {
       title: entry.text.slice(0, 120),
       prompt,
       timing: { kind: 'at', at: new Date(fireMs).toISOString() },
@@ -839,8 +896,7 @@ export function calendar(host: Host) {
     if (!entry) return null
     const nextDone = done === undefined ? !entry.done : Boolean(done)
     if (nextDone) {
-      const oldId = entry.scheduleId
-      if (oldId) await deleteScheduleSilently(oldId, 'daily')
+      await deleteSchedule(entry.scheduleId)
       entry.scheduleId = undefined
       entry.done = true
       entry.doneAt = new Date().toISOString()
@@ -859,8 +915,9 @@ export function calendar(host: Host) {
   async function removeDaily(id: string): Promise<boolean> {
     const index = book.daily.findIndex((item) => item.id === id)
     if (index < 0) return false
-    const [removed] = book.daily.splice(index, 1)
-    if (removed?.scheduleId) await deleteScheduleSilently(removed.scheduleId, 'daily')
+    const entry = book.daily[index]!
+    await deleteSchedule(entry.scheduleId)
+    book.daily = book.daily.filter(item => item !== entry)
     keep()
     invalidateCalendar()
     return true
@@ -873,7 +930,7 @@ export function calendar(host: Host) {
     recipient?: string
     remindBeforeMinutes?: number
     by: 'kin' | 'owner'
-  }): Promise<CalendarReminder> {
+  }, replacing?: CalendarReminder): Promise<CalendarReminder> {
     const text = input.text?.trim() ?? ''
     if (!text) throw new Error('写一句要提醒什么，再选个时间')
     const eventDate = parseAt(input.at)
@@ -906,12 +963,13 @@ export function calendar(host: Host) {
       prompt = `你定下的一条给「${who}」（${recipient}）的提醒到时候了${leadNote}：「${text}」。这是你自己的对话，在这里直接说话不会发给任何人；请核对对象是「${who}」（${recipient}），用 kin_tell（to 填 "${recipient}"）提醒对方，别发错人。`
     }
 
-    const task = await scheduler().create({
+    const shouldRest = (recipient !== OWNER_ID || input.by === 'kin') && host.heartbeat.frozen
+    const task = await saveTimedTask(replacing?.scheduleId, {
       title: text.slice(0, 120),
       prompt,
       timing: { kind: 'at', at: new Date(fireMs).toISOString() },
       target: { kind: 'session', sessionId: sessionId as SessionId },
-    })
+    }, !shouldRest)
     const entry: CalendarReminder = {
       id: crypto.randomUUID().slice(0, 8),
       at: eventDate.toISOString(),
@@ -924,7 +982,10 @@ export function calendar(host: Host) {
       by: input.by,
       createdAt: new Date().toISOString(),
     }
-    book.reminders.push(entry)
+    if (replacing) {
+      Object.assign(replacing, entry, { id: replacing.id, createdAt: replacing.createdAt })
+      if (!lead) delete replacing.remindBeforeMinutes
+    } else book.reminders.push(entry)
     keep()
     invalidateCalendar()
     if ((recipient !== OWNER_ID || input.by === 'kin') && host.heartbeat.frozen) {
@@ -936,8 +997,9 @@ export function calendar(host: Host) {
   async function unremind(id: string): Promise<boolean> {
     const index = book.reminders.findIndex((item) => item.id === id || item.scheduleId === id)
     if (index < 0) return false
-    const [removed] = book.reminders.splice(index, 1)
-    if (removed?.scheduleId) await deleteScheduleSilently(removed.scheduleId, 'reminder')
+    const entry = book.reminders[index]!
+    await deleteSchedule(entry.scheduleId)
+    book.reminders = book.reminders.filter(item => item !== entry)
     keep()
     invalidateCalendar()
     return true
@@ -1282,6 +1344,8 @@ export function calendar(host: Host) {
       rule,
       label: `${repeat?.words ?? '重复'} ${hhmm}`,
       active: task.status === 'active',
+      desiredActive: task.status === 'active' || !!meta?.pausedByFreeze,
+      frozen: !!host.heartbeat.frozen,
       recipient,
       recipientLabel: labelOf(recipient, false, peopleDir),
       ...(Number.isFinite(nextMs) ? { nextAt: nextMs } : {}),
@@ -1334,7 +1398,7 @@ export function calendar(host: Host) {
 
   async function unroutine(id: string): Promise<boolean> {
     if (!ours(id)) return false
-    await scheduler().edit({ id: id as ScheduleCatalogEntry['id'], action: 'delete' })
+    await deleteSchedule(id)
     book.routines = book.routines.filter((routineId) => routineId !== id)
     if (book.routineMeta) delete book.routineMeta[id]
     keep()
@@ -1788,9 +1852,9 @@ export function calendar(host: Host) {
 
   // Reconcile freeze state and cycle reminder relays on startup.
   void host.ready?.then?.(async () => {
-    await align(managedScheduleIds)
+    await align(managedScheduleIds).catch((error: Error) => host.log('calendar: startup freeze: ' + error.message))
     await syncCycles()
-  }, () => {})
+  }).catch((error: Error) => host.log('calendar: startup: ' + error.message))
 
   host.route('/api/kin/calendar', {
     GET: async (request) => {
@@ -1914,7 +1978,10 @@ export function calendar(host: Host) {
             const parsed = parseRoutineRule(typeof payload.rule === 'string' ? payload.rule : '')
             const task = await routine(title, parsed.time, parsed.weekdays, payload.recipient)
             if (payload.active === false) {
-              await scheduler().edit({ id: task.id, action: 'update', patch: { active: false } })
+              const updated = await scheduler().edit({ id: task.id, action: 'update', patch: { active: false } })
+              if ('code' in updated) throw badRequest('暂停例行失败：' + updated.code)
+              book.routineMeta![task.id]!.pausedByFreeze = false
+              keep()
             }
             const refreshed = await scheduler().view({ id: task.id }).catch(() => task)
             const entry = 'code' in refreshed ? task : refreshed
@@ -1930,11 +1997,14 @@ export function calendar(host: Host) {
             const schedule = scheduler()
             const current = await schedule.view({ id: payload.id as ScheduleCatalogEntry['id'] })
             if ('code' in current) throw badRequest('没有这个例行安排')
-            const nextActive = typeof payload.active === 'boolean' ? payload.active : current.status !== 'active'
-            const updated = await schedule.edit({ id: current.id, action: 'update', patch: { active: nextActive } })
-            const entry = 'code' in updated || 'deleted' in updated
-              ? { ...current, status: nextActive ? 'active' as const : 'paused' as const }
-              : updated
+            const nextActive = typeof payload.active === 'boolean' ? payload.active : !formatRoutine(current, directory()).desiredActive
+            const active = nextActive && !host.heartbeat.frozen
+            const entry = await schedule.edit({ id: current.id, action: 'update', patch: { active } })
+            if ('code' in entry) throw badRequest('更新例行失败：' + entry.code)
+            if ('deleted' in entry) throw badRequest('例行已被删除')
+            const meta = (book.routineMeta ??= {})[current.id] ??= {}
+            meta.pausedByFreeze = nextActive && host.heartbeat.frozen
+            keep()
             return { saved: true, routine: formatRoutine(entry, directory()) }
           }
           if (action === 'update') {
@@ -1960,13 +2030,16 @@ export function calendar(host: Host) {
               timing: parsed.weekdays?.length
                 ? { kind: 'weekly' as const, weekly: { time: clock, time_zone, weekdays: parsed.weekdays } }
                 : { kind: 'daily' as const, daily: { time: clock, time_zone } },
-              ...(typeof payload.active === 'boolean' ? { active: payload.active } : {}),
+              ...(typeof payload.active === 'boolean' ? { active: payload.active && !host.heartbeat.frozen } : {}),
             }
             const updated = await schedule.edit({ id: current.id, action: 'update', patch })
             if ('code' in updated) throw badRequest('更新例行失败：' + updated.code)
             if ('deleted' in updated) throw badRequest('例行已被删除')
             book.routineMeta ??= {}
-            book.routineMeta[current.id] = { recipient: nextRecipient, rule: parsed.rule }
+            book.routineMeta[current.id] = {
+              recipient: nextRecipient, rule: parsed.rule,
+              pausedByFreeze: typeof payload.active === 'boolean' ? payload.active && host.heartbeat.frozen : existingMeta?.pausedByFreeze,
+            }
             keep()
             return { saved: true, routine: formatRoutine(updated, directory()) }
           }
@@ -2017,15 +2090,16 @@ export function calendar(host: Host) {
               day: nextDay,
               text: nextText,
               recipient: nextRecipient,
-              scheduleId: undefined,
             }
             if (nextTime) staged.time = nextTime
             else delete staged.time
             if (nextLead) staged.remindBeforeMinutes = nextLead
             else delete staged.remindBeforeMinutes
             if (!staged.done && staged.time) await armDailySchedule(staged)
-            const oldScheduleId = entry.scheduleId
-            if (oldScheduleId) await deleteScheduleSilently(oldScheduleId, 'daily')
+            else {
+              await disarm(entry)
+              delete staged.scheduleId
+            }
             Object.assign(entry, staged)
             if (!staged.time) delete entry.time
             if (!staged.remindBeforeMinutes) delete entry.remindBeforeMinutes
@@ -2047,30 +2121,14 @@ export function calendar(host: Host) {
             const nextLead = payload.remindBeforeMinutes !== undefined
               ? normalizeLeadMinutes(payload.remindBeforeMinutes ?? undefined)
               : existing.remindBeforeMinutes
-            const created = await remind({
+            await remind({
               at: nextAtRaw,
               text: nextText,
               target: nextRecipient === OWNER_ID ? 'owner' : 'own',
               recipient: nextRecipient,
               remindBeforeMinutes: nextLead,
               by: existing.by,
-            })
-            // Replace in-place keeping the original reminder id & createdAt, then remove old schedule + duplicate tail entry.
-            const dupIdx = book.reminders.findIndex((item) => item.id === created.id)
-            if (dupIdx >= 0) book.reminders.splice(dupIdx, 1)
-            const oldScheduleId = existing.scheduleId
-            Object.assign(existing, {
-              at: created.at,
-              fireAt: created.fireAt,
-              text: created.text,
-              target: created.target,
-              recipient: created.recipient,
-              scheduleId: created.scheduleId,
-            })
-            if (created.remindBeforeMinutes) existing.remindBeforeMinutes = created.remindBeforeMinutes
-            else delete existing.remindBeforeMinutes
-            if (oldScheduleId && oldScheduleId !== existing.scheduleId) await deleteScheduleSilently(oldScheduleId, 'reminder')
-            keep()
+            }, existing)
             return { saved: true, reminder: existing }
           }
           if (entryKind === 'mark') {
@@ -2126,7 +2184,7 @@ export function calendar(host: Host) {
           const schedule = scheduler()
           const task = await schedule.view({ id: payload.remove as ScheduleCatalogEntry['id'] })
           if ('code' in task || !byHand(task)) throw badRequest('这个提醒不是在日程页上定的')
-          await schedule.edit({ id: task.id, action: 'delete' })
+          await deleteSchedule(task.id)
           return { removed: true }
         }
         if (!payload.at || !payload.text?.trim()) throw badRequest('写一句要提醒什么，再选个时间')

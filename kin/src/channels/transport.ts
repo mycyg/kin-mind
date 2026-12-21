@@ -68,6 +68,7 @@ export interface Transport {
   send(to: Address, part: Part, id: string, retryUnknown?: boolean): Promise<Sent>
   /** What became of a send whose outcome was unknown, where the platform can say. */
   check?(to: Address, id: string): Promise<Sent>
+  eraseRequests?(ids: ReadonlySet<string>): void
   /** "Typing…" while she writes, where the platform has it. */
   typing?(to: Address, on: boolean): Promise<void>
   /** For her page: connected or not, logged in or waiting for a QR scan, and why. */

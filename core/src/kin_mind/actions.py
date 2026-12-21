@@ -224,27 +224,37 @@ class ActionEvents:
         return queued
 
     def drain(self, jobs):
+        def event_state(job_id):
+            status = jobs.status(job_id) if job_id else None
+            if not isinstance(status, dict):
+                return "needs-review"
+            state = status.get("state")
+            if state in {"complete", "superseded"}:
+                return state
+            if state in {"pending", "running", "batched", "retry", "waiting", "waiting_config"}:
+                return "queued"
+            return "needs-review"
+
+        query = "SELECT * FROM mind_action_events WHERE scope=? AND " + recipient.predicate()
         with self.mind.engine.db.connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM mind_action_events WHERE scope=? AND " + recipient.predicate() + " AND state IN ('pending','queued') ORDER BY created_at,id LIMIT 16",
-                (self.mind.scope.key(),),
-            ).fetchall()
+            rows = conn.execute(query + " AND state='pending' ORDER BY created_at,id LIMIT 16",
+                                (self.mind.scope.key(),)).fetchall()
+            queued = conn.execute(query + " AND state='queued'", (self.mind.scope.key(),)).fetchall()
+
+        def fresh(data):
+            with self.mind.engine.db.connect() as conn:
+                try:
+                    return self.mind._fresh(conn, self.mind._evidence(conn, data.get("evidence_ids", [])))
+                except (Conflict, Missing, KeyError):
+                    return False
+
         idle_batch = []
         for row in rows:
             data = json.loads(row["data"])
-            with self.mind.engine.db.connect(write=True) as conn:
-                try:
-                    fresh = self.mind._fresh(
-                        conn, self.mind._evidence(conn, data.get("evidence_ids", []))
-                    )
-                except (Conflict, Missing, KeyError):
-                    fresh = False
-                if not fresh:
-                    conn.execute(
-                        "UPDATE mind_action_events SET state='needs-review' WHERE id=?",
-                        (row["id"],),
-                    )
-                    continue
+            if not fresh(data):
+                with self.mind.engine.db.connect(write=True) as conn:
+                    conn.execute("UPDATE mind_action_events SET state='needs-review' WHERE id=?", (row["id"],))
+                continue
             if not data.get("job_id"):
                 source = self.mind.engine.receive(
                     SourceInput(
@@ -276,15 +286,12 @@ class ActionEvents:
                     stimulus=row["kind"],
                 )
                 data.update(job_id=job["id"], source_id=source["id"])
-            status = jobs.status(data["job_id"])
-            # An event follows its appraisal to the end: a job set aside or superseded closes it
-            # too, instead of writing it back to `queued` where it held a drain slot for ever (K4-19).
-            ended = {"complete": "complete", "superseded": "superseded", "needs-repair": "needs-review"}
+            next_state = event_state(data.get("job_id"))
             with self.mind.engine.db.connect(write=True) as conn:
                 conn.execute(
                     "UPDATE mind_action_events SET state=?,data=? WHERE id=?",
                     (
-                        ended.get(status["state"], "queued"),
+                        next_state,
                         dumps({**data,"recipient_person_id":recipient.current()}),
                         row["id"],
                     ),
@@ -303,9 +310,7 @@ class ActionEvents:
                 origin="reflection",
                 stimulus="idle-review",
             )
-            status = jobs.status(job["id"])
-            ended = {"complete": "complete", "superseded": "superseded", "needs-repair": "needs-review"}
-            next_state = ended.get(status["state"], "queued")
+            next_state = event_state(job["id"])
             with self.mind.engine.db.connect(write=True) as conn:
                 for row, data, source in idle_batch:
                     data.update(job_id=job["id"], source_id=source["id"])
@@ -313,6 +318,20 @@ class ActionEvents:
                         "UPDATE mind_action_events SET state=?,data=? WHERE id=?",
                         (next_state, dumps({**data, "recipient_person_id": recipient.current()}), row["id"]),
                     )
+
+        # Poll the previous queue after submitting every new trigger, including
+        # the idle batch. Several coalesced triggers can share one appraisal.
+        polled = {}
+        for row in queued:
+            data = json.loads(row["data"])
+            job_id = data.get("job_id")
+            if job_id not in polled:
+                polled[job_id] = event_state(job_id)
+            state = polled[job_id] if fresh(data) else "needs-review"
+            if state != "queued":
+                with self.mind.engine.db.connect(write=True) as conn:
+                    conn.execute("UPDATE mind_action_events SET state=? WHERE id=? AND state='queued'",
+                                 (state, row["id"]))
 
     def review_unselected(self):
         view = self.mind.read()

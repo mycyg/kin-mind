@@ -10,6 +10,7 @@
  * - a reply on a platform goes out paragraph by paragraph as she writes it: one delivery for the step she is
  *   writing, each finished paragraph its next part (`extend`), and the finished message finds it by that step.
  */
+import { Store } from '../channels/store.js'
 import type { Address, Part, Sent, Transport } from '../channels/transport.js'
 import { randomUUID } from 'node:crypto'
 import { chmodSync, constants, copyFileSync, existsSync, mkdirSync, realpathSync, unlinkSync } from 'node:fs'
@@ -283,7 +284,10 @@ export class Deliveries {
     }
     const cancelled: Promise<unknown>[] = []
     for (const delivery of this.list()) {
-      if (delivery.erased || (!affected.has(delivery.id) && !hit(this.dependencies(delivery)))) continue
+      if (!delivery.erased && !affected.has(delivery.id) && !hit(this.dependencies(delivery)) &&
+          !delivery.parts.some((_, index) => gone.has(partId(delivery, index)))) continue
+      affected.add(delivery.id)
+      if (delivery.erased) continue
       delivery.erased = true
       delivery.parts = delivery.parts.map(() => ({ text: WITHDRAWN }))
       delivery.excerpt = WITHDRAWN
@@ -299,10 +303,21 @@ export class Deliveries {
         } else cancelled.push(this.cancel(delivery.id, WITHDRAWN))
       }
     }
+    const requests = new Set([...gone, ...affected])
+    this.eraseRequests(requests)
     this.save()
     if (this.media.some(item => item.withdrawn)) this.host.save(MEDIA, this.media)
     this.cleanup()
     await Promise.all(cancelled)
+  }
+
+  private eraseRequests(requests: ReadonlySet<string>) {
+    const feishu = this.transportOf('feishu')
+    if (feishu?.eraseRequests) feishu.eraseRequests(requests)
+    else if (this.host.file) {
+      const file = this.host.file(join('channels', 'feishu', 'state.json'))
+      if (existsSync(file)) new Store(file, { seen: {}, sent: {} }, true).eraseRequests(requests)
+    }
   }
 
   private protect(parts: Part[], session?: string, dependencies: string[] = []) {
@@ -515,6 +530,7 @@ export class Deliveries {
     if (delivery.state !== 'needs-review' && delivery.state !== 'cancelled') {
       throw Object.assign(new Error('只能忽略需人工核对或已取消的投递'), { status: 400 })
     }
+    if (delivery.transport === 'feishu') this.eraseRequests(new Set([id]))
     delete this.all[id]
     this.save()
     return true
@@ -606,7 +622,18 @@ export class Deliveries {
       }
       const sent: Sent = await this.using(this.mediaFor(delivery.id, index), () => transport.send(delivery.to, part, partId(delivery, index)))
         .catch((error: Error) => ({ state: 'unknown', reason: error.message }))
-      if (delivery.erased) return this.finish(delivery, 'cancelled')
+      if (delivery.erased) {
+        if (sent.state === 'accepted' || sent.state === 'unknown') {
+          delivery.sent.push({
+            state: sent.state,
+            ...(sent.platformId ? { platformId: sent.platformId } : {}),
+            ...(sent.preview ? { preview: sent.preview } : {}),
+            ...(sent.expired ? { expired: true } : {}),
+          })
+          if (sent.state === 'accepted') delivery.acceptedAt ??= new Date().toISOString()
+        }
+        return this.finish(delivery, 'cancelled')
+      }
       if (sent.state === 'failed') {
         if (delivery.withdrawn) return this.close(delivery)
         const isPermanent = Boolean(sent.reason && PERMANENT_FAILURE.test(sent.reason))
@@ -631,6 +658,10 @@ export class Deliveries {
       delivery.tries = 0
       delete delivery.retryAt
       if (sent.state === 'unknown') {
+        if (sent.expired) {
+          delivery.reason = sent.reason
+          return this.finish(delivery, 'needs-review')
+        }
         delivery.checks = 0
         delivery.checkAt = new Date(Date.now() + this.host.ms(MINUTE)).toISOString()
         delivery.reason = sent.reason
@@ -647,9 +678,9 @@ export class Deliveries {
    * stopped; anything else is settled as cancelled (Core's attempt behind a contact must end).
    */
   private async close(delivery: Delivery) {
-    delivery.parts.length = delivery.sent.length
     if (delivery.sent.length) return this.finish(delivery, 'accepted')
     if (delivery.kind !== 'reply' && delivery.kind !== 'reminder') return this.finish(delivery, 'cancelled')
+    if (delivery.transport === 'feishu') this.eraseRequests(new Set([delivery.id]))
     delivery.state = 'cancelled'
     delivery.remembered = true
     this.save()
@@ -683,7 +714,22 @@ export class Deliveries {
       if (!part) return void await this.cancel(delivery.id, WITHDRAWN)
       const retried = await this.using(this.mediaFor(delivery.id, index), () => transport.send(delivery.to, part, partId(delivery, index), true))
         .catch((error: Error): Sent => ({ state: 'unknown', reason: error.message }))
-      if (delivery.state !== 'unknown') return
+      if (delivery.state !== 'unknown') {
+        if (retried.state === 'accepted') {
+          delivery.sent[index] = {
+            state: 'accepted',
+            ...(retried.platformId ? { platformId: retried.platformId } : {}),
+            ...(retried.preview ? { preview: retried.preview } : {}),
+          }
+          delivery.acceptedAt ??= new Date().toISOString()
+          delivery.remembered = false
+          this.save()
+          const prior = this.remembering.get(delivery.id)
+          if (prior) await prior.catch(() => {})
+          await this.remember(delivery)
+        }
+        return
+      }
       if (retried.state === 'unknown' && retried.expired) {
         if (retried.reason) delivery.reason = retried.reason
         return void await this.finish(delivery, 'needs-review')
@@ -711,6 +757,7 @@ export class Deliveries {
   }
 
   private async finish(delivery: Delivery, state: State) {
+    if (state !== 'unknown' && delivery.transport === 'feishu') this.eraseRequests(new Set([delivery.id]))
     delivery.state = state
     delivery.remembered = false
     if (state === 'accepted' || state === 'cancelled' || state === 'needs-review') delete delivery.checkAt

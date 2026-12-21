@@ -1191,7 +1191,8 @@ class Contexts:
         result = self._compact_receipt(self.pack([item], record["title"], max(0, budget - overhead), provider=provider, policy=policy))
         result.pop("items", None)
         depth = "summary" if result["state"] == "compressed" else "original" if result["covered_ids"] else "index"
-        if session:
+        from eventmem.core.db import recording
+        if session and recording():
             self.memory.access(session, record["id"], record["revision"], depth)
         return policy.present(record, {"id": record["id"], "revision": record["revision"], "confirmation": record["confirmation"],
                 "source_ids": record["source_ids"], "content": result.pop("text"), **result,
@@ -1205,6 +1206,8 @@ class Contexts:
         """`automatic`: the host's own injection before a reply or a draft (host action
         `memory-context`), the only build relevance admission and quiet marks apply to
         (recall_admission). An explicit read, a tool and the console's recall lab are never automatic."""
+        from eventmem.core.db import recording
+        record = record and recording()
         started = time.monotonic()
         if mode not in {"auto", "light", "deep"}:
             raise ValueError("Unknown recall mode")
@@ -1500,8 +1503,14 @@ class Contexts:
             order = {item["id"]: n for n, item in enumerate(items)}
             items = [i for i in items if i["id"] not in recall_class]
         if settings["temperature_shadow"] or settings.get("usage_reinforcement"):
+            from contextlib import nullcontext
+
+            from eventmem.core.db import unrecorded
+
             from .adaptive_recall import AdaptiveRecall
-            items = AdaptiveRecall(self).temperature_order(items, explicit=explicit or mode == "deep")
+
+            with nullcontext() if record else unrecorded():
+                items = AdaptiveRecall(self).temperature_order(items, explicit=explicit or mode == "deep")
         if not explicit:
             current_state = {"current-reply-context", "host-runtime", "current-intent", "affect"}
             items = [i for i in items if i["id"] in current_state or window["seen"].get(i["id"]) != i["revision"]]
@@ -1552,6 +1561,8 @@ class Contexts:
             if tokens(budget_rendered) > budget:
                 rendered = ""
                 budget_rendered = ""
+                packed["omitted_ids"] = list(dict.fromkeys([*packed["omitted_ids"], *packed["covered_ids"]]))
+                packed["covered_ids"] = []
             packed.update(moment=now_block, rendered_text=rendered, tokens=tokens(budget_rendered) + min(host_overhead, budget), content_tokens=packed["tokens"], host_overhead=host_overhead)
         packed.pop("items", None)
         packed.update(budget=budget, cursor=start + page_size if len(items) > start + page_size else None,
@@ -1586,12 +1597,13 @@ class Contexts:
                 except sqlite3.OperationalError:
                     # The observation is diagnostics: a busy store loses one, never the reply's context.
                     pass
-        self.engine.db.metric("memory_context_read", 1, {"mode": packed["mode_used"], "purpose": purpose,
-            "local_recall_ms": packed["local_recall_ms"], "summary_cache_hit": packed.get("cache_hit", False),
-            "digest_hits": sum(i.get("facts", {}).get("digest_state") == "ready" for i in selected),
-            "context_deduplicated": sum(window["seen"].get(i["id"]) == i["revision"] for i in unique.values()) if not explicit else 0,
-            "omitted_count": len(packed["omitted_ids"]), "pending_count": len(packed["pending_ids"]),
-            "degraded_reasons": packed.get("degraded_reasons", []), "tokens": packed["tokens"]})
+        if record:
+            self.engine.db.metric("memory_context_read", 1, {"mode": packed["mode_used"], "purpose": purpose,
+                "local_recall_ms": packed["local_recall_ms"], "summary_cache_hit": packed.get("cache_hit", False),
+                "digest_hits": sum(i.get("facts", {}).get("digest_state") == "ready" for i in selected),
+                "context_deduplicated": sum(window["seen"].get(i["id"]) == i["revision"] for i in unique.values()) if not explicit else 0,
+                "omitted_count": len(packed["omitted_ids"]), "pending_count": len(packed["pending_ids"]),
+                "degraded_reasons": packed.get("degraded_reasons", []), "tokens": packed["tokens"]})
         # A look that records nothing (S1-02) reads exactly as a use would, and is not one.
         if record and explicit and (settings["temperature_shadow"] or settings["usage_reinforcement"]):
             for item in packed["index"]:
@@ -1604,6 +1616,8 @@ class Contexts:
                 packed["usage_strength"] = strengths(conn, self.mind.scope.key(), packed["covered_ids"], self.mind.clock())
         if self.companion_view:
             packed['companion_person_id']=self.companion_view.person
+        if not record:
+            return packed
         if session and not explicit and receipt_mode:
             from .context_delivery import ContextDelivery
             evidence = [{**i, "depth": "summary" if packed["state"] == "compressed" or i.get("cached_summary") else i.get("read_depth", "original")}

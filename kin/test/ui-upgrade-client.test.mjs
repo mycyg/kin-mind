@@ -21,7 +21,7 @@ const bundle = await build({
     "export { mount, jsx } from 'react'",
     "export * from './steward/brand-icons.js'",
     ...['api', 'index', 'theme', 'Page', 'Sky', 'AppearanceSettings', 'PathPicker', 'Settings',
-      'Channels', 'WeChatArchive', 'Chat', 'World', 'Now', 'steward/OrchestratorSettings', 'steward/SwarmStudio', 'steward/Work']
+      'Channels', 'WeChatArchive', 'People', 'Chat', 'World', 'Now', 'steward/OrchestratorSettings', 'steward/SwarmStudio', 'steward/Work']
       .map(name => "export * from './" + name + ".js'"),
   ].join('\n') },
   bundle: true, write: false, format: 'cjs', jsx: 'automatic', loader: { '.css': 'text' },
@@ -375,6 +375,18 @@ test('six preset cards and mode, material and home changes commit together', asy
   assert.deepEqual(f.post(appearance), patch)
   assert.deepEqual(saved, [{ ...defaults, ...patch }])
   assert.deepEqual(ui.readCachedAppearance(), saved[0])
+})
+
+test('restoring appearance defaults previews first and explicitly clears custom colors on save', async t => {
+  const value = { ...defaults, preset: 'custom', customColors: { accent: '#afe234', secondary: '#4f614d', sky: '#ffeefa' } }
+  const f = fixture(t, { [appearance]: defaults })
+  await f.mount(ui.AppearanceSettings, { value })
+  await f.click('恢复默认')
+  assert.equal(f.requests(appearance, 'POST').length, 0)
+  await f.click('保存')
+  const { wallpaper, ...rest } = defaults
+  assert.deepEqual(f.post(appearance), { ...rest, customColors: null })
+  assert.deepEqual(ui.readCachedAppearance(), defaults)
 })
 
 test('color dragging previews without writes, raw wallpaper upload and clear preserve the draft', async t => {
@@ -1452,6 +1464,97 @@ test('saving a previous orchestrator draft cannot erase edits in a remounted mod
   assert.equal(f.requests(config, 'POST').at(-1).body.specialists[0].model, 'draft-b')
   assert.equal(model().props.value, 'normalized-b')
   assert.match(text(form()), /蜂群配置已保存/)
+})
+
+test('nicknames keep separators while typing and newer edits and adopted contacts survive both reloads', async t => {
+  const route = 'api/kin/people'
+  const directory = {
+    people: [{ id: 'person:example', name: '示例', accounts: {}, proactive: false, nicknames: ['甲'] }],
+    groups: [], strangers: [{ kind: 'direct', transport: 'wechat', chat: 'sample', sender: 'fixture', senderName: '新联系人', at: '2026-01-01T00:00:00Z' }],
+  }
+  const refresh = Promise.withResolvers(), saving = Promise.withResolvers()
+  const f = fixture(t, { [route]: directory, 'api/kin/impressions': { people: [] } })
+  await f.mount(ui.People)
+  f.routes[route] = () => refresh.promise
+  await f.mount(ui.People)
+  const nickname = () => tags(f.tree, 'input').find(n => n.props.placeholder?.includes('顿号'))
+  const names = () => hosts(f.tree, n => n.props['aria-label'] === '名字').map(n => n.props.value)
+  for (const raw of ['甲、', '甲、乙,', '甲、乙, 丙， ']) {
+    await f.change(nickname(), raw)
+    assert.equal(nickname().props.value, raw)
+  }
+  await f.click('认识这个人')
+  refresh.resolve({ ...directory, strangers: [] })
+  await f.flush()
+  assert.deepEqual(names(), ['示例', '新联系人'])
+  assert.equal(nickname().props.value, '甲、乙, 丙， ')
+  await f.fire(nickname(), 'onBlur')
+  assert.equal(nickname().props.value, '甲、乙、丙')
+  f.routes[route] = ({ body }) => body ? saving.promise : directory
+  await f.click('保存')
+  const first = f.post(route)
+  assert.deepEqual(first.people[0].nicknames, ['甲', '乙', '丙'])
+  assert.ok(!('nicknameText' in first.people[0]))
+  assert.deepEqual(first.people[1].accounts, { wechat: 'fixture' })
+  await f.change(nickname(), '丁、戊,')
+  await f.click('加一个群')
+  await f.change(label(f.tree, '群名'), '新群')
+  const added = { ...first.people[1], id: 'person:new' }
+  saving.resolve({ people: [first.people[0], added], groups: [] })
+  await f.flush()
+  assert.equal(nickname().props.value, '丁、戊,')
+  assert.equal(label(f.tree, '群名').props.value, '新群')
+  assert.deepEqual(names(), ['示例', '新联系人'])
+  assert.doesNotMatch(text(f.tree), /记住啦/)
+  const normalized = { ...first, strangers: [], people: [{ ...first.people[0], nicknames: ['丁', '戊'] }, added],
+    groups: [{ id: 'group:new', name: '新群', chats: {}, chime: false }] }
+  f.routes[route] = () => normalized
+  await f.click('保存')
+  const second = f.requests(route, 'POST').at(-1).body
+  assert.deepEqual(second.people[0].nicknames, ['丁', '戊'])
+  assert.equal(second.people[1].id, 'person:new')
+  assert.equal(second.groups[0].name, '新群')
+  assert.ok(!JSON.stringify(second).includes('rowKey'))
+  assert.equal(nickname().props.value, '丁、戊')
+  assert.match(text(f.tree), /记住啦/)
+})
+
+for (const reject of [false, true]) test('rhythm blurs coalesce and drain after a ' + (reject ? 'failed' : 'successful') + ' save', async t => {
+  const f = await settings(t)
+  const route = 'api/kin/rhythm'
+  const rhythm = { preset: 'balanced', interactionSettleSeconds: 180, idleMinMinutes: 60, idleQuietMinutes: 120, enrichmentSettleMinutes: 90 }
+  const first = Promise.withResolvers()
+  f.routes['api/kin/traits'] = { traits: [] }
+  f.routes['api/kin/talk'] = { held: 0, replyChoice: 'always', energy: { enabled: false } }
+  f.routes[route] = async ({ body }) => {
+    if (!body) return rhythm
+    if (f.requests(route, 'POST').length === 1) {
+      await first.promise
+      if (reject) return fail()
+    }
+    Object.assign(rhythm, body)
+    return { saved: true }
+  }
+  await f.click('她自己')
+  const fields = () => tags(cls(f.tree, 'kin-rhythm-fields'), 'input')
+  const blur = (index, value) => f.fire(fields()[index], 'onBlur', { target: { value } })
+  for (let i = 0; i < 4; i++) await blur(i, '')
+  assert.equal(f.requests(route, 'POST').length, 0)
+  await blur(0, '200')
+  await blur(1, '70')
+  await blur(1, '75')
+  await blur(2, '150')
+  await blur(3, '0')
+  await blur(0, '180')
+  assert.deepEqual(f.post(route), { interactionSettleSeconds: 200 })
+  first.resolve()
+  await f.flush()
+  assert.deepEqual(f.requests(route, 'POST').map(c => c.body), [
+    { interactionSettleSeconds: 200 },
+    { idleMinMinutes: 75, idleQuietMinutes: 150, enrichmentSettleMinutes: 0, interactionSettleSeconds: 180 },
+  ])
+  assert.deepEqual(fields().map(n => n.props.defaultValue), [180, 75, 150, 0])
+  assert.match(text(f.tree), reject ? /fixture-offline/ : /已保存/)
 })
 
 test('persona reload updates the saved baseline without overwriting newer text', async t => {
@@ -2658,4 +2761,60 @@ test('Studio groups revealed blind batch speeches into a toggleable side-by-side
   // v2 unified-tonal CSS contract: zero left accent stripes on selected task, zero hardcoded mustard approval card
   assert.doesNotMatch(css, /\.ks-task\[aria-current=true\]::before/)
   assert.doesNotMatch(css, /#fff1d7|#e5c792|#63421a/)
+})
+
+test('a number reverted while a different field is saving reaches the host before reload', async t => {
+  const f = await settings(t)
+  const route = 'api/kin/rhythm'
+  const rhythm = { interactionSettleSeconds: 180, idleMinMinutes: 60, idleQuietMinutes: 120, enrichmentSettleMinutes: 90 }
+  const first = Promise.withResolvers(), second = Promise.withResolvers()
+  f.routes['api/kin/traits'] = { traits: [] }
+  f.routes['api/kin/talk'] = { held: 0, replyChoice: 'always', energy: { enabled: false } }
+  f.routes[route] = async ({ body }) => {
+    if (!body) return { ...rhythm }
+    if (body.interactionSettleSeconds === 200) await first.promise
+    if (body.idleMinMinutes) await second.promise
+    Object.assign(rhythm, body)
+    return { saved: true }
+  }
+  await f.click('她自己')
+  const blur = (i, value) => f.fire(tags(cls(f.tree, 'kin-rhythm-fields'), 'input')[i], 'onBlur', { target: { value } })
+  await blur(0, '200')
+  await blur(1, '70')
+  first.resolve()
+  await f.flush()
+  assert.equal(rhythm.interactionSettleSeconds, 200)
+  assert.equal(f.requests(route, 'POST').length, 2)
+  await blur(0, '180')
+  second.resolve()
+  await f.flush()
+  assert.equal(rhythm.interactionSettleSeconds, 180)
+  assert.equal(rhythm.idleMinMinutes, 70)
+  assert.equal(f.requests(route, 'POST').length, 3)
+})
+
+test('returned group IDs follow their draft rows across removal and insertion during save', async t => {
+  const route = 'api/kin/people'
+  const directory = { people: [{ id: 'person:person_a', name: '示例', accounts: {}, proactive: true }], groups: [], strangers: [] }
+  const f = fixture(t, { [route]: directory, 'api/kin/impressions': { people: [] } })
+  await f.mount(ui.People)
+  const groups = () => hosts(f.tree, n => n.props['aria-label'] === '群名')
+  for (const name of ['甲', '乙']) {
+    await f.click('加一个群')
+    await f.change(groups().at(-1), name)
+  }
+  const saving = Promise.withResolvers()
+  f.routes[route] = ({ body }) => body ? saving.promise : directory
+  await f.click('保存')
+  const first = f.post(route)
+  await f.click(hosts(f.tree, n => n.props['aria-label'] === '不再认识这个群')[0])
+  await f.change(groups()[0], '乙改名')
+  await f.click('加一个群')
+  await f.change(groups()[1], '丙')
+  saving.resolve({ ...first, groups: first.groups.map((g, i) => ({ ...g, id: 'group:g' + i })) })
+  await f.flush()
+  f.routes[route] = ({ body }) => body ? { ...body, groups: [body.groups[0], { ...body.groups[1], id: 'group:g2' }] } : directory
+  await f.click('保存')
+  const second = f.requests(route, 'POST').at(-1).body
+  assert.deepEqual(second.groups.map(g => [g.id, g.name]), [['group:g1', '乙改名'], [undefined, '丙']])
 })

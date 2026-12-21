@@ -5,7 +5,7 @@
  */
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import {
-  activeWish, api, invalidateApi, useApi, useDiary,
+  activeWish, api, invalidateApi, useApi, useDebouncedQuery, useDiary,
   type MainMemoryEvent, type MainMemoryEventDetail,
   type CreationArtifact, type CreationItem, type Diary, type DiaryEntry, type Dreams, type Explore, type ExploreControls, type Home, type Letters, type Memory, type MemoryTopic, type WindowNotes, type Wish, type WorldSummary,
 } from './api.js'
@@ -236,30 +236,29 @@ const formatBytes = (bytes: number) => (bytes < 1024 ? `${bytes} B` : bytes < 10
 function Creations({ talk }: { talk?: (text: string) => void }) {
   const { data, error, reload } = useApi<{ creations: CreationItem[] }>('api/kin/creations', 60_000)
   const [preview, setPreview] = useState<{ itemId: string; artifact: CreationArtifact }>()
-  const [texts, setTexts] = useState<Record<string, { text?: string; error?: string; loading?: boolean }>>({})
+  const [entry, setEntry] = useState<{ text?: string; error?: string; loading?: boolean }>()
+  const textRequest = useRef(0)
   const [rawMd, setRawMd] = useState<Record<string, boolean>>({})
 
   if (!data) return error ? <Failed error={error} retry={() => void reload()} /> : null
   if (!data.creations.length) return error ? <Failed error={error} retry={() => void reload()} /> : null
 
   const loadText = (path: string) => {
-    setTexts((now) => ({ ...now, [path]: { loading: true } }))
-    void fetch('api/kin/creations/file?path=' + encodeURIComponent(path))
+    const request = ++textRequest.current
+    setEntry({ loading: true })
+    void fetch('api/kin/creations/file?path=' + encodeURIComponent(path), { cache: 'no-store' })
       .then(async (res) => {
         if (!res.ok) throw new Error(`${res.status}`)
         return res.text()
       })
-      .then((text) => setTexts((now) => ({ ...now, [path]: { text } })))
-      .catch(() => setTexts((now) => ({ ...now, [path]: { error: '没能打开这件文件' } })))
+      .then((text) => { if (request === textRequest.current) setEntry({ text }) })
+      .catch(() => { if (request === textRequest.current) setEntry({ error: '没能打开这件文件' }) })
   }
 
   const openArtifact = (itemId: string, artifact: CreationArtifact) => {
     if (preview?.itemId === itemId && preview.artifact.path === artifact.path) return setPreview(undefined)
     setPreview({ itemId, artifact })
-    const entry = texts[artifact.path]
-    if (artifactKind(artifact.name) === 'text' && entry?.text === undefined && !entry?.loading) {
-      loadText(artifact.path)
-    }
+    if (artifactKind(artifact.name) === 'text') loadText(artifact.path)
   }
 
   return (
@@ -293,7 +292,6 @@ function Creations({ talk }: { talk?: (text: string) => void }) {
               if (kind === 'image') return <div className="kin-creation-preview"><img src={src} alt={art.name} /></div>
               if (kind === 'frame') return <div className="kin-creation-preview"><iframe className="kin-creation-frame" sandbox="allow-scripts" src={src} title={art.name} /></div>
               if (kind === 'text') {
-                const entry = texts[art.path]
                 const isMd = art.name.toLowerCase().endsWith('.md')
                 const showRaw = Boolean(rawMd[art.path])
                 return (
@@ -902,9 +900,10 @@ function Recall() {
 }
 
 function MemoryEvents() {
-  const [query, setQuery] = useState('')
+  const [search, setSearch] = useState('')
+  const query = useDebouncedQuery(search)
   const { data, error, reload } = useApi<{ events: MainMemoryEvent[] }>(
-    `api/kin/memories/events?query=${encodeURIComponent(query.trim())}&limit=30`,
+    `api/kin/memories/events?query=${encodeURIComponent(query)}&limit=30`,
   )
   const reloadEvents = useRef(reload)
   useEffect(() => { reloadEvents.current = reload }, [reload])
@@ -917,8 +916,8 @@ function MemoryEvents() {
     <>
       <div className="kin-search kin-glass">
         <Search size={16} />
-        <input type="search" value={query} placeholder="搜索 Kin 记下的事件…" aria-label="搜索 Kin 记下的事件"
-          onChange={(e) => setQuery(e.target.value)} />
+        <input type="search" value={search} placeholder="搜索 Kin 记下的事件…" aria-label="搜索 Kin 记下的事件"
+          onChange={(e) => setSearch(e.target.value)} />
       </div>
       {error ? <StaleBanner label="事件没读出来" error={error} retry={reload} /> : null}
       {data?.events.length ? (
@@ -927,7 +926,7 @@ function MemoryEvents() {
             <MemoryEventRow key={`${event.id}:${event.revision}`} event={event} events={data.events} refresh={refresh} />
           ))}
         </ul>
-      ) : !error ? <Quiet>{!data ? '正在翻她记下的事件…' : query.trim() ? '没找到匹配的事件。' : '她还没记下事件。'}</Quiet> : null}
+      ) : !error ? <Quiet>{!data ? '正在翻她记下的事件…' : query ? '没找到匹配的事件。' : '她还没记下事件。'}</Quiet> : null}
     </>
   )
 }
@@ -1003,11 +1002,17 @@ function MemoryEventForm({ event, merge, targets, close, refresh }: {
   const [title, setTitle] = useState(event.title)
   const [text, setText] = useState(event.text)
   const [reason, setReason] = useState('')
-  const [targetId, setTargetId] = useState(targets[0]?.id)
+  const [targetId, setTargetId] = useState(targets[0]?.id ?? '')
   const [confirming, setConfirming] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string>()
   const target = targets.find((item) => item.id === targetId)
+  useEffect(() => {
+    if (merge && !target) {
+      setTargetId(targets[0]?.id ?? '')
+      setConfirming(false)
+    }
+  }, [merge, target, targets])
   const revise = async () => {
     if (busy) return
     const base = { id: event.id, expectedRevision: event.revision, reason: reason.trim() }
@@ -1030,7 +1035,7 @@ function MemoryEventForm({ event, merge, targets, close, refresh }: {
   return (
     <form className="kin-channel-form" onSubmit={(e) => {
       e.preventDefault()
-      if (merge) setConfirming(true)
+      if (merge) setConfirming(!!target)
       else if (title.trim()) void revise()
     }}>
       {merge ? (

@@ -10,6 +10,9 @@ import { ago, clock, day, soon } from './time.js'
 interface Reach { state: string; reason?: string; at: string }
 interface Delivery {
   id: string; kind: string; name: string; state: string; at: string; excerpt?: string; notBefore?: string; checkAt?: string; reason?: string
+  sent?: { state: string }[]
+  partCount?: number
+  withdrawn?: boolean
 }
 interface Contact {
   rules: Rules
@@ -41,7 +44,24 @@ const WHY: Record<string, string> = {
   'Draft or delivery conditions changed': '对方刚说了话，先听着',
 }
 const KINDS: Record<string, string> = { reply: '回复', contact: '主动', chime: '插话', relay: '转告', reminder: '提醒', notice: '系统通知' }
-const STATES: Record<string, string> = { pending: '等着发', accepted: '送到了', unknown: '待确认', cancelled: '没发出', 'needs-review': '只发出一部分' }
+function deliveryStatus({ state, sent, partCount, reason, withdrawn }: Delivery) {
+  const confirmed = sent?.filter(part => part.state === 'accepted').length ?? 0
+  const uncertain = state === 'unknown' || sent?.some(part => part.state === 'unknown')
+  const partial = confirmed > 0 && (partCount !== undefined ? confirmed < partCount
+    : state === 'needs-review' || state === 'pending' || confirmed < (sent?.length ?? 0))
+  const progress = partial ? '已确认部分送达' : confirmed ? `已确认 ${confirmed} 段送达` : ''
+  if (confirmed && confirmed === partCount) return '送到了'
+  if (state === 'cancelled' || withdrawn) {
+    if (uncertain || !sent || /未知|未确认|待核对|unknown/i.test(reason ?? '')) {
+      return [progress, '已取消后续发送', '结果待核对'].filter(Boolean).join('，')
+    }
+    return confirmed ? progress + '，已取消后续发送' : '未发出'
+  }
+  if (uncertain) return partial ? progress + '，其余结果待核对' : '结果待核对'
+  if (state === 'needs-review') return progress || '结果待核对'
+  if (state === 'pending') return progress ? progress + '，其余等着发' : '等着发'
+  return state === 'accepted' ? (partial ? progress : '送到了') : state
+}
 
 export function Contact() {
   const { data, reload } = useApi<Contact>('api/kin/contact', 30_000)
@@ -109,7 +129,7 @@ export function Contact() {
                   <span className="kin-tag">{KINDS[delivery.kind] ?? delivery.kind}</span>
                   <span>给{delivery.name}</span>
                   {delivery.excerpt ? <span className="kin-sent-words">「{delivery.excerpt}」</span> : null}
-                  <span className="kin-dim"> · {STATES[delivery.state] ?? delivery.state}
+                  <span className="kin-dim"> · {deliveryStatus(delivery)}
                     {delivery.state === 'pending' && delivery.notBefore ? `，${soon(delivery.notBefore)}发` : ''}
                     {delivery.state === 'unknown' && delivery.checkAt ? `，${soon(delivery.checkAt)}再问` : ''}
                     {' · '}{clock(delivery.at)}</span>

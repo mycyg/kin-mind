@@ -43,7 +43,7 @@ TEXT_KEYS = frozenset({
     # distinction, an expression's stance, a session advice's recheck condition.
     "reconsider_when", "alternative", "suggested_share", "actionable_work", "why_distinct", "stance", "recheckCondition",
     # An exploration's brief is the wish's words, copied into its run.
-    "selected_brief",
+    "selected_brief", "partial_findings",
     # A contact draft's text as its attempt row keeps it, for a send of unknown outcome (CL6D-MM-01).
     "text_excerpt",
     # Exploration / trait / reply-review / rhythm / person-impression free-text fields that also carry copied words.
@@ -57,7 +57,7 @@ TEXT_KEYS = frozenset({
 # Keys whose value is a list of such words: each string goes, and a structured item keeps its ids
 # (a session advice's findings are records with a source id; an exploration's are sentences).
 TEXT_LISTS = frozenset({
-    "findings", "open_questions", "advisory", "downstream", "remaining", "step_remaining", "review_gaps", "grounds",
+    "findings", "gaps", "unverified_claims", "open_questions", "advisory", "downstream", "remaining", "step_remaining", "review_gaps", "grounds",
     "avoid", "conditions_met", "preconditions", "queries", "bubbles", "topic_tags", "new_interests",
     "key_decisions", "open_items", "related_files", "participants", "conv_names", "quotes",
 })

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 
-from .db import Conflict, dumps
+from .db import Conflict, dumps, recording
 from .models import Scope, utc
 from .retrieval import tokens
 
@@ -45,9 +45,11 @@ def read_segment(
                 lo = mid
             else:
                 hi = mid - 1
+        if not lo:
+            raise ValueError("Token budget too small for the next character")
         piece = piece[:lo]
     count = tokens(piece)
-    if session:
+    if session and recording():
         with engine.db.connect(write=True) as conn:
             row = conn.execute(
                 "SELECT * FROM sessions WHERE id=?", (session,)

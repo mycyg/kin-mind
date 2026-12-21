@@ -255,7 +255,8 @@ export class WeChat implements Transport {
           ret?: number; errcode?: number; errmsg?: string; msgs?: Message[]; get_updates_buf?: string; longpolling_timeout_ms?: number
         }
         if (round !== this.round) return
-        if (answer.longpolling_timeout_ms) wait = answer.longpolling_timeout_ms
+        const timeout = answer.longpolling_timeout_ms
+        if (typeof timeout === 'number' && Number.isInteger(timeout) && timeout >= 1_000 && timeout <= 120_000) wait = timeout
         if (answer.ret === SESSION_EXPIRED || answer.errcode === SESSION_EXPIRED) {
           // The old bridge waited an hour and went on; the owner can also scan again.
           this.current = { state: 'login-required', reason: '微信暂停了这次登录：重新扫码，或者等一小时它自己恢复' }

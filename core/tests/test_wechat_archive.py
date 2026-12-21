@@ -10,8 +10,6 @@ from contextlib import closing, contextmanager
 
 import pytest
 import zstandard
-from pydantic import ValidationError
-
 from kin_mind.wechat_archive import (
     MoectSqliteAdapter,
     SQLCipherAuthError,
@@ -31,6 +29,7 @@ from kin_mind.wechat_archive import (
     encrypt_db_file,
     sanitize_platform_ids,
 )
+from pydantic import ValidationError
 
 KEY = bytes.fromhex("11" * 32)
 PEER = "wxid_synth_alice"
@@ -41,6 +40,11 @@ OLD = NOW - 183 * 86400
 CUTOFF = NOW - 30 * 86400
 VOICE = b"\x02#!SILK_V3\x01\x00\x42"
 DIGEST = "ab" * 16
+
+
+def _mid(raw, cid=None):
+    cid = cid or conversation_id(PEER)
+    return "wxmsg_" + hashlib.sha256(f"{cid}:{raw}".encode()).hexdigest()[:12]
 
 
 def _clean(value):
@@ -296,7 +300,9 @@ def test_wx4_message_types_and_shards(sources, tmp_path, encrypted):
         "1": {"local_id": 17, "server_id": "217", "create_time": NOW},
     }
     assert reader.fetch_incremental(PEER, cursor) == ([], cursor)
-    by_id = {int(m.msg_id): m for m in messages}
+    expected = {_mid(i): i for i in [102, *range(201, 218)]}
+    assert {m.msg_id for m in messages} == expected.keys()
+    by_id = {expected[m.msg_id]: m for m in messages}
     assert by_id[217].text == "来自最新事务的合成消息"
     assert by_id[201].sender_name == "合成甲" and by_id[201].text.startswith("星云计划")
     assert by_id[202].text.startswith("压缩文本")
@@ -327,10 +333,10 @@ def test_wx4_message_types_and_shards(sources, tmp_path, encrypted):
     assert group[1].text == "群内前缀"
     _clean([group, pos])
     history = reader.search_history(PEER, conversation_id(PEER), query="远古星图", sender="合成甲")
-    assert [(m.shard, m.create_time, m.msg_id) for m in history] == [("0", OLD, "101")]
+    assert [(m.shard, m.create_time, m.msg_id) for m in history] == [("0", OLD, _mid(101))]
     assert reader.search_history(PEER, conversation_id(PEER), query="远古星图", start_ts=CUTOFF) == []
     window = reader.read_history_window(PEER, conversation_id(PEER), around_ts=NOW - 100, limit=3)
-    assert [m.msg_id for m in window] == ["101", "102", "201"]
+    assert [m.msg_id for m in window] == [_mid(i) for i in (101, 102, 201)]
     _clean([history, window])
 
 
@@ -388,7 +394,7 @@ def test_read_only_exports(tmp_path, adapter):
     assert recent[0].sender_name == "导出甲" and recent[0].local_id == 13
     assert reader.fetch_incremental(PEER, cursor) == ([], cursor)
     window = reader.read_history_window(PEER, conversation_id(PEER), end_ts=NOW)
-    assert [m.msg_id for m in window] == ["701", "702"]
+    assert [m.msg_id for m in window] == [_mid(701), _mid(702)]
     old = reader.search_history(PEER, conversation_id(PEER), query="历史", end_ts=CUTOFF)
     assert len(old) == 1 and old[0].create_time == OLD
     _clean([recent, cursor, window, old])
@@ -405,7 +411,7 @@ def test_wal_appears_after_backfill(sources, tmp_path):
     wal = "message/message_1.db-wal"
     shutil.copyfile(sources[1] / wal, cipher / wal)
     fresh, advanced = reader.fetch_incremental(PEER, pos)
-    assert [m.msg_id for m in fresh] == ["217"] and advanced["1"]["local_id"] == 17
+    assert [m.msg_id for m in fresh] == [_mid(217)] and advanced["1"]["local_id"] == 17
     assert pos["1"]["local_id"] == 16 and advanced["0"] == pos["0"]
     assert reader.fetch_incremental(PEER, advanced) == ([], advanced)
     _clean([initial, fresh, advanced])
@@ -433,7 +439,7 @@ def test_export_natural_key_without_rowid(tmp_path):
     assert adapter.discover_conversations()[0]["display_name"] == "合成甲"
     rows, pos = adapter.fetch_incremental(PEER, {})
     assert len(rows) == 1 and rows[0].local_id == 51 and rows[0].text == "独立导出"
-    assert rows[0].msg_id == "0:51:1767225600" and pos["0"]["local_id"] == 51
+    assert rows[0].msg_id == _mid("0:51:1767225600") and pos["0"]["local_id"] == 51
     assert adapter.fetch_incremental(PEER, pos) == ([], pos)
     _clean([rows, pos])
 
@@ -451,10 +457,10 @@ def test_incremental_pagination_across_equal_times_and_shards(sources, tmp_path)
         assert len(batch) <= 2 and new != cursor
         cursor = new
         seen.extend(m.msg_id for m in batch)
-    assert seen == ["101", "102", *map(str, range(201, 218))]
+    assert seen == [_mid(i) for i in (101, 102, *range(201, 218))]
     assert [m.msg_id for m in reader.read_history_window(PEER, conversation_id(PEER), limit=2)] == [
-        "216",
-        "217",
+        _mid(216),
+        _mid(217),
     ]
 
 
@@ -509,22 +515,22 @@ def test_whitelist_fts_file_context_and_purge(sources, tmp_path):
     listed = store.list_conversations()
     assert {c.internal_id: c.message_count for c in listed} == {peer: 18, group: 3}
     all_hits = store.search_messages("星云计划")
-    assert {m.msg_id for m in all_hits} == {"201", "208", "302"}
+    assert {m.msg_id for m in all_hits} == {_mid(201), _mid(208), _mid(302, group)}
     assert store.search_messages("星云计划", conv_ids=[]) == []
-    assert [m.msg_id for m in store.search_messages("星云计划", sender="组员乙")] == ["302"]
-    assert [m.msg_id for m in store.search_messages("引用片段")] == ["203"]
+    assert [m.msg_id for m in store.search_messages("星云计划", sender="组员乙")] == [_mid(302, group)]
+    assert [m.msg_id for m in store.search_messages("引用片段")] == [_mid(203)]
     assert store.search_messages("远古星图") == []
     older = reader.search_history(store.get_platform_key(peer), peer, query="远古星图")
     assert len(older) == 1 and older[0].create_time == OLD
     thread = store.read_thread(peer, around_msg_id="204", limit=5)
-    assert [m.msg_id for m in thread] == ["202", "203", "204", "205", "206"]
+    assert [m.msg_id for m in thread] == [_mid(i) for i in range(202, 207)]
     assert thread[1].quote["text"].startswith("合成引用片段")
     assert [
         m.msg_id
         for m in store.search_messages(
             "", conv_ids=[peer], start_at=thread[2].occurred_at, end_at=thread[2].occurred_at
         )
-    ] == ["205", "204"]
+    ] == [_mid(205), _mid(204)]
     assert store.read_thread(group, around_msg_id="204") == []
     assert store.read_thread(peer, around_msg_id="208", limit=1)[0].forward_items[-1].text.startswith("第3层")
     context = store.find_file_context("星云清单.PDF", context_window=2)
@@ -535,7 +541,7 @@ def test_whitelist_fts_file_context_and_purge(sources, tmp_path):
     _clean([listed, all_hits, older, thread, context, store.read_thread(group), store.search_messages("")])
     store.set_tier(peer, "off")
     assert store.find_file_context("清单") == []
-    assert [m.msg_id for m in store.search_messages("星云计划")] == ["302"]
+    assert [m.msg_id for m in store.search_messages("星云计划")] == [_mid(302, group)]
     assert store.search_messages("", conv_ids=[peer]) == []
     with pytest.raises(PermissionError):
         store.read_thread(peer, around_msg_id="204")
@@ -548,7 +554,7 @@ def test_whitelist_fts_file_context_and_purge(sources, tmp_path):
     assert store.find_file_context("星云清单") == [] and store.search_messages("星云清单") == []
     assert store.read_thread(peer, around_msg_id="204") == []
     with closing(sqlite3.connect(store.path)) as db, db:
-        db.execute("INSERT INTO wx_media_cache(conv_id,msg_id,media_kind) VALUES(?, '102','voice')", (peer,))
+        db.execute("INSERT INTO wx_media_cache(conv_id,msg_id,media_kind) VALUES(?,?,'voice')", (peer, _mid(102)))
         ep = db.execute(
             """INSERT INTO wx_episodes(conv_id,start_at,end_at,summary)
                         VALUES(?,?,?,?) RETURNING rowid,id""",
@@ -573,7 +579,7 @@ def test_whitelist_fts_file_context_and_purge(sources, tmp_path):
     assert store.is_tombstoned("conversation", peer)
     assert store.upsert_messages(peer, thread) == 0
     assert [c.internal_id for c in store.register_conversations(discovery)] == [group]
-    assert [m.msg_id for m in store.search_messages("星云计划")] == ["302"]
+    assert [m.msg_id for m in store.search_messages("星云计划")] == [_mid(302, group)]
     with closing(sqlite3.connect(store.path)) as db:
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
         assert db.execute("SELECT count(*) FROM wx_messages_fts").fetchone() == (3,)
@@ -625,7 +631,7 @@ def test_removing_sources_erases_shared_event_and_its_revisions(tmp_path, source
     store.upsert_messages(group, reader.fetch_incremental(ROOM, {})[0])
     with closing(sqlite3.connect(store.path)) as db, db:
         episodes = []
-        for cid, ids in ((peer, ["201", "202"]), (group, ["302"])):
+        for cid, ids in ((peer, [_mid(201), _mid(202)]), (group, [_mid(302, group)])):
             row, eid = db.execute(
                 """INSERT INTO wx_episodes(conv_id,start_at,end_at,message_ids_json,summary)
                                   VALUES(?,?,?,?,?) RETURNING rowid,id""",
@@ -665,7 +671,9 @@ def test_purge_recovers_frozen_observations_until_ack(tmp_path, monkeypatch, sto
     scope = Scope(persona="synthetic")
     engine = Engine(tmp_path / "db")
     config = {"root": str(engine.db.root), "scope": scope.model_dump()}
-    key = "wxconv_synthetic"
+    store = WeChatArchiveStore(tmp_path)
+    key = store.register_conversations([{"platform_key": "synthetic", "display_name": "fixture", "kind": "p2p"}])[0].internal_id
+    store.set_tier(key, "query")
     sources = [service.observe(engine, scope, {"conv_id": key, "text": "sample"})["source_ids"][0]
                for _ in range(2)]
     derived = engine.receive(SourceInput(namespace="synthetic", key="summary", scope=scope, text="sample"),
@@ -718,7 +726,7 @@ def test_many_conversations_keep_global_search_order_and_limit(tmp_path, monkeyp
         db.execute("UPDATE wx_conversations SET tier='query'")
     for i, second in ((0, 3), (1, 1), (68, 4), (69, 2)):
         store.upsert_messages(ids[i], [WeChatMessage(
-            conv_id=ids[i], msg_id=str(i), create_time=NOW + second, occurred_at=f"2026-01-01T00:00:0{second}Z",
+            conv_id=ids[i], msg_id=str(i), create_time=1767225600 + second, occurred_at=f"2026-01-01T00:00:0{second}Z",
             sender_name="synthetic", kind="file", text="needle", file_name="needle.txt")])
     connect = WeChatArchiveStore._connect
 

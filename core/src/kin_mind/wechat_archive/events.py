@@ -8,19 +8,18 @@ import re
 import shutil
 import time
 from contextlib import nullcontext
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from itertools import zip_longest
 from pathlib import Path
 from typing import Literal
 from zoneinfo import ZoneInfo
 
 import httpx
+from eventmem.core.db import tokenize
 from pydantic import BaseModel, ConfigDict, Field
 
-from eventmem.core.db import tokenize
-
-from .models import _sanitize, sanitize_platform_ids
-from .store import _PENDING, _message
+from .models import _sanitize, message_id, sanitize_platform_ids
+from .store import _PENDING, _message, _order
 
 _LOG = logging.getLogger(__name__)
 _ACTIVE = ("ongoing", "pending")
@@ -113,17 +112,25 @@ def build_episodes_for_conversation(
             "SELECT 1 FROM wx_conversations WHERE internal_id=? AND tier='memory'", (conv_id,)
         ).fetchone():
             return 0
+        if (
+            not refresh_message_ids
+            and db.execute(
+                "SELECT episode_scan_rowid FROM wx_conversations WHERE internal_id=?", (conv_id,)
+            ).fetchone()[0]
+            is not None
+        ):
+            return 0
         updated = 0
         if refresh_message_ids:
             for old in db.execute(
                 """
                 SELECT rowid,* FROM wx_episodes WHERE conv_id=? AND closed=1 AND EXISTS (
                     SELECT 1 FROM json_each(message_ids_json) WHERE value IN (SELECT value FROM json_each(?)))""",
-                (conv_id, _json(list(refresh_message_ids))),
+                (conv_id, _json([message_id(conv_id, mid) for mid in refresh_message_ids])),
             ):
                 records = db.execute(
-                    """SELECT * FROM wx_messages WHERE conv_id=? AND msg_id IN
-                    (SELECT value FROM json_each(?)) ORDER BY create_time,shard,local_id,msg_id""",
+                    f"""SELECT * FROM wx_messages m WHERE conv_id=? AND msg_id IN
+                    (SELECT value FROM json_each(?)) ORDER BY {_order(False)}""",
                     (conv_id, old["message_ids_json"]),
                 )
                 updated += _save_episode(db, [_message(r) for r in records], True, old)
@@ -133,10 +140,10 @@ def build_episodes_for_conversation(
             for r in db.execute("SELECT rowid,* FROM wx_episodes WHERE conv_id=? AND closed=0", (conv_id,))
         }
         rows = db.execute(
-            """SELECT * FROM wx_messages WHERE conv_id=? AND msg_id NOT IN (
+            f"""SELECT * FROM wx_messages m WHERE conv_id=? AND msg_id NOT IN (
             SELECT member.value FROM wx_episodes ep,json_each(ep.message_ids_json) member
             WHERE ep.conv_id=? AND ep.closed=1)
-            ORDER BY create_time,shard,local_id,msg_id""",
+            ORDER BY {_order(False)}""",
             (conv_id, conv_id),
         )
         group, length, day, previous = [], 0, None, None
@@ -155,6 +162,14 @@ def build_episodes_for_conversation(
                 group, length, previous = [], 0, None
         if group:
             updated += _save_episode(db, group, now - group[-1].create_time >= 1800, previous)
+        if not active and not updated:
+            # New or revised messages invalidate this mark in the same write transaction.
+            db.execute(
+                """UPDATE wx_conversations SET episode_scan_rowid=(
+                       SELECT coalesce(max(rowid),0) FROM wx_messages WHERE conv_id=?)
+                       WHERE internal_id=?""",
+                (conv_id, conv_id),
+            )
         return updated
 
 
@@ -378,11 +393,21 @@ class WeChatVectorIndex:
                 connection.create_table("events", data=rows)
             else:
                 table = connection.open_table("events")
-                table.merge_insert("id").when_matched_update_all().when_not_matched_insert_all().execute(
-                    rows
-                )
+                table.merge_insert("id").when_matched_update_all().when_not_matched_insert_all().execute(rows)
         except Exception as exc:  # noqa: BLE001 - optional LanceDB and model backends
             _LOG.debug("WeChat vector indexing unavailable: %s", type(exc).__name__)
+
+    def revisions(self):
+        if not self.path.exists():
+            return {}
+        connection = self._connect()
+        if "events" not in connection.list_tables().tables:
+            return {}
+        table = connection.open_table("events")
+        return {
+            row["id"]: row["revision"]
+            for row in table.search().select(["id", "revision"]).limit(None).to_list()
+        }
 
     def search(self, query, limit):
         if not query or not self.config or not self.path.exists():
@@ -430,10 +455,13 @@ class WeChatVectorIndex:
                 table = connection.open_table("events")
                 values = ",".join("'" + i.replace("'", "''") + "'" for i in ids)
                 table.delete(f"id IN ({values})")
+                table.optimize(cleanup_older_than=timedelta(0), delete_unverified=False)
         except Exception as exc:  # noqa: BLE001 - erase even without the original LanceDB runtime
             # A disposable local index must not retain erased vectors if LanceDB is unavailable.
             _LOG.warning("Discarding unavailable WeChat index on erasure: %s", type(exc).__name__)
             shutil.rmtree(self.path)
+
+    delete = purge
 
 
 # A joint event can contain text from every contributing conversation.
@@ -559,7 +587,22 @@ def get_event_detail(store, event_id):
 
 
 def build_pulse(store, *, max_events=6):
-    events = search_events(store, status="active", limit=max_events)
+    if max_events <= 0:
+        return None
+    store.ensure_event_schema()
+    # Rank all visible candidates before loading their timelines. Bonuses are in days.
+    with store._connect() as db:
+        events = [
+            _event(row)
+            for row in db.execute(
+                f"""SELECT e.* FROM wx_events e WHERE {_VISIBLE} AND status IN ('ongoing','pending')
+                ORDER BY coalesce(julianday(last_at),0)
+                  + (EXISTS (SELECT 1 FROM json_each(open_items_json) WHERE trim(value)!='')) / 24.0
+                  + (EXISTS (SELECT 1 FROM json_each(related_files_json) WHERE trim(value)!='')) / 2.0 DESC,
+                  last_at DESC, id LIMIT ?""",
+                (max_events,),
+            )
+        ]
     if not events:
         return None
     active = []
@@ -838,6 +881,7 @@ def merge_events_records(
     linked_episodes=None,
     source="merge",
     vector_index=None,
+    expected_revision=None,
 ):
     store.ensure_event_schema()
     merge = WeChatEventMerge.model_validate(
@@ -858,6 +902,11 @@ def merge_events_records(
     sources = _validate_actions(None, [merge], [])
     with store._connect() as db:
         db.execute("BEGIN IMMEDIATE")
+        if (
+            expected_revision is not None
+            and _current_event(db, target_event_id)["revision"] != expected_revision
+        ):
+            raise ValueError("Event revision conflict")
         linked = []
         for ep in linked_episodes or []:
             key = ep if isinstance(ep, str) else ep["episode_id"]
@@ -873,6 +922,9 @@ def merge_events_records(
         snapshot = _merge_records(db, merge, linked, source=source)
     _refresh_vectors(vector_index, [snapshot], sources)
     return get_event_detail(store, merge.target_event_id)
+
+
+merge_events_manual = merge_events_records
 
 
 def _edit_event(db, old, patch, *, source="manual"):
@@ -896,7 +948,7 @@ def _edit_event(db, old, patch, *, source="manual"):
             fields[key] = _unique(x.strip() for x in value)
         elif key not in {"timeline", "add_progress"}:
             raise ValueError("Unknown event patch field")
-    at = datetime.now(timezone.utc).isoformat()
+    at = (old["last_at"] if source == "auto" else None) or datetime.now(timezone.utc).isoformat()
     if "timeline" in patch or "add_progress" in patch:
         timeline = patch.get("timeline", old["timeline"])
         if not isinstance(timeline, list):
@@ -914,14 +966,19 @@ def _edit_event(db, old, patch, *, source="manual"):
             first, last = fields["timeline"][0]["at"], fields["timeline"][-1]["at"]
             fields["first_at"] = min(filter(None, [old["first_at"], first]), key=_instant)
             fields["last_at"] = max(filter(None, [old["last_at"], last]), key=_instant)
+    if source == "auto":
+        fields["first_at"], fields["last_at"] = old["first_at"], old["last_at"]
     return _save_event(db, old, fields, patch.get("change_note", ""), at)
 
 
-def update_event_manual(store, event_id, patch, *, vector_index=None):
+def update_event_manual(store, event_id, patch, *, vector_index=None, expected_revision=None):
     store.ensure_event_schema()
     with store._connect() as db:
         db.execute("BEGIN IMMEDIATE")
-        snapshot = _edit_event(db, _current_event(db, event_id), patch)
+        current = _current_event(db, event_id)
+        if expected_revision is not None and current["revision"] != expected_revision:
+            raise ValueError("Event revision conflict")
+        snapshot = _edit_event(db, current, patch)
     _refresh_vectors(vector_index, [snapshot])
     return get_event_detail(store, event_id)
 
@@ -945,26 +1002,32 @@ def _propose(engine, episodes, candidates):
         "4. 若新片段暴露出多个 candidate_events 其实本来就是同一件事，用 merge_events 并入最早或信息最完整的一条（target_event_id），"
         "有新片段直接挂在它的 episode_ids 上，不要再把涉及的事件重复放进 update_events。\n"
         "5. 只有确认与全部候选都独立、且有实质内容的事项才用 create_events：给一个稳定的事项级标题，在 continuity_reason 简述为何独立，并在 progress_note 写明开端进展。\n"
-        "6. 纯寒暄、收到/表情或无实质进展的片段列入 skip_episode_ids。只引用本批提供的 episode_id 与候选 event_id，只写有记录支撑的事实。",
+        "6. 只有具体交付物仍在推进或明确动作尚未完成才用 ongoing 或 pending。open_items 只写聊天中明确提出、仍未完成的动作，"
+        "不要把推测变成‘核实推测’或‘核对差异’等待办。纯信息、技术探讨、观点交流用 archived 且 open_items 为 []，或列入 skip_episode_ids。\n"
+        "7. 纯寒暄、收到/表情或无实质进展的片段列入 skip_episode_ids。只引用本批提供的 episode_id 与候选 event_id，只写有记录支撑的事实。",
         {"episodes": episodes, "candidate_events": candidates},
     )
     return result
 
 
-def _pending_batch(store, conv_id, cutoff, limit):
+def _pending_batch(store, conv_id, cutoff, limit, exclude):
     with store._connect() as db:
         rows = db.execute(
-            """WITH eligible AS NOT MATERIALIZED (SELECT p.*, c.display_name AS conv_name """
+            """WITH eligible AS NOT MATERIALIZED (SELECT p.*, c.display_name AS conv_name, c.event_attempt """
             + _PENDING
             + """
+                AND p.conv_id NOT IN (SELECT value FROM json_each(?))
                 AND (? IS NULL OR p.conv_id=?)
                 AND (? IS NULL OR p.closed=1 OR julianday(p.end_at)<=julianday(?)))
             SELECT * FROM eligible WHERE conv_id=(
-                SELECT conv_id FROM eligible ORDER BY start_at,id LIMIT 1)
+                SELECT conv_id FROM eligible ORDER BY event_attempt,start_at,id LIMIT 1)
             ORDER BY start_at,id LIMIT ?""",
-            (conv_id, conv_id, cutoff, cutoff, limit),
+            (_json(list(exclude)), conv_id, conv_id, cutoff, cutoff, limit),
         )
-        return [_episode(row) for row in rows]
+        result = [_episode(row) for row in rows]
+        for ep in result:
+            ep.pop("event_attempt")
+        return result
 
 
 def _validated_batch(model, raw):
@@ -1027,10 +1090,20 @@ def eventize_pending_episodes(
     cutoff = None
     if only_settled:
         cutoff = datetime.fromtimestamp(now - settle_grace_minutes * 60, timezone.utc).isoformat()
+    failed = set()
     for _ in range(max_batches):
-        episodes = _pending_batch(store, conv_id, cutoff, limit_episodes)
+        episodes = _pending_batch(store, conv_id, cutoff, limit_episodes, failed)
         if not episodes:
             break
+        cid = episodes[0]["conv_id"]
+        if conv_id is None:
+            with commit_lock() if commit_lock else nullcontext(), store._connect() as db:
+                db.execute(
+                    """UPDATE wx_conversations SET event_attempt=(
+                              SELECT max(event_attempt)+1 FROM wx_conversations)
+                              WHERE internal_id=? AND tier='memory'""",
+                    (cid,),
+                )
         if vector_index is None:
             vector_index = WeChatVectorIndex(store.path.parent, engine)
         records = _candidates(store, episodes, vector_index, now_ts=now)
@@ -1054,7 +1127,8 @@ def eventize_pending_episodes(
         counts["events_updated"] += len(batch.update_events)
         counts["events_merged"] += merged
         if not consumed:
-            break
+            counts["warnings"].append("事件整理未处理任何片段，已保留待整理内容")
+            failed.add(cid)
     return counts
 
 
@@ -1070,7 +1144,9 @@ def _propose_consolidation(engine, events):
         "把它们并入最早或信息最完整的一条（target_event_id）。合并后写出统一的 title、反映最新全貌的 summary、保留有效内容并去重的 key_decisions/open_items/related_files，"
         "并在 progress_note 简述合并后的当前状态；episode_ids 保持空列表 []。\n"
         "2. 何时不合并：仅仅在同一个群、同一批参与人或同一大类业务下的不同需求/不同客户/不同独立事务，各自保留，不要强行合并。\n"
-        "3. 何时收口（close_events）：只有当事件的摘要或时间线里已经有明确完结、取消或作废依据时，才标为 resolved 或 archived 并写明 progress_note；"
+        "3. 仅有具体交付物在推进、明确待办动作或等待回复才保留 ongoing 或 pending。open_items 只写明确提出的未完动作，"
+        "不臆造‘核实推测’或‘核对差异’。纯信息、技术探讨、观点交流且无待办的单条也用 close_events 标为 archived，open_items 为 []。"
+        "有完结、取消或作废依据时收口为 resolved 或 archived，写明 progress_note。"
         "不要仅因为几天没新消息就推断已结束。\n"
         "4. 编号约束：只使用列表中给出的 event_id，每个 event_id 在本批所有 merge_events（含目标和来源）与 close_events 中最多出现一次；不编造未出现过的事实。",
         {"events": events},
@@ -1078,11 +1154,59 @@ def _propose_consolidation(engine, events):
     return result
 
 
-def consolidate_events(store, *, engine=None, propose_fn=None, vector_index=None, limit=60, commit_lock=None):
+def consolidate_events(
+    store, *, engine=None, propose_fn=None, vector_index=None, limit=60, commit_lock=None, dry_run=False
+):
     counts = {"events_merged": 0, "events_closed": 0, "warnings": []}
-    active = search_events(store, status="active", limit=limit)
-    if len(active) < 2 or (engine is None and propose_fn is None):
+    if dry_run:
+        counts["plan"] = []
+    if limit <= 0 or (engine is None and propose_fn is None):
         return counts
+    store.ensure_event_schema()
+    with store._connect() as db:
+        ids = [
+            row[0]
+            for row in db.execute(
+                f"""SELECT id FROM wx_events e WHERE {_VISIBLE} AND status IN ('ongoing','pending')
+                ORDER BY julianday(last_at) DESC,id"""
+            )
+        ]
+    # Freeze membership, then mix recent and older items without paginating a shrinking result set.
+    left, right = 0, len(ids)
+    while left < right:
+        head = min((limit + 1) // 2, right - left)
+        tail = min(limit - head, right - left - head)
+        keys = ids[left : left + head] + ids[right - tail : right]
+        left += head
+        right -= tail
+        with store._connect() as db:
+            active = [
+                _event(r)
+                for r in db.execute(
+                    f"""SELECT e.* FROM wx_events e JOIN json_each(?) j ON e.id=j.value
+                    WHERE {_VISIBLE} AND e.status IN ('ongoing','pending') ORDER BY j.key""",
+                    (_json(keys),),
+                )
+            ]
+        if not active:
+            continue
+        try:
+            result = _consolidate_batch(store, active, engine, propose_fn, vector_index, commit_lock, dry_run)
+        except ValueError as exc:
+            if str(exc) not in {"Event changed during proposal", "Unknown or unavailable event_id"}:
+                raise
+            counts["warnings"].append("整理期间事件已变更，本批未提交")
+            continue
+        for key in ("events_merged", "events_closed"):
+            counts[key] += result[key]
+        counts["warnings"].extend(result["warnings"])
+        if dry_run and "plan" in result:
+            counts["plan"].append(result["plan"])
+    return counts
+
+
+def _consolidate_batch(store, active, engine, propose_fn, vector_index, commit_lock, dry_run):
+    counts = {"events_merged": 0, "events_closed": 0, "warnings": []}
     known = {event["event_id"]: event for event in active}
     offered = [_compact(e, decisions=False) for e in active]
     if propose_fn is not None:
@@ -1101,6 +1225,10 @@ def consolidate_events(store, *, engine=None, propose_fn=None, vector_index=None
         except Exception as exc:  # noqa: BLE001 - retry on the next scheduled pass
             counts["warnings"].append(f"事件合并暂不可用（{type(exc).__name__}）")
             return counts
+    if dry_run:
+        return dict(
+            counts, plan=batch.model_dump(), events_merged=len(sources), events_closed=len(batch.close_events)
+        )
     snapshots = []
     with commit_lock() if commit_lock else nullcontext():
         with store._connect() as db:
@@ -1109,7 +1237,7 @@ def consolidate_events(store, *, engine=None, propose_fn=None, vector_index=None
                 snapshots.append(_merge_records(db, merge, [], known=known))
             for close in batch.close_events:
                 event = _current_event(db, close.event_id, known)
-                patch = {"status": close.status, "change_note": close.progress_note}
+                patch = {"status": close.status, "change_note": close.progress_note, "open_items": []}
                 if close.progress_note:
                     patch["add_progress"] = {"note": close.progress_note}
                 snapshots.append(_edit_event(db, event, patch, source="auto"))

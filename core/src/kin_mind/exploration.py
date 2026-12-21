@@ -28,6 +28,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from contextlib import ExitStack
 from datetime import timedelta
 from pathlib import Path
 from typing import Literal
@@ -315,9 +316,8 @@ class Explorations:
         self, executable, directory, agent_version, *, canceled=lambda: False,
         model=None, runner, brief=None, budget_seconds=1200, desire_id=None, web=None,
         workspace_roots=(), workspace_activity=None, workspace_writable=False,
-        wechat_events_pulse=None, wechat_archive_enabled=False,
+        wechat_events_pulse=None, wechat_archive_enabled=False, wechat_archive_dir=None,
     ):
-        from . import workdirs
         from .actions import ActionEvents
         from .erasure import tombstone_mark
         with self.engine.db.connect() as conn:
@@ -415,8 +415,9 @@ class Explorations:
                     conn.execute("UPDATE mind_explorations SET data=? WHERE id=?", (dumps(data), eid))
             except DatabaseError:
                 pass  # The existing settlement transaction retries this same id.
+        pulse_dependencies = []
+        options = {}
         try:
-            options = {}
             if getattr(runner, "reports_start", False):
                 options["on_started"] = execution_started
             if web:
@@ -449,7 +450,27 @@ class Explorations:
                 from .appraisal import compact_wechat_pulse
                 pulse = compact_wechat_pulse(wechat_events_pulse)
                 if pulse:
-                    mode_extra["wechat_events_pulse"] = options["wechat_events_pulse"] = pulse
+                    archive_dir = Path(
+                        wechat_archive_dir
+                        or (self.engine.db.root.parent if self.engine.db.root.name == "db" else self.engine.db.root)
+                    )
+                    if (archive_dir / "wechat-archive.sqlite3").is_file():
+                        from .wechat_archive.service import observe as observe_wechat
+                        observed_pulse = observe_wechat(
+                            self.engine, self.mind.scope, {"pulse": pulse},
+                            session=eid, data_dir=wechat_archive_dir, active_events_only=True,
+                        )
+                        if observed_pulse["source_ids"]:
+                            pulse_dependencies.append({
+                                "source_ids": observed_pulse["source_ids"],
+                                "targets": [
+                                    e["event_id"] for e in pulse["active_events"]
+                                    if isinstance(e, dict) and e.get("event_id")
+                                ],
+                            })
+                            mode_extra["wechat_events_pulse"] = options["wechat_events_pulse"] = pulse
+                    else:
+                        mode_extra["wechat_events_pulse"] = options["wechat_events_pulse"] = pulse
             output = runner(executable, {**reviewed_brief, "topic": desire["topic"],
                 "source_ids": data["evidence_ids"], **mode_extra}, Path(directory)/eid,
                 budget_seconds=budget_seconds, canceled=self._stop_when(canceled, desire["id"]), model=model, **options)
@@ -478,6 +499,7 @@ class Explorations:
                                if valid_wechat_receipt(receipt, execution_id=eid, attempt=data.get("attempt", 1))]
         if wechat_observations:
             data["wechat_observations"] = wechat_observations
+        wechat_source_ids = [sid for sid in (data.pop("wechat_source_ids", []) or []) if isinstance(sid, str) and sid]
         for receipt in computer_observations:
             observed = self.engine.receive(SourceInput(namespace="kin-computer-observation", key=receipt["evidence_id"],
                 scope=self.mind.scope, authority="document", kind="observation", session=eid,
@@ -487,16 +509,6 @@ class Explorations:
                           "actor": "agent:kin", "knowledge_basis": "external_source",
                           "locator": receipt["locator"], "resource_version": receipt["version"], "stored_content": "excerpt"}))
             observation_ids.append(observed["id"])
-        for receipt in wechat_observations:
-            observed = self.engine.receive(SourceInput(namespace="kin-wechat-observation", key=receipt["evidence_id"],
-                scope=self.mind.scope, authority="document", kind="observation", session=eid,
-                text=dumps({k: v for k, v in receipt.items() if k in {"locator", "title", "version", "excerpt", "tool", "adapter"}}),
-                occurred_at=receipt.get("observed_at") or self.mind.clock(), extract=False,
-                metadata={"host_event": "wechat-observation", "executor": "dsh-helper", "speaker_person_id": "agent:kin",
-                          "actor": "agent:kin", "knowledge_basis": "external_source",
-                          "locator": receipt["locator"], "resource_version": receipt["version"], "stored_content": "excerpt"}))
-            observation_ids.append(observed["id"])
-            shown.append({"source_id": observed["id"]})
         for receipt in web_observations:
             # Observed pages are this run's evidence; a search_result or a failed
             # read is operational record, never content for memory.
@@ -531,43 +543,81 @@ class Explorations:
                           "exploration_id": eid,
                           "exploration_target": target, "observation_ids": observation_ids,
                           "partial": data.get("partial", True), "sources": (data.get("result") or {}).get("sources", [])})
-        if data.get("result") is None:
-            source = self.engine.receive(report())
-        else:
-            # The report is written from the wish's evidence, which it goes with, and from what the
-            # brief showed besides: checked where it is stored (CR5-MM-02).
+        from .wechat_archive.service import exploration_sources
+        # The query already stored the observations. Only the report belongs to this run.
+        dependencies = [*pulse_dependencies, *wechat_observations]
+        if wechat_source_ids:
+            dependencies.append({"source_ids": wechat_source_ids})
+        carried = (options.get("continuation") or {}).get("wechat_source_ids")
+        if carried:
+            dependencies.append({"source_ids": carried})
+        local_ids = observation_ids.copy()
+        # Keep the shared archive lock through history and action settlement as well.
+        with ExitStack() as locks:
             try:
-                source = self.engine.receive(report(), derived_from=[*data["evidence_ids"], *shown], shown=shown)
+                ids = locks.enter_context(exploration_sources(self.engine, self.mind.scope, dependencies, wechat_archive_dir))
+                observation_ids.extend(ids)
+                shown.extend({"source_id": sid} for sid in ids)
+                if ids and isinstance(data.get("checkpoint"), dict):
+                    data["checkpoint"]["wechat_source_ids"] = ids
+                if data.get("result") is None:
+                    source = self.engine.receive(report(), derived_from=ids or None)
+                else:
+                    source = self.engine.receive(report(), derived_from=[*data["evidence_ids"], *shown], shown=shown)
             except Conflict as error:
                 if getattr(error, "code", None) not in DERIVED_CONFLICTS:
                     raise
-                # Something it was given was deleted or changed while it ran: the report is not
-                # kept. The run, its observations and its cost stay facts.
+                if dependencies:
+                    observation_ids = local_ids
+                    for field in ("wechat_observations", "checkpoint", "source_ledger", "evidence_coverage", "citation_rejections"):
+                        data.pop(field, None)
                 state = "failed"
-                data.update(error="exploration-inputs-changed", inputs_withheld=error.code, partial=True, result=None)
+                data.update(state=state, error="exploration-inputs-changed", inputs_withheld=error.code, partial=True, result=None)
                 source = self.engine.receive(report())
-        from .companions import Companions
+            data["source_id"] = source["id"]
+            data["observation_ids"] = observation_ids
+            data["evaluated_sources"] = shown
+            return self._settle(data, state, eid, desire, local_ids, mark, actions, directory)
+
+    def _settle(self, data, state, eid, desire, local_ids, mark, actions, directory):
+        from . import recipient, workdirs
+        from .companions import Companions, person_a
+
+        desire_person = desire.get("recipient_person_id", person_a)
+        agent_version = data["agent_version"]
+        observation_ids = data["observation_ids"]
+        source_id = data["source_id"]
         companion_memory=Companions(self.engine,self.mind.scope)
-        for sid in [source["id"],*observation_ids]:
+        for sid in [source_id, *local_ids]:
             companion_memory.annotate(source_id=sid,speaker_person_id="agent:kin",conversation_key=None,
-                recipient_person_id=desire.get("recipient_person_id", "person:person_a"),basis="internal_thought" if sid==source["id"] else "observed",
+                recipient_person_id=desire.get("recipient_person_id", "person:person_a"),basis="internal_thought" if sid==source_id else "observed",
                 participants=[{"person_id":"agent:kin","role":"explorer"}],command_id="exploration-actor:"+sid,evidence_id=eid)
-        data["source_id"] = source["id"]
-        data["observation_ids"] = observation_ids
-        # The run names everything its brief showed: one deleted since loses it its words, in this
-        # write and at any later delete (CR5-MM-02).
-        data["evaluated_sources"] = shown
         with self.engine.db.connect(write=True) as conn:
-            from .erasure import drop_deleted
+            from .erasure import drop_deleted, tombstoned
             if data.get("execution_started_at") and data.get("energy_activity_id"):
                 from .energy import execution
                 execution(conn, self.mind, "explore", data["energy_activity_id"], eid, "finished")
             # What was deleted since the run began: before it, nothing of it reached the run (CL6E-MM-02).
             data = drop_deleted(conn, data, since=mark)
+            # A purge during continuation can also delete the previous run's report.
+            evidence = data["evidence_ids"]
+            if data.get("inputs_withheld"):
+                gone = tombstoned(conn, evidence)
+                evidence = [rid for rid in evidence if rid not in gone]
             current = self.mind._load(conn)
             active = current["desires"].get(desire["id"])
-            if active and active["revision"] == data["desire_revision"] and active["status"] == "in_progress":
-                event_id = "mind_" + digest([eid, "settled"])[:32]
+            owns_wish = active and active["status"] == "in_progress" and conn.execute(
+                "SELECT 1 FROM mind_explorations WHERE id=? AND scope=? AND state='running' "
+                "AND json_extract(data,'$.desire_id')=? AND NOT EXISTS ("
+                "SELECT 1 FROM mind_explorations WHERE scope=? AND state='running' AND id<>? "
+                "AND json_extract(data,'$.desire_id')=?)",
+                (eid, self.mind.scope.key(), desire["id"], self.mind.scope.key(), eid, desire["id"]),
+            ).fetchone()
+            event_id = "mind_" + digest([eid, "settled"])[:32]
+            if owns_wish and active["revision"] != data["desire_revision"]:
+                # The result belongs to the previous wording. Release only our claim.
+                active.update(status="wanted", revision=active["revision"] + 1, updated_at=self.mind.clock())
+            elif owns_wish:
                 needs_condition = bool((data.get("result") or {}).get("assistance_needed"))
                 action = "complete" if state == "complete" and data.get("result") and not needs_condition else "resume" if state == "preempted" else "wait"
                 reason = "Exploration awaits a reported condition" if needs_condition else "Exploration execution: "+state
@@ -588,7 +638,7 @@ class Explorations:
                     reason = ("Exploration ended without a result; tried once more at the next idle window" if action == "resume"
                               else "Exploration ended without a result again after its retry: " + state + (": " + code if code else ""))
                 update = DesireChange(command_id=eid+":settled", agent_version=agent_version,
-                    expected_revision=current["revision"], evidence_ids=[source["id"], *data["evidence_ids"]],
+                    expected_revision=current["revision"], evidence_ids=[source_id, *evidence],
                     action=action, desire_id=desire["id"], reason=reason)
                 with recipient.target_scope(self.mind, desire_person):
                     self.mind._apply_desire(conn, current, update, event_id)
@@ -599,8 +649,9 @@ class Explorations:
                     # and the next review, which reads them, is where Kin decides whether to go on (K2-10).
                     open_questions = list((data.get("result") or {}).get("open_questions") or [])[:8]
                     AutonomousPlans(self.mind).settle_linked(conn, active, {"id": eid, "kind": "exploration-result",
-                        "complete": action == "complete" and not open_questions, "source_id": source["id"], "state": state,
+                        "complete": action == "complete" and not open_questions, "source_id": source_id, "state": state,
                         **({"open_questions": open_questions} if open_questions else {})})
+            if owns_wish:
                 current["revision"] += 1
                 current["updated_at"] = self.mind.clock()
                 self.mind._save(conn, current)
@@ -608,7 +659,7 @@ class Explorations:
             conn.execute("UPDATE mind_explorations SET state=?,data=? WHERE id=?", (state, dumps(data), eid))
             if state == "complete" and data.get("result"):
                 from .play import after_activity
-                after_activity(conn, self.mind, desire["topic"], data["result"], [source["id"]])
+                after_activity(conn, self.mind, desire["topic"], data["result"], [source_id])
             memory = MemoryContinuity.__new__(MemoryContinuity)
             memory.mind, memory.engine, memory.scope = self.mind, self.engine, self.mind.scope
             if memory.settings(conn).get("sharing") or memory.settings(conn).get("graph"):
@@ -625,7 +676,7 @@ class Explorations:
             with recipient.target_scope(self.mind, desire_person):
                 actions.emit(conn, "exploration-result", eid, {"exploration_id": eid, "state": state,
                     # The action dispatcher adds one internal event source.
-                    "evidence_ids": list(dict.fromkeys([source["id"], *observation_ids, *data["evidence_ids"]]))[:49], "agent_version": agent_version})
+                    "evidence_ids": list(dict.fromkeys([source_id, *observation_ids, *evidence]))[:49], "agent_version": agent_version})
         try:
             # Settled: the report, the checkpoint and the receipts are in the store, where a delete
             # reaches them. The working directory keeps its files without their words (CL6-MM-07).

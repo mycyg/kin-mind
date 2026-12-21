@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import math
 import secrets
 import sqlite3
+import time
 from collections.abc import Iterable
 from contextlib import closing, contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 
 from eventmem.core.db import tokenize
@@ -17,8 +20,12 @@ from .models import (
     WeChatFileLink,
     WeChatMessage,
     conversation_id,
+    message_id,
     sanitize_platform_ids,
 )
+
+_UNSET = object()
+CODEC_VERSION = 2
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS wx_conversations (
@@ -104,25 +111,85 @@ FROM wx_conversations c
 _PENDING = """FROM wx_episodes p JOIN wx_conversations c ON c.internal_id=p.conv_id
     WHERE c.tier='memory' AND p.eventized_rev<p.revision
     AND NOT EXISTS (SELECT 1 FROM wx_tombstones WHERE kind IN ('episode','event_source') AND key=p.id)"""
-_ORDER = ("create_time", "shard", "local_id", "msg_id")
-_FIELDS = tuple(WeChatMessage.model_fields)
-_UPDATES = ",".join(f"{k}=excluded.{k}" for k in _FIELDS if k not in ("conv_id", "msg_id"))
+_ORDER = ("m.create_time", "CASE WHEN m.shard GLOB '[0-9]*' THEN 0 ELSE 1 END",
+          "CAST(m.shard AS INTEGER)", "m.shard", "m.local_id", "m.msg_id")
+_FIELDS = (*WeChatMessage.model_fields, "raw_msg_id", "media_locator")
+_UPDATES = ",".join(f"{k}=excluded.{k}" for k in _FIELDS
+                    if k not in ("conv_id", "msg_id", "raw_msg_id", "media_locator"))
 _UPSERT = (
     f"INSERT INTO wx_messages({','.join(_FIELDS)}) VALUES({','.join(':' + k for k in _FIELDS)}) "
-    f"ON CONFLICT(conv_id,msg_id) DO UPDATE SET {_UPDATES} RETURNING rowid"
+    f"ON CONFLICT(conv_id,msg_id) DO UPDATE SET {_UPDATES},"
+    "raw_msg_id=coalesce(excluded.raw_msg_id,wx_messages.raw_msg_id),"
+    "media_locator=coalesce(excluded.media_locator,wx_messages.media_locator) RETURNING rowid"
 )
 
 
 def _order(desc: bool) -> str:
-    return ", ".join("m." + name + (" DESC" if desc else "") for name in _ORDER)
+    return ", ".join(name + (" DESC" if desc else "") for name in _ORDER)
 
 
 def _message(row: sqlite3.Row) -> WeChatMessage:
     fields = dict(row)
+    raw = fields.pop("raw_msg_id", None)
+    locator = fields.pop("media_locator", None)
     for name in ("quote", "forward_items"):
-        if fields[name] is not None:
+        if fields.get(name) is not None:
             fields[name] = json.loads(fields[name])
-    return WeChatMessage(**fields)
+    known = {k: v for k, v in fields.items() if k in WeChatMessage.model_fields}
+    msg = WeChatMessage(**known)
+    msg._raw_msg_id = raw or msg._raw_msg_id
+    if locator:
+        msg._media_locator = json.loads(locator)
+    return msg
+
+
+def _upgrade_archive(db):
+    db.execute("BEGIN IMMEDIATE")
+    if WeChatArchiveStore._meta(db, "archive_v2"):
+        return
+    db.execute("PRAGMA defer_foreign_keys=ON")
+    for table, columns in {
+        "wx_messages": {"raw_msg_id": "TEXT", "media_locator": "TEXT"},
+        "wx_conversations": {"episode_scan_rowid": "INTEGER", "event_attempt": "INTEGER NOT NULL DEFAULT 0"},
+        "wx_media_cache": {
+            "raw_local_path": "TEXT", "status": "TEXT NOT NULL DEFAULT 'ok'",
+            "codec_version": "INTEGER NOT NULL DEFAULT 1", "retry_after": "INTEGER",
+            "source_mtime": "INTEGER", "failures": "INTEGER NOT NULL DEFAULT 0",
+        },
+    }.items():
+        existing = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+        for name, spec in columns.items():
+            if name not in existing:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {spec}")
+    db.create_function("internal_id", 2, lambda c, m: message_id(c, str(m)) if m is not None else None)
+    db.execute("""UPDATE wx_messages SET raw_msg_id=coalesce(raw_msg_id,msg_id),
+               msg_id=internal_id(conv_id,msg_id) WHERE raw_msg_id IS NULL""")
+    db.execute("CREATE INDEX IF NOT EXISTS wx_raw_message ON wx_messages(conv_id,raw_msg_id)")
+    for table in ("wx_file_links", "wx_media_cache"):
+        db.execute(f"UPDATE {table} SET msg_id=internal_id(conv_id,msg_id)")
+    db.execute("""UPDATE wx_episodes SET first_msg_id=internal_id(conv_id,first_msg_id),
+               last_msg_id=internal_id(conv_id,last_msg_id),
+               message_ids_json=(SELECT json_group_array(internal_id(wx_episodes.conv_id,value))
+                                 FROM json_each(wx_episodes.message_ids_json))""")
+    for row in db.execute("SELECT key,deleted_at FROM wx_tombstones WHERE kind='message'").fetchall():
+        old = row["key"]
+        cid, _, raw = old.partition(":")
+        new = f"{cid}:{message_id(cid, raw)}"
+        if old != new:
+            db.execute("INSERT OR IGNORE INTO wx_tombstones VALUES('message',?,?)", (new, row["deleted_at"]))
+            db.execute("DELETE FROM wx_tombstones WHERE kind='message' AND key=?", (old,))
+    db.execute("""UPDATE wx_media_cache SET status='empty' WHERE media_kind='file'
+               AND trim(coalesce(summary,''))=''""")
+    db.execute("""INSERT INTO wx_media_cache(conv_id,msg_id,media_kind,status,codec_version,summary)
+               SELECT conv_id,msg_id,kind,
+                      CASE WHEN trim(coalesce(media_summary,'')) IN ('','[图片]','[图片（未解密）]')
+                           THEN 'legacy_skip' ELSE 'ok' END,?,media_summary
+               FROM wx_messages WHERE kind='image'
+               ON CONFLICT(conv_id,msg_id,media_kind) DO UPDATE SET
+               status=excluded.status,codec_version=excluded.codec_version,summary=excluded.summary
+               WHERE trim(coalesce(wx_media_cache.summary,'')) IN ('','[图片]','[图片（未解密）]')""",
+               (CODEC_VERSION,))
+    db.execute("INSERT INTO wx_meta VALUES('archive_v2','1')")
 
 
 def _message_tokens(msg):
@@ -169,21 +236,46 @@ def _sync_indexes(db, *, write):
     return changes
 
 
-def repair_indexes(data_dir, *, write=False):
+def repair_indexes(data_dir, *, write=False, engine=None, vector_index=None, vector_dir=None):
     path = Path(data_dir) / "wechat-archive.sqlite3"
     if not path.is_file():
         return {}
-    if write:
-        store = WeChatArchiveStore(data_dir)
-        migrated = store.ensure_event_schema()
-        if migrated is not None:
-            return migrated
-        with store._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            return _sync_indexes(db, write=True)
+    from contextlib import nullcontext
+
     from eventmem.core.repair import ReadOnlyStore
-    with ReadOnlyStore(path, immutable_if_idle=True).connect() as db:
-        return _sync_indexes(db, write=False)
+
+    from .events import _VISIBLE, WeChatVectorIndex, _event
+    from .service import _archive_lock
+
+    if vector_index is None and engine is not None:
+        vector_index = WeChatVectorIndex(vector_dir or data_dir, engine)
+        if not vector_index.config:
+            vector_index = None
+    with _archive_lock(data_dir, engine=engine) if write else nullcontext():
+        if write:
+            store = WeChatArchiveStore(data_dir)
+            migrated = store.ensure_event_schema()
+            connection = store._connect()
+        else:
+            migrated = None
+            connection = ReadOnlyStore(path, immutable_if_idle=True).connect()
+        with connection as db:
+            if write:
+                db.execute("BEGIN IMMEDIATE")
+            changes = migrated if migrated is not None else _sync_indexes(db, write=write)
+            if vector_index is None or WeChatArchiveStore._meta(db, "schema_version") != "3":
+                return changes
+            revisions = vector_index.revisions()
+            missing = [_event(row) for row in db.execute(f"SELECT e.* FROM wx_events e WHERE {_VISIBLE}")
+                       if revisions.get(row["id"]) != row["revision"]]
+        if missing:
+            if write:
+                vector_index.upsert(missing)
+                revisions = vector_index.revisions()
+                if any(revisions.get(e["event_id"]) != e["revision"] for e in missing):
+                    raise RuntimeError("WeChat vector repair incomplete")
+            changes["wx_events_vectors"] = len(missing)
+        return changes
 
 
 def _scope(conv_ids):
@@ -198,8 +290,11 @@ def _scope(conv_ids):
 def _dates(clauses, values, start_at, end_at):
     for op, bound in ((">=", start_at), ("<=", end_at)):
         if bound is not None:
-            clauses.append(f"julianday(m.occurred_at) {op} julianday(?)")
-            values.append(bound)
+            if not isinstance(bound, (int, float)):
+                moment = datetime.fromisoformat(bound.replace("Z", "+00:00"))
+                bound = (moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)).timestamp()
+            clauses.append(f"m.create_time {op} ?")
+            values.append(math.ceil(bound) if op == ">=" else math.floor(bound))
 
 
 def _tombstoned(db, kind, key):
@@ -234,13 +329,15 @@ class WeChatArchiveStore:
                     CREATE TRIGGER IF NOT EXISTS wx_delete_{name} AFTER DELETE ON wx_{name}
                     BEGIN DELETE FROM wx_{name}_fts WHERE rowid=old.rowid; END""")
 
+            _upgrade_archive(db)
+
     def _is_initialized(self) -> bool:
         """Avoid write-locking DDL on every read-only open once the schema and FTS tables are in place."""
         if not self.path.is_file() or self.path.stat().st_size == 0:
             return False
         try:
             with self._connect() as db:
-                if self._meta(db, "schema_version") is None:
+                if not self._meta(db, "archive_v2"):
                     return False
                 objects = {
                     (row[0], row[1])
@@ -264,6 +361,7 @@ class WeChatArchiveStore:
     def _connect(self):
         with closing(sqlite3.connect(self.path, timeout=15.0)) as db:
             db.row_factory = sqlite3.Row
+            db.create_function("casefold", 1, str.casefold, deterministic=True)
             db.execute("PRAGMA busy_timeout=15000")
             db.execute("PRAGMA foreign_keys=ON")
             with db:
@@ -311,15 +409,18 @@ class WeChatArchiveStore:
             ]
 
     def set_tier(
-        self, conv_id: str, tier: ConversationTier, linked_person_id: str | None = None
+        self, conv_id: str, tier: ConversationTier, linked_person_id=_UNSET
     ) -> WeChatConversation:
         if tier not in ("off", "query", "memory"):
             raise ValueError("Unknown conversation tier")
         with self._connect() as db:
-            db.execute(
-                "UPDATE wx_conversations SET tier=?,linked_person_id=? WHERE internal_id=?",
-                (tier, sanitize_platform_ids(linked_person_id) if linked_person_id else None, conv_id),
-            )
+            if linked_person_id is _UNSET:
+                db.execute("UPDATE wx_conversations SET tier=? WHERE internal_id=?", (tier, conv_id))
+            else:
+                db.execute(
+                    "UPDATE wx_conversations SET tier=?,linked_person_id=? WHERE internal_id=?",
+                    (tier, sanitize_platform_ids(linked_person_id) if linked_person_id else None, conv_id),
+                )
             return self._conversation(db, conv_id)
 
     def get_platform_key(self, conv_id: str) -> str:
@@ -344,6 +445,26 @@ class WeChatArchiveStore:
         with self._connect() as db:
             return json.loads(_enabled(db, conv_id)["cursor_json"])
 
+    def missing_file_locators(self, conv_id):
+        with self._connect() as db:
+            _enabled(db, conv_id)
+            return {(r["shard"], r["local_id"]): r["msg_id"] for r in db.execute("""
+                SELECT shard,local_id,msg_id FROM wx_messages m WHERE conv_id=? AND kind='file'
+                AND coalesce(media_locator,'') IN ('','{}')
+                AND NOT EXISTS (SELECT 1 FROM wx_tombstones WHERE kind='message' AND key=m.conv_id||':'||m.msg_id)
+                """, (conv_id,))}
+
+    def fill_file_locators(self, conv_id, messages):
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            _enabled(db, conv_id)
+            db.executemany("""UPDATE wx_messages SET media_locator=?
+                WHERE conv_id=? AND msg_id=? AND kind='file' AND coalesce(media_locator,'') IN ('','{}')
+                AND NOT EXISTS (SELECT 1 FROM wx_tombstones WHERE kind='message' AND key=conv_id||':'||msg_id)
+                AND NOT EXISTS (SELECT 1 FROM wx_tombstones WHERE kind='conversation' AND key=conv_id)""",
+                ((json.dumps(m._media_locator), conv_id, m.msg_id) for m in messages
+                 if m.conv_id == conv_id and m.kind == "file" and m._media_locator.get("path")))
+
     def upsert_messages(self, conv_id: str, messages: Iterable[WeChatMessage]) -> int:
         count = 0
         with self._connect() as db:
@@ -357,6 +478,8 @@ class WeChatArchiveStore:
                 if _tombstoned(db, "message", f"{conv_id}:{msg.msg_id}"):
                     continue
                 fields = msg.model_dump()
+                fields.update(raw_msg_id=msg._raw_msg_id, media_key=msg.media_key,
+                              media_locator=json.dumps(msg._media_locator) if msg._media_locator else None)
                 for name in ("quote", "forward_items"):
                     if fields[name] is not None:
                         fields[name] = json.dumps(fields[name], ensure_ascii=False)
@@ -391,6 +514,8 @@ class WeChatArchiveStore:
                         "DELETE FROM wx_file_links WHERE conv_id=? AND msg_id=?", (conv_id, msg.msg_id)
                     )
                 count += 1
+            if count:
+                db.execute("UPDATE wx_conversations SET episode_scan_rowid=NULL WHERE internal_id=?", (conv_id,))
         return count
 
     def search_messages(
@@ -407,7 +532,7 @@ class WeChatArchiveStore:
             values.append(" AND ".join(f'"{token}"' for token in tokens))
         _dates(clauses, values, start_at, end_at)
         if sender:
-            clauses.append("(m.sender_name=? OR m.sender_person_id=?)")
+            clauses.append("(instr(casefold(m.sender_name),casefold(?))>0 OR m.sender_person_id=?)")
             values.extend((sender, sender))
         sql += "WHERE " + " AND ".join(clauses) + " ORDER BY " + _order(True) + " LIMIT ?"
         with self._connect() as db:
@@ -424,14 +549,19 @@ class WeChatArchiveStore:
         if around_msg_id is None:
             rows = db.execute(sql + " ORDER BY " + _order(True) + " LIMIT ?", (*values, limit)).fetchall()
             return [_message(r) for r in reversed(rows)]
-        center = db.execute(sql + " AND m.msg_id=?", (*values, around_msg_id)).fetchone()
+        internal = message_id(conv_id, around_msg_id)
+        if internal == around_msg_id:
+            center = db.execute(sql + " AND m.msg_id=?", (*values, internal)).fetchone()
+        else:
+            center = db.execute(sql + " AND m.raw_msg_id=?", (*values, around_msg_id)).fetchone()
         if center is None:
             return []
-        key = tuple(center[k] for k in _ORDER)
+        order = ",".join(_ORDER)
+        key = f"SELECT {order} FROM wx_messages m WHERE m.conv_id=? AND m.msg_id=?"
         sides = []
         for op, desc, count in (("<", True, limit // 2), (">", False, (limit - 1) // 2)):
-            side = sql + f" AND ({','.join(_ORDER)}) {op} (?,?,?,?) ORDER BY " + _order(desc) + " LIMIT ?"
-            sides.append(db.execute(side, (*values, *key, count)).fetchall())
+            side = sql + f" AND ({order}) {op} ({key}) ORDER BY " + _order(desc) + " LIMIT ?"
+            sides.append(db.execute(side, (*values, conv_id, center["msg_id"], count)).fetchall())
         return [_message(row) for row in (*reversed(sides[0]), center, *sides[1])]
 
     def read_thread(
@@ -465,6 +595,9 @@ class WeChatArchiveStore:
 
     def tombstone_key(self, kind: str, key: str) -> None:
         """Message keys have the form conv_id:msg_id. Conversation keys are internal IDs."""
+        if kind == "message":
+            cid, _, mid = key.partition(":")
+            key = f"{cid}:{message_id(cid, mid)}"
         key = sanitize_platform_ids(key)
         with self._connect() as db:
             db.execute("INSERT OR IGNORE INTO wx_tombstones(kind,key) VALUES(?,?)", (kind, key))
@@ -485,6 +618,9 @@ class WeChatArchiveStore:
                 db.execute("DELETE FROM wx_events WHERE id=?", (key,))
 
     def is_tombstoned(self, kind: str, key: str) -> bool:
+        if kind == "message":
+            cid, _, mid = key.partition(":")
+            key = f"{cid}:{message_id(cid, mid)}"
         with self._connect() as db:
             return _tombstoned(db, kind, sanitize_platform_ids(key))
 
@@ -611,6 +747,10 @@ class WeChatArchiveStore:
             db.execute("INSERT OR REPLACE INTO wx_meta VALUES(?,?)", (key, str(count + 1)))
             return True
 
+    def refund_vision(self, day):
+        with self._connect() as db:
+            db.execute("UPDATE wx_meta SET value=max(0,value-1) WHERE key=?", (f"vision_count:{day}",))
+
     def history_start(self, conv_id):
         with self._connect() as db:
             return _enabled(db, conv_id)["history_indexed_from"]
@@ -640,7 +780,7 @@ class WeChatArchiveStore:
             if m.conv_id == conv_id and m.msg_id not in existing and f"{conv_id}:{m.msg_id}" not in removed
         ]
 
-    def pending_media(self, conv_id):
+    def pending_media(self, conv_id, max_duration_sec=120):
         with self._connect() as db:
             if _enabled(db, conv_id)["tier"] != "memory":
                 return []
@@ -648,12 +788,15 @@ class WeChatArchiveStore:
                 _message(r)
                 for r in db.execute(
                     """
-                SELECT m.* FROM wx_messages m WHERE m.conv_id=? AND m.kind IN ('voice','image','file')
-                AND (m.kind!='voice' OR coalesce(m.duration_sec,0)<=120)
-                AND NOT EXISTS (SELECT 1 FROM wx_media_cache a WHERE a.conv_id=m.conv_id AND
-                    a.msg_id=m.msg_id AND a.media_kind=m.kind)
+                SELECT m.* FROM wx_messages m LEFT JOIN wx_media_cache a
+                ON a.conv_id=m.conv_id AND a.msg_id=m.msg_id AND a.media_kind=m.kind
+                WHERE m.conv_id=? AND m.kind IN ('voice','image','file')
+                AND (m.kind!='voice' OR coalesce(m.duration_sec,0)<=?)
+                AND NOT EXISTS (SELECT 1 FROM wx_tombstones WHERE kind='message' AND key=m.conv_id||':'||m.msg_id)
+                AND (a.status IS NULL OR a.status NOT IN ('ok','legacy_skip') OR
+                     (m.kind='file' AND a.codec_version<? AND trim(coalesce(a.summary,''))=''))
                 ORDER BY m.create_time DESC, m.local_id DESC""",
-                    (conv_id,),
+                    (conv_id, max_duration_sec, CODEC_VERSION),
                 )
             ]
 
@@ -661,21 +804,30 @@ class WeChatArchiveStore:
         with self._connect() as db:
             return db.execute(
                 """SELECT * FROM wx_media_cache WHERE conv_id=? AND msg_id=? AND media_kind=?""",
-                (conv_id, msg_id, kind),
+                (conv_id, message_id(conv_id, msg_id), kind),
             ).fetchone()
 
-    def cache_media(self, msg):
+    def cache_media(self, msg, *, status="ok", path=None, failures=0):
+        retry = None
+        if status != "ok":
+            retry = int(time.time()) + (900, 3600, 21600)[min(failures, 2)]
+            failures += 1
+        try:
+            mtime = path.stat().st_mtime_ns if path else None
+        except FileNotFoundError:
+            mtime = None
         with self._connect() as db:
             db.execute(
                 """INSERT OR REPLACE INTO wx_media_cache
-                (conv_id,msg_id,media_kind,media_key,local_path,summary,transcript)
-                SELECT conv_id,msg_id,kind,media_key,?,?,? FROM wx_messages WHERE conv_id=? AND msg_id=?""",
+                (conv_id,msg_id,media_kind,media_key,local_path,summary,transcript,
+                 raw_local_path,status,codec_version,retry_after,source_mtime,failures)
+                SELECT conv_id,msg_id,kind,media_key,?,?,?,?,?,?,?,?,? FROM wx_messages
+                WHERE conv_id=? AND msg_id=?""",
                 (
-                    msg.file_path,
-                    msg.media_summary if msg.kind != "voice" else None,
+                    msg.file_path, msg.media_summary if msg.kind != "voice" else None,
                     msg.media_summary if msg.kind == "voice" else None,
-                    msg.conv_id,
-                    msg.msg_id,
+                    str(path) if path else None, status, CODEC_VERSION, retry, mtime, failures,
+                    msg.conv_id, msg.msg_id,
                 ),
             )
 
@@ -753,12 +905,20 @@ class WeChatArchiveStore:
                 messages = db.execute("DELETE FROM wx_messages WHERE ? OR conv_id=?", params).rowcount
                 db.execute(
                     """UPDATE wx_conversations SET tier='off',cursor_json='{}',
-                           history_indexed_from=NULL,linked_person_id=NULL WHERE ? OR internal_id=?""",
+                           history_indexed_from=NULL,episode_scan_rowid=NULL,event_attempt=0,linked_person_id=NULL WHERE ? OR internal_id=?""",
                     params,
                 )
+                for cid in conversations:
+                    db.execute("INSERT OR REPLACE INTO wx_meta VALUES(?,?)", ("conv_purged_at:" + cid, task["opId"]))
                 if all_data:
-                    db.execute("""DELETE FROM wx_meta WHERE key IN ('last_sync_at','last_error',
+                    db.execute("""DELETE FROM wx_meta WHERE key IN ('last_sync_at','last_error','last_warnings',
                                'last_eventize_at','last_consolidate_at','events_since_consolidate')""")
+            for name, count in (("events", events), ("episodes", episodes), ("messages", messages)):
+                if count:
+                    index = f"wx_{name}_fts"
+                    db.execute(f"INSERT INTO {index}({index}) VALUES('optimize')")
+            if all_data:
+                db.execute("INSERT OR REPLACE INTO wx_meta VALUES('purge_generation',?)", (task["opId"],))
             task.update(deleted_events=events, deleted_episodes=episodes, deleted_messages=messages)
             db.execute("INSERT INTO wx_meta VALUES(?,?)", ("purge:" + task["opId"], json.dumps(task)))
         return targets, {

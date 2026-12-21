@@ -121,6 +121,10 @@ function createFakeHost({ initialBook, people, withSchedule = true, frozen = fal
         schedules.delete(req.id)
         return { id: req.id, deleted: true }
       }
+      if (req.action === 'update' && req.patch.timing?.kind === 'at') {
+        const { title, prompt, timing, target } = req.patch
+        Object.assign(task, { title, prompt, scheduledAt: timing.at, target })
+      }
       if (req.action === 'update' && req.patch && 'active' in req.patch) {
         task.status = req.patch.active ? 'active' : 'paused'
       }
@@ -915,3 +919,111 @@ describe('natural naming, self-traits bullets, optional private_note, and Chines
 })
 
 
+
+it('rejects unsupported recurrence bounds and preserves manual pauses through restart and thaw', async () => {
+  for (const param of ['INTERVAL=2', 'UNTIL=20300101', 'COUNT=3', 'BYMONTH=5']) {
+    assert.throws(() => calendarMod.parseRoutineRule('FREQ=WEEKLY;BYDAY=MO;BYHOUR=9;' + param), /不支持/)
+  }
+  assert.equal(calendarMod.parseRoutineRule('FREQ=DAILY;INTERVAL=1;BYHOUR=9').time, '09:00')
+  const env = createFakeHost()
+  const post = body => env.routes.get('/api/kin/calendar').POST({ body: JSON.stringify(body) })
+  const manual = await env.cal.routine('手动暂停', '09:00')
+  const automatic = await env.cal.routine('全局冻结', '10:00')
+  await post({ kind: 'routine', action: 'toggle', id: manual.id, active: false })
+  env.host.heartbeat.frozen = true
+  await env.cal.rest()
+  assert.equal(automatic.status, 'paused')
+  env.host.heartbeat.frozen = false
+  calendarMod.calendar(env.host)
+  await env.host.ctx.get('kinCalendar').rest()
+  assert.equal(manual.status, 'paused')
+  assert.equal(automatic.status, 'active')
+})
+
+it('retains reminders when cancellation fails, and clears a daily time after confirmed deletion', async () => {
+  const env = createFakeHost()
+  const post = body => env.routes.get('/api/kin/calendar').POST({ body: JSON.stringify(body) })
+  const daily = await env.cal.addDaily({ day: localDayOffset(1), time: '10:00', text: '合成打算', by: 'owner' })
+  const reminder = await env.cal.remind({ at: new Date(Date.now() + 3600000).toISOString(), text: '合成提醒', by: 'owner' })
+  const scheduler = env.host.ctx.get('schedule')
+  const edit = scheduler.edit
+  scheduler.edit = async () => ({ code: 'schedule_conflict' })
+  await assert.rejects(env.cal.toggleDaily(daily.id, true), /schedule_conflict/)
+  await assert.rejects(env.cal.removeDaily(daily.id), /schedule_conflict/)
+  await assert.rejects(post({ kind: 'edit', entryKind: 'daily', id: daily.id, at: '12:00' }), /schedule_conflict/)
+  scheduler.edit = async () => { throw Error('offline') }
+  await assert.rejects(env.cal.unremind(reminder.id), /offline/)
+  await assert.rejects(post({ kind: 'edit', entryKind: 'reminder', id: reminder.id, title: '修改提醒' }), /offline/)
+  assert.equal(env.schedules.size, 2)
+  assert.ok(env.schedules.has(daily.scheduleId) && env.schedules.has(reminder.scheduleId))
+  assert.equal(daily.done, false)
+  scheduler.edit = edit
+  const cleared = await post({ kind: 'edit', entryKind: 'daily', id: daily.id, at: '' })
+  assert.equal(cleared.daily.time, undefined)
+  assert.equal(cleared.daily.scheduleId, undefined)
+  assert.equal(env.schedules.size, 1)
+  env.schedules.delete(reminder.scheduleId)
+  assert.equal(await env.cal.unremind(reminder.id), true)
+})
+
+it('edits both kinds of timed reminders in place when schedule creation is unavailable', async () => {
+  const env = createFakeHost()
+  const post = body => env.routes.get('/api/kin/calendar').POST({ body: JSON.stringify({ kind: 'edit', ...body }) })
+  const daily = await env.cal.addDaily({ day: localDayOffset(2), time: '10:00', text: '初稿', by: 'owner' })
+  const reminder = await env.cal.remind({ at: new Date(Date.now() + 3600000).toISOString(), text: '校对', by: 'owner' })
+  const ids = [daily.scheduleId, reminder.scheduleId]
+  env.host.ctx.get('schedule').create = async () => { throw Error('cannot create') }
+  await post({ entryKind: 'daily', id: daily.id, title: '定稿', at: '11:00' })
+  const later = new Date(Date.now() + 7200000).toISOString()
+  await post({ entryKind: 'reminder', id: reminder.id, title: '复核', at: later, recipient: 'owner' })
+  assert.deepEqual([...env.schedules.keys()], ids)
+  assert.equal(env.schedules.get(ids[0]).title, '定稿')
+  assert.match(env.schedules.get(ids[0]).prompt, /11:00/)
+  assert.equal(env.schedules.get(ids[1]).scheduledAt, later)
+  assert.match(env.schedules.get(ids[1]).prompt, /复核/)
+  assert.equal(env.schedules.get(ids[1]).target.sessionId, 'sess_app')
+  assert.deepEqual(env.files.get('calendar.json').reminders.map(r => r.scheduleId), [ids[1]])
+})
+
+it('recovers the freeze queue after a failed disk write and honors the selected thaw state', async () => {
+  const env = createFakeHost()
+  const first = await env.cal.routine('例行甲', '08:30')
+  const second = await env.cal.routine('例行乙', '09:30')
+  const save = env.host.save
+  env.host.save = () => { throw Error('disk full') }
+  env.host.heartbeat.frozen = true
+  await assert.rejects(env.cal.rest(), /disk full/)
+  assert.equal(first.status, 'paused')
+  env.host.save = save
+  const toggle = active => env.routes.get('/api/kin/calendar').POST({
+    body: JSON.stringify({ kind: 'routine', action: 'toggle', id: second.id, active }),
+  })
+  assert.equal((await toggle(false)).routine.desiredActive, false)
+  const enabled = (await toggle(true)).routine
+  assert.ok(enabled.frozen && enabled.desiredActive && !enabled.active)
+  await toggle(false)
+  env.host.heartbeat.frozen = false
+  await env.cal.rest()
+  assert.equal(first.status, 'active')
+  assert.equal(second.status, 'paused')
+  assert.equal(env.files.get('calendar.json').routineMeta[first.id].pausedByFreeze, false)
+})
+
+it('activates a frozen owner-created Kin reminder atomically when retargeted to owner during global freeze', async () => {
+  const env = createFakeHost({ frozen: true })
+  const post = body => env.routes.get('/api/kin/calendar').POST({ body: JSON.stringify({ kind: 'edit', ...body }) })
+  const later = new Date(Date.now() + 7_200_000).toISOString()
+  const reminder = await env.cal.remind({ at: later, text: '提醒自己复核', target: 'own', recipient: 'own', by: 'owner' })
+  const sched = env.schedules.get(reminder.scheduleId)
+  assert.equal(sched.status, 'paused')
+  assert.equal(sched.target.sessionId, 'sess_own')
+
+  await post({ entryKind: 'reminder', id: reminder.id, recipient: 'owner' })
+  assert.equal(sched.target.sessionId, 'sess_app')
+  assert.equal(sched.status, 'active')
+
+  // Switching back to Kin while still frozen pauses it again atomically.
+  await post({ entryKind: 'reminder', id: reminder.id, recipient: 'own' })
+  assert.equal(sched.target.sessionId, 'sess_own')
+  assert.equal(sched.status, 'paused')
+})

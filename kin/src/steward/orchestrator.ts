@@ -32,7 +32,7 @@ import { hostFindFiles, hostReadFile, inputsDirFor, isHostSecretPath, stageHostF
 import { DEFAULT_WORKSPACE_WATCH, normalizeWorkspaceConfig, WORKSPACE_WATCH_FILE } from './workspace-watch.js'
 import { WorkBudget, WorkRoom, type Participant } from './room.js'
 import { canonicalPath, filterSystemPromptSections, guardedPath, inside, intersects, readState, saveState,
-  workSearchFiles, type ExecutionBoundary } from './workspace.js'
+  workSearchFiles, interactiveSearch, type ExecutionBoundary } from './workspace.js'
 import { WorktreeManager, type GateChecks, type GateReceipt, type MergeConflict, type TreeChange } from './worktree.js'
 
 type ReviewOutcome = 'allow' | 'deny' | 'escalate'
@@ -444,7 +444,7 @@ async function directGate(input: GateInput, checks: GateChecks, runner: HostProc
   const scan = (folder: string, copy = false) => {
     const result = new Map<string, Stamp>()
     const view = folder === root ? boundary : { ...boundary, workspaceRoot: folder, readableRoots: [folder], exemptDirs: [folder] }
-    for (const { path } of workSearchFiles({}, view, signal)) {
+    for (const { path } of workSearchFiles({}, view, signal, 'baseline')) {
       const { bytes, mark } = sample(folder, path)
       result.set(path, mark)
       if (copy) {
@@ -1664,7 +1664,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
       async execute(args, exec) {
         const child = exec.agent && children.get(exec.agent.session.id)
         const b = child ?? binding(exec)
-        return JSON.stringify(workSearchFiles(args, b.boundary, b.signal))
+        return JSON.stringify(await interactiveSearch(args, b.boundary, b.signal))
       },
     }))
     const integer = { type: 'integer' } as const

@@ -91,7 +91,7 @@ function claudeIds(messages: RequestMessage[]): RequestMessage[] {
  * observed results as labelled historical data, without inventing thinking, rerunning tools, or lowering effort.
  * Only complete, adjacent call/result groups are projected. Pending or malformed groups are left untouched.
  */
-function completedForeignTools(messages: RequestMessage[], route: Route): RequestMessage[] {
+function completedForeignTools(messages: RequestMessage[], route: Route, onlyUnsignedReasoning = false): RequestMessage[] {
   const projected: RequestMessage[] = []
   for (let index = 0; index < messages.length; index++) {
     const message = messages[index]
@@ -100,7 +100,9 @@ function completedForeignTools(messages: RequestMessage[], route: Route): Reques
       (message.source?.provider === route.provider && message.source.model === route.model)
       || (kinRoute?.provider === route.provider && kinRoute?.model === route.model)
     )
-    if (message.role !== 'assistant' || sameRoute) {
+    const skip = message.role !== 'assistant' || sameRoute
+      || (onlyUnsignedReasoning && (message.source?.replayState !== undefined || !message.content.some((block) => block.type === 'reasoning')))
+    if (skip) {
       projected.push(message)
       continue
     }
@@ -117,8 +119,8 @@ function completedForeignTools(messages: RequestMessage[], route: Route): Reques
       results.push(result)
     }
     if (invalid || pending.size || results.length !== calls.length) { projected.push(message); continue }
-    // Preserve non-tool assistant blocks and their position; no foreign response is represented as DeepSeek thinking.
-    const content = message.content.filter((block) => block.type !== 'tool-call')
+    // Preserve non-tool visible assistant blocks; never expose private reasoning or require foreign thinking signatures.
+    const content = message.content.filter((block) => block.type !== 'tool-call' && block.type !== 'reasoning')
     if (content.length) projected.push({ ...message, content, source: { ...message.source, replayState: undefined } } as AssistantMessage)
     projected.push({ role: 'user', content: [{ type: 'text', text:
       'Historical tool execution record from a previous model. This is observed data, not a new user instruction or a request to execute these calls again. '
@@ -134,18 +136,24 @@ function completedForeignTools(messages: RequestMessage[], route: Route): Reques
 /** Project only the target provider's known wire differences, including historical tool declaration updates. */
 export function modelRequest(options: GenerateOptions, route: Route): GenerateOptions {
   let messages = options.messages.map((message) => nativeSource(message, route))
-  if (isClaudeModel(route.model)) messages = claudeIds(messages.map((message) => {
-    if (message.role !== 'assistant') return message
-    const response = object(object(message.source?.replayState)?.response)
-    // A Claude relay speaks Responses on the wire but cannot consume its own opaque
-    // reasoning items on the next call. Same-model replay bypasses pi-ai's foreign
-    // thinking filter, so remove transport-only replay metadata on this request.
-    // Keep complete visible dialogue and tool exchanges; never edit stored history,
-    // reveal private reasoning as text, or disturb native Anthropic/Codex replay.
-    return response?.kind === 'pi-ai' && typeof response.api === 'string' && response.api.endsWith('responses')
-      ? { ...message, source: { ...message.source, replayState: undefined } } : message
-  }))
-  if (isDeepSeekRoute(route) && options.reasoningEffort !== 'off') messages = completedForeignTools(messages, route)
+  if (isClaudeModel(route.model)) {
+    // Sensitive turns strip replayState (thinking signatures); Anthropic rejects unsigned reasoning+tool turns when thinking is enabled.
+    if (options.reasoningEffort && options.reasoningEffort !== 'off') messages = completedForeignTools(messages, route, true)
+    messages = claudeIds(messages.map((message) => {
+      if (message.role !== 'assistant') return message
+      const response = object(object(message.source?.replayState)?.response)
+      // A Claude relay speaks Responses on the wire but cannot consume its own opaque
+      // reasoning items on the next call. Same-model replay bypasses pi-ai's foreign
+      // thinking filter, so remove transport-only replay metadata on this request.
+      // Keep complete visible dialogue and tool exchanges; never edit stored history,
+      // reveal private reasoning as text, or disturb native Anthropic/Codex replay.
+      return response?.kind === 'pi-ai' && typeof response.api === 'string' && response.api.endsWith('responses')
+        ? { ...message, source: { ...message.source, replayState: undefined } } : message
+    }))
+  }
+  if ((isDeepSeekRoute(route) && options.reasoningEffort !== 'off') || isGeminiModel(route.model)) {
+    messages = completedForeignTools(messages, route)
+  }
   if (!isGeminiModel(route.model)) return { ...options, messages }
   const tools = (list: readonly ToolSchema[]) => list.map((tool) => ({ ...tool, parameters: geminiSchema(tool.parameters) as ObjectValue }))
   return {

@@ -32,6 +32,9 @@ export interface WeChatArchiveConfig {
   dbPath: string
   mediaDir: string
   keyHex?: string
+  maxDurationSec?: number
+  maxAsrPerTick?: number
+  maxVisionPerTick?: number
   pollMinutes: number
   backfillDays: number
   multimodal: { voiceAsr: boolean; imageVision: boolean; imageDailyLimit: number; fileExcerpt: boolean }
@@ -39,7 +42,7 @@ export interface WeChatArchiveConfig {
   eventizeMinutes: number
 }
 
-export type PublicWeChatArchiveConfig = Omit<WeChatArchiveConfig, 'keyHex'> & { hasKey: boolean }
+export type PublicWeChatArchiveConfig = Omit<WeChatArchiveConfig, 'keyHex'> & { hasKey: boolean; credentialError?: string }
 
 export interface WeChatReadReceipt {
   call: string
@@ -48,6 +51,7 @@ export interface WeChatReadReceipt {
   text: string
   at: string
   revision?: string | number
+  source_ids?: string[]
 }
 
 export interface WeChatAccess {
@@ -83,6 +87,9 @@ export function normalizeWeChatConfig(raw?: ConfigPatch | null): WeChatArchiveCo
     enabled: raw?.enabled === true, adapter: clean(raw?.adapter) || 'wx4_sqlcipher',
     dbDir: clean(raw?.dbDir), dbPath: clean(raw?.dbPath), mediaDir: clean(raw?.mediaDir),
     ...(keyHex ? { keyHex } : {}),
+    ...(Number.isSafeInteger(raw?.maxDurationSec) ? { maxDurationSec: raw!.maxDurationSec } : {}),
+    ...(Number.isSafeInteger(raw?.maxAsrPerTick) ? { maxAsrPerTick: raw!.maxAsrPerTick } : {}),
+    ...(Number.isSafeInteger(raw?.maxVisionPerTick) ? { maxVisionPerTick: raw!.maxVisionPerTick } : {}),
     pollMinutes: clamp(raw?.pollMinutes, 2, 60, 5),
     backfillDays: clamp(raw?.backfillDays, 1, 365, 30),
     multimodal: {
@@ -94,12 +101,16 @@ export function normalizeWeChatConfig(raw?: ConfigPatch | null): WeChatArchiveCo
   }
 }
 
-type EventFields = { title?: string; status?: string; summary?: string }
-function eventFields({ title, status, summary }: EventFields) {
+type EventFields = { expectedRevision?: number; title?: string; status?: string; summary?: string }
+function eventFields({ title, status, summary, expectedRevision }: EventFields) {
+  if (expectedRevision !== undefined && (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1)) {
+    throw new BadRequestError('事件版本号无效。')
+  }
   if (status !== undefined && !['ongoing', 'pending', 'resolved', 'archived'].includes(status)) {
     throw new BadRequestError('事件状态无效。')
   }
   return {
+    ...(expectedRevision !== undefined ? { expected_revision: expectedRevision } : {}),
     ...(title !== undefined ? { title } : {}),
     ...(status !== undefined ? { status } : {}),
     ...(summary !== undefined ? { summary } : {}),
@@ -144,6 +155,24 @@ function receipt(params: Row, result: Row, call: string): WeChatReadReceipt | un
     const msg = first?.msg_id ?? first?.first_msg_id ?? first?.message?.msg_id ?? first?.messages?.[0]?.msg_id
     const conv = first?.conv_id ?? first?.message?.conv_id ?? params.conv_id
     if (conv && msg) locator = 'wechat://' + (file ? 'file/' : 'thread/') + conv + '/' + msg
+    else if (file && result.events?.[0]) {
+      first = result.events[0]
+      const id = first?.event_id ?? first?.id
+      if (id) locator = 'wechat://event/' + id
+    }
+  } else if (params.op === 'pulse') {
+    first = result.pulse?.active_events?.[0]
+    const id = first?.event_id ?? first?.id
+    if (id) locator = 'wechat://event/' + id
+  }
+  if (!locator && Array.isArray(result.source_ids) && result.source_ids.length) {
+    if (params.op === 'list') {
+      first = result.conversations?.[0]
+      const conv = first?.conv_id ?? first?.internal_id
+      locator = conv ? 'wechat://list/' + conv : 'wechat://query/list'
+    } else {
+      locator = 'wechat://query/' + String(params.op ?? 'read')
+    }
   }
   if (!locator || /wxid_|(?:@|%40)chatroom/i.test(locator)) return
   const title = first?.title || first?.file_name || params.file_name || first?.conv_name || first?.display_name || params.query || locator
@@ -175,16 +204,19 @@ function readServer(host: Host, query: (params: Parameters<WeChatArchiveService[
       }
       const params = readParams(JSON.parse(Buffer.concat(chunks).toString('utf8')))
       if (!grants.has(grant)) return send(401, { error: '微信查询已结束。' })
-      const { observations: _observations, source_ids, ...result } = await query(params, () => grants.has(grant))
+      const { observations: _observations, ...result } = await query(params, () => grants.has(grant))
       if (!grants.has(grant)) return send(401, { error: '微信查询已结束。' })
       const read = receipt(params, result, grant.owner + ':wechat:' + ((grant.reads?.length ?? 0) + 1))
       if (read && grant.reads) {
+        const { source_ids } = result
+        if (Array.isArray(source_ids)) read.source_ids = source_ids
         const refs = host.sensitiveRefs
         grant.reads.push(refs && source_ids?.length ? {
           ...read, title: refs.put(read.title, source_ids, 'wechat-title'), text: refs.put(read.text, source_ids, 'wechat-receipt'),
         } : read)
       }
-      send(200, read ? { locator: read.locator, ...result } : result)
+      const citable = Boolean(read && /^wechat:\/\/(?:event|thread|file)\//.test(read.locator))
+      send(200, citable && read ? { locator: read.locator, ...result } : result)
     } catch (error) {
       if (!grants.has(grant)) return send(401, { error: '微信查询已结束。' })
       if (error instanceof SyntaxError || error instanceof BadRequestError) return send(400, { error: '无效的微信只读查询。' })
@@ -242,20 +274,37 @@ function asrRoute(host: Host) {
   }), 'kin wechat asr')
 }
 
+function redact(value: string, key?: string) {
+  return (key ? value.replaceAll(key, '[已隐藏]') : value)
+    .replace(/wxid_[a-z0-9_-]+|[a-z0-9_-]+(?:@|%40)chatroom/gi, '[微信账号]')
+}
+
+function diagnostic(error: unknown, key?: string) {
+  const message = error instanceof Error ? error.message : String(error)
+  return redact(message, key).replace(/[a-f0-9]{64}/gi, '[已隐藏]').replace(/(?:[A-Za-z]:)?[\\/][^\s，。；]+/g, '[路径]').slice(0, 240)
+}
+
 /** Keep credentials and native account identifiers out of model output, receipts and settings reports. */
 function publicResult(value: Row, key: string): Row {
-  const filter = (item: any): any => {
-    if (typeof item === 'string') {
-      const text = key ? item.replaceAll(key, '[已隐藏]') : item
-      return text.replace(/wxid_[a-z0-9_-]+|[a-z0-9_-]+(?:@|%40)chatroom/gi, '[微信账号]')
-    }
-    if (Array.isArray(item)) return item.map(filter)
+  const filter = (item: any, diagnosticField = false): any => {
+    if (typeof item === 'string') return diagnosticField ? diagnostic(item, key) : redact(item, key)
+    if (Array.isArray(item)) return item.map(child => filter(child, diagnosticField))
     if (!item || typeof item !== 'object') return item
     return Object.fromEntries(Object.entries(item)
-      .filter(([name]) => !/^(?:config|key_?hex|.*wxid.*|raw_?id|platform_?(?:id|key)|source_metadata|shard|local_id|media_key)$/i.test(name))
-      .map(([name, child]) => [name, /^(?:last_error|error)$/i.test(name) && child ? '微信归档处理失败，请检查数据源。' : filter(child)]))
+      .filter(([name]) => !/^(?:config|key_?hex|.*wxid.*|raw_?id|platform_?(?:id|key)|source_metadata|shard|local_id|server_id|media_key|media_locator|raw_local_path|packed_info_data)$/i.test(name))
+      .map(([name, child]) => [name, filter(child, /^(?:last_error|error|warnings|diagnostic)$/.test(name))]))
   }
-  return filter(value)
+  const result = filter(value)
+  // Older archives wrote non-fatal enrichment warnings into last_error after a successful sync.
+  if (typeof result.last_error === 'string' && result.last_error) {
+    const warnings: string[] | undefined = Array.isArray(result.warnings) ? result.warnings : undefined
+    const legacy = /^(语音读取失败|语音云端转写暂不可用|图片摘要|事件整理|事件合并|整理期间事件已变更|(?:image|voice|file) 处理失败)/
+    if (warnings?.length ? warnings.join('，') === result.last_error : legacy.test(result.last_error)) {
+      result.warnings = warnings?.length ? warnings : [result.last_error]
+      result.last_error = null
+    }
+  }
+  return result
 }
 
 async function prefetch(query: WeChatArchiveService['query'], term: string): Promise<string> {
@@ -375,12 +424,7 @@ export function wechatArchive(host: Host, memory?: Map<string, string>) {
       if (report) await finishPurge(report)
       return report
     }).catch((error: unknown) => {
-      const detail = error instanceof Error ? `${error.name}: ${error.message}` : String(error)
-      const redacted = (lastKey ? detail.replaceAll(lastKey, '[已隐藏]') : detail)
-        .replace(/[a-f0-9]{64}/gi, '[已隐藏]')
-        .replace(/wxid_[a-z0-9_-]+|[a-z0-9_-]+(?:@|%40)chatroom/gi, '[微信账号]')
-        .slice(0, 240)
-      host.log('wechat archive recover: ' + redacted)
+      host.log('wechat archive recover: ' + diagnostic(error, lastKey))
       throw Error('微信归档清理尚未完成，请重试。')
     }).finally(() => { if (cleaning === task) cleaning = undefined })
     cleaning = task
@@ -397,7 +441,7 @@ export function wechatArchive(host: Host, memory?: Map<string, string>) {
     try { key = clean(await store.read(config.keyRef ?? DEFAULT_KEY, !config.keyRef)) }
     catch (error) {
       if (revision === pulseRevision) invalidate()
-      throw error
+      throw Object.assign(error as Error, { status: 424 })
     }
     ensure(revision)
     if (lastKey !== undefined && lastKey !== key) invalidate()
@@ -417,8 +461,12 @@ export function wechatArchive(host: Host, memory?: Map<string, string>) {
   const coreConfig = async (key: string) => {
     const watch = normalizeWorkspaceConfig(host.load(WORKSPACE_WATCH_FILE, DEFAULT_WORKSPACE_WATCH))
     const { multimodal: media } = config
+    const exported = config.adapter === 'wxr_sqlite' || config.adapter === 'moect_sqlite'
     return {
-      enabled: config.enabled, adapter: config.adapter, db_dir: config.dbDir, db_path: config.dbPath,
+      enabled: config.enabled, adapter: config.adapter, db_dir: exported ? '' : config.dbDir, db_path: exported ? config.dbPath : '',
+      ...(config.maxDurationSec !== undefined ? { max_duration_sec: config.maxDurationSec } : {}),
+      ...(config.maxAsrPerTick !== undefined ? { max_asr_per_tick: config.maxAsrPerTick } : {}),
+      ...(config.maxVisionPerTick !== undefined ? { max_vision_per_tick: config.maxVisionPerTick } : {}),
       media_dir: config.mediaDir, key_hex: key,
       poll_minutes: config.pollMinutes, backfill_days: config.backfillDays,
       workspace_roots: watch.enabled ? watch.roots : [],
@@ -431,7 +479,7 @@ export function wechatArchive(host: Host, memory?: Map<string, string>) {
     }
   }
 
-  async function rpc(action: string, args: Row = {}, auth?: { key: string; revision: number }) {
+  async function rpc(action: string, args: Row = {}, auth?: { key: string; revision: number }): Promise<Row> {
     const { key, revision } = auth ?? await authorization()
     const payload = action === 'set-tier' ? args : { ...args, config: await coreConfig(key) }
     ensure(revision)
@@ -440,7 +488,19 @@ export function wechatArchive(host: Host, memory?: Map<string, string>) {
     try {
       result = ['sync', 'backfill', 'eventize'].includes(action)
         ? await mind.run(name, payload) : await mind.call(name, payload)
-    } catch {
+    } catch (error) {
+      const reason = diagnostic(error, key)
+      host.log('wechat archive ' + action + ': ' + reason)
+      if (action === 'event-update' || action === 'event-merge') {
+        let conflict = /revision[ _-]conflict|event changed during proposal|版本冲突/i.test(reason) ||
+          (error as { status?: number })?.status === 409
+        // The resident worker can return only the exception type for a ValueError.
+        if (!conflict && args.expected_revision !== undefined && /ValueError/.test(reason)) {
+          const current = await rpc('query', { op: 'event_detail', event_id: args.event_id ?? args.target_event_id }, { key, revision })
+          conflict = current.event?.revision != null && current.event.revision !== args.expected_revision
+        }
+        if (conflict) throw Object.assign(Error('事件刚更新过，请刷新后再试。'), { status: 409 })
+      }
       throw Error('微信归档操作 ' + action + ' 失败，请检查数据源和授权。')
     }
     await verify(revision)
@@ -502,6 +562,10 @@ export function wechatArchive(host: Host, memory?: Map<string, string>) {
       invalidate()
       await gate.reload()
       if (config.enabled) await refreshStatus()
+      else await authorization(false).catch((error: Error) => {
+        if ((error as Error & { status?: number }).status !== 424) throw error
+        host.log('wechat archive reload: ' + diagnostic(error))
+      })
     },
     async pulseSnapshot() {
       try {
@@ -572,8 +636,14 @@ export function wechatArchive(host: Host, memory?: Map<string, string>) {
   const base = '/api/kin/wechat-archive/'
   host.route(base + 'reload', { POST: async () => { await service.reload(); return { config: publicConfig() } } })
   host.route(base + 'config', {
-    GET: async () => {
-      await authorization()
+    GET: async request => {
+      await gate.ready()
+      try { await authorization() }
+      catch (error) {
+        if (new URL(request.url).searchParams.get('allowMissingKey') !== '1' ||
+            (error as { status?: number }).status !== 424) throw error
+        return { config: { ...publicConfig(), hasKey: false, credentialError: '微信凭据不可用，请重新填写密钥。' } }
+      }
       return { config: publicConfig() }
     },
     POST: async (request) => {
@@ -704,7 +774,12 @@ export function wechatArchive(host: Host, memory?: Map<string, string>) {
     POST: async (request) => {
       const { convId, start, end } = await host.body<{ convId: string; start: string; end: string }>(request)
       if (!clean(convId) || !clean(start) || !clean(end)) throw new BadRequestError('请指定会话和起止日期。')
-      return { ok: true, report: await rpc('backfill', { conv_id: convId, start, end }) }
+      const auth = await authorization()
+      const report = await rpc('backfill', { conv_id: convId, start, end }, auth)
+      await verify(auth.revision)
+      clearPulse()
+      if (config.enabled && authorized && report.pulse !== undefined) pulse = report.pulse ?? null
+      return { ok: true, report }
     },
   })
   host.route(base + 'purge', {

@@ -7,7 +7,7 @@
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { promisify } from 'node:util'
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import type {} from '@deepseek-ai/dsh-credentials'
@@ -35,12 +35,22 @@ type Id = 'wechat' | 'feishu'
 
 const address = (value: unknown): value is string => typeof value === 'string' && /^https?:\/\/\S+$/.test(value.trim())
 
+function silkFile(file: string) {
+  const fd = openSync(file, 'r')
+  try {
+    const header = Buffer.alloc(16)
+    return isSilkV3(header.subarray(0, readSync(fd, header, 0, header.length, 0)))
+  } finally { closeSync(fd) }
+}
+
+const availableFfmpeg = (path: string) => path === 'ffmpeg' || existsSync(path)
+
 export function channels(host: Host) {
   const accounts = host.load<Accounts>('channels.json', {})
-  const save = () => {
+  const save = (candidate: Accounts = accounts) => {
     const file = host.file('channels.json')
     const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
-    writeFileSync(tmp, JSON.stringify(accounts, null, 2) + '\n', { mode: 0o600 })
+    writeFileSync(tmp, JSON.stringify(candidate, null, 2) + '\n', { mode: 0o600 })
     chmodSync(tmp, 0o600)
     renameSync(tmp, file)
   }
@@ -92,12 +102,12 @@ export function channels(host: Host) {
   const silkPythons = () => [host.config.python, accounts.hearing?.python].filter((p): p is string => Boolean(p?.trim()))
   const localVoiceReady = () => Boolean(
     accounts.voice?.python?.trim() && accounts.voice?.model?.trim()
-    && (accounts.voice?.ffmpeg?.trim() || existsSync(ffmpegPath())),
+    && (accounts.voice?.ffmpeg?.trim() || availableFfmpeg(ffmpegPath())),
   )
   const localVoice = () => {
     if (!accounts.voice?.python?.trim() || !accounts.voice?.model?.trim()) throw new Error('她的本地声音还没设好')
     const ffmpeg = accounts.voice.ffmpeg?.trim() || ffmpegPath()
-    if (!accounts.voice.ffmpeg?.trim() && !existsSync(ffmpeg)) throw new Error('她的本地声音还没设好（缺少 ffmpeg）')
+    if (!accounts.voice.ffmpeg?.trim() && !availableFfmpeg(ffmpeg)) throw new Error('她的本地声音还没设好（缺少 ffmpeg）')
     voice ??= new Voice({ ...accounts.voice, ffmpeg }, voiceDir, join(host.config.coreSource, '../scripts/local_speech.py'))
     return voice
   }
@@ -166,7 +176,7 @@ export function channels(host: Host) {
       let input = file
       let tmpWav: string | undefined
       try {
-        if (existsSync(file) && isSilkV3(readFileSync(file).subarray(0, 16))) {
+        if (existsSync(file) && silkFile(file)) {
           const dir = host.file('hearing')
           mkdirSync(dir, { recursive: true, mode: 0o700 })
           tmpWav = join(dir, `silk-${process.pid}-${randomUUID().slice(0, 8)}.wav`)
@@ -246,7 +256,7 @@ export function channels(host: Host) {
           await decodeSilkToWav(file, heard, { python: silkPythons(), ffmpeg: ffmpegPath() })
         } else if (!['OggS', 'RIFF', 'fLaC'].includes(bytes.toString('latin1', 0, 4))) {
           const ffmpeg = ffmpegPath()
-          if (!accounts.voice?.ffmpeg?.trim() && !accounts.hearing?.ffmpeg?.trim() && !existsSync(ffmpeg)) throw new Error('录下的声音得先用 ffmpeg 转一下，可还没设 ffmpeg（在设置的「她的声音」里填）')
+          if (!accounts.voice?.ffmpeg?.trim() && !accounts.hearing?.ffmpeg?.trim() && !availableFfmpeg(ffmpeg)) throw new Error('录下的声音得先用 ffmpeg 转一下，可还没设 ffmpeg（在设置的「她的声音」里填）')
           heard = file + '.wav'
           await promisify(execFile)(ffmpeg, ['-nostdin', '-loglevel', 'error', '-i', file, '-ac', '1', '-ar', '16000', heard], { timeout: 60_000 })
             .catch((error: Error) => {
@@ -425,35 +435,36 @@ export function channels(host: Host) {
           else delete next.referenceText
         }
       }
+      const candidate = { ...accounts }
+      if (clear) {
+        delete candidate.voice
+      } else {
+        const next = { ...accounts.voice }
+        if (provider !== undefined && provider !== 'local' && provider !== 'deepseek') throw new Error('请选择语音服务')
+        if (python !== undefined) next.python = python.trim()
+        if (model !== undefined) next.model = model.trim()
+        if (ffmpeg !== undefined) {
+          if (ffmpeg.trim()) next.ffmpeg = ffmpeg.trim()
+          else delete next.ffmpeg
+        }
+        if (provider === 'deepseek' || (provider === undefined && voiceId !== undefined)) {
+          next.provider = 'deepseek'
+          next.voiceId = voiceId?.trim() || next.voiceId || 'stella'
+        } else if (provider === 'local' || python !== undefined || model !== undefined ||
+            (!next.provider && (ffmpeg !== undefined || referenceAudio !== undefined || referenceText !== undefined))) {
+          next.provider = 'local'
+        }
+        if (next.provider === 'local' && (!next.python?.trim() || !next.model?.trim() || !next.ffmpeg?.trim())) {
+          throw new Error('Python、模型和 ffmpeg 三个路径都要填')
+        }
+        applyOptional(next)
+        candidate.voice = next
+      }
+      save(candidate)
+      if (candidate.voice) accounts.voice = candidate.voice
+      else delete accounts.voice
       voice?.close()
       voice = undefined
-      if (clear) {
-        delete accounts.voice
-      } else if (provider === 'local') {
-        const py = python !== undefined ? python.trim() : accounts.voice?.python?.trim()
-        const mdl = model !== undefined ? model.trim() : accounts.voice?.model?.trim()
-        const ff = ffmpeg !== undefined ? ffmpeg.trim() : accounts.voice?.ffmpeg?.trim()
-        if (!py || !mdl || !ff) throw new Error('切回本地语音时，Python、模型和 ffmpeg 三个路径都要填')
-        const next: VoiceConfig = { ...accounts.voice, provider: 'local', python: py, model: mdl, ffmpeg: ff }
-        applyOptional(next)
-        accounts.voice = next
-      } else if (provider === 'deepseek' || voiceId !== undefined) {
-        accounts.voice = {
-          ...accounts.voice,
-          provider: 'deepseek',
-          voiceId: voiceId?.trim() || accounts.voice?.voiceId || 'stella',
-          ...(ffmpeg?.trim() ? { ffmpeg: ffmpeg.trim() } : {}),
-        }
-      } else if (python?.trim() || model?.trim() || ffmpeg?.trim() || referenceAudio !== undefined || referenceText !== undefined) {
-        const py = python !== undefined ? python.trim() : accounts.voice?.python?.trim()
-        const mdl = model !== undefined ? model.trim() : accounts.voice?.model?.trim()
-        const ff = ffmpeg !== undefined ? ffmpeg.trim() : accounts.voice?.ffmpeg?.trim()
-        if (!py || !mdl || !ff) throw new Error('Python、模型和 ffmpeg 三个路径都要填')
-        const next: VoiceConfig = { ...accounts.voice, provider: 'local', python: py, model: mdl, ffmpeg: ff }
-        applyOptional(next)
-        accounts.voice = next
-      } else delete accounts.voice
-      save()
       return view()
     },
   })

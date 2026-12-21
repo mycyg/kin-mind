@@ -191,6 +191,14 @@ def valid_wechat_locator(locator):
                 and all(part not in {"", ".", ".."} for part in locator.split("/")[3:]))
 
 
+def wechat_targets(read):
+    """Internal conversation and event ids, including hits beyond the saved excerpt."""
+    # Prefer the full read's targets. A clipped excerpt may end halfway through an id.
+    material = " ".join(str(value) for key, value in read.items()
+                        if key != "excerpt" or not read.get("targets"))
+    return sorted(set(re.findall(r"(?<![A-Za-z0-9_])wx(?:conv|ev)_[A-Za-z0-9_-]+", material)))
+
+
 def valid_wechat_receipt(receipt, *, execution_id, attempt):
     if not isinstance(receipt, dict) or receipt.get("state") != LAYER_OBSERVED:
         return False

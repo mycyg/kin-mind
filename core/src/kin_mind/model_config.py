@@ -219,8 +219,12 @@ def post(profile, client, body):
 def describe(memory_root, file):
     """Read-only settings view; never return credential values or private file contents."""
     import sqlite3
+    from contextlib import closing
     from types import SimpleNamespace
-    with sqlite3.connect('file:' + str(Path(memory_root) / 'memory.sqlite3') + '?mode=ro', uri=True) as conn:
+
+    uri = (Path(memory_root) / 'memory.sqlite3').resolve().as_uri() + '?mode=ro'
+    with closing(sqlite3.connect(uri, uri=True)) as conn:
+        conn.execute("PRAGMA query_only=ON")
         row = conn.execute("SELECT data FROM settings WHERE key='models'").fetchone()
     settings = json.loads(row[0]) if row else {}
     engine = SimpleNamespace(db=SimpleNamespace(root=memory_root), settings=lambda _: settings, model_config_file=file)

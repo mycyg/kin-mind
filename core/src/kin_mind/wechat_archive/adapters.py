@@ -9,6 +9,7 @@ import sqlite3
 import xml.etree.ElementTree as ET
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
+from itertools import islice
 from pathlib import Path
 from typing import Protocol
 
@@ -21,12 +22,13 @@ from .models import (
     WeChatMessage,
     WeChatSourceConfig,
     conversation_id,
+    message_id,
     sanitize_platform_ids,
 )
 from .sqlcipher4 import IncrementalShadowStore, parse_key_hex
 
 _MAX_CONTENT = 8 * 1024 * 1024
-_PREFIX = re.compile(r"^([a-zA-Z0-9_.@-]+):\r?\n")
+_PREFIX = re.compile(r"^((?:wxid_|gh_)[a-zA-Z0-9_-]+|[0-9]+@(?:chatroom|openim)):\r?\n")
 _AMP = re.compile(r"&(?!amp;|lt;|gt;|quot;|apos;|#[0-9]+;|#x[0-9a-fA-F]+;)")
 _NAMES = ("remark", "remark_name", "display_name", "nick_name", "name", "alias")
 _USER = ("username", "wxid", "user_id", "contact_id", "id")
@@ -88,6 +90,10 @@ class WeChatArchiveAdapter(Protocol):
         self, platform_key: str, cursor: dict, *, since_ts: int | None = None, limit: int = 500
     ) -> tuple[list[WeChatMessage], dict]: ...
 
+    def history_pages(self, platform_key, conv_id, *, start_ts, end_ts, page_size=500): ...
+
+    def locate_files(self, platform_key, conv_id, missing): ...
+
     def search_history(
         self,
         platform_key: str,
@@ -110,6 +116,8 @@ class WeChatArchiveAdapter(Protocol):
         end_ts: int | None = None,
         limit: int = 40,
     ) -> list[WeChatMessage]: ...
+
+    def find_history_message(self, platform_key, conv_id, around, *, start_ts=None, end_ts=None): ...
 
     def extract_voice_blob(self, shard: str, local_id: int, server_id: str | None = None) -> bytes | None: ...
 
@@ -285,8 +293,12 @@ def _app_message(root, base, subtype, content):
     return {"kind": "app", "text": title or desc or ("[应用消息]" if content.startswith("<") else content)}
 
 
+def _base_type(local_type):
+    return _int(local_type, _TYPES.get(_str(local_type).lower(), 1)) & 0xFFFFFFFF
+
+
 def _body(local_type, subtype, content, media_dir, ts, media_key):
-    base = _int(local_type, _TYPES.get(_str(local_type).lower(), 1)) & 0xFFFFFFFF
+    base = _base_type(local_type)
     if base == 1:
         return {"kind": "text", "text": content}
     root = _xml(content)
@@ -511,7 +523,31 @@ class _MessageTable:
         if not self.time:
             raise ValueError("Missing message timestamp column")
 
-    def rows(self, after=None, *, desc=False):
+        self.servers = [_q(cols[_norm(k)]) for k in _SERVER if _norm(k) in cols]
+        db.create_function("archive_seconds", 1, _ts, deterministic=True)
+
+    def cursor_valid(self, after, pos):
+        if after < 0:
+            return True
+        clause = f"{self.local}=?"
+        params = [after]
+        if self.chat_column:
+            clause += f" AND {_q(self.chat_column)}=?"
+            params.append(self.chat_value)
+        fields = ",".join([_q(self.time), *self.servers])
+        row = self.db.execute(f"SELECT {fields} FROM {_q(self.table)} WHERE {clause}", params).fetchone()
+        if row is None:
+            return False
+        data = _row(row)
+        return not isinstance(pos, dict) or (
+            pos.get("create_time", _ts(data[_norm(self.time)])) == _ts(data[_norm(self.time)])
+            and (
+                "server_id" not in pos
+                or pos["server_id"] == sanitize_platform_ids(_str(_get(data, *_SERVER)))
+            )
+        )
+
+    def rows(self, after=None, *, desc=False, start_ts=None, end_ts=None, locator_only=False, local_id=None):
         clauses, params = [], []
         if self.chat_column:
             clauses.append(f"{_q(self.chat_column)}=?")
@@ -519,13 +555,29 @@ class _MessageTable:
         if after is not None:
             clauses.append(f"{self.local}>?")
             params.append(after)
-        sql = f"SELECT {self.local} AS archive_local_id,* FROM {_q(self.table)}"
+        column = _q(self.time)
+        # Native desktop rows use seconds or milliseconds. Only mixed-format
+        # exports need the ISO / higher precision fallback.
+        stamp = f"""CASE
+            WHEN typeof({column})='integer' AND {column} BETWEEN 0 AND 99999999999 THEN {column}
+            WHEN typeof({column})='integer' AND {column} BETWEEN 100000000000 AND 99999999999999 THEN {column}/1000
+            ELSE archive_seconds({column}) END"""
+        for op, bound in ((">=", start_ts), ("<=", end_ts)):
+            if bound is not None:
+                clauses.append(f"{stamp}{op}?")
+                params.append(bound)
+        if local_id is not None:
+            clauses.append(f"{self.local}=?")
+            params.append(local_id)
+        fields = ",".join([_q(self.time), *self.servers]) if locator_only else "*"
+        sql = f"SELECT {self.local} AS archive_local_id,{fields} FROM {_q(self.table)}"
         if clauses:
             sql += " WHERE " + " AND ".join(clauses)
-        sql += " ORDER BY "
-        if after is None:
-            sql += _q(self.time) + (" DESC," if desc else ",")
-        sql += self.local + (" DESC" if desc else "")
+        if not locator_only and local_id is None:
+            sql += " ORDER BY "
+            if after is None:
+                sql += stamp + (" DESC," if desc else ",")
+            sql += self.local + (" DESC" if desc else "")
         with closing(self.db.execute(sql, params)) as rows:
             for row in rows:
                 yield _row(row)
@@ -548,12 +600,9 @@ class _MessageTable:
                 "talker_id",
             )
         )
-        real_id = _int(_get(r, "real_sender_id"))
+        real_sender = _get(r, "real_sender_id")
+        real_id = _int(real_sender)
         sender = self.senders.get(real_id) or self.refs.get(sender, sender)
-        prefix = _PREFIX.match(content) if group else None
-        if prefix:
-            sender = prefix[1]
-            content = content[prefix.end() :]
         owner = _str(
             _get(
                 r,
@@ -567,20 +616,28 @@ class _MessageTable:
                 "sent_by_me",
             )
         ).lower() in ("1", "true", "yes")
+        local_type = _get(r, "local_type", "type", "msg_type", "message_type", "kind", default=1)
+        if group:
+            prefix = _PREFIX.match(content)
+            if prefix and not owner and _str(real_sender) in ("", "0"):
+                sender = prefix[1]
+                content = content[prefix.end():]
+            elif _base_type(local_type) != 1:
+                content = re.sub(r"^[^\s:<>]+:\s*(?=<)", "", content, count=1)
         name = self.members.get((self.key, sender)) or self.names.get(sender)
         name = name or _display(_get(r, "sender_name", "sender_display_name", "sender_nickname", "from_name"))
         if not group and not name and (not sender or sender == self.key):
             name = self.names.get(self.key)
         name = "小光" if owner else name or ("群成员" if group else "对方")
         body = _body(
-            _get(r, "local_type", "type", "msg_type", "message_type", "kind", default=1),
+            local_type,
             _int(_get(r, "sub_type", "app_msg_type")),
             content,
             self.media_dir,
             ts,
             msg_id,
         )
-        if body["kind"] == "file" or _get(r, "file_name"):
+        if body["kind"] == "file" or (body["kind"] != "image" and _get(r, "file_name")):
             meta = {}
             if self.resources:
                 meta = _lookup(*self.resources, local, server)
@@ -592,7 +649,7 @@ class _MessageTable:
             body.update(file_name=_str(filename) or None, file_path=_str(path) or None, file_size=size)
             if body["kind"] == "file" and filename:
                 body["text"] = "[文件] " + _str(filename)
-        return WeChatMessage(
+        msg = WeChatMessage(
             conv_id=conv_id,
             msg_id=msg_id,
             shard=self.shard,
@@ -600,13 +657,29 @@ class _MessageTable:
             create_time=ts,
             occurred_at=_iso(ts),
             sender_name=name,
+            sender_person_id=_str(_get(r, "sender_person_id")) or None,
             is_owner=owner,
             **body,
         )
+        if msg.kind == "image":
+            if path := _str(_get(r, *_FILEPATH) or _get(r, "file_name")):
+                msg._media_locator["path"] = path
+            # Length-delimited protobuf strings can be nested in a resource record.
+            packed = _get(r, "packed_info_data")
+            if isinstance(packed, bytes) and (match := re.search(rb"\x20([0-9A-Fa-f]{32})", packed)):
+                msg._media_locator["hash"] = match[1].decode("ascii").lower()
+            msg._media_locator["talker_hash"] = hashlib.md5(
+                self.key.encode(), usedforsecurity=False
+            ).hexdigest()
+        return msg
+
+
+def _shard_key(shard):
+    return (0, int(match[0]), shard) if (match := re.match(r"[0-9]+", shard)) else (1, 0, shard)
 
 
 def _sort_key(m):
-    return m.create_time, m.shard, m.local_id, m.msg_id
+    return m.create_time, _shard_key(m.shard), m.local_id, m.msg_id
 
 
 class _History:
@@ -621,6 +694,9 @@ class _History:
             for stream in streams:
                 pos = cursor.get(stream.shard, {})
                 after = int(pos.get("local_id", -1) if isinstance(pos, dict) else pos)
+                if not stream.cursor_valid(after, pos):
+                    after = -1
+                    updated.pop(stream.shard, None)
                 with closing(stream.rows(after)) as rows:
                     for r in rows:
                         ts = _ts(r[_norm(stream.time)])
@@ -638,22 +714,57 @@ class _History:
                     break
         return sorted(messages, key=_sort_key), updated
 
+    def find_history_message(self, platform_key, conv_id, around, *, start_ts=None, end_ts=None):
+        with closing(self._streams(platform_key)) as streams:
+            for stream in streams:
+                with closing(stream.rows(start_ts=start_ts, end_ts=end_ts, locator_only=True)) as rows:
+                    for row in rows:
+                        ts = _ts(row[_norm(stream.time)])
+                        local = row["archivelocalid"]
+                        raw = _str(_get(row, *_SERVER))
+                        if not raw or raw == "0":
+                            raw = f"{stream.shard}:{local}:{ts}"
+                        if message_id(conv_id, raw) == around:
+                            with closing(stream.rows(local_id=local)) as match:
+                                return stream.message(next(match), conv_id, ts)
+        return None
+
+    def history_pages(self, platform_key, conv_id, *, start_ts, end_ts, page_size=500):
+        # No global sort for import. Stream one shard at a time in local-id order.
+        with closing(self._streams(platform_key)) as streams:
+            for stream in streams:
+                with closing(stream.rows(after=-1, start_ts=start_ts, end_ts=end_ts)) as rows:
+                    while page := list(islice(rows, page_size)):
+                        yield [stream.message(row, conv_id, _ts(row[_norm(stream.time)])) for row in page]
+
+    def locate_files(self, platform_key, conv_id, missing):
+        with closing(self._streams(platform_key)) as streams:
+            for stream in streams:
+                for (shard, local), expected in missing.items():
+                    if shard != stream.shard:
+                        continue
+                    with closing(stream.rows(local_id=local)) as rows:
+                        for row in rows:
+                            msg = stream.message(row, conv_id, _ts(row[_norm(stream.time)]))
+                            if msg.msg_id == expected and msg._media_locator:
+                                yield msg
+
     def _history(self, platform_key, conv_id, query, start_ts, end_ts, sender, limit, desc):
         if limit <= 0:
             return []
         found = []
-        query, sender = query.casefold(), sender.casefold()
+        query = query.casefold()
         for stream in self._streams(platform_key):
             count = 0
-            with closing(stream.rows(desc=desc)) as rows:
+            with closing(stream.rows(desc=desc, start_ts=start_ts, end_ts=end_ts)) as rows:
                 for row in rows:
                     ts = _ts(row[_norm(stream.time)])
-                    if start_ts is not None and ts < start_ts:
-                        continue
-                    if end_ts is not None and ts > end_ts:
-                        continue
                     msg = stream.message(row, conv_id, ts)
-                    if sender and sender not in msg.sender_name.casefold():
+                    if (
+                        sender
+                        and sender != msg.sender_person_id
+                        and sender.casefold() not in msg.sender_name.casefold()
+                    ):
                         continue
                     text = "\n".join(
                         (
@@ -761,7 +872,10 @@ class _Wx4SqliteReader(_History):
     def _streams(self, key):
         contacts = self._contacts()
         digest = hashlib.md5(key.encode(), usedforsecurity=False).hexdigest()
-        files = sorted((self.root / "message").glob("message_*.db"), key=lambda p: p.name)
+        files = sorted(
+            (self.root / "message").glob("message_*.db"),
+            key=lambda path: _shard_key(path.stem.removeprefix("message_")),
+        )
         with self._resources() as resources:
             for path in files:
                 match = re.fullmatch(r"message_(?!fts|resource)([A-Za-z0-9_-]+)\.db", path.name)
@@ -801,10 +915,14 @@ class _Wx4SqliteReader(_History):
 class Wx4DirAdapter(_Wx4SqliteReader):
     """Read a plaintext db_storage directory."""
 
-    def __init__(self, config: WeChatSourceConfig | Path):
+    def __init__(self, config: WeChatSourceConfig | Path, *, immutable=False):
         if not isinstance(config, WeChatSourceConfig):
             config = WeChatSourceConfig(adapter="wx4_dir", db_dir=str(config))
         super().__init__(config)
+        self.immutable = immutable
+
+    def _open(self, path):
+        return _readonly(path, immutable=self.immutable)
 
 
 class Wx4SqlCipherAdapter(_Wx4SqliteReader):
@@ -814,26 +932,11 @@ class Wx4SqlCipherAdapter(_Wx4SqliteReader):
         super().__init__(config)
         self._key = parse_key_hex(config.key_hex or "")
         self.shadow = IncrementalShadowStore(shadow_dir)
-        self._snapshots = {}
-
-    @staticmethod
-    def _version(path):
-        try:
-            info = path.stat()
-        except FileNotFoundError:
-            return None
-        return info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
     def _open(self, path):
-        # All enabled conversations share the same shards. Reuse an authenticated
-        # snapshot until the database, WAL or published shadow changes.
         rel = path.relative_to(self.root).as_posix()
-        shadow = self.shadow.shadow_dir / rel
-        source = (self._version(path), self._version(Path(str(path) + "-wal")))
-        if self._snapshots.get(rel) != (source, self._version(shadow)):
-            shadow = self.shadow.sync_db(path, rel, self._key).shadow_path
-            self._snapshots[rel] = source, self._version(shadow)
-        return _readonly(shadow, immutable=True)
+        snapshot = self.shadow.sync_db(path, rel, self._key)
+        return _readonly(snapshot.shadow_path, immutable=True)
 
 
 class _ExportReader(_History):

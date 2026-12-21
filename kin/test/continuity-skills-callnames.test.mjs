@@ -1,3 +1,6 @@
+import fs from 'node:fs'
+import { EventEmitter } from 'node:events'
+import { syncBuiltinESMExports } from 'node:module'
 import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -42,6 +45,26 @@ describe('Kin continuity, skills, bash-scoped helpers, callnames & heartbeat deb
 
   after(() => {
     rmSync(outDir, { recursive: true, force: true })
+  })
+
+  it('watcher error closes the broken watcher and reports the failure', t => {
+    const watcher = new EventEmitter()
+    watcher.close = t.mock.fn()
+    const watch = t.mock.method(fs, 'watch', () => watcher)
+    syncBuiltinESMExports()
+    t.after(() => { watch.mock.restore(); syncBuiltinESMExports() })
+    let factory
+    const logs = []
+    skillsMod.skills({
+      config: { dataDir: outDir }, log: line => logs.push(line), route() {},
+      ctx: { inject: (_, fn) => fn({ skills: { registerProvider: f => { factory = f } } }), effect() {} },
+    })
+    const ac = new AbortController()
+    factory({ signal: ac.signal, invalidate() {} })
+    watcher.emit('error', Error('synthetic failure'))
+    ac.abort()
+    assert.equal(watcher.close.mock.callCount(), 1)
+    assert.match(logs.join(' '), /synthetic failure/)
   })
 
   it('skills.ts discovers SKILL.md bundles, registers globally on ctx.skills, and exposes delete route', async () => {

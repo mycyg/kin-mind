@@ -5,8 +5,10 @@ import json
 import os
 import re
 import sqlite3
+import struct
 import time
 import zipfile
+import zlib
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,8 +17,6 @@ from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
-from test_wechat_archive import _database, _table
-
 from eventmem.core import Engine
 from eventmem.core.models import Scope, SourceInput
 from kin_mind import host, person_impressions
@@ -46,13 +46,25 @@ from kin_mind.wechat_archive import (
     search_events,
     service,
 )
+from test_wechat_archive import _database, _mid, _table
 
 ROOM = "10101@chatroom"
 PEER = "wxid_synthetic_peer"
 GROUP = conversation_id(ROOM)
 PRIVATE = conversation_id(PEER)
 SILK = b"\x02#!SILK_V3\x01\x02"
-PNG = b"\x89PNG\r\n\x1a\n" + bytes(25000)
+
+
+def _png(size=128):
+    def chunk(name, data):
+        return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
+
+    header = struct.pack(">2I5B", size, size, 8, 2, 0, 0, 0)
+    pixels = zlib.compress(bytes(size * (1 + 3 * size)), level=0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", pixels) + chunk(b"IEND", b"")
+
+
+PNG = _png()
 ENCRYPTED = bytes.fromhex("070856320807") + bytes(25000)
 NOW = int(time.time()) // 86400 * 86400 - 43200
 OLD = NOW - 183 * 86400
@@ -224,9 +236,9 @@ def test_isolation_media_and_cross_conversation_event(tmp_path, source, configur
     messages = service.query(tmp_path, {"op": "thread", "conv_id": GROUP})
     _clean(messages)
     texts = {m["msg_id"]: m["text"] for m in messages["messages"]}
-    assert texts["205"] == "[语音（时长 8s，加密暂未解码）]"
-    assert texts["207"] == "[图片（未解密）]"
-    assert service.query(tmp_path, {"op": "search", "query": "蓝图"})["hits"][0]["msg_id"] == "204"
+    assert texts[_mid(205, GROUP)] == "[语音（时长 8s，加密暂未解码）]"
+    assert texts[_mid(207, GROUP)] == "[图片（未解密）]"
+    assert service.query(tmp_path, {"op": "search", "query": "蓝图"})["hits"][0]["msg_id"] == _mid(204, GROUP)
     for name, excerpt in (("orbit.md", "轨道样稿"), ("draft.html", "目标 & 进度")):
         result = service.query(tmp_path, {"op": "file_context", "file_name": name})
         _clean(result)
@@ -297,7 +309,7 @@ def test_isolation_media_and_cross_conversation_event(tmp_path, source, configur
 
 def _message(number, ts, body, **fields):
     return WeChatMessage(
-        conv_id=GROUP,
+        conv_id=fields.pop("conv_id", GROUP),
         msg_id=str(number),
         local_id=number,
         create_time=ts,
@@ -325,7 +337,7 @@ def test_tail_revisions_phatic_and_cuts(tmp_path):
     assert build_episodes_for_conversation(store, GROUP, now_ts=NOW) == 1
     with store._connect() as db:
         (ep,) = db.execute("SELECT * FROM wx_episodes")
-        assert not ep["closed"] and ep["revision"] == 1 and ep["first_msg_id"] == "4"
+        assert not ep["closed"] and ep["revision"] == 1 and ep["first_msg_id"] == _mid(4, GROUP)
     store.upsert_messages(GROUP, [_message(5, NOW + 30, "新增预算")])
     assert build_episodes_for_conversation(store, GROUP, now_ts=NOW + 60) == 1
     assert build_episodes_for_conversation(store, GROUP, now_ts=NOW + 1829) == 0
@@ -349,7 +361,7 @@ def test_tail_revisions_phatic_and_cuts(tmp_path):
     assert build_episodes_for_conversation(store, GROUP, now_ts=midnight + 1900) == 5
     with store._connect() as db:
         rows = db.execute("SELECT first_msg_id,closed FROM wx_episodes ORDER BY start_at").fetchall()
-        assert [tuple(r) for r in rows] == [("4", 1), ("6", 1), ("7", 1), ("8", 1), ("9", 1), ("39", 0)]
+        assert [tuple(r) for r in rows] == [(_mid(i, GROUP), int(i != 39)) for i in (4, 6, 7, 8, 9, 39)]
 
 
 @pytest.mark.parametrize("field", ["skip_episode_ids", "create_events", "update_events"])
@@ -399,10 +411,10 @@ def test_history_is_transient_until_backfill(tmp_path, source, configured):
     for extra in ({"include_history": True}, {"start": OLD_DAY, "end": OLD_DAY}):
         result = service.query(tmp_path, {**request, **extra})
         _clean(result)
-        assert result["history_scanned"] and [m["msg_id"] for m in result["hits"]] == ["100"]
+        assert result["history_scanned"] and [m["msg_id"] for m in result["hits"]] == [_mid(100, GROUP)]
     for extra in ({"start": OLD_DAY, "end": OLD_DAY}, {"around_msg_id": "100"}):
         thread = service.query(tmp_path, {"op": "thread", "conv_id": GROUP, **extra, "config": source})
-        assert thread["history_scanned"] and thread["messages"][0]["msg_id"] == "100"
+        assert thread["history_scanned"] and thread["messages"][0]["msg_id"] == _mid(100, GROUP)
     assert not configured.search_messages("远古")
     cursor = configured.get_cursor(GROUP)
 
@@ -432,7 +444,7 @@ def test_history_is_transient_until_backfill(tmp_path, source, configured):
     )
     assert report["messages_added"] == report["events_created"] == 1
     assert configured.get_cursor(GROUP) == cursor
-    assert service.query(tmp_path, request)["hits"][0]["msg_id"] == "100"
+    assert service.query(tmp_path, request)["hits"][0]["msg_id"] == _mid(100, GROUP)
     events = service.query(tmp_path, {"op": "events", "start": OLD_DAY, "end": OLD_DAY})["events"]
     assert [e["title"] for e in events] == ["历史事件"]
     assert len(service.query(tmp_path, {**request, "include_history": True})["hits"]) == 1
@@ -703,6 +715,7 @@ def test_default_bridge_and_structured_provider(tmp_path, source, configured, mo
         )
     )
     calls = []
+    consolidations = []
 
     def send(client, request, **kwargs):
         payload = json.loads(request.content)
@@ -713,7 +726,11 @@ def test_default_bridge_and_structured_provider(tmp_path, source, configured, mo
             return httpx.Response(200, json={"text": "桥接语音"}, request=request)
         assert str(request.url) == relay + "/messages" and payload["model"] == "task"
         blocks = payload["messages"][0]["content"]
-        if "tools" in payload:
+        if "tools" in payload and payload["tools"][0]["name"] == "submit_wechat_consolidation":
+            assert len(json.loads(blocks)["events"]) == 1
+            consolidations.append(json.loads(blocks)["events"][0]["event_id"])
+            reply = {"type": "tool_use", "name": "submit_wechat_consolidation", "input": {}}
+        elif "tools" in payload:
             calls.append("event")
             assert payload["tools"][0]["name"] == "submit_wechat_events"
             assert payload["tools"][0]["input_schema"]["additionalProperties"] is False
@@ -742,6 +759,7 @@ def test_default_bridge_and_structured_provider(tmp_path, source, configured, mo
     monkeypatch.setattr(httpx.Client, "send", send)
     result = service.sync(tmp_path, {**source, "asr_endpoint": relay + "/kin/asr"}, engine=mind.engine)
     assert sorted(calls) == ["event", "image", "voice"]
+    assert consolidations == [result["pulse"]["active_events"][0]["event_id"]]
     assert result["events_created"] == 1 and result["warnings"] == []
     assert _counts(mind.engine) == baseline
     with pytest.raises(ValueError, match="bridge"):
@@ -799,14 +817,16 @@ def test_wechat_observation_excluded_from_passive_chat_recall(tmp_path):
         )
     )["id"]
     contexts = Contexts(mind)
+    # Fit both records even when offline token counting falls back to UTF-8 bytes.
+    # This ensures the observation cannot disappear simply through truncation.
     for purpose in ("chat", "startup", "proactive"):
-        built = contexts.build(query=unique_token, purpose=purpose, record=False)
+        built = contexts.build(query=unique_token, purpose=purpose, record=False, budget=8192)
         dumped = json.dumps(built, ensure_ascii=False)
         assert obs_id not in dumped
         assert "微信核对摘录" not in dumped
         assert normal_id in dumped or "平常聊天提到" in dumped
     for purpose in ("read", "work"):
-        built = contexts.build(query=unique_token, purpose=purpose, record=False)
+        built = contexts.build(query=unique_token, purpose=purpose, record=False, budget=8192)
         dumped = json.dumps(built, ensure_ascii=False)
         assert "微信核对摘录" in dumped
 
@@ -910,13 +930,14 @@ def _separate(episodes, candidates):
     return {
         "create_events": [
             {
-                "title": "议题" + ep["first_msg_id"],
+                "title": "议题" + label,
                 "summary": ep["summary"],
                 "episode_ids": [ep["episode_id"]],
-                "key_decisions": ["决定" + ep["first_msg_id"]],
-                "open_items": ["待办" + ep["first_msg_id"]],
+                "key_decisions": ["决定" + label],
+                "open_items": ["待办" + label],
             }
             for ep in episodes
+            for label in [ep["files"][0][4:-3] if ep["files"] else ep["first_msg_id"]]
         ]
     }
 
@@ -931,8 +952,7 @@ def _seed_events(store, count, *, private=0):
         rows = []
         for i in range(size):
             number = i + (100 if cid == PRIVATE else 1)
-            msg = _message(number, NOW - (size - i) * 3600, f"资料 {number}", file_name=f"file{number}.md")
-            msg.conv_id = cid
+            msg = _message(number, NOW - (size - i) * 3600, f"资料 {number}", file_name=f"file{number}.md", conv_id=cid)
             msg.sender_name = f"成员{number}"
             rows.append(msg)
         store.upsert_messages(cid, rows)
@@ -1068,8 +1088,7 @@ def test_single_conversation_batches_recall_older_progress_across_three_tiers(tm
             ],
         ],
     )
-    private = _message(120, NOW + 120, "单独讨论")
-    private.conv_id = PRIVATE
+    private = _message(120, NOW + 120, "单独讨论", conv_id=PRIVATE)
     store.upsert_messages(PRIVATE, [private])
     for cid in (GROUP, PRIVATE):
         build_episodes_for_conversation(store, cid, now_ts=NOW + 7200)
@@ -1273,7 +1292,7 @@ def test_direct_merge_links_extra_episode_and_preserves_prior_relations(tmp_path
     assert detail["conv_ids"] == [GROUP, PRIVATE] and "file100.md" in detail["related_files"]
     assert len(detail["episodes"]) == 4
     relations = {ep["first_msg_id"]: ep["relation"] for ep in detail["episodes"]}
-    assert relations == {"1": "origin", "2": "origin", "3": "origin", "100": "continues"}
+    assert relations == {_mid(1, GROUP): "origin", _mid(2, GROUP): "origin", _mid(3, GROUP): "origin", _mid(100, PRIVATE): "continues"}
     assert detail["timeline"][-1]["episode_ids"] == [peer_episode["episode_id"]]
     assert detail["timeline"][-1]["source"] == "manual"
 

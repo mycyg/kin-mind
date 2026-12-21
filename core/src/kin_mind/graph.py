@@ -717,10 +717,10 @@ class EventGraph:
                     known.update(frontier)
                     values.extend(n for n in reached if n["id"] in frontier)
             else:
-                rows = conn.execute("SELECT data FROM mind_graph_nodes WHERE scope=? AND state='active' AND (? IS NULL OR occurred_at>=?) AND (? IS NULL OR occurred_at<=?) AND (? IS NULL OR kind=?) ORDER BY occurred_at DESC,id LIMIT ? OFFSET ?", (self.scope.key(), since, since, until, until, kind, kind, limit+1, cursor)).fetchall()
+                rows = conn.execute("SELECT data FROM mind_graph_nodes WHERE scope=? AND state='active' AND (? IS NULL OR occurred_at>=?) AND (? IS NULL OR occurred_at<=?) AND (? IS NULL OR kind=?) ORDER BY occurred_at DESC,id DESC LIMIT ? OFFSET ?", (self.scope.key(), since, since, until, until, kind, kind, limit+1, cursor)).fetchall()
                 # The page is filtered after SQL applied it, so the cursor follows the rows read
                 # and a page thinned by the policy still leads to the next one.
-                paged, values = len(rows) > limit, self.visible(conn, [json.loads(r[0]) for r in rows], policy)
+                paged, values = len(rows) > limit, self.visible(conn, [json.loads(r[0]) for r in rows[:limit]], policy)
             values = [n for n in values if (not since or n["occurred_at"] >= since) and (not until or n["occurred_at"] <= until) and (not kind or n["kind"] == kind)]
             # Query order comes from lexical relevance, followed by graph
             # neighbors. Sorting by time here hid old, exact matches.

@@ -130,7 +130,9 @@ def _dispatch(config, action, request):
         if action == "wechat-archive-discover":
             return archive.discover(data_dir, source)
         if action == "wechat-archive-set-tier":
-            return archive.set_tier(data_dir, request["conv_id"], request["tier"], request.get("linked_person_id"))
+            if "linked_person_id" in request:
+                return archive.set_tier(data_dir, request["conv_id"], request["tier"], request["linked_person_id"])
+            return archive.set_tier(data_dir, request["conv_id"], request["tier"])
         if action == "wechat-archive-sync":
             return archive.sync(data_dir, source, engine=engine, force_eventize=bool(request.get("force_eventize")),
                                 limit_episodes=request.get("limit_episodes", 12))
@@ -617,7 +619,8 @@ def _dispatch(config, action, request):
     if action == "concern-archive":
         from .concern_archive import archive
         return archive(mind, apply=bool(request.get("apply")), days=request.get("days"),
-                       keep=request.get("keep"), limit=request.get("limit"))
+                       keep=request.get("keep"), limit=request.get("limit"),
+                       stale_days=request.get("stale_days"))
     if action == "compact-db":
         from .maintenance import compact_db
         return compact_db(
@@ -698,9 +701,9 @@ def _dispatch(config, action, request):
         scope_key = mind.scope.key()
         targets_to_delete = []
         with engine.db.connect() as conn:
-            if conn.execute("SELECT 1 FROM sources WHERE id=? AND deleted=0", (target_id,)).fetchone():
+            if conn.execute("SELECT 1 FROM sources WHERE id=? AND scope=? AND deleted=0", (target_id, scope_key)).fetchone():
                 targets_to_delete.append(target_id)
-            elif conn.execute("SELECT 1 FROM records WHERE id=? AND deleted=0", (target_id,)).fetchone():
+            elif conn.execute("SELECT 1 FROM records WHERE id=? AND scope=? AND deleted=0", (target_id, scope_key)).fetchone():
                 targets_to_delete.append(target_id)
             elif conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mind_graph_nodes'").fetchone() and (
                 grow := conn.execute("SELECT data FROM mind_graph_nodes WHERE scope=? AND id=?", (scope_key, target_id)).fetchone()
@@ -710,20 +713,20 @@ def _dispatch(config, action, request):
                     *(s for s in (gdata.get("source_ids") or []) if isinstance(s, str) and s),
                     *(ref["source_id"] for ref in (gdata.get("evidence") or []) if isinstance(ref, dict) and isinstance(ref.get("source_id"), str)),
                 ]))
-                targets_to_delete.extend(s for s in sids if conn.execute("SELECT 1 FROM sources WHERE id=? AND deleted=0", (s,)).fetchone())
+                targets_to_delete.extend(s for s in sids if conn.execute("SELECT 1 FROM sources WHERE id=? AND scope=? AND deleted=0", (s, scope_key)).fetchone())
             elif conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mind_memory_nodes'").fetchone() and (
                 nrow := conn.execute("SELECT data FROM mind_memory_nodes WHERE scope=? AND id=?", (scope_key, target_id)).fetchone()
             ):
                 ndata = json.loads(nrow[0])
                 sids = [s for s in (ndata.get("source_ids") or []) if isinstance(s, str) and s]
                 rids = [r for r in (ndata.get("record_ids") or []) if isinstance(r, str) and r]
-                targets_to_delete.extend(s for s in sids if conn.execute("SELECT 1 FROM sources WHERE id=? AND deleted=0", (s,)).fetchone())
+                targets_to_delete.extend(s for s in sids if conn.execute("SELECT 1 FROM sources WHERE id=? AND scope=? AND deleted=0", (s, scope_key)).fetchone())
                 if not targets_to_delete:
-                    targets_to_delete.extend(r for r in rids if conn.execute("SELECT 1 FROM records WHERE id=? AND deleted=0", (r,)).fetchone())
+                    targets_to_delete.extend(r for r in rids if conn.execute("SELECT 1 FROM records WHERE id=? AND scope=? AND deleted=0", (r, scope_key)).fetchone())
             elif conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mind_window_notes'").fetchone() and (
                 wrow := conn.execute("SELECT source_id FROM mind_window_notes WHERE scope=? AND id=?", (scope_key, target_id)).fetchone()
             ):
-                if wrow["source_id"] and conn.execute("SELECT 1 FROM sources WHERE id=? AND deleted=0", (wrow["source_id"],)).fetchone():
+                if wrow["source_id"] and conn.execute("SELECT 1 FROM sources WHERE id=? AND scope=? AND deleted=0", (wrow["source_id"], scope_key)).fetchone():
                     targets_to_delete.append(wrow["source_id"])
             elif conn.execute("SELECT 1 FROM tombstones WHERE key=?", (target_id,)).fetchone():
                 return {"ok": True, "id": target_id, "source_ids": [target_id] if target_id.startswith("src_") else [], "already_deleted": True}
@@ -736,9 +739,9 @@ def _dispatch(config, action, request):
         for item_id in targets_to_delete:
             with engine.db.connect() as conn:
                 still_live = (
-                    conn.execute("SELECT 1 FROM sources WHERE id=? AND deleted=0", (item_id,)).fetchone()
+                    conn.execute("SELECT 1 FROM sources WHERE id=? AND scope=? AND deleted=0", (item_id, scope_key)).fetchone()
                     if item_id.startswith("src_")
-                    else conn.execute("SELECT 1 FROM records WHERE id=? AND deleted=0", (item_id,)).fetchone()
+                    else conn.execute("SELECT 1 FROM records WHERE id=? AND scope=? AND deleted=0", (item_id, scope_key)).fetchone()
                 )
             if still_live:
                 try:
@@ -1279,6 +1282,7 @@ def _dispatch(config, action, request):
             workspace_activity=mind.workspace_activity,
             workspace_writable=workspace_writable,
             wechat_archive_enabled=bool(request.get("wechat_archive_enabled")),
+            wechat_archive_dir=config.get("wechat_archive_dir") or config.get("data_dir"),
             **({"wechat_events_pulse": mind.wechat_events_pulse} if mind.wechat_events_pulse else {}),
         )
     if action == "contact-gate":
@@ -1516,8 +1520,24 @@ def main():
         if args.action == "serve":
             return serve(config)
         # An operator runs these from a terminal, with no request to pipe in.
-        raw = "" if sys.stdin.isatty() else (sys.stdin.readline() if (args.action in {"review", "daily", "companion-host-call"} and (config.get("main_session_review") or config.get("companion", {}).get("shared_session"))) else sys.stdin.read())
-        request = json.loads(raw) if raw.strip() else {}
+        shared = config.get("companion", {}).get("shared_session")
+        native = config.get("main_session_review") or shared
+        duplex = (native and (args.action in {"review", "daily", "person-impressions-refresh", "companion-host-call"}
+                              or args.action == "archive-memory" and args.apply)
+                  or shared and args.action in {"review-enrichment", "plan-result"})
+        if sys.stdin.isatty():
+            request = {}
+        elif duplex:
+            # Only a complete first line is a native frame. Operator JSON may span lines.
+            first = sys.stdin.readline()
+            try:
+                request = json.loads(first) if first else {}
+            except json.JSONDecodeError:
+                raw = first + sys.stdin.read()
+                request = json.loads(raw) if raw.strip() else {}
+        else:
+            raw = sys.stdin.read()
+            request = json.loads(raw) if raw.strip() else {}
         if args.action in APPLY_ACTIONS:
             if args.apply and args.dry_run:
                 raise ValueError("Choose either a dry run or an apply")

@@ -558,19 +558,42 @@ function RhythmSettings() {
   const [problem, setProblem] = useState<string>()
   const [savedNotice, setSavedNotice] = useState(false)
 
-  const applyPatch = (patch: Record<string, unknown>) => {
-    if (saving) return
+  const inFlight = useRef<Partial<RhythmStatus>>()
+  const queued = useRef<Partial<RhythmStatus>>()
+  const confirmed = useRef<Partial<RhythmStatus>>({})
+  useEffect(() => { confirmed.current = data ?? {} }, [data])
+  const applyPatch = async (patch: Partial<RhythmStatus>) => {
+    if (inFlight.current) {
+      queued.current = { ...queued.current, ...patch }
+      return
+    }
     setSaving(true)
     setProblem(undefined)
     setSavedNotice(false)
-    void api('api/kin/rhythm', patch)
-      .then(() => {
+    let failed = false
+    inFlight.current = patch
+    while (inFlight.current) {
+      try {
+        await api('api/kin/rhythm', inFlight.current)
+        confirmed.current = { ...confirmed.current, ...inFlight.current }
         invalidateApi('api/kin/rhythm')
-        setSavedNotice(true)
-        return reload()
-      })
-      .catch((reason: Error) => setProblem(reason.message))
-      .finally(() => setSaving(false))
+        if (!queued.current) await reload()
+      } catch (reason) {
+        failed = true
+        setProblem(reason instanceof Error ? reason.message : String(reason))
+      }
+      inFlight.current = queued.current
+      queued.current = undefined
+    }
+    setSavedNotice(!failed)
+    setSaving(false)
+  }
+
+  const saveNumber = (key: 'interactionSettleSeconds' | 'idleMinMinutes' | 'idleQuietMinutes' | 'enrichmentSettleMinutes', raw: string) => {
+    if (!raw.trim()) return
+    const value = Number(raw)
+    const previous = queued.current?.[key] ?? inFlight.current?.[key] ?? confirmed.current[key] ?? data?.[key]
+    if (Number.isFinite(value) && value !== previous) void applyPatch({ [key]: value })
   }
 
   return (
@@ -597,31 +620,19 @@ function RhythmSettings() {
             <label><span>聊完合批防抖（秒）</span>
               <input className="kin-field" type="number" min={10} max={600} defaultValue={data.interactionSettleSeconds}
                 key={`settle-${data.interactionSettleSeconds}`}
-                onBlur={(e) => {
-                  const v = Number(e.target.value)
-                  if (Number.isFinite(v) && v !== data.interactionSettleSeconds) applyPatch({ interactionSettleSeconds: v })
-                }} /></label>
+                onBlur={(e) => saveNumber('interactionSettleSeconds', e.target.value)} /></label>
             <label><span>平时空闲最短（分）</span>
               <input className="kin-field" type="number" min={15} max={720} defaultValue={data.idleMinMinutes}
                 key={`idle-${data.idleMinMinutes}`}
-                onBlur={(e) => {
-                  const v = Number(e.target.value)
-                  if (Number.isFinite(v) && v !== data.idleMinMinutes) applyPatch({ idleMinMinutes: v })
-                }} /></label>
+                onBlur={(e) => saveNumber('idleMinMinutes', e.target.value)} /></label>
             <label><span>夜间空闲最短（分）</span>
               <input className="kin-field" type="number" min={30} max={720} defaultValue={data.idleQuietMinutes}
                 key={`quiet-${data.idleQuietMinutes}`}
-                onBlur={(e) => {
-                  const v = Number(e.target.value)
-                  if (Number.isFinite(v) && v !== data.idleQuietMinutes) applyPatch({ idleQuietMinutes: v })
-                }} /></label>
+                onBlur={(e) => saveNumber('idleQuietMinutes', e.target.value)} /></label>
             <label><span>记忆归档间隔（分）</span>
               <input className="kin-field" type="number" min={0} max={720} defaultValue={data.enrichmentSettleMinutes}
                 key={`enrich-${data.enrichmentSettleMinutes}`}
-                onBlur={(e) => {
-                  const v = Number(e.target.value)
-                  if (Number.isFinite(v) && v !== data.enrichmentSettleMinutes) applyPatch({ enrichmentSettleMinutes: v })
-                }} /></label>
+                onBlur={(e) => saveNumber('enrichmentSettleMinutes', e.target.value)} /></label>
           </div>
           <div className="kin-switch-row">
             <div>

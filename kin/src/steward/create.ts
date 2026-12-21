@@ -732,7 +732,10 @@ export function creating(host: Host, run: Helpers, skillsDir?: string, orchestra
         try {
           const result = await run(task)
           if (refs && !task.signal.aborted)
-            addObserved(host, task.cwd, sources, refs.sourceIdsIn([result.structured, result.wechatReads]))
+            addObserved(host, task.cwd, sources, [
+              ...refs.sourceIdsIn([result.structured, result.wechatReads]),
+              ...(result.wechatReads ?? []).flatMap(read => read.source_ids ?? []),
+            ])
           return result
         } catch (error) {
           // If helper disposal failed, recovery must reconcile the final bytes after exit.

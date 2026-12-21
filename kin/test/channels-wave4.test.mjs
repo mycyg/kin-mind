@@ -2,6 +2,8 @@ import { describe, it, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { build } from 'esbuild'
 import { createCipheriv, randomBytes } from 'node:crypto'
+import fs from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import { createServer } from 'node:http'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
@@ -1039,4 +1041,47 @@ describe('Wave 4: Smart self-relay, dynamic quiet hours, failover, pacing & deli
     }
     host.close()
   })
+})
+
+it('voice settings preserve local fields on speaker-only saves and clear a stale DeepSeek ffmpeg path', async t => {
+  const dataDir = join(tempRoot, 'voice-partial')
+  const host = makeHost(dataDir)
+  channelsIndexMod.channels(host)
+  const voice = host.routes.get('/api/kin/channels/voice')
+  const post = patch => voice.POST(new Request('http://localhost/', { method: 'POST', body: JSON.stringify(patch) }))
+  await post({ provider: 'local', python: 'python', model: 'model', ffmpeg: 'ffmpeg' })
+  assert.equal((await post({ voice: 'speaker' })).voice.voice, 'speaker')
+  await assert.rejects(post({ provider: 'local', python: '' }), /Python/)
+  assert.equal((await post({ voice: '' })).voice.model, 'model')
+  const rename = t.mock.method(fs, 'renameSync', () => { throw Error('read only') })
+  syncBuiltinESMExports()
+  try {
+    await assert.rejects(post({ provider: 'deepseek', ffmpeg: '' }), /read only/)
+    const current = await host.routes.get('/api/kin/channels').GET()
+    assert.equal(current.voice.provider, 'local')
+    assert.equal(current.voice.ffmpeg, 'ffmpeg')
+  } finally { rename.mock.restore(); syncBuiltinESMExports() }
+  const cloud = await post({ provider: 'deepseek', ffmpeg: '' })
+  assert.equal(cloud.voice.ffmpeg, undefined)
+  assert.equal(JSON.parse(readFileSync(join(dataDir, 'channels.json'))).voice.ffmpeg, undefined)
+})
+
+it('SILK detection reads only the leading 16 bytes before invoking local transcription', async t => {
+  const dir = join(tempRoot, 'silk-header')
+  const host = makeHost(dir)
+  const file = join(dir, 'sample.audio')
+  writeFileSync(file, Buffer.alloc(64000))
+  host.save('channels.json', { voice: { provider: 'local' }, hearing: { python: join(dir, 'absent') } })
+  channelsIndexMod.channels(host)
+  const read = fs.readSync
+  const lengths = []
+  const spy = t.mock.method(fs, 'readSync', (...args) => {
+    lengths.push(args[3])
+    return read(...args)
+  })
+  syncBuiltinESMExports()
+  try {
+    await assert.rejects(host.services.get('kinTransports').hear(file), { code: 'ENOENT' })
+    assert.deepEqual(lengths, [16])
+  } finally { spy.mock.restore(); syncBuiltinESMExports(); host.close() }
 })

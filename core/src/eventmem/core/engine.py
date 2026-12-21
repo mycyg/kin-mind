@@ -824,11 +824,10 @@ class Engine:
         values = [scope.key()]
         if query:
             words = list(dict.fromkeys(tokenize(query).split()))[:40]
-            if words:
-                clauses.append("id IN (SELECT id FROM search WHERE search MATCH ?)")
-                values.append(
-                    " AND ".join('"' + w.replace('"', '""') + '"' for w in words)
-                )
+            if not words:
+                return {"items": [], "cursor": None}
+            clauses.append("id IN (SELECT id FROM search WHERE search MATCH ?)")
+            values.append(" AND ".join('"' + w.replace('"', '""') + '"' for w in words))
         if kind:
             clauses.append("kind=?")
             values.append(kind)

@@ -534,7 +534,7 @@ def _wx_dir(root):
     return root.parent if root.name == "db" else root
 
 
-def plan_indexes(conn, root=None, unindex=()):
+def plan_indexes(conn, root=None, unindex=(), *, vector_root=None):
     from kin_mind.wechat_archive.store import repair_indexes
     found = {}
     for name in ("search", "graph", "memory"):
@@ -542,7 +542,13 @@ def plan_indexes(conn, root=None, unindex=()):
             _, _, remove, add = diff
             found[name] = len(remove.union(row[0] for row in add))
     root = root or Path(conn.execute("PRAGMA database_list").fetchone()[2]).parent
-    found.update(repair_indexes(_wx_dir(root)))
+    # Read the embedding role from the same snapshot without initialising a writable Engine.
+    def settings(key):
+        row = conn.execute("SELECT data FROM settings WHERE key=?", (key,)).fetchone() if _table(conn, "settings") else None
+        return json.loads(row[0]) if row else {}
+
+    found.update(repair_indexes(_wx_dir(root), engine=SimpleNamespace(settings=settings),
+                                vector_dir=_wx_dir(vector_root or root)))
     return found
 
 
@@ -561,7 +567,7 @@ def apply_indexes(engine, plan):
                 conn.execute("INSERT OR IGNORE INTO meta VALUES(?,1)", (flag,))
             done[name] = len(remove.union(row[0] for row in add))
     if any(key.startswith("wx_") for key in plan):
-        done.update(repair_indexes(_wx_dir(engine.db.root), write=True))
+        done.update(repair_indexes(_wx_dir(engine.db.root), write=True, engine=engine))
     return done
 
 
@@ -1201,7 +1207,8 @@ def _run(root, store, *, apply=False, steps=DEFAULT_STEPS, beside=None):
             "maintenance": maintenance,
             "versions": plan_versions(conn) if "versions" in steps else None,
             "queues": plan_queues(conn) if "queues" in steps else None,
-            "indexes": plan_indexes(conn, engine.db.path.parent, set(maintenance["unindex"]) if maintenance else ())
+            "indexes": plan_indexes(conn, engine.db.path.parent, set(maintenance["unindex"]) if maintenance else (),
+                                    vector_root=engine.db.root)
             if "indexes" in steps else None,
             "lineage": plan_lineage(conn, lineage) if "lineage" in steps else None,
             "reerase": plan_reerase(conn, lineage, root=engine.db.root, after_lineage="lineage" in steps) if "reerase" in steps else None,

@@ -294,6 +294,21 @@ export class SensitiveRefStore {
     return walk(val) as T
   }
 
+  creationSources(target: string): string[] {
+    const sensitivePath = target.split(sep).some(part => part.toLowerCase() === '.kin-sensitive')
+    const dir = this.listCreationEntries().find(entry => target.startsWith(entry.dirPath + sep))
+    const file = dir?.files[relative(dir.dirPath, target)]
+    if (sensitivePath && (!dir || dir.sensitive === false || !file?.sourceIds.length ||
+        file.sourceIds.some(id => !dir.dirSourceIds.includes(id)))) throw new Error('作品已撤回')
+    if (!dir) return []
+    if (dir.pending?.sensitiveSourceIds.length || (dir.pending && dir.sensitive !== false)) {
+      throw new Error('作品正在整理，暂时无法预览')
+    }
+    const sources = [...new Set([...(file?.sourceIds ?? dir.dirSourceIds), ...dir.pending?.sourceIds ?? []])]
+    if (this.isErased(sources)) throw new Error('作品来源已撤回')
+    return sources
+  }
+
   listSensitiveCreationEntries(): SensitiveDirEntry[] {
     return this.listCreationEntries().filter(dir => dir.sensitive !== false)
   }

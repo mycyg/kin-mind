@@ -134,18 +134,20 @@ def ensure_started(root, endpoint, model):
             url = f"http://127.0.0.1:{port}/health"
 
             def alive():
+                nonlocal auth
                 try:
                     response = client.get(url)
-                except (httpx.ConnectError, httpx.TimeoutException, httpx.HTTPError):
+                    if response.status_code == 401:
+                        auth = token(root)
+                        client.headers["Authorization"] = "Bearer " + auth
+                        response = client.get(url)
+                except httpx.HTTPError:
                     return False
-                if response.status_code == 401:
-                    # The service reads the credential file on every request, so a refusal
-                    # means the file changed under this call: the caller reads it again.
-                    return True
-                if (
-                    response.status_code != 200
-                    or response.json().get("service") != "memorypalace-embedding"
-                ):
+                try:
+                    health = response.json() if response.status_code == 200 else None
+                except ValueError:
+                    health = None
+                if not isinstance(health, dict) or health.get("service") != "memorypalace-embedding":
                     raise LocalEmbeddingUnavailable(
                         "Local embedding port belongs to another service"
                     )

@@ -107,6 +107,103 @@ def _cutoff_iso(mind, days: int) -> tuple[str, float]:
     return cutoff_dt.isoformat(), cutoff_dt.timestamp()
 
 
+def _orphan_originals(conn):
+    from . import evidence_refs as refs
+
+    tables = refs._existing(conn)
+    for scope, container in conn.execute(f"SELECT DISTINCT scope,container FROM {refs.TABLE}").fetchall():
+        originals = {(entry, path): rid for rid, entry, path in conn.execute(
+            f"SELECT rowid,entry,path FROM {refs.TABLE} WHERE scope=? AND container=?", (scope, container))}
+        if container in refs.DOCUMENT_CONTAINERS and "mind_state" in tables:
+            row = conn.execute("SELECT data FROM mind_state WHERE scope=?", (scope,)).fetchone()
+            state = json.loads(row[0]) if row else None
+            if refs.marked(state):
+                for path, _, _, ref in refs._refs(state):
+                    name, entry, key = refs._place(path)
+                    if name == container and refs.is_slim(ref):
+                        originals.pop((entry, key), None)
+                for table, name in refs._archives(conn):
+                    if name == container:
+                        for entry, raw in conn.execute(f"SELECT id,data FROM {table} WHERE scope=?", (scope,)):
+                            for path, _, _, ref in refs._refs(json.loads(raw)):
+                                if refs.is_slim(ref):
+                                    _, key, location = refs._archive_place(name, entry, path)
+                                    originals.pop((key, location), None)
+        elif container in refs.TABLES and container in tables:
+            _, table = refs.TABLES[container]
+            marked = refs.table_marked(conn, scope, container)
+            # Undo clears a group's mark before walking its remaining batches.
+            for entry, raw in conn.execute(
+                f"SELECT {table.entry},data FROM {table.name} WHERE ({table.scope}) "
+                f"AND ({table.entry}) IN (SELECT entry FROM {refs.TABLE} "
+                "WHERE scope=:scope AND container=:container AND path='')",
+                {"scope": scope, "container": container}):
+                if marked or refs.has_slim(json.loads(raw)):
+                    originals.pop((str(entry), ""), None)
+        yield from originals.values()
+
+
+def _rebuild_search(engine, dry_run):
+    # Tokenize a page under a read snapshot. Recheck changed rows before publishing
+    # so a concurrent revision or erasure cannot put stale text back in the index.
+    after = rebuilt = 0
+    while True:
+        with engine.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT r.rowid,r.id,r.data,r.deleted,s.id,s.tokens FROM records r "
+                "LEFT JOIN search s ON s.rowid=r.rowid WHERE r.rowid>? ORDER BY r.rowid LIMIT 200",
+                (after,)).fetchall()
+            if not rows:
+                break
+            after = rows[-1][0]
+            changes = []
+            for rid, identifier, raw, deleted, old_id, old_tokens in rows:
+                try:
+                    data = json.loads(raw) if not deleted else None
+                except ValueError:
+                    continue
+                expected = None
+                if data and engine._indexable(conn, data):
+                    expected = (identifier, tokenize(data.get("title", "") + " " + data.get("content", "")))
+                if expected != ((old_id, old_tokens) if old_id is not None else None):
+                    changes.append((rid, identifier, raw, deleted, expected))
+        if dry_run or not changes:
+            rebuilt += len(changes)
+            continue
+        with engine.db.connect(write=True) as conn:
+            for rid, identifier, raw, deleted, expected in changes:
+                if not conn.execute("SELECT 1 FROM records WHERE rowid=? AND id=? AND data=? AND deleted=?",
+                                    (rid, identifier, raw, deleted)).fetchone():
+                    continue
+                if not deleted and engine._indexable(conn, json.loads(raw)) != (expected is not None):
+                    continue
+                conn.execute("DELETE FROM search WHERE rowid=?", (rid,))
+                if expected:
+                    conn.execute("INSERT INTO search(rowid,id,tokens) VALUES(?,?,?)", (rid, *expected))
+                rebuilt += 1
+
+    after = 0
+    while True:
+        with engine.db.connect() as conn:
+            rows = conn.execute("SELECT s.rowid,r.id FROM search s LEFT JOIN records r ON r.rowid=s.rowid "
+                                "WHERE s.rowid>? ORDER BY s.rowid LIMIT 200", (after,)).fetchall()
+            if not rows:
+                break
+            after = rows[-1][0]
+            stale = [rid for rid, identifier in rows if identifier is None]
+        if dry_run:
+            rebuilt += len(stale)
+        elif stale:
+            with engine.db.connect(write=True) as conn:
+                rebuilt += conn.executemany(
+                    "DELETE FROM search WHERE rowid=? AND NOT EXISTS (SELECT 1 FROM records WHERE rowid=?)",
+                    ((rid, rid) for rid in stale)).rowcount
+    if rebuilt and not dry_run:
+        with engine.db.connect(write=True) as conn:
+            conn.execute("INSERT INTO search(search) VALUES('optimize')")
+    return rebuilt
+
+
 def compact_db(mind, *, vacuum: bool = False, days: int = 7, keep: int = 10, dry_run: bool = False) -> dict:
     """Safe, idempotent compaction of derived/historical bloat without touching remembered data.
 
@@ -114,13 +211,13 @@ def compact_db(mind, *, vacuum: bool = False, days: int = 7, keep: int = 10, dry
     - Slims bulky `runtime`/`evidence` on settled `exploration_decisions`
     - Slims aged terminal `mind_appraisals` (> `days`: drops `frozen_memory_context` & compacts giant `evaluated_ids`)
     - Trims bloated `mind_strength_observations.data` JSON dumps to lightweight summaries
-    - Clears retired `mind_continuity_manifests` & completed `mind_evidence_ref_originals`
+    - Clears retired `mind_continuity_manifests` & orphaned `mind_evidence_ref_originals`
     - Prunes aged completed `jobs`, aged `commands`, aged terminal `mind_context_deliveries`,
       dead `legacy_sha256` cache rows, stuck non-active `dirty` rows, and duplicate rev-1 `revisions`
     - Rebuilds FTS5 `search` rows whose tokenization changed under fixed `tokenize()`
     - Optionally runs `VACUUM` + `PRAGMA wal_checkpoint(TRUNCATE)` when `vacuum=True`
     """
-    from . import concern_archive
+    from . import concern_archive, evidence_refs
     from .exploration_decisions import slim_settled_decisions
     from .reinforcement import compact_observation
 
@@ -181,7 +278,7 @@ def compact_db(mind, *, vacuum: bool = False, days: int = 7, keep: int = 10, dry
                 res = mind._mutate(payload, "compact-decisions", _slim_decisions, rebase=lambda c, cur: True)
                 steps["decisions_slimmed"] = res.get("slimmed", 0)
 
-    # 3-9. Table compaction inside one write (or read for dry_run) transaction.
+    # 3-11. Table compaction inside one write (or read for dry_run) transaction.
     with engine.db.connect(write=not dry_run) as conn:
         # 3. Slim aged terminal mind_appraisals (> days).
         if _table(conn, "mind_appraisals"):
@@ -201,7 +298,7 @@ def compact_db(mind, *, vacuum: bool = False, days: int = 7, keep: int = 10, dry
                 if isinstance(started, str) and started >= cutoff_iso:
                     continue
                 changed = False
-                if "frozen_memory_context" in data:
+                if "frozen_memory_context" in data and not evidence_refs.has_slim(data["frozen_memory_context"]):
                     data.pop("frozen_memory_context", None)
                     changed = True
                 eval_ids = data.get("evaluated_ids")
@@ -239,7 +336,7 @@ def compact_db(mind, *, vacuum: bool = False, days: int = 7, keep: int = 10, dry
                                 (encoded, row["scope"], row["version"], row["day"]),
                             )
 
-        # 5. Clear retired mind_continuity_manifests & completed mind_evidence_ref_originals.
+        # 5. Clear retired mind_continuity_manifests & orphaned mind_evidence_ref_originals.
         if _table(conn, "mind_continuity_manifests"):
             cnt = conn.execute("SELECT COUNT(*) FROM mind_continuity_manifests").fetchone()[0]
             steps["continuity_manifests_cleared"] = cnt
@@ -247,21 +344,10 @@ def compact_db(mind, *, vacuum: bool = False, days: int = 7, keep: int = 10, dry
                 conn.execute("DELETE FROM mind_continuity_manifests")
 
         if _table(conn, "mind_evidence_ref_originals"):
-            if _table(conn, "mind_evidence_ref_marks"):
-                cnt = conn.execute(
-                    "SELECT COUNT(*) FROM mind_evidence_ref_originals WHERE scope IN "
-                    "(SELECT scope FROM mind_evidence_ref_marks)"
-                ).fetchone()[0]
-                if not dry_run and cnt:
-                    conn.execute(
-                        "DELETE FROM mind_evidence_ref_originals WHERE scope IN "
-                        "(SELECT scope FROM mind_evidence_ref_marks)"
-                    )
-            else:
-                cnt = conn.execute("SELECT COUNT(*) FROM mind_evidence_ref_originals").fetchone()[0]
-                if not dry_run and cnt:
-                    conn.execute("DELETE FROM mind_evidence_ref_originals")
-            steps["evidence_ref_originals_cleared"] = cnt
+            orphans = list(_orphan_originals(conn))
+            steps["evidence_ref_originals_cleared"] = len(orphans)
+            if not dry_run:
+                conn.executemany("DELETE FROM mind_evidence_ref_originals WHERE rowid=?", ((rid,) for rid in orphans))
 
         # 6. Prune aged completed/canceled jobs (not referenced as dependency of any live job).
         if _table(conn, "jobs"):
@@ -290,10 +376,10 @@ def compact_db(mind, *, vacuum: bool = False, days: int = 7, keep: int = 10, dry
                     f"DELETE FROM jobs WHERE {job_where}", (cutoff_iso,)
                 ).rowcount
 
-        # 7. Prune aged completed commands (kept-call receipts & aged settled mind receipts).
+        # 7. Prune spent kept-call receipts.
         if _table(conn, "commands"):
             prune_cmd_ids = []
-            # a) Orphaned or aged terminal kept-call:<job_id>:* entries.
+            # Orphaned or aged terminal kept-call:<job_id>:* entries.
             for row in conn.execute("SELECT id FROM commands WHERE id LIKE 'kept-call:%'").fetchall():
                 parts = row["id"].split(":", 2)
                 if len(parts) < 2:
@@ -302,23 +388,8 @@ def compact_db(mind, *, vacuum: bool = False, days: int = 7, keep: int = 10, dry
                 jrow = conn.execute("SELECT state, updated_at FROM jobs WHERE id=?", (jid,)).fetchone()
                 if jrow is None or (jrow["state"] in ("complete", "failed", "canceled") and jrow["updated_at"] < cutoff_iso):
                     prune_cmd_ids.append(row["id"])
-            # b) Aged mind:* command receipts whose event occurred before cutoff (never open appraisals).
-            open_appraisals = set()
-            if _table(conn, "mind_appraisals"):
-                open_appraisals = {
-                    r[0] for r in conn.execute(
-                        "SELECT id FROM mind_appraisals WHERE state NOT IN ('complete','superseded','failed','quarantined','canceled')"
-                    ).fetchall()
-                }
-            if _table(conn, "mind_events"):
-                for row in conn.execute(
-                    "SELECT c.id FROM commands c JOIN mind_events e ON e.id=json_extract(c.result,'$.event_id') "
-                    "WHERE c.id LIKE 'mind:%' AND e.occurred_at<?",
-                    (cutoff_iso,),
-                ).fetchall():
-                    if not any(row["id"].endswith(":" + oid) for oid in open_appraisals):
-                        prune_cmd_ids.append(row["id"])
-            prune_cmd_ids = list(dict.fromkeys(prune_cmd_ids))
+            # A mind command is a durable replay receipt. Neither its opaque id
+            # nor the age of the resulting event proves that retries have ended.
             steps["commands_pruned"] = len(prune_cmd_ids)
             if not dry_run and prune_cmd_ids:
                 for start in range(0, len(prune_cmd_ids), 500):
@@ -388,7 +459,10 @@ def compact_db(mind, *, vacuum: bool = False, days: int = 7, keep: int = 10, dry
 
         # 11. Deduplicate redundant rev-1 rows in `revisions` for records still at revision 1.
         if _table(conn, "revisions") and _table(conn, "records"):
-            rev_where = "revision=1 AND record_id IN (SELECT id FROM records WHERE revision=1)"
+            # Backup reads the original locator even if the live row was edited directly.
+            rev_where = ("revision=1 AND record_id IN (SELECT id FROM records WHERE revision=1) "
+                         "AND NOT (COALESCE(json_extract(data,'$.locator.blob'),'')<>'' "
+                         "AND COALESCE(json_array_length(data,'$.source_ids'),0)=0)")
             if dry_run:
                 steps["revisions_deduped"] = conn.execute(
                     f"SELECT COUNT(*) FROM revisions WHERE {rev_where}"
@@ -396,40 +470,11 @@ def compact_db(mind, *, vacuum: bool = False, days: int = 7, keep: int = 10, dry
             else:
                 steps["revisions_deduped"] = conn.execute(f"DELETE FROM revisions WHERE {rev_where}").rowcount
 
-        # 12. Rebuild FTS5 `search` rows whose tokens changed (e.g. duplicate ASCII words from old tokenize()).
-        if _table(conn, "search") and _table(conn, "records"):
-            existing_tokens = {
-                r["rowid"]: (r["id"], r["tokens"])
-                for r in conn.execute("SELECT rowid, id, tokens FROM search").fetchall()
-            }
-            live_rowids = set()
-            rebuilt = 0
-            for rec in conn.execute("SELECT rowid, id, data FROM records WHERE deleted=0").fetchall():
-                try:
-                    data = json.loads(rec["data"])
-                except ValueError:
-                    continue
-                if not engine._indexable(conn, data):
-                    continue
-                live_rowids.add(rec["rowid"])
-                expected = tokenize(data.get("title", "") + " " + data.get("content", ""))
-                prev = existing_tokens.get(rec["rowid"])
-                if prev != (rec["id"], expected):
-                    rebuilt += 1
-                    if not dry_run:
-                        conn.execute("DELETE FROM search WHERE rowid=?", (rec["rowid"],))
-                        conn.execute(
-                            "INSERT INTO search(rowid,id,tokens) VALUES(?,?,?)",
-                            (rec["rowid"], rec["id"], expected),
-                        )
-            stale_rowids = [rid for rid in existing_tokens if rid not in live_rowids]
-            rebuilt += len(stale_rowids)
-            if not dry_run:
-                for rid in stale_rowids:
-                    conn.execute("DELETE FROM search WHERE rowid=?", (rid,))
-                if rebuilt:
-                    conn.execute("INSERT INTO search(search) VALUES('optimize')")
-            steps["fts_rebuilt"] = rebuilt
+        has_search = _table(conn, "search") and _table(conn, "records")
+
+    # 12. Release the maintenance transaction before processing the index.
+    if has_search:
+        steps["fts_rebuilt"] = _rebuild_search(engine, dry_run)
 
     # 13. VACUUM + WAL checkpoint when requested.
     vacuumed = False

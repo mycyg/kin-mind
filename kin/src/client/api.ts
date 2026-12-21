@@ -39,9 +39,18 @@ export function invalidateApi(prefix?: string) {
   for (const key of cache.keys()) if (key.startsWith(prefix)) cache.delete(key)
 }
 
+export function useDebouncedQuery(search: string) {
+  const [query, setQuery] = useState(search.trim())
+  useEffect(() => {
+    const timer = setTimeout(() => setQuery(search.trim()), 300)
+    return () => clearTimeout(timer)
+  }, [search])
+  return query
+}
+
 /** One route's latest answer, cached across unmounts, reloaded on demand and, when asked, every `everyMs`. */
 export function useApi<T>(route: string | undefined, everyMs?: number) {
-  const cached = () => ({ route, data: route ? cache.get(route) as T | undefined : undefined, error: undefined as string | undefined })
+  const cached = () => ({ route, data: route ? cache.get(route) as T | undefined : undefined, error: undefined as string | undefined, errorStatus: undefined as number | undefined })
   const [result, setResult] = useState(cached)
   const routeRef = useRef(route)
   const latest = useRef(0)
@@ -58,13 +67,13 @@ export function useApi<T>(route: string | undefined, everyMs?: number) {
       .then((value) => {
         if (target === routeRef.current && asked === latest.current) {
           setCache(target, value)
-          setResult({ route: target, data: value, error: undefined })
+          setResult({ route: target, data: value, error: undefined, errorStatus: undefined })
         }
       })
       .catch((reason: unknown) => {
         if (target === routeRef.current && asked === latest.current) {
           const error = reason instanceof Error ? reason.message : String(reason)
-          setResult(previous => previous.route === target ? { ...previous, error } : previous)
+          setResult(previous => previous.route === target ? { ...previous, error, errorStatus: (reason as { status?: number })?.status } : previous)
         }
       })
   }, [])
@@ -85,8 +94,8 @@ export function useApi<T>(route: string | undefined, everyMs?: number) {
     }
   }, [route, reload, everyMs])
   // During a filter change, the previous result is still in state until effects run.
-  const { data, error } = result.route === route ? result : cached()
-  return { data, error, reload }
+  const { data, error, errorStatus } = result.route === route ? result : cached()
+  return { data, error, errorStatus, reload }
 }
 
 export function notifyVoiceConfigChanged() {
@@ -296,7 +305,7 @@ export interface AppearanceData {
   colorMode: ColorMode
   surface: SurfaceMode
   defaultSection: DefaultSection
-  customColors?: { accent: string; secondary: string; sky: string }
+  customColors?: { accent: string; secondary: string; sky: string } | null
   wallpaperDisplay: { blur: number; scrim: number; position: string }
   wallpaper: { version: string; mime: string } | null
 }
@@ -703,6 +712,7 @@ export interface McpBridgeStatus {
 }
 
 export interface WeChatArchivePublicConfig {
+  credentialError?: string
   enabled: boolean
   adapter: 'wx4_sqlcipher' | 'wxr_sqlite' | 'wx4_dir' | 'moect_sqlite'
   dbDir: string
@@ -731,6 +741,7 @@ export interface WeChatArchiveStatus {
   last_eventize_at?: string | null
   last_consolidate_at?: string | null
   last_error: string | null
+  warnings?: string[]
   stats: {
     conversations_total: number
     conversations_query: number
@@ -738,6 +749,7 @@ export interface WeChatArchiveStatus {
     messages_indexed: number
     episodes_total: number
     pending_episodes?: number
+    events_visible?: number
     events_total: number
     events_ongoing: number
     file_links_total: number

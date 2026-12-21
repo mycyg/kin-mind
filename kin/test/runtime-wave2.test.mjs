@@ -209,6 +209,32 @@ describe('Wave 2.1: model routing, output, relay prefixes, Ajv cache & bridge se
       { provider: 'openrouter', model: 'deepseek/deepseek-r1' },
     )
     assert.match(JSON.stringify(dsRelayReq.messages), /Historical tool execution record/)
+
+    // Gemini projects foreign and unsigned (protectOutput-stripped) completed tool calls so Google never rejects missing thought_signature.
+    const unsignedSensitiveMsgs = [
+      createAssistantMessage({
+        content: [
+          { type: 'reasoning', text: 'internal private reasoning' },
+          { type: 'tool-call', id: ToolCallId('call_unsigned_1'), name: 'kin_wechat_thread', arguments: '{}' },
+        ],
+        source: { provider: 'kin', model: 'chat' },
+      }),
+      createToolResultMessage({ callId: ToolCallId('call_unsigned_1'), isError: true, content: [{ type: 'text', text: 'tool error' }] }),
+    ]
+    const geminiUnsigned = modelHistoryMod.modelRequest(
+      { provider: 'kin-gemini-backup', model: 'gemini-4-neon', messages: unsignedSensitiveMsgs },
+      { provider: 'kin-gemini-backup', model: 'gemini-4-neon' },
+    )
+    assert.match(JSON.stringify(geminiUnsigned.messages), /Historical tool execution record/)
+    assert.doesNotMatch(JSON.stringify(geminiUnsigned.messages), /internal private reasoning/)
+
+    // Claude with thinking enabled also projects unsigned (protectOutput-stripped) tool-call turns without disturbing signed foreign relays.
+    const claudeUnsigned = modelHistoryMod.modelRequest(
+      { provider: 'kin-tree-claude', model: 'claude-opus-5-5', messages: unsignedSensitiveMsgs, reasoningEffort: 'medium' },
+      { provider: 'kin-tree-claude', model: 'claude-opus-5-5' },
+    )
+    assert.match(JSON.stringify(claudeUnsigned.messages), /Historical tool execution record/)
+    assert.doesNotMatch(JSON.stringify(claudeUnsigned.messages), /internal private reasoning/)
   })
 
   it('keeps task-lane prose starting with 💭 lacking double newline while keeping chat-lane strict', async () => {
@@ -925,6 +951,22 @@ describe('Wave 2.5: preset serialization, host HTTP 400 / pre-validation & rotat
     for (const fn of listeners.get('agent/status') ?? []) fn({ agent, status: 'idle' })
     await new Promise((r) => setTimeout(r, 80))
     assert.deepEqual(ingestCalls, [msg1.id], 'concurrent idle transitions must not double-ingest the same user message')
+
+    // A rejected ingest must leave this same event available to the next idle turn.
+    const msg2 = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'second' }] })
+    s.append('user/message', msg2, { surfaceOp: 'append' })
+    const original = fakeCtx.kin.mind.call
+    const failed = Promise.withResolvers()
+    fakeCtx.kin.mind.call = async () => { failed.resolve(); throw Error('temporary failure') }
+    for (const fn of listeners.get('agent/status')) fn({ agent, status: 'idle' })
+    await failed.promise
+    await new Promise(resolve => setImmediate(resolve))
+    fakeCtx.kin.mind.call = original
+    const resumed = Promise.withResolvers()
+    fakeCtx.kin.nudge = resumed.resolve
+    for (const fn of listeners.get('agent/status')) fn({ agent, status: 'idle' })
+    await resumed.promise
+    assert.deepEqual(ingestCalls, [msg1.id, msg2.id])
 
     // Now test compaction/end single hint reset:
     const preStep = listeners.get('agent/pre-step')[0]

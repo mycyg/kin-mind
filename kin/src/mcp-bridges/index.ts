@@ -340,9 +340,13 @@ export function renderExternalContextSummary(snapshot: ExternalContextSnapshot |
 }
 
 /** Parse either application/json or text/event-stream MCP Streamable HTTP response bodies. */
-export async function parseStreamableMcpBody(response: Pick<Response, 'headers' | 'text'>): Promise<Record<string, unknown>> {
+export async function parseStreamableMcpBody(response: Pick<Response, 'headers' | 'text'>, id: number | string): Promise<Record<string, unknown>> {
   const contentType = (response.headers.get('content-type') ?? '').toLowerCase()
   const raw = await response.text()
+  const matches = (value: any) => value?.id === id && value.jsonrpc === '2.0' &&
+    (('result' in value) !== ('error' in value)) &&
+    (value.result ?? value.error) !== null && typeof (value.result ?? value.error) === 'object' &&
+    !Array.isArray(value.result ?? value.error)
   if (contentType.includes('text/event-stream')) {
     let lastJson: Record<string, unknown> | undefined
     const lines = raw.split(/\r?\n/)
@@ -354,7 +358,7 @@ export async function parseStreamableMcpBody(response: Pick<Response, 'headers' 
       if (!payload) return
       try {
         const parsed = JSON.parse(payload)
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        if (matches(parsed)) {
           lastJson = parsed as Record<string, unknown>
         }
       } catch {
@@ -369,11 +373,8 @@ export async function parseStreamableMcpBody(response: Pick<Response, 'headers' 
     if (!lastJson) throw new Error('MCP SSE response did not contain a JSON-RPC message')
     return lastJson
   }
-  if (!raw.trim()) return {}
   const parsed = JSON.parse(raw)
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error('MCP response was not a JSON object')
-  }
+  if (!matches(parsed)) throw new Error('MCP 未返回本次请求的结果')
   return parsed as Record<string, unknown>
 }
 
@@ -478,6 +479,9 @@ interface BridgeClientState {
   revision: number
   connection?: McpBridgeConfig
   sessionId?: string
+  initialized: boolean
+  bgFailures?: number
+  bgRetryAt?: number
   initializing?: Promise<string | undefined>
   tools?: RemoteMcpTool[]
   discovering?: Promise<RemoteMcpTool[]>
@@ -488,6 +492,7 @@ interface BridgeClientState {
 }
 
 class RpcError extends Error {}
+class RemoteError extends RpcError {}
 const retryMessage = '外部工具连接或授权已变更，请重新查看工具参数后重试。'
 function failed(text: string): RawMcpCallResult {
   return { isError: true, content: [{ type: 'text', text }] }
@@ -525,7 +530,7 @@ export class StreamableMcpClient {
   }
 
   private newState(id: string): BridgeClientState {
-    const state = { revision: ++this.revision, retryAfter: 0 }
+    const state = { revision: ++this.revision, retryAfter: 0, initialized: false }
     this.states.set(id, state)
     return state
   }
@@ -603,9 +608,8 @@ export class StreamableMcpClient {
         url.username = url.password = ''
       }
       if (options.sessionId) headers['Mcp-Session-Id'] = options.sessionId
-      const body = JSON.stringify({
-        jsonrpc: '2.0', ...(!options.notification ? { id: ++this.reqCounter } : {}), method, params,
-      })
+      const id = options.notification ? undefined : ++this.reqCounter
+      const body = JSON.stringify({ jsonrpc: '2.0', id, method, params })
       const response: HttpPostResult = bridge.tlsPinSha256
         ? await postWithPinnedTls(url.href, headers, body, bridge.tlsPinSha256, signal)
         : await this.fetchImpl(url.href, { method: 'POST', headers, body, signal, redirect: 'error' })
@@ -616,12 +620,16 @@ export class StreamableMcpClient {
           const rejected = this.newState(bridge.id)
           rejected.connection = bridge
           rejected.lastError = reason
+          if (state.polling) {
+            rejected.bgFailures = state.bgFailures
+            this.backoffBackground(rejected)
+          }
         }
         throw new RpcError(reason)
       }
       const sessionId = response.headers.get('mcp-session-id') ?? options.sessionId
-      const json = options.notification ? {} : await parseStreamableMcpBody(response)
-      if (json.error) throw new RpcError(method + ' 远端请求失败。')
+      const json = id === undefined ? {} : await parseStreamableMcpBody(response, id)
+      if (json.error) throw new RemoteError(method + ' 远端请求失败。')
       const result = (json.result && typeof json.result === 'object' ? json.result : {}) as Record<string, unknown>
       return { result, sessionId }
     } catch (error) {
@@ -633,13 +641,14 @@ export class StreamableMcpClient {
   }
 
   private async ensureInitialized(state: BridgeClientState, signal?: AbortSignal, timeoutMs?: number) {
-    if (state.sessionId) return state.sessionId
+    if (state.initialized) return state.sessionId
     if (state.initializing) return state.initializing
     const task = this.rpc(state, 'initialize', {
       protocolVersion: MCP_PROTOCOL_VERSION, capabilities: {},
       clientInfo: { name: 'dsh-kin-mcp-bridge', version: '0.1.0' },
     }, { signal, timeoutMs }).then(async ({ sessionId }) => {
       await this.rpc(state, 'notifications/initialized', undefined, { notification: true, signal, sessionId, timeoutMs })
+      state.initialized = true
       state.sessionId = sessionId
       return sessionId
     }).finally(() => { if (state.initializing === task) state.initializing = undefined })
@@ -662,8 +671,19 @@ export class StreamableMcpClient {
     const bridge = st.connection!
     try {
       const sessionId = await this.ensureInitialized(st)
-      const { result } = await this.rpc(st, 'tools/list', {}, { sessionId })
-      const rawTools = Array.isArray(result?.tools) ? result.tools : []
+      const rawTools: unknown[] = []
+      const seen = new Set<string>()
+      let cursor: string | undefined
+      do {
+        const { result } = await this.rpc(st, 'tools/list', cursor ? { cursor } : {}, { sessionId })
+        if (!Array.isArray(result?.tools)) throw new Error('外部工具列表格式无效')
+        for (const tool of result.tools) rawTools.push(tool)
+        const next = result.nextCursor
+        if (next == null || next === '') break
+        if (typeof next !== 'string' || seen.has(next)) throw new Error('外部工具分页异常')
+        seen.add(next)
+        cursor = next
+      } while (cursor)
       const parsed: RemoteMcpTool[] = []
       for (const item of rawTools) {
         if (!item || typeof item !== 'object') continue
@@ -685,6 +705,7 @@ export class StreamableMcpClient {
       st.retryAfter = 0
       return filtered
     } catch (error) {
+      st.initialized = false
       st.sessionId = undefined
       st.lastError = (error as Error).message
       st.retryAfter = this.now() + RETRY_BACKOFF_MS
@@ -724,21 +745,31 @@ export class StreamableMcpClient {
       return failed('此工具未获授权。')
     }
     for (let attempt = 0; ; attempt++) {
+      let calling = false
       try {
         const sessionId = await this.ensureInitialized(state, signal, timeoutMs)
+        calling = true
         const { result } = await this.rpc(state, 'tools/call', {
           name: toolName, arguments: args && typeof args === 'object' ? args : {},
         }, { signal, sessionId, timeoutMs })
-        if (!this.isCurrent(bridgeId, state.revision)) return failed(retryMessage)
+        if (!this.isCurrent(bridgeId, state.revision)) return failed('调用结果未知。' + retryMessage)
         if (result?.isError === true) return failed('外部工具执行失败，请检查参数与授权。')
         state.lastError = undefined
-        const content = Array.isArray(result?.content) ? result.content as RawMcpCallResult['content'] : []
+        if (!Array.isArray(result?.content)) throw new RpcError('外部工具响应缺少内容。')
+        const content = result.content as RawMcpCallResult['content']
         return { content: content.length ? content : [{ type: 'text', text: '调用完成，无返回内容。' }] }
       } catch (error) {
         if (!this.isCurrent(bridgeId, state.revision)) {
-          return failed(this.states.get(bridgeId)?.lastError ?? retryMessage)
+          const reason = this.states.get(bridgeId)?.lastError ?? retryMessage
+          return failed(calling ? '调用结果未知。' + reason : reason)
         }
+        if (error instanceof RemoteError && calling) return failed(error.message)
+        state.initialized = false
         state.sessionId = undefined
+        if (calling) {
+          state.lastError = '外部工具调用结果未知，请先核对执行情况。' + (error as Error).message
+          return failed(state.lastError)
+        }
         if (signal?.aborted) return failed('外部工具调用已取消。')
         if (attempt) {
           state.lastError = (error as Error).message
@@ -769,10 +800,20 @@ export class StreamableMcpClient {
     if (await this.authorize(bridge.id) !== state) return []
     const fresh = results.filter((item): item is BackgroundContextItem => !!item)
     if (fresh.length) {
+      state.bgFailures = state.bgRetryAt = 0
       state.bgCache = { fetchedAt: nowMs, items: fresh }
       return fresh
     }
+    this.backoffBackground(state)
     return state.bgCache && nowMs - state.bgCache.fetchedAt <= BG_STALE_MAX_MS ? state.bgCache.items : []
+  }
+
+  private backoffBackground(state: BridgeClientState) {
+    state.bgFailures = (state.bgFailures ?? 0) + 1
+    // With stale data, allow one immediate recheck before backing off.
+    if (!state.bgCache || state.bgFailures > 1) {
+      state.bgRetryAt = this.now() + Math.min(60_000, 2_000 * 2 ** (state.bgFailures - 1))
+    }
   }
 
   async backgroundSnapshot(softTimeoutMs = BG_SOFT_TIMEOUT_MS): Promise<ExternalContextSnapshot | null> {
@@ -784,6 +825,10 @@ export class StreamableMcpClient {
       if (!state || !bg?.enabled) return
       const ttlMs = (bg.ttlSeconds ?? DEFAULT_BG_TTL_SEC) * 1000
       if (state.bgCache && nowMs - state.bgCache.fetchedAt < ttlMs) return { id, state, items: state.bgCache.items }
+      if (nowMs < (state.bgRetryAt ?? 0)) {
+        const items = state.bgCache && nowMs - state.bgCache.fetchedAt <= BG_STALE_MAX_MS ? state.bgCache.items : []
+        return { id, state, items }
+      }
       if (!state.polling) {
         const task = this.poll(state, nowMs, softTimeoutMs).finally(() => {
           if (state.polling === task) state.polling = undefined

@@ -1,7 +1,7 @@
 /** Her tools over her calendar besides reading it (the preset's half of calendar.ts, mounted from preset.ts): reminders, daily plans, marking a stretch of days, and routines of her own. */
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { daysOf, repeatOf } from './calendar.js'
+import { dayKey, daysOf, repeatOf } from './calendar.js'
 import { formatCycleLine } from './cycle.js'
 import { stamp } from './render.js'
 import type {} from './index.js'
@@ -191,7 +191,7 @@ export function apply(ctx: Context) {
     },
     output: answer,
     async execute({ action, id, title, recipient, date, prior_days, duration_days, lead_days, remind_time, note, paused }) {
-      const today = new Date().toISOString().slice(0, 10)
+      const today = dayKey(new Date())
       if (action === 'list') {
         const items = kinCalendar.cycles()
         if (!items.length) return '眼下还没有登记周期事项。'

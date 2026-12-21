@@ -21,6 +21,8 @@ export interface CalendarRoutine {
   rule: string
   label?: string
   active: boolean
+  desiredActive?: boolean
+  frozen?: boolean
   recipient?: string
   recipientLabel?: string
   nextAt?: number
@@ -427,7 +429,8 @@ function RoutinesSection({ routines, recipients, onSaved }: {
                     <p className="kin-routine-title">
                       <span>{r.title}</span>
                       {r.recipientLabel ? <span className="kin-cal-who">{r.recipientLabel}</span> : null}
-                      {!r.active ? <span className="kin-tag">已暂停</span> : null}
+                      {r.frozen ? <span className="kin-tag">{r.desiredActive ? '解冻后恢复' : '解冻后保持暂停'}</span>
+                        : !r.active ? <span className="kin-tag">已暂停</span> : null}
                     </p>
                     <span className="kin-dim">
                       {r.label ?? r.rule}
@@ -435,9 +438,9 @@ function RoutinesSection({ routines, recipients, onSaved }: {
                     </span>
                   </div>
                   <div className="kin-routine-acts">
-                    <button type="button" role="switch" aria-checked={r.active} aria-label={r.active ? `暂停例行「${r.title}」` : `恢复例行「${r.title}」`}
+                    <button type="button" role="switch" aria-checked={r.desiredActive ?? r.active} aria-label={r.frozen ? `解冻后启用例行「${r.title}」` : r.active ? `暂停例行「${r.title}」` : `恢复例行「${r.title}」`}
                       className="kin-switch kin-switch-sm" disabled={Boolean(busy)}
-                      onClick={() => submit('toggle:' + r.id, { action: 'toggle', id: r.id, active: !r.active })} />
+                      onClick={() => submit('toggle:' + r.id, { action: 'toggle', id: r.id, active: !(r.desiredActive ?? r.active) })} />
                     <button type="button" className="kin-link" disabled={Boolean(busy)} onClick={() => startEdit(r)}>编辑</button>
                     <button type="button" className="kin-icon-btn" aria-label={`删除例行「${r.title}」`} disabled={Boolean(busy)}
                       onClick={() => submit('del:' + r.id, { action: 'delete', id: r.id })}><Close size={14} /></button>
@@ -531,7 +534,7 @@ function DayPage({ day, today, items, recipients, loading, go, talk, reload }: {
       payload.remindBeforeMinutes = Math.round(leadNum)
       payload.recipient = editing.recipient
     } else if (editing.entryKind === 'daily') {
-      if (editing.time) payload.at = `${editing.date}T${editing.time}`
+      payload.at = editing.time ? `${editing.date}T${editing.time}` : ''
       payload.remindBeforeMinutes = editing.time ? Math.round(leadNum) : 0
       payload.recipient = editing.recipient
     }

@@ -33,7 +33,7 @@ the same. Tombstones (`erased`) are left as erasure wrote them.
 
 **Where it applies.** The state document, while it carries the mark `evidence_refs: "trace"`: every
 save (`Mind._save`, the one writer of the document) keeps its references to `TRACE`, whichever
-section they were written into, and so do the wish archive and the exploration decision archive
+section they were written into, and so do the wish, concern and exploration decision archives
 when a record moves there. The mark is set and cleared only by `slim-evidence-refs` below, in the
 same revision as the references it slims or restores, so the mark and the shape of the document can
 never disagree. Without it the document is written exactly as before.
@@ -52,7 +52,7 @@ appraisal context and `read_affective_state`) and `Mind._view` (the wishes a con
 offered) give every reference as `TRACE`. The archive reads already showed ids only.
 
 **The migration.** `slim-evidence-refs` (host operator action) reads by default and writes nothing:
-how many references the document, the two archive tables and every table of `GROUPS` hold, how many
+how many references the document, the archive tables and every table of `GROUPS` hold, how many
 would be slimmed, what the undo would have to keep, and their size before and after. `--apply`
 slims the document and both archives in one recorded revision (history kind `slim-evidence-refs`)
 and sets the document's mark; then, group by group, it sets the group's mark in the first write
@@ -113,7 +113,7 @@ CREATE TABLE IF NOT EXISTS {MARKS}(
 SECTIONS = {"desires": ("mind_desire_archive", "desire"),
             "exploration_decisions": ("mind_exploration_decision_archive", "exploration-decision")}
 DOCUMENT = "state"
-# What the document and its two archives keep in the originals table; the tables below keep theirs
+# What the document and its archives keep in the originals table; the tables below keep theirs
 # under their own names.
 DOCUMENT_CONTAINERS = (DOCUMENT, *(container for _, container in SECTIONS.values()))
 
@@ -246,7 +246,16 @@ def _place(path):
 
 def _archives(conn):
     names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    return [(table, container) for table, container in SECTIONS.values() if table in names]
+    # Concerns already use state paths in existing stores. Keep the same key
+    # across archive and reopen, just as _place does for a live concern.
+    archives = [*SECTIONS.values(), ("mind_concern_archive", DOCUMENT)]
+    return [(table, container) for table, container in archives if table in names]
+
+
+def _archive_place(container, identifier, path):
+    if container == DOCUMENT:
+        return _place(("concerns", identifier, *path))
+    return container, identifier, dumps(list(path))
 
 
 def _installed(conn):
@@ -298,7 +307,7 @@ def _plan(conn, scope, state, *, undo):
             before += len(data)
             touched = False
             for path, items, index, ref in list(_refs(record)):
-                new = change(ref, (container, identifier, dumps(list(path))))
+                new = change(ref, _archive_place(container, identifier, path))
                 if new is not None:
                     items[index], touched = new, True
             if touched:
@@ -341,7 +350,7 @@ def _report(mind, document, plan, *, undo, **extra):
 
 
 def _run_document(mind, *, apply=False, undo=False):
-    """The document and its two archives: the dry run by default; `apply` slims and marks the
+    """The document and its archives: the dry run by default; `apply` slims and marks the
     document, `undo` expands and unmarks it. Either writes one recorded revision, or nothing when
     nothing is left to change."""
     scope = mind.scope.key()

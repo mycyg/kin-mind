@@ -32,16 +32,20 @@ export interface Rules {
   enabled: boolean; quietStart: number; quietEnd: number; maxPerDay: number; minGapMinutes: number; waitForReply: boolean; timeZone: string
 }
 
+type LocalRow = { rowKey?: string }
+type PersonDraft = Person & LocalRow & { nicknameText?: string }
+type DirectoryDraft = { people: PersonDraft[]; groups: (Group & LocalRow)[] }
+const splitNicknames = (text: string) => text.split(/[、,，\n]+/).map((s) => s.trim()).filter(Boolean).slice(0, 8)
+
 export function People() {
   const { data, error, reload } = useApi<Directory>('api/kin/people')
   const impressions = useApi<ImpressionsResponse>('api/kin/impressions')
-  const [draft, setDraft] = useState<Pick<Directory, 'people' | 'groups'> | undefined>(() => (data ? { people: data.people, groups: data.groups } : undefined))
+  const [draft, setDraft] = useState<DirectoryDraft | undefined>(data)
   const [saving, setSaving] = useState(false)
   const [state, setState] = useState<string>()
-  const synced = useRef(data)
+  const dirty = useRef(0)
   useEffect(() => {
-    if (data && data !== synced.current) {
-      synced.current = data
+    if (data && !dirty.current) {
       setDraft({ people: data.people, groups: data.groups })
     }
   }, [data])
@@ -58,36 +62,57 @@ export function People() {
   }
 
   const platforms = Object.keys(PLATFORMS)
-  const person = (index: number, change: Partial<Person>) => {
+  const edit = (update: (now: DirectoryDraft) => DirectoryDraft) => {
+    dirty.current++
     setState(undefined)
-    setDraft((now) => (now ? { ...now, people: now.people.map((p, i) => (i === index ? { ...p, ...change } : p)) } : now))
+    setDraft((now) => now && update(now))
+  }
+  const person = (index: number, change: Partial<PersonDraft>) => {
+    edit((now) => ({ ...now, people: now.people.map((p, i) => (i === index ? { ...p, ...change } : p)) }))
   }
   const group = (index: number, change: Partial<Group>) => {
-    setState(undefined)
-    setDraft((now) => (now ? { ...now, groups: now.groups.map((g, i) => (i === index ? { ...g, ...change } : g)) } : now))
+    edit((now) => ({ ...now, groups: now.groups.map((g, i) => (i === index ? { ...g, ...change } : g)) }))
   }
   const isAdopted = (stranger: Stranger) => (stranger.kind === 'group'
     ? draft.groups.some((g) => g.chats[stranger.transport] === stranger.chat)
     : draft.people.some((p) => p.accounts[stranger.transport] === stranger.sender))
   const adopt = (stranger: Stranger) => {
-    setState(undefined)
-    setDraft((now) => {
-      if (!now) return now
+    edit((now) => {
       if (stranger.kind === 'group') {
         if (now.groups.some((g) => g.chats[stranger.transport] === stranger.chat)) return now
-        return { ...now, groups: [...now.groups, { name: '', chime: false, chats: { [stranger.transport]: stranger.chat } }] }
+        return { ...now, groups: [...now.groups, { rowKey: crypto.randomUUID(), name: '', chime: false, chats: { [stranger.transport]: stranger.chat } }] }
       }
       if (now.people.some((p) => p.accounts[stranger.transport] === stranger.sender)) return now
-      return { ...now, people: [...now.people, { name: stranger.senderName ?? '', proactive: false, accounts: { [stranger.transport]: stranger.sender } }] }
+      return { ...now, people: [...now.people, { rowKey: crypto.randomUUID(), name: stranger.senderName ?? '', proactive: false, accounts: { [stranger.transport]: stranger.sender } }] }
     })
   }
   const save = () => {
     if (saving) return
     setSaving(true)
     setState(undefined)
-    void api('api/kin/people', draft)
-      .then(() => {
-        setState('saved')
+    const submitted = dirty.current
+    const people = draft.people.map(({ rowKey, nicknameText, ...entry }) => {
+      if (nicknameText === undefined) return entry
+      const nicknames = splitNicknames(nicknameText)
+      return { ...entry, nicknames: nicknames.length ? nicknames : undefined }
+    })
+    const groups = draft.groups.map(({ rowKey, ...entry }) => entry)
+    void api<Pick<Directory, 'people' | 'groups'>>('api/kin/people', { people, groups })
+      .then(saved => {
+        // Host preserves submission order. Match those positions only against the submitted snapshot.
+        const ids = new Map<string, string>()
+        for (const kind of ['people', 'groups'] as const) {
+          draft[kind].forEach(({ id, rowKey }, i) => {
+            if (!id && rowKey) ids.set(rowKey, saved[kind][i]!.id!)
+          })
+        }
+        const assignId = <T extends LocalRow,>(entry: T) =>
+          entry.rowKey && ids.has(entry.rowKey) ? { ...entry, id: ids.get(entry.rowKey) } : entry
+        if (ids.size) setDraft(now => now && { people: now.people.map(assignId), groups: now.groups.map(assignId) })
+        if (dirty.current === submitted) {
+          dirty.current = 0
+          setState('saved')
+        }
         invalidateApi('api/kin/people')
         invalidateApi('api/kin/contact')
         invalidateApi('api/kin/calendar')
@@ -116,13 +141,13 @@ export function People() {
       <p className="kin-hint">填上每个人在各个平台上的账号，她就认得是谁在说话。群里只有 @ 她时她才回话，除非你让她可以插话。微信群暂时认不出 @ 她，只能靠插话。</p>
       <ul className="kin-list">
         {draft.people.map((entry, index) => (
-          <li key={entry.id ?? 'new' + index} className="kin-person">
+          <li key={entry.rowKey ?? entry.id} className="kin-person">
             <div className="kin-person-head">
               <input className="kin-field" value={entry.name} placeholder={entry.id === OWNER ? '你的名字（她这样叫你）' : '名字'}
                 aria-label="名字" onChange={(event) => person(index, { name: event.target.value })} />
               {entry.id === OWNER ? <span className="kin-tag">你</span> : (
                 <button type="button" className="kin-icon-btn" aria-label="不再认识这个人"
-                  onClick={() => setDraft((now) => (now ? { ...now, people: now.people.filter((_, i) => i !== index) } : now))}><Close size={14} /></button>
+                  onClick={() => edit((now) => ({ ...now, people: now.people.filter((_, i) => i !== index) }))}><Close size={14} /></button>
               )}
             </div>
             <div className="kin-accounts">
@@ -134,10 +159,12 @@ export function People() {
             </div>
             <div className="kin-accounts">
               <label><span>外号/称号</span>
-                <input className="kin-field" value={(entry.nicknames ?? []).join('、')} placeholder="顿号或逗号分隔，如：外号1、外号2"
-                  onChange={(event) => {
-                    const list = event.target.value.split(/[、,，\n]+/).map((s) => s.trim()).filter(Boolean).slice(0, 8)
-                    person(index, { nicknames: list.length ? list : undefined })
+                <input className="kin-field" value={entry.nicknameText ?? entry.nicknames?.join('、') ?? ''} placeholder="顿号或逗号分隔，如：外号1、外号2"
+                  onChange={(event) => person(index, { nicknameText: event.target.value })}
+                  onBlur={() => {
+                    if (entry.nicknameText === undefined) return
+                    const normalized = splitNicknames(entry.nicknameText).join('、')
+                    if (normalized !== entry.nicknameText) person(index, { nicknameText: normalized })
                   }} /></label>
               {draft.people
                 .filter((other) => other.id && other.id !== entry.id)
@@ -173,12 +200,12 @@ export function People() {
           </li>
         ))}
         {draft.groups.map((entry, index) => (
-          <li key={entry.id ?? 'group' + index} className="kin-person">
+          <li key={entry.rowKey ?? entry.id} className="kin-person">
             <div className="kin-person-head">
               <input className="kin-field" value={entry.name} placeholder="群名" aria-label="群名" onChange={(event) => group(index, { name: event.target.value })} />
               <span className="kin-tag">群</span>
               <button type="button" className="kin-icon-btn" aria-label="不再认识这个群"
-                onClick={() => setDraft((now) => (now ? { ...now, groups: now.groups.filter((_, i) => i !== index) } : now))}><Close size={14} /></button>
+                onClick={() => edit((now) => ({ ...now, groups: now.groups.filter((_, i) => i !== index) }))}><Close size={14} /></button>
             </div>
             <div className="kin-accounts">
               {platforms.map((platform) => (
@@ -209,8 +236,8 @@ export function People() {
         </div>
       ) : null}
       <div className="kin-row-end">
-        <button type="button" className="kin-link" onClick={() => setDraft((now) => (now ? { ...now, people: [...now.people, { name: '', proactive: false, accounts: {} }] } : now))}>加一个人</button>
-        <button type="button" className="kin-link" onClick={() => setDraft((now) => (now ? { ...now, groups: [...now.groups, { name: '', chime: false, chats: {} }] } : now))}>加一个群</button>
+        <button type="button" className="kin-link" onClick={() => edit((now) => ({ ...now, people: [...now.people, { rowKey: crypto.randomUUID(), name: '', proactive: false, accounts: {} }] }))}>加一个人</button>
+        <button type="button" className="kin-link" onClick={() => edit((now) => ({ ...now, groups: [...now.groups, { rowKey: crypto.randomUUID(), name: '', chime: false, chats: {} }] }))}>加一个群</button>
         <span className={isError ? 'kin-error' : 'kin-dim'}>{saving ? '保存中…' : state === 'saved' ? '记住啦' : state ?? ''}</span>
         <button type="button" className="kin-btn" data-primary="" disabled={saving} onClick={save}>{saving ? '保存中…' : '保存'}</button>
       </div>

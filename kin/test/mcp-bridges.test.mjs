@@ -527,13 +527,13 @@ function fixture(t, initial, provider, environment) {
     requests.push(entry)
     const schema = remote.schema
     await remote.pause?.(entry)
-    if (remote.failure) return remote.failure()
-    if (body.method === 'initialize') return Response.json({ result: {} }, { headers: { 'Mcp-Session-Id': 'mock-' + ++session } })
+    if (remote.failure) return remote.failure(body)
+    if (body.method === 'initialize') return Response.json({ jsonrpc: '2.0', id: body.id, result: {} }, { headers: { 'Mcp-Session-Id': 'mock-' + ++session } })
     if (body.method === 'notifications/initialized') return new Response(null, { status: 202 })
-    if (body.method === 'tools/list') return Response.json({ result: { tools: [
+    if (body.method === 'tools/list') return Response.json({ jsonrpc: '2.0', id: body.id, result: { tools: [
       { name: 'read', description: 'read ' + schema, inputSchema: { type: 'object', properties: { value: { type: schema } } } },
     ] } })
-    return Response.json({ result: { content: [{ type: 'text', text: 'response ' + entry.session }] } })
+    return Response.json({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: 'response ' + entry.session }] } })
   })
   const ctx = {
     get: name => name === 'credentials' ? provider : name === 'launchEnvironment' ? environment : undefined,
@@ -868,7 +868,7 @@ describe('host bridge credentials and published definitions', () => {
     for (const failure of [
       () => { throw Error('hidden transport') },
       () => new Response('hidden body', { status: 403 }),
-      () => Response.json({ error: { message: 'hidden rpc' } }),
+      body => Response.json({ jsonrpc: '2.0', id: body.id, error: { message: 'hidden rpc' } }),
       () => new Response('hidden malformed'),
     ]) {
       f.remote.failure = failure
@@ -878,9 +878,92 @@ describe('host bridge credentials and published definitions', () => {
     }
     f.remote.failure = undefined
     await f.reload()
-    f.remote.failure = () => Response.json({ result: { content: [{ type: 'text', text: 'hidden' }], isError: true } })
+    f.remote.failure = body => Response.json({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: 'hidden' }], isError: true } })
     const out = await f.service.callTool('meter', 'read', {})
     assert.equal(out.isError, true)
     assert.doesNotMatch(JSON.stringify(out), /hidden/)
   })
+})
+
+it('discovers a stateless paged service once and keeps the whole catalog when a cursor repeats', async () => {
+  const configs = bridgesMod.normalizeBridges([{ id: 'demo', url: 'https://demo.invalid', enabled: true }])
+  const methods = []
+  let repeat = false
+  const client = new bridgesMod.StreamableMcpClient(() => configs, () => {}, async (_, init) => {
+    const { method, id, params } = JSON.parse(init.body)
+    methods.push(method)
+    if (id === undefined) return new Response(null, { status: 202 })
+    const result = method === 'initialize' ? {} : method === 'tools/list'
+      ? { tools: [{ name: params.cursor ? 'second' : 'first' }], nextCursor: !params.cursor || repeat ? 'page2' : undefined }
+      : { content: [{ type: 'text', text: 'ok' }] }
+    return Response.json({ jsonrpc: '2.0', id, result })
+  })
+  assert.deepEqual((await client.discoverAll())[0].tools.map(t => t.name), ['first', 'second'])
+  assert.equal((await client.callTool('demo', 'second', {})).content[0].text, 'ok')
+  repeat = true
+  assert.deepEqual(await client.discoverAll(true), [])
+  assert.deepEqual(client.statuses()[0].toolNames, ['first', 'second'])
+  assert.equal(methods.filter(m => m === 'initialize').length, 1)
+  assert.equal(methods.filter(m => m === 'tools/list').length, 4)
+})
+
+it('retries initialization but never replays a submitted call or accepts progress or other request IDs', async () => {
+  const configs = bridgesMod.normalizeBridges([{ id: 'demo', url: 'https://demo.invalid', enabled: true }])
+  const progress = 'data: {"jsonrpc":"2.0","method":"notifications/progress"}\n\n'
+  const sse = text => new Response(text, { headers: { 'content-type': 'text/event-stream' } })
+  let calls = 0, starts = 0
+  const client = new bridgesMod.StreamableMcpClient(() => configs, () => {}, async (_, init) => {
+    const { method, id } = JSON.parse(init.body)
+    if (method === 'initialize') {
+      if (!starts++) throw Error('unavailable')
+      return Response.json({ jsonrpc: '2.0', id, result: {} })
+    }
+    if (!id) return new Response(null, { status: 202 })
+    const result = { content: [{ type: 'text', text: 'done' }] }
+    if (++calls === 1) throw Error('disconnect')
+    if (calls === 2) return sse(progress)
+    if (calls === 3) return new Response('')
+    if (calls === 4) return Response.json({ jsonrpc: '2.0', id: id + 1, result })
+    return sse('data: ' + JSON.stringify({ jsonrpc: '2.0', id, result }) + '\n\n' + progress)
+  })
+  for (let i = 1; i <= 4; i++) {
+    const res = await client.callTool('demo', 'write', {})
+    assert.equal(res.isError, true)
+    assert.match(res.content[0].text, /结果未知/)
+    assert.equal(calls, i)
+  }
+  assert.equal((await client.callTool('demo', 'write', {})).content[0].text, 'done')
+})
+
+it('backs off failed background snapshots without delaying direct tool calls', async () => {
+  const configs = bridgesMod.normalizeBridges([{ id: 'demo', url: 'https://demo.invalid', background }])
+  let now = 1000, calls = 0
+  const client = new bridgesMod.StreamableMcpClient(() => configs, () => {}, async (_, init) => {
+    const { id, method } = JSON.parse(init.body)
+    if (method === 'tools/call') { calls++; throw Error('offline') }
+    return Response.json({ jsonrpc: '2.0', id, result: {} })
+  }, () => now)
+  await client.backgroundSnapshot()
+  await client.backgroundSnapshot()
+  assert.equal(calls, 1)
+  await client.callTool('demo', 'read', {})
+  assert.equal(calls, 2)
+  now += 2100
+  await client.backgroundSnapshot()
+  now += 2100
+  await client.backgroundSnapshot()
+  assert.equal(calls, 3)
+})
+
+it('continues discovery beyond one thousand advancing cursors', async () => {
+  const configs = bridgesMod.normalizeBridges([{ id: 'demo', url: 'https://demo.invalid', enabled: true }])
+  const client = new bridgesMod.StreamableMcpClient(() => configs, () => {}, async (_, init) => {
+    const { id, method, params } = JSON.parse(init.body)
+    if (id === undefined) return new Response(null, { status: 202 })
+    const page = Number(params?.cursor ?? 0)
+    const result = method !== 'tools/list' ? {} : page < 1001
+      ? { tools: [], nextCursor: String(page + 1) } : { tools: [{ name: 'last' }] }
+    return Response.json({ jsonrpc: '2.0', id, result })
+  })
+  assert.deepEqual((await client.discoverAll())[0].tools.map(t => t.name), ['last'])
 })

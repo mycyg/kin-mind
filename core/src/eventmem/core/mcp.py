@@ -48,7 +48,7 @@ def create_mcp(engine, *, instructions=DEFAULT_INSTRUCTIONS):
         """按问题召回当前作用域的记忆，返回来源引用与原文读取入口；按当前上下文需要选择 budget。"""
         # The tool's request has no purpose field: what a chat model recalls is experience.
         # `history` reaches earlier states of it, never role configuration or self-claims.
-        return engine.recall(RecallRequest(**request.model_dump()))
+        return engine.recall(RecallRequest(**request.model_dump(exclude_unset=True)))
 
     @server.tool()
     def read_memory(

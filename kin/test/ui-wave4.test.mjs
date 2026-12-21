@@ -232,11 +232,14 @@ let calendarMod
 let workMod
 let settingsMod
 let peopleMod
-let contactMod
+let contactMod, hostContact
 let channelsMod
 let nowMod
 
 before(async () => {
+  await build({ entryPoints: [join(kinRoot, 'src/contact/index.ts')], outfile: join(outDir, 'host.js'),
+    bundle: true, platform: 'node', format: 'esm', packages: 'external' })
+  hostContact = (await import(pathToFileURL(join(outDir, 'host.js')).href)).contact
   const reactPath = join(tempRoot, 'fake-react.mjs')
   writeFileSync(reactPath, FAKE_REACT_SOURCE)
   await build({
@@ -525,6 +528,33 @@ describe('Wave 4 UI: World summary, Memes, Calendar routines/edit, WindowNotes, 
     app.unmount()
   })
 
+  it('shows and changes the intended routine state while the scheduler stays frozen', async () => {
+    const today = calendarMod.dayKey(new Date())
+    const routine = { id: 'daily', title: '晨间计划', rule: 'daily 08:00', active: false, frozen: true, desiredActive: true }
+    const posted = []
+    globalThis.fetch = async (_, init) => {
+      if (init?.method === 'POST') {
+        const body = JSON.parse(init.body)
+        posted.push(body.active)
+        routine.desiredActive = body.active
+      }
+      return Response.json({ items: [], partial: false, routines: [routine] })
+    }
+    const app = fakeReact.mount(() => fakeReact.jsx(calendarMod.CalendarView, { go() {}, day: today, talk() {} }))
+    await app.flush()
+    const toggle = () => findOne(app.tree, n => n.props.role === 'switch' && n.props['aria-label'].includes('晨间计划'))
+    assert.ok(toggle().props['aria-checked'])
+    assert.match(textOf(app.tree), /解冻后恢复/)
+    toggle().props.onClick()
+    await app.flush()
+    assert.equal(toggle().props['aria-checked'], false)
+    assert.match(textOf(app.tree), /解冻后保持暂停/)
+    toggle().props.onClick()
+    await app.flush()
+    assert.deepEqual(posted, [false, true])
+    app.unmount()
+  })
+
   it('CalendarView supports routines CRUD/toggle and in-place entry editing', async () => {
     const today = calendarMod.dayKey(new Date())
     const posts = []
@@ -536,7 +566,7 @@ describe('Wave 4 UI: World summary, Memes, Calendar routines/edit, WindowNotes, 
       if (url.startsWith('api/kin/calendar')) {
         return {
           ok: true, status: 200, json: async () => ({
-            items: [{ id: 'd-item', kind: 'daily', daily: 'daily-1', title: '读半小时书', at: today, done: false }],
+            items: [{ id: 'd-item', kind: 'daily', daily: 'daily-1', title: '读半小时书', at: today + 'T10:30:00', remindBeforeMinutes: 15, done: false }],
             partial: false,
             routines: [{ id: 'rt-1', title: '早起拉伸', rule: 'FREQ=DAILY;BYHOUR=8;BYMINUTE=0', label: '每天 08:00', active: true, recipient: 'own', recipientLabel: 'Kin 自己' }],
           }),
@@ -568,6 +598,10 @@ describe('Wave 4 UI: World summary, Memes, Calendar routines/edit, WindowNotes, 
     // In-place edit on daily entry.
     findOne(app.tree, (n) => n.props['aria-label'] === '编辑「读半小时书」').props.onClick()
     await app.flush()
+    const time = findOne(app.tree, (n) => n.props['aria-label'] === '编辑时间')
+    assert.ok(time.props.value)
+    time.props.onChange({ target: { value: '' } })
+    await app.flush()
     findOne(app.tree, (n) => n.props['aria-label'] === '编辑标题').props.onChange({ target: { value: '读一小时书' } })
     await app.flush()
     findButton(app.tree, '保存').props.onClick()
@@ -576,6 +610,8 @@ describe('Wave 4 UI: World summary, Memes, Calendar routines/edit, WindowNotes, 
     assert.equal(posts[2].id, 'daily-1')
     assert.equal(posts[2].entryKind, 'daily')
     assert.equal(posts[2].title, '读一小时书')
+    assert.equal(posts[2].at, '')
+    assert.equal(posts[2].remindBeforeMinutes, 0)
     app.unmount()
   })
 
@@ -861,5 +897,45 @@ describe('Wave 4 UI: World summary, Memes, Calendar routines/edit, WindowNotes, 
       { action: 'dismiss', id: 'del-2' },
     ])
     cApp.unmount()
+  })
+
+  it('distinguishes unconfirmed delivery, partial receipts and cancellation without changing available actions', async () => {
+    const accepted = { state: 'accepted' }, unknown = { state: 'unknown' }
+    const deliveries = [
+      { state: 'unknown', sent: [unknown] },
+      { state: 'needs-review', sent: [unknown] },
+      { state: 'needs-review', sent: [accepted, unknown] },
+      { state: 'cancelled', sent: [unknown], withdrawn: true },
+      { state: 'cancelled', sent: [], reason: '平台拒收' },
+      { state: 'cancelled', sent: [accepted], withdrawn: true },
+    ].map((delivery, i) => ({ ...delivery, id: 'fixture-' + i, kind: 'contact', name: '示例', at: '2026-01-01T10:00:00Z' }))
+    const routes = new Map()
+    const ledger = Object.fromEntries(deliveries.map((d, index) => [d.id, {
+      ...d, transport: 'feishu', recipient: 'person:person_a',
+      parts: Array.from({ length: index === 5 ? 2 : Math.max(1, d.sent.length) }, () => ({ text: 'sample' })),
+    }]))
+    hostContact({
+      load: (name, fallback) => name === 'deliveries.json' ? ledger : fallback,
+      ready: Promise.resolve(), save() {}, introduce() {}, log() {}, conversations: () => ({}),
+      route: (name, handlers) => routes.set(name, handlers), heartbeat: { every() {} },
+      ctx: { inject() {}, effect() {}, provide() {} }, mind: { call: async () => ({}) },
+    })
+    const response = await routes.get('/api/kin/contact').GET()
+    assert.equal(response.deliveries[5].partCount, 2)
+    assert.ok(!('parts' in response.deliveries[5]))
+    globalThis.fetch = async () => Response.json(response)
+    const app = fakeReact.mount(() => fakeReact.jsx(contactMod.Contact, {}))
+    await app.flush()
+    const rows = findAll(app.tree, n => n.props.className === 'kin-sent-row')
+    assert.equal(rows.length, 6)
+    assert.match(textOf(rows[0]), /结果待核对.*重试取消/)
+    assert.match(textOf(rows[1]), /结果待核对.*忽略/)
+    assert.doesNotMatch(textOf(rows[1]), /部分|重试/)
+    assert.match(textOf(rows[2]), /已确认部分送达.*其余结果待核对.*忽略/)
+    assert.match(textOf(rows[3]), /已取消后续发送.*结果待核对/)
+    assert.doesNotMatch(textOf(rows[3]), /未发出|没发出/)
+    assert.match(textOf(rows[4]), /未发出/)
+    assert.match(textOf(rows[5]), /已确认部分送达.*已取消后续发送/)
+    app.unmount()
   })
 })

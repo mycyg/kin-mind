@@ -106,6 +106,15 @@ const local = await bundle('local', "export * from './steward/orchestrator.ts'\n
       'export function spawnSync(bin, args, opts) {',
       "  assert.equal(bin, '/bin/ps')",
       native ? '  return cp.spawnSync(bin, args, opts)' : [
+        "  if (args[0] === '-e') {",
+        "    assert.deepEqual(args, ['-e', '-o', 'pid=,pgid=,lstart='])",
+        "    const rows = ['1 1 Mon Jan 01 00:00:00 2024']",
+        "    for (const id of children.keys()) {",
+        "      const row = spawnSync(bin, ['-g', id], opts)",
+        "      if (row.stdout) rows.push(row.stdout)",
+        "    }",
+        "    return { status: 0, stdout: rows.join('\\n') }",
+        "  }",
         '  const child = children.get(args[1])',
         '  assert.ok(child)',
         "  if (child.exitCode !== null || child.signalCode) {",
@@ -1319,6 +1328,11 @@ test('#33 restart forgets uncreated reservations, rolls back T3 and quarantines 
   const f = repository(t)
   const [a, b, stage] = await f.slots()
   const records = join(f.data, 'swarm-state/active-worktrees.json')
+  const zeroBirth = structuredClone(f.manager.list())
+  zeroBirth[0].wtDirStat.birthtimeNs = '0'
+  const synthetic = join(f.data, 'synthetic')
+  save(join(synthetic, 'swarm-state/active-worktrees.json'), zeroBirth)
+  assert.equal(kin.readActiveWorktreesStrict(synthetic)[0].wtDirStat.birthtimeNs, '0')
   const ghost = { ...a, state: 'creating', runId: 'absent', wtDir: join(dirname(a.wtDir), 'wt-absent'), slotOrder: 3 }
   delete ghost.worktreeAdminDir
   save(records, [...f.manager.list(), ghost])
@@ -4453,4 +4467,32 @@ test('Hive applies claude-cli desensitization and neutral framing only to claude
   assert.equal('files' in claudeAsk.inputSchema.properties, true)
   assert.doesNotMatch(JSON.stringify(claudeTools), /[\u4e00-\u9fff]|wechat/i)
   assert.equal('wechat' in codexAsk.inputSchema.properties, true)
+})
+
+test('interactive file search accepts one file and skips dependencies without pruning the build baseline', t => {
+  const { boundary, ws } = fixture(t)
+  for (const name of ['node_modules', '.venv', '__pycache__', 'build', 'dist']) put(join(ws, name, 'sample.txt'), 'needle')
+  const matches = kin.workSearchFiles({ grep: 'needle' }, boundary)
+  assert.deepEqual(matches.map(hit => hit.path).sort(), ['build/sample.txt', 'dist/sample.txt'])
+  assert.deepEqual(kin.workSearchFiles({ path: 'build/sample.txt', grep: 'needle' }, boundary),
+    [{ path: 'sample.txt', line: 1, text: 'needle' }])
+  put(join(ws, 'large.txt'), 'a'.repeat(8 * 1024 * 1024 + 1))
+  assert.equal(kin.workSearchFiles({ path: 'large.txt', grep: 'needle' }, boundary)[0].truncated, true)
+  assert.ok(kin.workSearchFiles({}, boundary, undefined, 'baseline').some(hit => hit.path === 'node_modules/sample.txt'))
+})
+
+test('search decodes cross-block lines, bounds many matches and responds to cancellation while reading', async t => {
+  const { boundary, ws } = fixture(t)
+  const path = 'chunks.txt'
+  put(join(ws, path), 'x'.repeat(65532) + '\r\n跨块命中\r\n' + 'x'.repeat(150000))
+  assert.deepEqual(await kin.interactiveSearch({ path, grep: '跨块' }, boundary), [{ path, line: 2, text: '跨块命中' }])
+  const controller = new AbortController()
+  const result = kin.interactiveSearch({ path, grep: 'missing' }, boundary, controller.signal)
+  controller.abort()
+  await assert.rejects(result, { name: 'AbortError' })
+  put(join(ws, path), 'hit\n'.repeat(200000))
+  const hits = await kin.interactiveSearch({ path, grep: 'hit' }, boundary)
+  assert.ok(hits.length < 10000)
+  assert.equal(hits.at(-1).truncated, true)
+  assert.match(hits.at(-1).text, /截断/)
 })

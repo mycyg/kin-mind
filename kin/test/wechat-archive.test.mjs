@@ -4,6 +4,7 @@ import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { Server } from 'node:http'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { pathToFileURL } from 'node:url'
@@ -673,6 +674,7 @@ it('routes settings reads and writes, reschedules polling live, and invalidates 
   const args = { convId: conv, start: '2026-03-01', end: '2026-03-02' }
   assert.equal((await request('backfill', args)).report.messages_added, 1)
   assert.equal(calls.at(-1).args.conv_id, conv)
+  assert.equal(await service.pulseSnapshot(), null)
   assert.equal((await request('purge', { eventId: event.event_id })).purged, true)
   assert.deepEqual(calls.find((c) => c.action.endsWith('purge')).args, { event_id: event.event_id })
   assert.equal(await service.pulseSnapshot(), null)
@@ -1121,8 +1123,10 @@ for src in plain.rglob('*.db'):
 
 it('reopens the migrated SQLCipher archive and clears the verified key without a network listener', async t => {
   const { service, req, keyHex, memory, logs, legacy } = await realArchive(t)
-  const recent = await service.query({ op: 'search', query: '联调验证' })
+  const recent = await service.query({ op: 'search', query: '联调验证', record_observation: true })
   assert.match(JSON.stringify(recent), /近期联调验证方案/)
+  assert.ok(recent.source_ids.length)
+  assert.deepEqual(recent.source_ids, recent.observations.map(row => row.source_id))
   const ancient = await service.query({ op: 'search', query: '远古合成', include_history: true })
   assert.equal(ancient.history_scanned, true)
   assert.equal(ancient.hits.length, 1)
@@ -1196,4 +1200,152 @@ it('hydrates pulse from status on cold boot, exposes syncing flag, and still inv
   // Mutations still invalidate pulse even though status returns a pulse payload from Core.
   await request('tier', { convId: conv, tier: 'query' })
   assert.equal(await cold.pulseSnapshot(), null)
+})
+
+it('refreshes disabled credentials, exposes a recovery form without the missing key and still rejects damaged config', async t => {
+  const { request, memory, file } = fixture(t)
+  await request('config', { enabled: false, keyHex: 'synthetic', dbDir: 'sample' })
+  assert.equal((await request('reload', {})).config.hasKey, true)
+  memory.clear()
+  assert.equal((await request('reload', {})).config.hasKey, false)
+  await assert.rejects(request('config'), /凭据/)
+  const { config } = await request('config?allowMissingKey=1')
+  assert.equal(config.dbDir, 'sample')
+  assert.equal(config.hasKey, false)
+  assert.match(config.credentialError, /凭据/)
+  assert.ok(!('keyRef' in config) && !('keyHex' in config))
+  assert.equal((await request('config', { keyHex: 'new-sample' })).config.hasKey, true)
+  writeFileSync(file('wechat-archive.json'), '{')
+  await assert.rejects(request('reload', {}), /损坏/)
+  await assert.rejects(request('config?allowMissingKey=1'), /损坏/)
+})
+
+it('keeps warnings separate, reports redacted failure details and checks both event revisions', async t => {
+  const { request, host, calls, logs } = fixture(t)
+  await request('config', { keyHex: 'synthetic-secret' })
+  await request('event/update', { eventId: 'a', status: 'archived', expectedRevision: 2 })
+  assert.equal(calls.at(-2).args.expected_revision, 2)
+  await request('event/merge', { targetEventId: 'a', sourceEventIds: ['b'], expectedRevision: 3 })
+  assert.equal(calls.at(-2).args.expected_revision, 3)
+  host.mind.call = async () => ({ last_error: '图片摘要暂不可用' })
+  const { status } = await request('status')
+  assert.equal(status.last_error, null)
+  assert.deepEqual(status.warnings, ['图片摘要暂不可用'])
+  host.mind.call = async () => ({ last_error: '读取失败 synthetic-secret' })
+  assert.equal((await request('status')).status.last_error, '读取失败 [已隐藏]')
+  host.mind.call = async () => { throw Error('Event revision conflict synthetic-secret') }
+  await assert.rejects(request('event/update', { eventId: 'a', expectedRevision: 2 }), { status: 409 })
+  await assert.rejects(request('event/merge', { targetEventId: 'a', sourceEventIds: ['b'], expectedRevision: 3 }), { status: 409 })
+  host.mind.call = async action => {
+    if (action === 'wechat-archive-query') return { event: { revision: 4 } }
+    throw Error('mind wechat-archive-event-update failed: ValueError')
+  }
+  await assert.rejects(request('event/update', { eventId: 'a', expectedRevision: 3 }), { status: 409 })
+  await assert.rejects(request('event/update', { eventId: 'a', expectedRevision: 4 }), /操作 event-update 失败/)
+  assert.match(logs.join(' '), /revision conflict/)
+  assert.doesNotMatch(logs.join(' '), /synthetic-secret/)
+})
+
+it('retains both path preferences but never lets an empty export path fall back to the previous directory', async t => {
+  const { file, request, calls } = fixture(t)
+  const dbDir = file('old')
+  mkdirSync(join(dbDir, 'export'), { recursive: true })
+  writeFileSync(join(dbDir, 'export', 'wechat.db'), 'old data')
+  await request('config', { dbDir, dbPath: 'saved.db', adapter: 'wx4_dir', maxDurationSec: 95, maxAsrPerTick: 0, maxVisionPerTick: 4 })
+  await request('status')
+  const core = () => calls.at(-1).args.config
+  assert.deepEqual([core().db_dir, core().db_path], [dbDir, ''])
+  for (const adapter of ['wxr_sqlite', 'moect_sqlite']) {
+    const { config } = await request('config', { adapter, dbPath: '' })
+    assert.equal(config.dbDir, dbDir)
+    await request('status')
+    assert.deepEqual([core().db_dir, core().db_path], ['', ''])
+    assert.deepEqual([core().max_duration_sec, core().max_asr_per_tick, core().max_vision_per_tick], [95, 0, 4])
+  }
+  assert.equal(JSON.parse(readFileSync(file('wechat-archive.json'))).dbDir, dbDir)
+})
+
+it('keeps commas in historical warnings and preserves real file digests outside diagnostics', async t => {
+  const { request, host, service } = fixture(t)
+  const key = 'ac'.repeat(32), digest = 'be'.repeat(32)
+  await request('config', { enabled: true, keyHex: key })
+  for (const warning of ['事件整理未处理任何片段，已保留待整理内容', '整理期间事件已变更，本批未提交']) {
+    host.mind.call = async () => ({ last_error: warning, warnings: [] })
+    const legacy = (await request('status')).status
+    assert.equal(legacy.last_error, null)
+    assert.deepEqual(legacy.warnings, [warning])
+    host.mind.call = async () => ({ warnings: [warning], last_error: '读取失败 ' + digest })
+    const current = (await request('status')).status
+    assert.equal(current.last_error, '读取失败 [已隐藏]')
+    assert.deepEqual(current.warnings, [warning])
+  }
+  host.mind.call = async () => ({ messages: [{ text: digest + ' ' + key }] })
+  assert.equal((await service.query({ op: 'thread' })).messages[0].text, digest + ' [已隐藏]')
+})
+
+it('passes original observation IDs through scoped WeChat results and exploration receipts in memory', async t => {
+  let handle
+  t.mock.method(Server.prototype, 'listen', function (_port, _host, ready) {
+    handle = this.listeners('request')[0]
+    this.address = () => ({ port: 1234 })
+    ready()
+    return this
+  })
+  const { enable, service, host } = fixture(t)
+  await enable()
+  const access = await service.issueScopedAccess('sample', { recordReceipts: true })
+  const source_ids = ['source-one', 'source-two']
+  host.mind.call = async () => ({ messages: thread, source_ids, observations: [{ targets: ['internal'] }] })
+  let response
+  await handle({
+    method: 'POST', url: '/query', headers: { authorization: 'Bearer ' + access.token },
+    async *[Symbol.asyncIterator]() { yield Buffer.from(JSON.stringify({ op: 'thread', conv_id: conv })) },
+  }, {
+    writeHead(status) { assert.equal(status, 200) },
+    end(body) { response = JSON.parse(body) },
+  })
+  assert.deepEqual(response.source_ids, source_ids)
+  assert.equal(response.observations, undefined)
+  assert.deepEqual(access.receipts()[0].source_ids, source_ids)
+  access.revoke()
+})
+
+it('records observation receipts for event-only file_context and list queries', async t => {
+  let handle
+  t.mock.method(Server.prototype, 'listen', function (_port, _host, ready) {
+    handle = this.listeners('request')[0]
+    this.address = () => ({ port: 1235 })
+    ready()
+    return this
+  })
+  const { enable, service, host } = fixture(t)
+  await enable()
+  const access = await service.issueScopedAccess('sample-receipts', { recordReceipts: true })
+  const invoke = async body => {
+    let response
+    await handle({
+      method: 'POST', url: '/query', headers: { authorization: 'Bearer ' + access.token },
+      async *[Symbol.asyncIterator]() { yield Buffer.from(JSON.stringify(body)) },
+    }, {
+      writeHead(status) { assert.equal(status, 200) },
+      end(raw) { response = JSON.parse(raw) },
+    })
+    return response
+  }
+  host.mind.call = async (_action, args) => {
+    if (args.op === 'file_context') return { events: [event], matches: [], source_ids: ['src-event-only'] }
+    if (args.op === 'list') return { conversations: [{ conv_id: conv, display_name: '排版' }], source_ids: ['src-list-only'] }
+    return {}
+  }
+  const fcRes = await invoke({ op: 'file_context', file_name: '稿件.pdf' })
+  const listRes = await invoke({ op: 'list' })
+  assert.equal(fcRes.locator, 'wechat://event/' + event.event_id)
+  assert.equal(listRes.locator, undefined)
+  const receipts = access.receipts()
+  assert.equal(receipts.length, 2)
+  assert.equal(receipts[0].locator, 'wechat://event/' + event.event_id)
+  assert.deepEqual(receipts[0].source_ids, ['src-event-only'])
+  assert.equal(receipts[1].locator, 'wechat://list/' + conv)
+  assert.deepEqual(receipts[1].source_ids, ['src-list-only'])
+  access.revoke()
 })

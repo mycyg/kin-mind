@@ -19,7 +19,7 @@ import type { Host } from '../index.js'
 import type { WeChatAccess, WeChatReadReceipt } from '../wechat-archive/index.js'
 import { PROVIDER } from '../models.js'
 import { applySwarmPermission, cordisService, preExecuteWorkCommand, withToolsService } from './backends.js'
-import { canonicalPath, filterSystemPromptSections, guardedPath, validateReadImagePath, workSearchFiles, type ExecutionBoundary } from './workspace.js'
+import { canonicalPath, filterSystemPromptSections, guardedPath, validateReadImagePath, interactiveSearch, type ExecutionBoundary } from './workspace.js'
 import type { Permit } from './permission.js'
 import { expandRootPath, isSafeReadablePath } from './workspace-watch.js'
 
@@ -199,7 +199,7 @@ export function cleanLegacyWechatFiles(dir: string): void {
   }
 }
 
-export function registerWechatQueryTool(agent: Agent, access: WeChatAccess): () => void {
+export function registerWechatQueryTool(agent: Agent, access: WeChatAccess, log?: Host['log']): () => void {
   const tools = cordisService(agent.ctx, 'tools')
   if (!tools) {
     access.revoke()
@@ -247,7 +247,12 @@ export function registerWechatQueryTool(agent: Agent, access: WeChatAccess): () 
         })
         if (signal.aborted || await access.isCurrent?.() === false) throw Error('微信授权已变更。')
         return stdout.trimEnd()
-      } catch {
+      } catch (error) {
+        // execFile.message includes the original search terms. Only log the CLI diagnostic.
+        const failure = error as Error & { stderr?: string; code?: string | number }
+        const reason = failure.stderr?.match(/微信查询失败：(.+)/)?.[1] ?? failure.code ?? failure.name
+        log?.('wechat query: ' + String(reason).replaceAll(access.token, '[已隐藏]')
+          .replace(/[a-f0-9]{64}/gi, '[已隐藏]').replace(/wxid_[a-z0-9_-]+|[a-z0-9_-]+(?:@|%40)chatroom/gi, '[微信账号]').slice(0, 240))
         throw Error(signal.aborted ? '微信查询已停止。' : '微信查询失败，请检查归档授权和查询参数。')
       }
     },
@@ -356,7 +361,7 @@ export function helpers(host: Host, permit: Permit): Helpers {
     const agentTools = cordisService(agent.ctx, 'tools')
     if (task?.wechatAccess) {
       task.signal.throwIfAborted()
-      wechatTools.set(id, registerWechatQueryTool(agent, task.wechatAccess))
+      wechatTools.set(id, registerWechatQueryTool(agent, task.wechatAccess, host.log))
     }
     if (!pending) {
       if (header.parentSession && (swarmParents.has(header.parentSession) ||
@@ -373,12 +378,12 @@ export function helpers(host: Host, permit: Permit): Helpers {
         const inherited = parent && wechatGrants.get(parent)
         if (inherited) {
           // The task owns this grant. Disposing one child must not revoke its siblings.
-          wechatTools.set(id, registerWechatQueryTool(agent, { ...inherited, revoke() {} }))
+          wechatTools.set(id, registerWechatQueryTool(agent, { ...inherited, revoke() {} }, host.log))
         } else if (parent && ['kin', 'kin-swarm-master', 'kin-crew'].includes(
           agentPresets?.composedPreset(parent.ctx) ?? parent.session.header.agentPreset ?? '')) {
           const archive = ctx.get('kinWechatArchive')
           if (archive?.isEnabled()) return archive.issueScopedAccess(id).then(access => {
-            wechatTools.set(id, registerWechatQueryTool(agent, access))
+            wechatTools.set(id, registerWechatQueryTool(agent, access, host.log))
             return undefined
           }).catch(() => {
             host.log('微信查询暂不可用，请检查归档授权。')
@@ -410,7 +415,7 @@ export function helpers(host: Host, permit: Permit): Helpers {
     if (allowed.has('work_search_files')) tools.register(defineTool({
       name: 'work_search_files', description: '在可读目录按 glob 或文字搜索。',
       parameters: { path: { type: 'string' }, glob: { type: 'string' }, grep: { type: 'string' } }, output,
-      async execute(args, exec) { return JSON.stringify(workSearchFiles(args, pending.boundary, exec.signal)) },
+      async execute(args, exec) { return JSON.stringify(await interactiveSearch(args, pending.boundary, exec.signal)) },
     }))
     if (allowed.has('work_read_wechat_context')) tools.register(defineTool({
       name: 'work_read_wechat_context', description: '切换到可撤回的创作环境，查询微信记录。',

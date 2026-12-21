@@ -179,6 +179,10 @@ export function skills(host: Host): { dir: string; list: () => KinSkillEntry[]; 
         try { watcher?.close() } catch {}
         watcher = undefined
       }
+      watcher?.on('error', (error) => {
+        stopWatch()
+        host.log('技能目录监听已停止：' + error.message)
+      })
       control.signal.addEventListener('abort', stopWatch, { once: true })
 
       return {

@@ -27,7 +27,7 @@ const oid = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/)
 const sha = z.string().regex(/^[a-f0-9]{64}$/)
 const mode = z.number().int().min(0).max(0o777)
 const identity = z.strictObject({ dev: z.string().regex(/^\d+$/), ino: z.string().regex(/^[1-9]\d*$/),
-  birthtimeNs: z.string().regex(/^[1-9]\d*$/) })
+  birthtimeNs: z.string().regex(/^\d+$/) })
 function identify(path: string, dir = false) {
   const s = lstatSync(path, { bigint: true })
   requireThat(dir ? s.isDirectory() : s.isFile() && s.nlink === 1n)

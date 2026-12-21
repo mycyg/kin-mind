@@ -71,7 +71,13 @@ export async function watch(host: Host): Promise<Finding[]> {
     detail: unsettled.map(({ id, reason }) => `${id}: ${reason}`).join('；'),
     todo: '会继续记账，不会重发已确认送出的消息，也不挡住其他联系；看 DSH 日志里的会话错误',
   })
-  const failedBridges = (ctx.get('kinMcpBridges')?.statuses() ?? []).filter((b) => b.enabled && b.lastError)
+  const bridges = ctx.get('kinMcpBridges')
+  try { await bridges?.ready?.() }
+  catch {
+    found.push({ key: 'mcp-config', level: 'error', title: '外部桥接配置加载失败',
+      todo: '检查 mcp-bridges.json 和系统凭据库，修复后重新加载。' })
+  }
+  const failedBridges = (bridges?.statuses() ?? []).filter((b) => b.enabled && b.lastError)
   if (failedBridges.length) found.push({
     key: 'mcp-bridges',
     level: 'warn',
@@ -135,13 +141,17 @@ export async function selfCheck({ mind }: Host): Promise<Finding[]> {
 /** Twice a day, beside both: the disk she lives on, and how her reviews of the last day went. */
 export async function daily({ mind, config }: Host): Promise<{ found: Finding[]; reviews: Record<string, number> }> {
   const found: Finding[] = []
-  const { bavail, bsize } = statfsSync(config.dataDir)
-  const gib = (bavail * bsize) / 1024 ** 3
-  if (gib < 5) {
-    found.push({
-      key: 'disk', level: gib < 1 ? 'error' : 'warn', title: `磁盘只剩 ${gib.toFixed(1)} GiB`,
-      todo: '清理一下磁盘：记忆库写不进去时，她会记不住新的事',
-    })
+  try {
+    const { bavail, bsize } = statfsSync(config.dataDir)
+    const gib = (bavail * bsize) / 1024 ** 3
+    if (gib < 5) {
+      found.push({
+        key: 'disk', level: gib < 1 ? 'error' : 'warn', title: `磁盘只剩 ${gib.toFixed(1)} GiB`,
+        todo: '清理一下磁盘：记忆库写不进去时，她会记不住新的事',
+      })
+    }
+  } catch {
+    found.push({ key: 'disk', level: 'warn', title: '无法读取磁盘剩余空间', todo: '检查数据目录所在磁盘是否可访问' })
   }
   try {
     accessSync(config.dataDir, constants.W_OK)

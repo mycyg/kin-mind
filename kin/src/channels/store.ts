@@ -27,7 +27,7 @@ export interface State {
 export class Store<T extends State> {
   readonly value: T
   private closed = false
-  constructor(private readonly file: string, empty: T) {
+  constructor(private readonly file: string, empty: T, private readonly feishu = false) {
     this.value = existsSync(file) ? { ...empty, ...JSON.parse(readFileSync(file, 'utf8')) } : empty
   }
 
@@ -39,9 +39,19 @@ export class Store<T extends State> {
   save() {
     if (this.closed) return
     const now = Date.now()
-    // Nothing comes back after two days (Feishu's catch-up reaches one day back); receipts are kept a week.
+    // Nothing comes back after two days (Feishu's catch-up reaches one day back); keep proof of unresolved Feishu submissions across restarts.
     for (const [id, at] of Object.entries(this.value.seen)) if (now - at > 2 * DAY) delete this.value.seen[id]
-    for (const [id, receipt] of Object.entries(this.value.sent)) if (now - receipt.at > 7 * DAY) delete this.value.sent[id]
+    for (const [id, receipt] of Object.entries(this.value.sent)) {
+      if (now - receipt.at <= 7 * DAY) continue
+      if (this.feishu && (receipt.state === 'unknown' || receipt.state === 'accepted')) {
+        const { chat, at, platformId } = receipt
+        this.value.sent[id] = {
+          chat, at, state: receipt.state,
+          ...(receipt.state === 'unknown' ? { expired: true } : {}),
+          ...(platformId ? { platformId } : {}),
+        }
+      } else delete this.value.sent[id]
+    }
     writeFileSync(this.file + '.tmp', JSON.stringify(this.value), { mode: 0o600 })
     renameSync(this.file + '.tmp', this.file)
   }
@@ -58,14 +68,28 @@ export class Store<T extends State> {
     return true
   }
 
+  eraseRequests(ids: ReadonlySet<string>) {
+    let changed = false
+    for (const [part, receipt] of Object.entries(this.value.sent)) {
+      if (this.feishu && receipt.state === 'unknown' && !receipt.expired && Date.now() - receipt.at > 7 * DAY) changed = true
+      if (!receipt.request) continue
+      const delivery = part.replace(/:\d+$/, '')
+      if (receipt.state === 'unknown' && Date.now() - receipt.at < 3_600_000 && !ids.has(part) && !ids.has(delivery)) continue
+      delete receipt.request
+      changed = true
+    }
+    if (changed) this.save()
+  }
+
   settle(id: string, receipt: Receipt): Sent {
+    if (receipt.state !== 'unknown') delete receipt.request
     this.value.sent[id] = receipt
     this.save()
     return sent(receipt)
   }
 }
 
-export const sent = ({ state, platformId, reason, preview }: Receipt): Sent => ({ state, ...(preview ? { preview } : {}), ...(platformId ? { platformId } : {}), ...(reason ? { reason } : {}) })
+export const sent = ({ state, platformId, reason, preview, expired }: Receipt): Sent => ({ state, ...(expired ? { expired } : {}), ...(preview ? { preview } : {}), ...(platformId ? { platformId } : {}), ...(reason ? { reason } : {}) })
 
 /** A received attachment, saved privately under her data dir. */
 export function keep(dir: string, name: string, bytes: Uint8Array) {

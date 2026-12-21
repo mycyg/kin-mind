@@ -1,7 +1,7 @@
 /** Work conversations Kin can look up in WeChat, and the events she follows there. */
 import { useEffect, useRef, useState } from 'react'
 import {
-  api, invalidateApi, useApi, type WeChatArchiveConversation as Conversation,
+  api, invalidateApi, useApi, useDebouncedQuery, type WeChatArchiveConversation as Conversation,
   type WeChatArchiveEvent as ArchiveEvent, type WeChatArchiveEventDetail as EventDetail,
   type WeChatArchivePublicConfig as Config, type WeChatArchiveStatus,
 } from './api.js'
@@ -24,18 +24,39 @@ const STATES: Record<string, string> = { ongoing: '进行中', pending: '待处�
 const when = (at: string) => `${day(at)} ${clock(at)}`
 const safeError = (message: string) => message.replace(/[a-f0-9]{64}/gi, '（密钥已隐藏）')
 
+interface EventizeReport {
+  eventize_skipped?: boolean
+  warnings?: string[]
+  events_created?: number
+  events_updated?: number
+  events_merged?: number
+  events_closed?: number
+}
+
+function organizationNote(report?: EventizeReport) {
+  if (!report) return '未收到整理结果，请刷新查看。'
+  const counts = [
+    ['新增', report.events_created], ['更新', report.events_updated],
+    ['合并', report.events_merged], ['关闭', report.events_closed],
+  ] as const
+  const changes = counts.filter(([, n]) => n).map(([label, n]) => label + ' ' + n + ' 件')
+  const result = report.eventize_skipped ? '本次跳过了整理'
+    : changes.length ? changes.join('，') : counts.some(([, n]) => n !== undefined) ? '本次没有事件变动' : ''
+  return [result, ...(report.warnings ?? []).map(safeError)].filter(Boolean).join('。') || '未收到整理结果，请刷新查看。'
+}
+
 function useAction() {
   const [busy, setBusy] = useState(false)
   const [problem, setProblem] = useState<string>()
   const [note, setNote] = useState<string>()
   const reset = () => { setProblem(undefined); setNote(undefined) }
-  const run = async (action: () => Promise<void>, success?: string) => {
+  const run = async (action: () => Promise<void | string>, success?: string) => {
     if (busy) return
     reset()
     setBusy(true)
     try {
-      await action()
-      setNote(success)
+      const note = await action()
+      setNote(typeof note === 'string' ? note : success)
     } catch (reason) {
       setProblem(safeError(reason instanceof Error ? reason.message : String(reason)))
     } finally {
@@ -54,7 +75,7 @@ export function WeChatArchive() {
   const [showEvents, setShowEvents] = useState(false)
   const [eventStatus, setEventStatus] = useState('')
   const [search, setSearch] = useState('')
-  const query = search.trim()
+  const query = useDebouncedQuery(search)
   const filter = (eventStatus ? '&status=' + eventStatus : '') + (query ? '&query=' + encodeURIComponent(query) : '')
   const chats = useApi<{ conversations: Conversation[] }>(showChats ? `${ROOT}/conversations` : undefined)
   const events = useApi<{ events: ArchiveEvent[] }>(showEvents ? `${ROOT}/events?limit=30${filter}` : undefined)
@@ -66,6 +87,11 @@ export function WeChatArchive() {
   const organize = useAction()
   const current = status.data?.status
   const stats = current?.stats
+  const credentialFailure = config.errorStatus === 424 || /^(?:凭据未配置(?:或已被清除。)?|系统凭据读取失败)$/.test(config.error ?? '')
+  const reloadConfig = useAction()
+  useEffect(() => {
+    if (credentialFailure) void config.reload(`${ROOT}/config?allowMissingKey=1`)
+  }, [credentialFailure, config.reload])
   const isSyncing = sync.busy || current?.syncing === true
   const refresh = () => {
     invalidateApi(`${ROOT}/conversations`)
@@ -103,10 +129,18 @@ export function WeChatArchive() {
         </div>
       ) : null}
       {sync.feedback}
+      {current?.warnings?.length ? <p className="kin-hint" role="status">{current.warnings.map(safeError).join('。')}</p> : null}
       {current?.last_error ? <StaleBanner label="上次同步出错了" error={safeError(current.last_error)} /> : null}
       {status.error ? <StaleBanner label="同步状态没读出来" error={safeError(status.error)} retry={status.reload} /> : null}
-      {config.error ? <StaleBanner label="配置没读出来" error={safeError(config.error)} retry={config.reload} /> : null}
-      {config.data?.config ? <ArchiveConfig initial={config.data.config} onSaved={refresh} />
+      {config.error && !credentialFailure ? <StaleBanner label="配置没读出来" error={safeError(config.error)}
+        retry={() => void reloadConfig.run(async () => {
+          await api(`${ROOT}/reload`, {})
+          await config.reload()
+          await refresh()
+        })} /> : null}
+      {reloadConfig.feedback}
+      {(!config.error && config.data?.config) || credentialFailure ? <ArchiveConfig initial={config.data?.config} credentialFailure={credentialFailure}
+        onSaved={() => { if (config.error) void config.reload(); void refresh() }} />
         : !config.error ? <p className="kin-quiet">正在读取微信配置…</p> : null}
 
       <div className="kin-imp-drawer">
@@ -119,7 +153,7 @@ export function WeChatArchive() {
       <div className="kin-imp-drawer">
         <button type="button" className="kin-imp-drawer-toggle" aria-expanded={showEvents} onClick={() => setShowEvents(!showEvents)}>
           <span className="kin-imp-drawer-title"><ChevronDown size={14} className={showEvents ? 'kin-rot' : undefined} />近期微信事件</span>
-          {stats ? <span className="kin-dim">共 {stats.events_total} 件</span> : null}
+          {stats ? <span className="kin-dim">共 {stats.events_visible ?? stats.events_total} 件</span> : null}
         </button>
         {showEvents ? (
           <>
@@ -127,9 +161,10 @@ export function WeChatArchive() {
               <input type="search" placeholder="搜索事件标题或内容" aria-label="搜索事件标题或内容" value={search}
                 onChange={(e) => setSearch(e.target.value)} />
               <button type="button" className="kin-btn" disabled={organize.busy} onClick={() => void organize.run(async () => {
-                await api(`${ROOT}/eventize`, {})
+                const { report } = await api<{ report?: EventizeReport }>(`${ROOT}/eventize`, { consolidate: true })
                 await refresh()
-              }, '已整理')}>{organize.busy ? '整理中…' : '立即整理'}</button>
+                return organizationNote(report)
+              })}>{organize.busy ? '整理中…' : '立即整理'}</button>
             </div>
             <div className="kin-channel-head" style={{ marginTop: 8 }}>
               <div role="group" aria-label="事件状态" className="kin-cal-modes" style={{ flexWrap: 'wrap', borderRadius: 16 }}>
@@ -142,7 +177,7 @@ export function WeChatArchive() {
             {events.error ? <StaleBanner label="微信事件没读出来" error={safeError(events.error)} retry={events.reload} /> : null}
             {rows.length ? (
               <ul className="kin-list kin-list-scroll" tabIndex={0}>
-                {rows.map((event) => <EventRow key={`${event.event_id}:${event.revision}`} event={event} events={rows} onChanged={refresh} />)}
+                {rows.map((event) => <EventRow key={event.event_id} event={event} events={rows} onChanged={refresh} />)}
               </ul>
             ) : !events.error ? <p className="kin-quiet">{!events.data ? '正在读取微信事件…' : filter ? '没找到匹配的事件' : '还没有微信事件'}</p> : null}
           </>
@@ -171,34 +206,67 @@ function Confirm({ label, hint, disabled, onConfirm, onCancel }: {
   )
 }
 
-function ArchiveConfig({ initial, onSaved }: { initial: Config; onSaved: () => void }) {
+function ArchiveConfig({ initial, credentialFailure, onSaved }: {
+  initial?: Config; credentialFailure: boolean; onSaved: () => void
+}) {
   const [draft, setDraft] = useState<Config>()
   const config = draft ?? initial
-  const { adapter, multimodal, eventizeMinutes = 30 } = config
+  const adapter = config?.adapter
   const directory = adapter === 'wx4_sqlcipher' || adapter === 'wx4_dir'
+  const keyProblem = config?.credentialError || credentialFailure
   const keyInput = useRef<HTMLInputElement>(null)
   const { busy, run, reset, feedback } = useAction()
-  const edit = (change: Partial<Config>) => {
-    setDraft({ ...config, ...change })
-    reset()
-  }
   const save = (clearKey = false) => run(async () => {
     // The password lives only in the input. A blank field leaves the local key alone.
     const keyHex = keyInput.current?.value.trim()
-    const body = clearKey ? { clearKey: true } : {
+    // Without a readable configuration only change the credential.
+    const body = clearKey ? { clearKey: true } : !config ? { keyHex } : {
       enabled: config.enabled, adapter, mediaDir: config.mediaDir.trim(),
       ...(directory ? { dbDir: config.dbDir.trim() } : { dbPath: config.dbPath.trim() }),
-      pollMinutes: config.pollMinutes, eventizeMinutes, backfillDays: config.backfillDays,
-      eventizeEnabled: config.eventizeEnabled, multimodal,
-      ...(adapter === 'wx4_sqlcipher' && keyHex ? { keyHex } : {}),
+      pollMinutes: config.pollMinutes, eventizeMinutes: config.eventizeMinutes ?? 30, backfillDays: config.backfillDays,
+      eventizeEnabled: config.eventizeEnabled, multimodal: config.multimodal,
+      ...((adapter === 'wx4_sqlcipher' || keyProblem) && keyHex ? { keyHex } : {}),
     }
     const result = await api<{ saved: true; config: Config }>(`${ROOT}/config`, body)
     if (keyInput.current) keyInput.current.value = ''
-    setDraft(clearKey ? { ...config, hasKey: result.config.hasKey } : result.config)
+    setDraft(clearKey && config
+      ? { ...config, hasKey: result.config.hasKey, credentialError: result.config.credentialError }
+      : result.config)
     invalidateApi(`${ROOT}/config`)
     onSaved()
   }, clearKey ? '密钥已清除' : '配置已保存')
 
+  const keyFields = (
+    <>
+      {keyProblem ? <p role="alert" className="kin-error">微信数据库凭据无法读取，请重新填写密钥或清除失效凭据。</p> : null}
+      <label className="kin-inline-form">
+        <span>数据库密钥</span>
+        <input key={adapter} type="password" ref={keyInput} required={!config} autoComplete="off" spellCheck={false} pattern="[a-fA-F0-9]{64}"
+          placeholder="64 位十六进制密钥，不回显" onChange={reset} />
+      </label>
+      <p className="kin-hint">密钥由系统凭据库保存，也可通过环境凭据提供，不会回显。</p>
+      {config?.hasKey || keyProblem ? (
+        <div className="kin-channel-actions">
+          {!keyProblem ? <span className="kin-pill" data-state="connected">密钥已配置</span> : null}
+          <Confirm label="清除密钥" hint="清除后需要重新填写才能读取加密数据库。" disabled={busy} onConfirm={() => void save(true)} />
+        </div>
+      ) : null}
+    </>
+  )
+  if (!config) return (
+    <form className="kin-channel kin-channel-form" onSubmit={(e) => { e.preventDefault(); void save() }}>
+      <fieldset disabled={busy} style={{ border: 0, minWidth: 0, margin: 0, padding: 0 }}>
+        {keyFields}
+        {feedback}
+        <button type="submit" className="kin-btn" data-primary="">保存密钥</button>
+      </fieldset>
+    </form>
+  )
+  const { multimodal, eventizeMinutes = 30 } = config
+  const edit = (change: Partial<Config>) => {
+    setDraft({ ...config, ...change })
+    reset()
+  }
   const toggle = (label: string, value: boolean, change: (next: boolean) => void, hint?: string) => (
     <div className="kin-switch-row">
       <div><p>{label}</p>{hint ? <span className="kin-dim">{hint}</span> : null}</div>
@@ -233,21 +301,7 @@ function ArchiveConfig({ initial, onSaved }: { initial: Config; onSaved: () => v
             inputProps={{ spellCheck: false, 'aria-label': '媒体目录' }}
             placeholder="可选，用于匹配 msg/file 明文文件与图片" onChange={mediaDir => edit({ mediaDir })} />
         </div>
-        {adapter === 'wx4_sqlcipher' ? (
-          <>
-            <label className="kin-inline-form">
-              <span>数据库密钥</span>
-              <input type="password" ref={keyInput} autoComplete="off" spellCheck={false} pattern="[a-fA-F0-9]{64}"
-                placeholder="64 位十六进制密钥，仅保存为本机 0600 文件，不回显" onChange={reset} />
-            </label>
-            {config.hasKey ? (
-              <div className="kin-channel-actions">
-                <span className="kin-pill" data-state="connected">密钥已配置（仅本地 0600 保存）</span>
-                <Confirm label="清除密钥" hint="清除后需要重新填写才能读取加密数据库。" disabled={busy} onConfirm={() => void save(true)} />
-              </div>
-            ) : null}
-          </>
-        ) : null}
+        {adapter === 'wx4_sqlcipher' || keyProblem ? keyFields : null}
         <div className="kin-accounts">
           <label>同步间隔（分钟）
             <input className="kin-field" type="number" min={2} max={60} required value={config.pollMinutes || ''}
@@ -261,8 +315,8 @@ function ArchiveConfig({ initial, onSaved }: { initial: Config; onSaved: () => v
             <input className="kin-field" type="number" min={1} max={365} required value={config.backfillDays || ''}
               onChange={(e) => edit({ backfillDays: e.target.valueAsNumber })} />
           </label>
-          <label>图片每日上限
-            <input className="kin-field" type="number" min={0} required
+          <label>图片每日上限（0–200 张）
+            <input className="kin-field" type="number" min={0} max={200} required
               value={Number.isNaN(multimodal.imageDailyLimit) ? '' : multimodal.imageDailyLimit}
               onChange={(e) => edit({ multimodal: { ...multimodal, imageDailyLimit: e.target.valueAsNumber } })} />
           </label>
@@ -360,12 +414,10 @@ function ConversationRow({ chat, onChanged }: { chat: Conversation; onChanged: (
           ))}
         </div>
         {chat.tier !== 'off' ? (
-          <>
-            <button type="button" className="kin-link" aria-expanded={editing} disabled={busy}
-              onClick={() => { reset(); setEditing(!editing) }}>{editing ? '取消补建' : '补建历史'}</button>
-            <Confirm label="清除" hint="清除 Kin 中这个会话的归档？" disabled={busy} onConfirm={() => void purge()} />
-          </>
+          <button type="button" className="kin-link" aria-expanded={editing} disabled={busy}
+            onClick={() => { reset(); setEditing(!editing) }}>{editing ? '取消补建' : '补建历史'}</button>
         ) : null}
+        <Confirm label="清除" hint="清除 Kin 中这个会话的归档？" disabled={busy} onConfirm={() => void purge()} />
         {feedback}
       </div>
       {chat.tier !== 'off' && editing ? (
@@ -394,12 +446,15 @@ function EventRow({ event, events, onChanged }: {
   const [form, setForm] = useState<'edit' | 'merge'>()
   const eventId = event.event_id
   const targets = events.filter((item) => item.event_id !== eventId)
+  useEffect(() => {
+    if (form !== 'edit' && detail && detail.revision < event.revision) setDetail(undefined)
+  }, [detail, event.revision, form])
   const current = detail ?? event
   const timeline = [...(current.timeline ?? [])].sort((a, b) => Date.parse(a.at) - Date.parse(b.at))
   const latest = timeline.at(-1)
   const open = (edit = false) => run(async () => {
     // The list can contain just a preview. Only edit the complete timeline.
-    if (!detail) {
+    if (edit || !detail) {
       const result = await api<{ event: EventDetail | null }>(`${ROOT}/event?eventId=${encodeURIComponent(eventId)}`)
       if (!result.event) throw new Error('这条微信事件已不存在。')
       setDetail(result.event)
@@ -408,7 +463,20 @@ function EventRow({ event, events, onChanged }: {
   })
   const cancel = () => { reset(); setForm(undefined) }
   const change = (path: string, body: unknown) => run(async () => {
-    await api(`${ROOT}/${path}`, body)
+    try {
+      await api(`${ROOT}/${path}`, body)
+    } catch (reason) {
+      if ((reason as { status?: number }).status !== 409) throw reason
+      if (path === 'event/merge') {
+        await onChanged()
+        throw new Error('合并目标已更新，请刷新并核对最新版本后再合并。')
+      }
+      if (path !== 'event/update') throw reason
+      if (form === 'edit') throw new Error('事件已更新，草稿已保留。请先复制修改内容，再取消并重新编辑最新版本。')
+      setDetail(undefined)
+      await onChanged()
+      throw new Error('事件已更新，请核对最新进展后再操作。')
+    }
     setForm(undefined)
     setDetail(undefined)
     await onChanged()
@@ -434,6 +502,14 @@ function EventRow({ event, events, onChanged }: {
             <button type="button" className="kin-link" aria-expanded={!!detail} disabled={busy}
               onClick={() => detail ? setDetail(undefined) : void open()}>{detail ? '收起' : '展开详情'}</button>
             <button type="button" className="kin-link" disabled={busy} onClick={() => void open(true)}>编辑</button>
+            {current.status === 'ongoing' || current.status === 'pending' ? (
+              <>
+                <button type="button" className="kin-link" disabled={busy} onClick={() => void change('event/update',
+                  { eventId, status: 'resolved', expectedRevision: current.revision })}>标为已解决</button>
+                <button type="button" className="kin-link" disabled={busy} onClick={() => void change('event/update',
+                  { eventId, status: 'archived', expectedRevision: current.revision })}>归档</button>
+              </>
+            ) : null}
             {targets.length ? <button type="button" className="kin-link" disabled={busy}
               onClick={() => { reset(); setForm('merge') }}>合并到…</button> : null}
             <Confirm label="删除" hint="删除后，后续同步也不会恢复这条事件。" disabled={busy}
@@ -452,8 +528,8 @@ function EventRow({ event, events, onChanged }: {
       {form === 'edit' && detail ? <EventEditor event={detail} timeline={timeline} busy={busy} onCancel={cancel}
         onSave={(body) => void change('event/update', body)} /> : null}
       {form === 'merge' ? <EventMerge targets={targets} busy={busy} onCancel={cancel}
-        onMerge={(targetEventId, progressNote) => void change('event/merge', {
-          targetEventId, sourceEventIds: [eventId], ...(progressNote ? { progressNote } : {}),
+        onMerge={(target, progressNote) => void change('event/merge', {
+          targetEventId: target.event_id, expectedRevision: target.revision, sourceEventIds: [eventId], ...(progressNote ? { progressNote } : {}),
         })} /> : null}
       {feedback}
     </li>
@@ -491,16 +567,21 @@ function EventEditor({ event, timeline, busy, onCancel, onSave }: {
   const [items, setItems] = useState(event.open_items.join('\n'))
   const [entries, setEntries] = useState(timeline)
   const [progress, setProgress] = useState('')
+  const patch: Record<string, unknown> = {}
+  if (title.trim() !== event.title.trim()) patch.title = title.trim()
+  if (status !== event.status) patch.status = status
+  if (summary.trim() !== event.summary.trim()) patch.summary = summary.trim()
+  const keyDecisions = lines(decisions)
+  const openItems = lines(items)
+  if (keyDecisions.join('\n') !== (event.key_decisions ?? []).join('\n')) patch.keyDecisions = keyDecisions
+  if (openItems.join('\n') !== event.open_items.join('\n')) patch.openItems = openItems
+  if (entries.length !== timeline.length) patch.timeline = entries
+  if (progress.trim()) patch.addProgress = { note: progress.trim() }
+  const canSave = !busy && !!title.trim() && Object.keys(patch).length > 0
   return (
     <form className="kin-channel-form" onSubmit={(e) => {
       e.preventDefault()
-      if (busy || !title.trim()) return
-      const note = progress.trim()
-      onSave({
-        eventId: event.event_id, title: title.trim(), status, summary: summary.trim(),
-        keyDecisions: lines(decisions), openItems: lines(items), timeline: entries,
-        ...(note ? { addProgress: { note } } : {}),
-      })
+      if (canSave) onSave({ eventId: event.event_id, expectedRevision: event.revision, ...patch })
     }}>
       <fieldset disabled={busy} style={{ border: 0, margin: 0, padding: 0, minWidth: 0 }}>
         <label className="kin-inline-form"><span>标题</span>
@@ -526,7 +607,7 @@ function EventEditor({ event, timeline, busy, onCancel, onSave }: {
         </label>
         <div className="kin-row-end">
           <button type="button" className="kin-link" onClick={onCancel}>取消</button>
-          <button type="submit" className="kin-btn" data-primary="" disabled={busy || !title.trim()}>{busy ? '保存中…' : '保存'}</button>
+          <button type="submit" className="kin-btn" data-primary="" disabled={!canSave}>{busy ? '保存中…' : '保存'}</button>
         </div>
       </fieldset>
     </form>
@@ -534,11 +615,15 @@ function EventEditor({ event, timeline, busy, onCancel, onSave }: {
 }
 
 function EventMerge({ targets, busy, onCancel, onMerge }: {
-  targets: ArchiveEvent[]; busy: boolean; onCancel: () => void; onMerge: (target: string, note: string) => void
+  targets: ArchiveEvent[]; busy: boolean; onCancel: () => void; onMerge: (target: ArchiveEvent, note: string) => void
 }) {
-  const [targetId, setTargetId] = useState(targets[0]?.event_id)
+  const [targetId, setTargetId] = useState(targets[0]?.event_id ?? '')
   const [note, setNote] = useState('')
   const target = targets.find((item) => item.event_id === targetId)
+  useEffect(() => {
+    // Confirm is keyed by the selection, so replacing the target also cancels confirmation.
+    if (!target) setTargetId(targets[0]?.event_id ?? '')
+  }, [target, targets])
   return (
     <form className="kin-channel-form" onSubmit={(e) => e.preventDefault()}>
       <label className="kin-inline-form"><span>合并到</span>
@@ -550,8 +635,8 @@ function EventMerge({ targets, busy, onCancel, onMerge }: {
         <input type="text" placeholder="可选" value={note} disabled={busy} onChange={(e) => setNote(e.target.value)} />
       </label>
       <div className="kin-channel-actions">
-        <Confirm key={targetId} label="合并" hint={`将这条事件合并到「${target?.title}」？`} disabled={busy || !target} onCancel={onCancel}
-          onConfirm={() => onMerge(targetId, note.trim())} />
+        <Confirm key={targetId + ':' + target?.revision} label="合并" hint={target ? `将这条事件合并到「${target.title}」？` : '暂无可合并的事件'} disabled={busy || !target} onCancel={onCancel}
+          onConfirm={() => target && onMerge(target, note.trim())} />
       </div>
     </form>
   )

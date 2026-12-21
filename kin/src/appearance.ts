@@ -26,7 +26,7 @@ const preferences = z.strictObject({
     position: z.enum(['center', 'top', 'bottom', 'left', 'right']),
   }),
 })
-const update = preferences.partial()
+const update = preferences.partial().extend({ customColors: preferences.shape.customColors.nullable() })
 const wallpaperName = /^wallpaper-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.(?:png|jpg|webp)$/
 const wallpaper = z.strictObject({
   file: z.string().regex(wallpaperName), version: z.uuid(), mime: z.enum(['image/png', 'image/jpeg', 'image/webp']),
@@ -226,7 +226,11 @@ export function registerAppearanceRoutes(host: Host, deps: AppearanceDeps = {}):
     POST: async request => {
       const patch = update.safeParse(await host.body(request))
       if (!patch.success) throw new BadRequestError('外观参数不正确。请通过壁纸上传或清除功能更改图片。')
-      return save({ ...load(), ...patch.data })
+      const { customColors, ...changes } = patch.data
+      const next = { ...load(), ...changes }
+      if (customColors === null) delete next.customColors
+      else if (customColors) next.customColors = customColors
+      return save(next)
     },
   })
 

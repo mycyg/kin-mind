@@ -211,7 +211,7 @@ export function AppearanceSettings({ value, onSaved, onPreview }: AppearanceSett
       <div className="kin-appearance-actions">
         <button className="kin-btn" type="button" onClick={() => {
           const { wallpaper: _image, ...defaults } = DEFAULT_APPEARANCE_DATA
-          edit({ ...defaults, customColors: undefined })
+          edit({ ...defaults, customColors: null })
         }}>恢复默认</button>
         <button className="kin-btn" type="button" disabled={!dirty} onClick={cancel}>取消</button>
         <button className="kin-btn" type="button" data-primary="" disabled={!dirty}

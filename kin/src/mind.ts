@@ -316,12 +316,14 @@ export class Mind {
   // this machine, so no proxy stands in between.
   private env(): NodeJS.ProcessEnv {
     const { coreSource, tokenizerCache } = this.options
+    const bypass = [...new Set([process.env.NO_PROXY, process.env.no_proxy, '127.0.0.1', 'localhost', '::1']
+      .flatMap(value => value?.split(',').map(s => s.trim()).filter(Boolean) ?? []))].join(',')
     return {
       ...process.env,
       PYTHONPATH: coreSource,
       PYTHONDONTWRITEBYTECODE: '1',
       KIN_MODEL_CONFIG_FILE: this.modelFile,
-      NO_PROXY: [process.env.NO_PROXY, '127.0.0.1', 'localhost'].filter(Boolean).join(','),
+      NO_PROXY: bypass, no_proxy: bypass,
       ...(tokenizerCache ? { TIKTOKEN_CACHE_DIR: tokenizerCache } : {}),
     }
   }

@@ -5,7 +5,7 @@ import { createAssistantMessage, createToolResultMessage, type ContentBlock, typ
 import type { KinModel } from '../models.js'
 import { creationRevision, SensitiveRefStore, type SensitiveFileEntry } from '../sensitive-refs.js'
 import { internalId } from './orchestrator-config.js'
-import { canonicalPath, guardedPath, saveState, workSearchFiles, workspaceCoordinator, type ExecutionBoundary } from './workspace.js'
+import { canonicalPath, guardedPath, saveState, interactiveSearch, workspaceCoordinator, type ExecutionBoundary } from './workspace.js'
 
 export interface EphemeralRequest {
   runId: string
@@ -172,7 +172,7 @@ export class EphemeralSwarmRunner {
             }
             case 'work_search_files': {
               checkWorkspace()
-              result = workSearchFiles({ path, glob: args.glob, grep: args.grep }, req.boundary, signal)
+              result = await interactiveSearch({ path, glob: args.glob, grep: args.grep }, req.boundary, signal)
               break
             }
             case 'work_read_wechat_context': {

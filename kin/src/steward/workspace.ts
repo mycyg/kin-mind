@@ -1,5 +1,5 @@
-import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
-import { dirname, isAbsolute, join, matchesGlob, relative, resolve, sep } from 'node:path'
+import { closeSync, lstatSync, openSync, readSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
+import { basename, dirname, isAbsolute, join, matchesGlob, relative, resolve, sep } from 'node:path'
 import { tmpdir } from 'node:os'
 import { randomUUID } from 'node:crypto'
 import type { PromptPresentation } from '@deepseek-ai/dsh-system-prompt'
@@ -116,29 +116,116 @@ export function validateReadImagePath(args: { file_path: string }, boundary: Exe
 }
 
 export interface SearchRequest { path?: string; glob?: string; grep?: string }
-export function workSearchFiles(args: SearchRequest, boundary: ExecutionBoundary, signal?: AbortSignal) {
+type SearchHit = { path: string; line?: number; text?: string; truncated?: true }
+
+// Build snapshots must be synchronous and complete. Interactive callers yield between blocks.
+export function workSearchFiles(args: SearchRequest, boundary: ExecutionBoundary, signal?: AbortSignal, mode: 'search' | 'baseline' = 'search') {
+  const scan = scanFiles(args, boundary, signal, mode)
+  let next = scan.next()
+  while (!next.done) next = scan.next()
+  return next.value
+}
+
+export async function interactiveSearch(args: SearchRequest, boundary: ExecutionBoundary, signal?: AbortSignal) {
+  const scan = scanFiles(args, boundary, signal, 'search')
+  for (;;) {
+    const next = scan.next()
+    if (next.done) return next.value
+    await new Promise<void>(resolve => setImmediate(resolve))
+  }
+}
+
+function* scanFiles(args: SearchRequest, boundary: ExecutionBoundary, signal: AbortSignal | undefined, mode: 'search' | 'baseline'): Generator<void, SearchHit[]> {
   const root = guardedPath(boundary, args.path ?? '.')
-  const hits: { path: string; line?: number; text?: string }[] = []
-  function visit(dir: string) {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      signal?.throwIfAborted()
-      const file = join(dir, entry.name)
-      if (entry.isSymbolicLink()) continue
-      const checked = isSafeReadablePath(file, boundary.readableRoots, boundary)
-      if (!checked.ok || checked.realPath !== file) continue
-      if (entry.isDirectory()) { visit(file); continue }
-      const path = relative(root, file)
-      if (!entry.isFile() || (args.glob && !matchesGlob(path, args.glob))) continue
-      if (!args.grep) hits.push({ path })
-      else {
-        const bytes = readFileSync(file)
-        if (!bytes.includes(0)) bytes.toString().split(/\r?\n/).forEach((text, i) => {
-          if (text.includes(args.grep!)) hits.push({ path, line: i + 1, text })
-        })
+  const hits: SearchHit[] = []
+  const skip = new Set(['node_modules', '.git', '.venv', '__pycache__'])
+  const limit = 8 * 1024 * 1024
+  const buffer = args.grep ? Buffer.allocUnsafe(64 * 1024) : undefined
+  let remaining = 256 * 1024
+  let stopped = false
+  let visited = 0
+  function add(hit: SearchHit) {
+    if (mode === 'search') {
+      remaining -= hit.path.length + (hit.text?.length ?? 0) + 48
+      if (remaining < 0) {
+        hits.push({ path: hit.path, truncated: true, text: '搜索结果过多，已截断。请缩小目录或指定更具体的关键词。' })
+        stopped = true
+        return
       }
     }
+    hits.push(hit)
   }
-  visit(root)
+  function* search(file: string): Generator<void> {
+    const path = file === root ? basename(file) : relative(root, file)
+    if (args.glob && !matchesGlob(path, args.glob)) return
+    if (!args.grep || !buffer) { add({ path }); return }
+    const initial = hits.length, budget = remaining
+    try {
+      const size = lstatSync(file).size
+      const fd = openSync(file, 'r')
+      let read = 0, line = 1, carry = '', clipped = false, matched = false
+      const decoder = new TextDecoder('utf-8', { ignoreBOM: true })
+      try {
+        while (read < Math.min(size, limit)) {
+          signal?.throwIfAborted()
+          const n = readSync(fd, buffer, 0, Math.min(buffer.length, limit - read), read)
+          if (!n) break
+          read += n
+          const block = buffer.subarray(0, n)
+          if (block.includes(0)) {
+            hits.length = initial
+            remaining = budget
+            return
+          }
+          const more = read < Math.min(size, limit)
+          const lines = (carry + decoder.decode(block, { stream: more })).split('\n')
+          carry = more ? lines.pop()! : ''
+          for (const raw of lines) {
+            const text = raw.endsWith('\r') ? raw.slice(0, -1) : raw
+            if (matched || text.includes(args.grep)) {
+              add(clipped ? { path, line, truncated: true, text: '该行过长，已省略命中行内容。' } : { path, line, text })
+              if (stopped) return
+            }
+            clipped = matched = false
+            line++
+          }
+          // A newline-free log can span the whole file. Keep only enough overlap to detect a split match.
+          if (carry.length > buffer.length) {
+            clipped = true
+            matched ||= carry.includes(args.grep)
+            carry = carry.slice(Math.max(0, carry.length - args.grep.length + 1))
+          }
+          if (more) yield
+        }
+      } finally { closeSync(fd) }
+      if (read < size) add({ path, truncated: true, text: '文件较大，仅搜索了前 ' + read + ' 字节' })
+    } catch (error) {
+      signal?.throwIfAborted()
+      if (mode === 'baseline') throw error
+    }
+  }
+  function* visit(dir: string): Generator<void> {
+    let entries
+    try { entries = readdirSync(dir, { withFileTypes: true }) }
+    catch (error) {
+      if (mode === 'baseline' || dir === root) throw error
+      return
+    }
+    for (const entry of entries) {
+      if (stopped) return
+      if (mode === 'search' && ++visited % 64 === 0) yield
+      signal?.throwIfAborted()
+      if (entry.isSymbolicLink() || (mode === 'search' && entry.isDirectory() && skip.has(entry.name))) continue
+      const file = join(dir, entry.name)
+      const checked = isSafeReadablePath(file, boundary.readableRoots, boundary)
+      if (!checked.ok || checked.realPath !== file) continue
+      if (entry.isDirectory()) yield* visit(file)
+      else if (entry.isFile()) yield* search(file)
+    }
+  }
+  signal?.throwIfAborted()
+  if (lstatSync(root).isFile()) yield* search(root)
+  else yield* visit(root)
   return hits
 }
 

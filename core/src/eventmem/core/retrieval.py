@@ -342,6 +342,10 @@ def candidates(engine, request, *, full_lexical=False, policy=None):
             }
         else:
             channels = {}
+            # Keep superseded hits as relation seeds, but never let them crowd active
+            # matches out of the bounded lexical results of an ordinary read.
+            replacement_seeds = []
+            lexical_order = "bm25(search)" if request.history else "(r.status='active') DESC, bm25(search)"
             constraints = conn.execute(
                 f"SELECT id FROM records INDEXED BY record_constraints WHERE scope IN ({placeholders}) AND deleted=0 AND status='active' AND json_extract(data,'$.attributes.constraint')=1 LIMIT 100",
                 scopes,
@@ -382,9 +386,17 @@ def candidates(engine, request, *, full_lexical=False, policy=None):
                         )
                     else:
                         rows = conn.execute(
-                            f"SELECT search.id FROM search JOIN records r ON r.id=search.id WHERE search MATCH ? AND r.scope IN ({placeholders}) AND r.deleted=0 ORDER BY bm25(search) LIMIT 240",
+                            f"SELECT search.id FROM search JOIN records r ON r.id=search.id WHERE search MATCH ? AND r.scope IN ({placeholders}) AND r.deleted=0 ORDER BY {lexical_order} LIMIT 240",
                             [match] + scopes,
                         ).fetchall()
+                        if not request.history and len(rows) > 40:
+                            # A hit on the previous wording may now fall behind a whole
+                            # page of active matches. It still leads to its replacement.
+                            replacement_seeds = [r[0] for r in conn.execute(
+                                "SELECT search.id FROM search JOIN records r ON r.id=search.id "
+                                f"WHERE search MATCH ? AND r.scope IN ({placeholders}) AND r.deleted=0 "
+                                "AND r.status='superseded' ORDER BY bm25(search) LIMIT 40",
+                                [match, *scopes])]
                     channels["fts"] = [r[0] for r in rows]
             else:
                 rows = []
@@ -455,6 +467,12 @@ def candidates(engine, request, *, full_lexical=False, policy=None):
                             break
             else:
                 seeds = list(found)[:40]
+            if replacement_seeds:
+                prefill(replacement_seeds)
+                for rid in replacement_seeds:
+                    data = load(rid)
+                    if rid not in seeds and data and (not policy.enabled or policy.refusal(data, False) is None):
+                        seeds.append(rid)
             if seeds:
                 marks = ",".join("?" for _ in seeds)
                 relations = conn.execute(
@@ -476,7 +494,7 @@ def candidates(engine, request, *, full_lexical=False, policy=None):
                 if words:
                     match = " OR ".join('"' + w.replace('"', '""') + '"' for w in words)
                     rows = conn.execute(
-                        f"SELECT search.id FROM search JOIN records r ON r.id=search.id WHERE search MATCH ? AND r.scope IN ({placeholders}) AND r.deleted=0 ORDER BY bm25(search) LIMIT 80",
+                        f"SELECT search.id FROM search JOIN records r ON r.id=search.id WHERE search MATCH ? AND r.scope IN ({placeholders}) AND r.deleted=0 ORDER BY {lexical_order} LIMIT 80",
                         [match] + scopes,
                     ).fetchall()
                     channels[f"followup_{round_ + 1}"] = [r[0] for r in rows]
@@ -551,9 +569,9 @@ def recall(engine, request: RecallRequest, *, access_origin="user_query", allow_
     The context puts what the mind made from the store first (graph items, the affect, works and
     shares), and names none of what they rest on; a reader that has to name exactly what it showed,
     and be shown what may be cited, asks for the records (an appraisal's own read tool, K1-16)."""
-    if not record:
-        from .db import unrecorded
+    from .db import recording, unrecorded
 
+    if not record or not recording():
         with unrecorded():
             return _recall(engine, request, access_origin=access_origin, allow_model=allow_model, record=False,
                            original=original)
@@ -562,7 +580,8 @@ def recall(engine, request: RecallRequest, *, access_origin="user_query", allow_
 
 def _recall(engine, request, *, access_origin, allow_model, record, original=False):
     from kin_mind.context import Contexts, enabled
-    if not original and enabled(engine, request.scope):
+    filters = request.model_fields_set & {"at", "known_at", "kinds", "limit"}
+    if not original and not filters and enabled(engine, request.scope):
         from kin_mind.state import Mind
         started = time.perf_counter()
         explicit = request.phase in {"search", "read"}
@@ -619,7 +638,7 @@ def _recall(engine, request, *, access_origin, allow_model, record, original=Fal
             )
     # Serialize state updates across hosts. Recheck every candidate in the same
     # snapshot that consumes the session budget, including warm-cache returns.
-    with engine.db.connect(write=bool(request.session)) as conn:
+    with engine.db.connect(write=record and bool(request.session)) as conn:
         # The recheck judges by the policy of the snapshot it reads, on the connection it
         # already holds; the classification behind it is cached per database generation.
         read_policy = ReadPolicy.load(engine, request.scope, request.recall_purpose, conn=conn)
@@ -716,7 +735,7 @@ def _recall(engine, request, *, access_origin, allow_model, record, original=Fal
         # Account for tokenizer merges across separators using actual final text.
         used = tokens(text)
         assert used <= budget
-        if request.session:
+        if record and request.session:
             if request.host_mode == "replace":
                 state["resident"] = {r["id"]: r["revision"] for r in selected}
                 state["used"] = used

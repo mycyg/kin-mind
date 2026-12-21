@@ -6,7 +6,7 @@
  */
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -33,7 +33,7 @@ export interface VoiceConfig {
 export const KEEP_DAYS = 14
 
 export function resolveFfmpeg(configured?: string, fallbacks: string[] = []): string {
-  for (const candidate of [configured, ...fallbacks, '/opt/homebrew/bin/ffmpeg', '/usr/local/bin/ffmpeg']) {
+  for (const candidate of [configured, ...fallbacks, '/opt/homebrew/bin/ffmpeg', '/usr/local/bin/ffmpeg', '/usr/bin/ffmpeg']) {
     if (candidate && existsSync(candidate)) return candidate
   }
   return configured?.trim() || 'ffmpeg'
@@ -384,7 +384,7 @@ function keptVoiceFiles(dir: string, extra?: ReadonlySet<string>): Set<string> {
 /** Audio older than `days` moves into the owner's Trash, one folder a pass; Desktop-referenced clips stay. Returns how many files moved. */
 export function sweepVoice(
   dir: string,
-  { days = KEEP_DAYS, trash = join(homedir(), '.Trash'), now = Date.now(), keep }: { days?: number; trash?: string; now?: number; keep?: ReadonlySet<string> } = {},
+  { days = KEEP_DAYS, trash, now = Date.now(), keep }: { days?: number; trash?: string; now?: number; keep?: ReadonlySet<string> } = {},
 ) {
   if (!existsSync(dir)) return 0
   const kept = keptVoiceFiles(dir, keep)
@@ -396,6 +396,12 @@ export function sweepVoice(
     } catch { return false }
   })
   if (!old.length) return 0
+  const macTrash = join(homedir(), '.Trash')
+  const xdg = !trash && (process.platform !== 'darwin' || !existsSync(macTrash))
+    ? join(process.env.XDG_DATA_HOME || join(homedir(), '.local', 'share'), 'Trash') : undefined
+  trash ??= xdg ? join(xdg, 'files') : macTrash
+  mkdirSync(trash, { recursive: true, mode: 0o700 })
+  if (xdg) mkdirSync(join(xdg, 'info'), { recursive: true, mode: 0o700 })
   const holder = mkdtempSync(join(dir, 'kin-voice-'))
   const moved: string[] = []
   try {
@@ -404,21 +410,33 @@ export function sweepVoice(
       moved.push(name)
     }
     const dest = join(trash, basename(holder))
+    if (xdg) {
+      const stamp = new Date(now - new Date(now).getTimezoneOffset() * 60_000).toISOString().slice(0, 19)
+      const path = holder.split('/').map(encodeURIComponent).join('/')
+      writeFileSync(join(xdg, 'info', basename(holder) + '.trashinfo'),
+        '[Trash Info]\nPath=' + path + '\nDeletionDate=' + stamp + '\n', { flag: 'wx', mode: 0o600 })
+    }
     try {
       renameSync(holder, dest)
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EXDEV') throw error
       mkdirSync(dest, { recursive: true })
       for (const name of moved) copyFileSync(join(holder, name), join(dest, name))
-      rmSync(holder, { recursive: true, force: true })
+      for (const name of moved) rmSync(join(holder, name))
+      rmdirSync(holder)
     }
     return moved.length
   } catch (error) {
-    // Restore moved files and remove empty holder so no orphan subdirectory remains in `dir`.
     for (const name of moved) {
-      try { if (existsSync(join(holder, name))) renameSync(join(holder, name), join(dir, name)) } catch {}
+      const original = join(dir, name)
+      try {
+        if (!existsSync(original) && existsSync(join(holder, name))) renameSync(join(holder, name), original)
+      } catch { /* rmdir below reports the recovery location */ }
     }
-    try { rmSync(holder, { recursive: true, force: true }) } catch {}
+    try { rmdirSync(holder) }
+    catch {
+      throw new Error('部分语音未能还原，已保留在 ' + holder, { cause: error })
+    }
     throw error
   }
 }

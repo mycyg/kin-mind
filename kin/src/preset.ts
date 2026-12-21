@@ -350,7 +350,8 @@ export function apply(ctx: Context) {
     const prev = recording.get(id) ?? Promise.resolve()
     const next = prev.catch(() => {}).then(() => record(agent))
     recording.set(id, next)
-    void next.finally(() => { if (recording.get(id) === next) recording.delete(id) })
+    const cleanup = () => { if (recording.get(id) === next) recording.delete(id) }
+    next.then(cleanup, cleanup)
     return next
   }
 

@@ -46,6 +46,12 @@ interface Message {
   parentId?: string
 }
 
+function mentions(value: unknown): Message['mentions'] {
+  if (!Array.isArray(value)) return []
+  return value.filter(m => m && typeof m === 'object' && typeof m.key === 'string' && m.key.trim())
+    .map(m => ({ key: m.key, id: typeof m.id === 'string' ? m.id : m.id?.open_id, name: typeof m.name === 'string' ? m.name : undefined }))
+}
+
 const MAX_PARENT_CACHE = 256
 
 type Resource = { key: string; type: 'image' | 'file'; kind: 'image' | 'voice' | 'video' | 'file'; name?: string; sticker?: boolean }
@@ -58,6 +64,8 @@ export class Feishu implements Transport {
   private bot?: Promise<string>
   private socket?: Socket
   private timer?: NodeJS.Timeout
+  private readonly preparing = new Set<string>()
+  private readonly unavailable = new Map<string, number>()
   private catchingUp = false
   /** Messages being taken in, by chat: each chat in its own order, so one chat's download holds up no other. */
   private readonly intake = new Map<string, Promise<void>>()
@@ -75,7 +83,15 @@ export class Feishu implements Transport {
     private readonly onConnected?: () => void,
   ) {
     mkdirSync(dir, { recursive: true, mode: 0o700 })
-    this.store = new Store(join(dir, 'state.json'), { seen: {}, sent: {}, chats: {} })
+    this.store = new Store(join(dir, 'state.json'), { seen: {}, sent: {}, chats: {} }, true)
+    this.store.eraseRequests(new Set())
+  }
+
+  eraseRequests(ids: ReadonlySet<string>) {
+    for (const part of this.preparing) {
+      if (ids.has(part) || ids.has(part.replace(/:\d+$/, ''))) this.preparing.delete(part)
+    }
+    this.store.eraseRequests(ids)
   }
 
   async start(inbound: (message: Inbound) => void) {
@@ -111,12 +127,12 @@ export class Feishu implements Transport {
 
   async send(to: Address, part: Part, id: string, retryUnknown = false): Promise<Sent> {
     const prior = this.store.value.sent[id]
-    if (prior && (prior.state === 'accepted' || (prior.state === 'unknown' && !retryUnknown))) return sent(prior)
-    if (retryUnknown && prior?.state === 'unknown' && Date.now() - prior.at >= HOUR) {
-      const reason = '超过飞书 1 小时去重窗口，无法安全重试'
-      this.store.settle(id, { ...prior, reason })
-      return { ...sent(prior), reason, expired: true }
+    if (prior?.state === 'unknown' && (prior.expired || Date.now() - prior.at >= HOUR)) {
+      if (prior.request) this.store.eraseRequests(new Set([id]))
+      return { ...sent(prior), expired: true, reason: '超过飞书 1 小时去重窗口，无法安全重试' }
     }
+    if (prior && (prior.state === 'accepted' || (prior.state === 'unknown' && !retryUnknown))) return sent(prior)
+    if (retryUnknown && !prior) return this.check(to, id)
     const fail = (reason: string) => this.store.settle(id, retryUnknown && prior?.state === 'unknown'
       ? { ...prior, reason }
       : { chat: to.chat, at: Date.now(), state: 'failed', reason })
@@ -125,25 +141,38 @@ export class Feishu implements Transport {
     const existing = retryUnknown && prior?.state === 'unknown' && prior.request && typeof prior.request === 'object'
       ? prior.request as { receive_id: string; msg_type: string; content: string; uuid: string }
       : undefined
+    this.preparing.add(id)
     let message: { msg_type: string; content: string } | undefined
     try {
-      if (!existing) message = 'text' in part ? { msg_type: 'text', content: JSON.stringify({ text: part.text }) } : await this.upload(part)
+      if (!existing) message = 'text' in part ? { msg_type: 'text', content: JSON.stringify({ text: part.text }) } : await this.upload(part, id)
       await this.tenant()
     } catch (error) {
+      const stillPreparing = this.preparing.delete(id)
+      if (!stillPreparing || (error as { withdrawn?: boolean })?.withdrawn) {
+        return { state: 'failed', reason: '来源已撤回' }
+      }
       return fail((error as Error).message)
     }
+    if (!this.preparing.delete(id)) return { state: 'failed', reason: '来源已撤回' }
     // The same delivery id always gives the same uuid: Feishu makes at most one message of it within the hour.
     const request = existing ?? { receive_id: to.chat, ...message!, uuid: hash(id).slice(0, 32) }
-    const receipt = { chat: to.chat, at: retryUnknown && prior?.state === 'unknown' ? prior.at : Date.now(), request }
-    // On disk before the platform can see it: a stop half way leaves it unknown, never unsent.
-    this.store.settle(id, { ...receipt, state: 'unknown', reason: 'sending' })
-    return this.store.settle(id, { ...receipt, ...(await this.submit(request)) })
+    const receipt = {
+      ...(prior?.state === 'unknown' ? prior : { chat: to.chat, at: Date.now() }),
+      request, state: 'unknown' as const, reason: 'sending',
+    }
+    // Erasure may remove request from this same object while the send is in flight.
+    this.store.settle(id, receipt)
+    const result = await this.submit(id, request)
+    if (retryUnknown && prior?.state === 'unknown' && result.state === 'failed') {
+      return this.store.settle(id, { ...receipt, reason: result.reason })
+    }
+    return this.store.settle(id, { ...receipt, ...result, reason: result.reason })
   }
 
   async check(_to: Address, id: string): Promise<Sent> {
     const receipt = this.store.value.sent[id]
-    // Receipts are kept a week: an older unknown send can no longer be confirmed, and failed would mean "send it again".
-    if (!receipt) return { state: 'unknown', reason: '这条发送的记录已经不在了，没法确认' }
+    // A missing receipt cannot prove that the original submission failed.
+    if (!receipt) return { state: 'unknown', expired: true, reason: '这条发送的记录已经不在了，没法确认' }
     if (receipt.state !== 'unknown') return sent(receipt)
     if (receipt.platformId) {
       const data = await this.api('GET', '/open-apis/im/v1/messages/' + encodeURIComponent(receipt.platformId)).catch(() => null)
@@ -157,34 +186,39 @@ export class Feishu implements Transport {
     return sent(receipt)
   }
 
-  private async submit(request: unknown, refreshed = false): Promise<Omit<import('./store.js').Receipt, 'chat' | 'at'>> {
+  private async submit(id: string, request: unknown, refreshed = false): Promise<Omit<import('./store.js').Receipt, 'chat' | 'at'>> {
+    const token = await this.tenant()
+    if (this.closed || this.store.value.sent[id]?.request !== request) {
+      return { state: 'failed', reason: '发送已中止' }
+    }
     const answer = await call(this.url('/open-apis/im/v1/messages?receive_id_type=chat_id'), {
-      method: 'POST', headers: { authorization: 'Bearer ' + await this.tenant(), 'content-type': 'application/json; charset=utf-8' },
+      method: 'POST', headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json; charset=utf-8' },
       body: JSON.stringify(request),
     }, 12_000)
     if (!refreshed && !('error' in answer) && (answer.status === 401 || TOKEN_INVALID_CODES.has(answer.body?.code))) {
       this.token = undefined
-      return this.submit(request, true)
+      return this.submit(id, request, true)
     }
     return outcome(answer,
       (body) => (Number.isInteger(body.code) && body.code !== 0 ? `飞书拒绝了：${body.code} ${body.msg ?? ''}`.trim() : undefined),
       ({ body }) => body.data?.message_id)
   }
 
-  private async upload(part: Exclude<Part, { text: string }>) {
+  private async upload(part: Exclude<Part, { text: string }>, id?: string) {
     const info = statSync(part.file)
     if (!info.isFile() || info.size === 0 || info.size > MAX_UPLOAD_BYTES) {
       throw new Error('附件不存在、不是普通文件或超过 50 MB 上限')
     }
     const bytes = readFileSync(part.file)
     const name = basename(part.file)
+    const beforeSend = id ? () => !this.closed && this.preparing.has(id) : undefined
     if (part.kind === 'image') {
       const { image_key } = await this.api('POST', '/open-apis/im/v1/images', () => {
         const form = new FormData()
         form.set('image_type', 'message')
         form.set('image', new Blob([bytes]), name)
         return form
-      })
+      }, false, beforeSend)
       return { msg_type: 'image', content: JSON.stringify({ image_key }) }
     }
     const voice = part.kind === 'voice'
@@ -196,7 +230,7 @@ export class Feishu implements Transport {
       if (duration) form.set('duration', String(duration))
       form.set('file', new Blob([bytes]), name)
       return form
-    })
+    }, false, beforeSend)
     return { msg_type: voice ? 'audio' : 'file', content: JSON.stringify({ file_key }) }
   }
 
@@ -208,7 +242,7 @@ export class Feishu implements Transport {
     void this.enqueue({
       id: message.message_id, chat: message.chat_id, kind: message.chat_type === 'p2p' ? 'direct' : 'group',
       type: message.message_type, content: message.content, sender: sender?.sender_id?.open_id, fromBot: sender?.sender_type !== 'user',
-      mentions: (message.mentions ?? []).map((m: any) => ({ key: m.key, id: m.id?.open_id, name: m.name })), at: Number(message.create_time),
+      mentions: mentions(message.mentions), at: Number(message.create_time),
       ...(message.parent_id ? { parentId: String(message.parent_id) } : {}),
     })
   }
@@ -235,6 +269,7 @@ export class Feishu implements Transport {
         if (this.closed) return
         try {
           const began = Date.now()
+          if ((this.unavailable.get(chat) ?? 0) > began) continue
           const from = Math.max(known.covered - OVERLAP, began - LOOKBACK)
           let page = ''
           do {
@@ -246,16 +281,21 @@ export class Feishu implements Transport {
               await this.enqueue({
                 id: item.message_id, chat, kind: known.kind, type: item.msg_type, content: item.body?.content ?? '{}',
                 sender: item.sender?.id, fromBot: item.sender?.sender_type !== 'user',
-                mentions: (item.mentions ?? []).map((m: any) => ({ key: m.key, id: m.id, name: m.name })), at: Number(item.create_time),
+                mentions: mentions(item.mentions), at: Number(item.create_time),
                 ...(item.parent_id ? { parentId: String(item.parent_id) } : {}),
               })
             }
             page = data.has_more ? data.page_token ?? '' : ''
           } while (page)
+          this.unavailable.delete(chat)
           known.covered = began
           this.store.save()
         } catch (error) {
-          failures.push(`${chat}: ${(error as Error).message}`)
+          const reason = (error as Error).message
+          if (/230002|230001.*chat|not (?:in|a member)|chat (?:not found|does not exist|disbanded)|不在群|群已解散/i.test(reason)) {
+            if (!this.unavailable.has(chat)) this.log('飞书会话已失效或已退群，稍后再补拉')
+            this.unavailable.set(chat, Date.now() + HOUR)
+          } else failures.push(reason)
         }
       }
       if (failures.length) {
@@ -279,6 +319,7 @@ export class Feishu implements Transport {
 
   private async take(message: Message) {
     if (this.closed) return
+    this.unavailable.delete(message.chat)
     this.store.value.chats[message.chat] ??= { kind: message.kind, covered: message.at || Date.now() }
     if (message.fromBot || this.store.value.seen[message.id]) return
     const { text, resources, mentioned } = await this.read(message)
@@ -371,15 +412,21 @@ export class Feishu implements Transport {
 
   /** Text and attachments of one message; mentions read as @name, hers taken out. */
   private async read(message: Message) {
-    const content = JSON.parse(message.content || '{}') ?? {}
+    let content
+    try {
+      content = JSON.parse(message.content || '{}') ?? {}
+    } catch {
+      this.log('飞书单条消息格式异常，已跳过无法解析的正文')
+      return { text: '[消息内容无法解析]', resources: [], mentioned: false }
+    }
     const resources: Resource[] = []
     let text = ''
     switch (message.type) {
-      case 'text': text = content.text ?? ''; break
+      case 'text': text = typeof content.text === 'string' ? content.text : ''; break
       case 'post': {
         // Pushed and listed posts may come wrapped in a locale.
         const post = content.content ? content : (Object.values(content)[0] as any) ?? {}
-        const lines = (post.content ?? []).map((line: any[]) => line.map((element) => {
+        const lines = (Array.isArray(post.content) ? post.content : []).filter(Array.isArray).map((line: any[]) => line.filter(Boolean).map((element) => {
           if (element.tag === 'img') resources.push({ key: element.image_key, type: 'image', kind: 'image' })
           if (element.tag === 'media') resources.push({ key: element.file_key, type: 'file', kind: 'video', name: element.file_name })
           if (element.tag === 'at') return String(element.user_id ?? '').startsWith('@_') ? element.user_id : '@' + (element.user_name ?? '')
@@ -445,16 +492,18 @@ export class Feishu implements Transport {
     })
   }
 
-  private async api(method: string, path: string, body?: FormData | (() => FormData), refreshed = false): Promise<any> {
+  private async api(method: string, path: string, body?: FormData | (() => FormData), refreshed = false, beforeSend?: () => boolean): Promise<any> {
+    const token = await this.tenant()
+    if (beforeSend && !beforeSend()) throw Object.assign(new Error('来源已撤回'), { withdrawn: true })
     const payload = typeof body === 'function' ? body() : body
     const response = await fetch(this.url(path), {
-      method, headers: { authorization: 'Bearer ' + await this.tenant() }, body: payload, signal: AbortSignal.timeout(payload ? 180_000 : 30_000),
+      method, headers: { authorization: 'Bearer ' + token }, body: payload, signal: AbortSignal.timeout(payload ? 180_000 : 30_000),
     })
     let value: { code?: number; msg?: string; data?: any } | undefined
     try { value = await response.json() as { code?: number; msg?: string; data?: any } } catch { /* non-JSON error */ }
     if (!refreshed && (response.status === 401 || (value?.code !== undefined && TOKEN_INVALID_CODES.has(value.code)))) {
       this.token = undefined
-      return this.api(method, path, body, true)
+      return this.api(method, path, body, true, beforeSend)
     }
     if (!value) throw new Error(`飞书响应无法解析 ${path.split('?')[0]}：http ${response.status}`)
     if (value.code !== 0) throw new Error(`飞书拒绝了 ${path.split('?')[0]}：${value.code} ${value.msg ?? ''}`.trim())

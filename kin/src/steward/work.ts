@@ -384,7 +384,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       return ''
     }
     releaseWechat(item.id)
-    wechatTasks.set(item.id, registerWechatQueryTool(agent, access))
+    wechatTasks.set(item.id, registerWechatQueryTool(agent, access, host.log))
     return wechatHint() + (markdown ? markdown + '\n' : '')
   }
   const quiet = new Map<string, NodeJS.Timeout>()

@@ -278,7 +278,7 @@ export function contact(host: Host) {
   writePolicy()
 
   let transports: Transports | undefined
-  const transportOf = (id: string): Transport | undefined => (id === 'app' ? conversations.app : transports?.get(id))
+  const transportOf = (id: string): Transport | undefined => (id === 'app' ? conversations.app : transports?.get?.(id))
   const deliveries = new Deliveries(host, transportOf, (delivery) => settled(delivery))
   const conversations = new Conversations(host, () => people, () => deliveries, transportOf,
     (id, at, key) => note(id, { heard: at, via: key }),
@@ -347,7 +347,14 @@ export function contact(host: Host) {
     const scope = { recipient_person_id: delivery.recipient, conversation_key: delivery.key }
     const told = delivery.state === 'accepted' || (delivery.state === 'needs-review' && accepted.length > 0)
     if (delivery.kind === 'contact') {
-      const state = { accepted: 'accepted', 'needs-review': accepted.length ? 'accepted' : 'unconfirmed', unknown: 'unconfirmed', cancelled: 'canceled', pending: '' }[delivery.state]
+      const hasUnknown = delivery.sent.some((sent) => sent.state === 'unknown')
+      const state = {
+        accepted: 'accepted',
+        'needs-review': accepted.length ? 'accepted' : 'unconfirmed',
+        unknown: 'unconfirmed',
+        cancelled: accepted.length ? 'accepted' : hasUnknown ? 'unconfirmed' : 'canceled',
+        pending: '',
+      }[delivery.state]
       await host.mind.call('settle', {
         attempt_id: delivery.id, state, ...scope,
         ...(state === 'accepted' ? { message_id: ids[0], message_ids: ids, partial: accepted.length < delivery.parts.length, canceled_bubbles: delivery.parts.length - accepted.length } : {}),
@@ -358,6 +365,10 @@ export function contact(host: Host) {
         await host.mind.call('share-cancel', { draft_id: delivery.id })
           .catch((error: Error) => host.log(`contact: share-cancel failed for ${delivery.id}: ${error.message}`))
       }
+    }
+    if (delivery.erased) {
+      deliveries.mark(delivery.id, { remembered: true })
+      return
     }
     if (told && delivery.kind !== 'notice') {
       if (delivery.kind === 'reply' || delivery.kind === 'reminder') {
@@ -774,7 +785,7 @@ export function contact(host: Host) {
       const liveness = await host.mind.call('liveness-facts')
       return {
         rules, status: reaching.status, activity: activities, alerts: alerts(liveness.last ?? {}),
-        deliveries: deliveries.list().slice(0, 30).map(({ parts: _parts, ...delivery }) => ({ ...delivery, name: nameOf(everyone().find((e) => e.id === delivery.recipient)) })),
+        deliveries: deliveries.list().slice(0, 30).map(({ parts, ...delivery }) => ({ ...delivery, partCount: parts.length, name: nameOf(everyone().find((e) => e.id === delivery.recipient)) })),
         people: Object.fromEntries(everyone().map((entry) => [entry.id, { name: nameOf(entry), group: isGroup(entry.id) }])),
       }
     },
