@@ -261,8 +261,6 @@ class Explorations:
                 "SELECT id,state FROM mind_explorations WHERE scope=? AND state!='running'", (self.mind.scope.key(),))}
         try:
             swept = workdirs.sweep(directory, settled)
-            for eid in swept:
-                workdirs.scrub_file(Path(directory) / eid / "wechat-observations.json")
             workdirs.archive(directory, settled)
             return swept
         except OSError:
@@ -616,7 +614,6 @@ class Explorations:
         try:
             # Settled: the report, the checkpoint and the receipts are in the store, where a delete
             # reaches them. The working directory keeps its files without their words (CL6-MM-07).
-            workdirs.scrub_file(Path(directory) / eid / "wechat-observations.json")
             workdirs.scrub(Path(directory) / eid, state=state)
         except OSError:
             pass

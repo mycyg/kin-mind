@@ -3,6 +3,7 @@ import { dirname, isAbsolute, join, matchesGlob, relative, resolve, sep } from '
 import { tmpdir } from 'node:os'
 import { randomUUID } from 'node:crypto'
 import type { PromptPresentation } from '@deepseek-ai/dsh-system-prompt'
+import type { LockControl } from './swarm-contracts.js'
 import { expandRootPath, hasSensitiveSegment, isSafeReadablePath as checkFile } from './workspace-watch.js'
 
 /** Resolve prospective files too. A dangling link is not a missing directory. */
@@ -148,55 +149,90 @@ export function filterSystemPromptSections(assembly: PromptPresentation, allowed
 }
 
 type Release = () => void
-type Waiter = { roots: string[]; start: () => void; cancel: (reason: unknown) => void }
+type Waiter = { roots: string[]; signal?: AbortSignal; start: () => void; cancel: (reason: unknown) => void }
+export interface LockOptions {
+  runId?: string
+  onLockControl?: (control: LockControl) => void
+  onParkedBlocked?: (owner: string, runId?: string) => void
+}
 export class WorkspaceCoordinator {
-  private readonly held = new Set<string>()
+  private readonly held = new Map<string, string | undefined>()
   private readonly blocked = new Set<string>()
-  private readonly queue: Waiter[] = []
+  private readonly queue = new Set<Waiter>()
 
   quarantine(root: string) { this.blocked.add(canonicalPath(root)); this.drain() }
   recovered(root: string) { this.blocked.delete(canonicalPath(root)); this.drain() }
 
   acquire(lockRoot: string | readonly string[], signal?: AbortSignal): Promise<Release> {
+    return this.take(lockRoot, signal, {})
+  }
+  private take(lockRoot: string | readonly string[], signal: AbortSignal | undefined, options: LockOptions): Promise<Release> {
     const roots = [...new Set((typeof lockRoot === 'string' ? [lockRoot] : lockRoot).map(canonicalPath))]
     return new Promise((accept, reject) => {
       signal?.throwIfAborted()
       if (!roots.length) throw Error('missing-lock-root')
-      const abort = () => entry.cancel(signal!.reason)
+      const abort = () => { entry.cancel(signal!.reason); this.drain() }
       const remove = () => {
-        this.queue.splice(this.queue.indexOf(entry), 1)
         signal?.removeEventListener('abort', abort)
+        return this.queue.delete(entry)
       }
-      const entry: Waiter = { roots,
-        cancel: error => { remove(); reject(error); this.drain() },
+      const entry: Waiter = { roots, signal,
+        cancel: error => { if (remove()) reject(error) },
         start: () => {
-          remove()
-          roots.forEach(r => this.held.add(r))
+          if (!remove()) return
           let active = true
-          accept(() => {
+          const mark = (owner?: string) => {
+            if (active) roots.forEach(r => this.held.set(r, owner))
+          }
+          mark()
+          const release = () => {
             if (!active) return
             active = false
             roots.forEach(r => this.held.delete(r))
             this.drain()
-          })
+          }
+          try {
+            options.onLockControl?.({
+              park: owner => { mark(owner); this.drain() },
+              unpark: () => mark(),
+            })
+            accept(release)
+          } catch (error) { release(); reject(error) }
         },
       }
       signal?.addEventListener('abort', abort, { once: true })
-      this.queue.push(entry)
+      this.queue.add(entry)
       this.drain()
     })
   }
   private drain() {
-    const busy = [...this.held]
-    for (const item of [...this.queue]) {
+    const busy = [...this.held.keys()]
+    for (const item of this.queue) {
+      if (item.signal?.aborted) {
+        item.cancel(item.signal.reason)
+        continue
+      }
       const overlaps = (r: string) => item.roots.some(p => intersects(p, r))
-      if ([...this.blocked].some(overlaps)) return item.cancel(Error('recovery-conflict'))
+      if ([...this.blocked].some(overlaps)) {
+        item.cancel(Error('recovery-conflict'))
+        continue
+      }
+      const parked = [...this.held].find(([root, owner]) => owner !== undefined && overlaps(root))
+      if (parked) {
+        item.cancel(Object.assign(Error('workspace-parked'), { blockedBy: parked[1] }))
+        continue
+      }
       if (!busy.some(overlaps)) item.start()
       busy.push(...item.roots)
     }
   }
-  async withLock<T>(root: string | readonly string[], action: () => T | Promise<T>, signal?: AbortSignal) {
-    const release = await this.acquire(root, signal)
+  async withLock<T>(root: string | readonly string[], action: () => T | Promise<T>, signal?: AbortSignal,
+    control: LockOptions | LockOptions['onLockControl'] = {}) {
+    const options = typeof control === 'function' ? { onLockControl: control } : control
+    const release = await this.take(root, signal, options).catch(error => {
+      if (error?.message === 'workspace-parked') options.onParkedBlocked?.(error.blockedBy, options.runId)
+      throw error
+    })
     try { signal?.throwIfAborted(); return await action() } finally { release() }
   }
 }

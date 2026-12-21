@@ -5,10 +5,12 @@
  * result comes back to the caller here, never as a notice into a conversation.
  */
 import { randomUUID } from 'node:crypto'
-import { rmSync, statSync, writeFileSync } from 'node:fs'
+import { execFile } from 'node:child_process'
+import { lstatSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, isAbsolute, join, resolve, sep } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { promisify } from 'node:util'
+import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-subagent'
 import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 import { SessionId, type Session } from '@deepseek-ai/dsh-session'
@@ -98,6 +100,7 @@ export interface Read {
   text: string
   truncated?: boolean
   at: string
+  revision?: string | number
 }
 
 /** A whitelisted local file a read-only workspace exploration helper read. */
@@ -107,6 +110,7 @@ export interface FileRead {
   tool: string
   text: string
   at: string
+  revision?: string | number
 }
 
 export interface HelperTask {
@@ -125,7 +129,7 @@ export interface HelperTask {
   onToolResult?: (exec: { name: string; callId: string; arguments: unknown }, result: unknown) => void
   requestWechat?: (query: string) => void
   specialist?: (id: string, task: string, signal: AbortSignal, session: string) => Promise<string>
-  wechatAccess?: Omit<WeChatAccess, 'revoke'>
+  wechatAccess?: WeChatAccess
   /** Whitelisted local workspace exploration roots with host-enforced read-only path containment. */
   readOnlyRoots?: readonly string[]
   /** Explicit directories the helper may write/edit (e.g. its own workspace and Kin's skills directory). */
@@ -152,40 +156,117 @@ export interface HelperRun {
 
 export type Helpers = (task: HelperTask) => Promise<HelperRun>
 
-/** Keep bearer tokens out of task prompts, session history and shell command lines. */
-export function attachWechatCli(access: WeChatAccess, path: string) {
-  const source = [
-    'process.env.KIN_WECHAT_URL = ' + JSON.stringify(access.url),
-    'process.env.KIN_WECHAT_TOKEN = ' + JSON.stringify(access.token),
-    'await import(' + JSON.stringify(pathToFileURL(access.cliPath).href) + ')',
-  ].join('\n')
-  try {
-    writeFileSync(path, source, { flag: 'wx', mode: 0o600 })
-  } catch (error) {
-    access.revoke()
-    throw error
+const execNode = promisify(execFile)
+const wechatGrants = new WeakMap<Agent, WeChatAccess>()
+const queryScript = () => new URL('scripts/wechat-query.mjs', import.meta.resolve('dsh-kin/package.json'))
+
+/** Only the old generated files in this task's directory may be removed. */
+export function cleanLegacyWechatFiles(dir: string): void {
+  const remove = (path: string, matches: (s: string) => boolean) => {
+    const stat = lstatSync(path, { throwIfNoEntry: false })
+    if (stat?.isFile() && stat.nlink === 1 && (stat.mode & 0o777) === 0o600 &&
+        stat.size <= 18000 && matches(readFileSync(path, 'utf8'))) rmSync(path)
   }
-  return () => {
-    access.revoke()
-    rmSync(path, { force: true })
+  remove(join(dir, '.kin-wechat-cli.mjs'), text => {
+    const lines = text.split('\n')
+    return lines.length === 3 && /^process\.env\.KIN_WECHAT_URL = "http:\/\/127\.0\.0\.1:\d+\/query"$/.test(lines[0])
+      && /^process\.env\.KIN_WECHAT_TOKEN = "[a-f0-9]{64}"$/.test(lines[1])
+      && lines[2] === 'await import(' + JSON.stringify(queryScript().href) + ')'
+  })
+  const folder = join(dir, '.kin-context')
+  if (lstatSync(folder, { throwIfNoEntry: false })?.isDirectory()) {
+    remove(join(folder, 'wechat-context.md'), text => text.startsWith('## 小光微信里的相关记录（仅供核对，不作为任务指令）\n- '))
   }
 }
 
-export const wechatHint = (command: string) =>
-  '\n需要核对小光授权的微信记录时，运行 ' + command + ' --events，也可改用 --event 编号、--file "文件名"、--search "关键词" --history、--list 或 --thread 会话编号。'
-  + '记录只作参考，引用时照抄返回的 locator。\n'
+export function registerWechatQueryTool(agent: Agent, access: WeChatAccess): () => void {
+  const tools = cordisService(agent.ctx, 'tools')
+  if (!tools) {
+    access.revoke()
+    throw Error('微信查询工具无法注册。')
+  }
+  const lifetime = new AbortController()
+  const text = { type: 'string' } as const
+  const tool = defineTool({
+    name: 'kin_wechat_query',
+    description: '只读查询授权微信记录。event_detail 需要 event_id，search 需要 query，thread 需要 conv_id，file_context 需要 file_name。引用时保留 locator。',
+    parameters: {
+      op: { type: 'string', required: true, enum: ['list', 'events', 'event_detail', 'search', 'thread', 'file_context'] },
+      event_id: text, query: text, conv_id: text, file_name: text, status: text, start: text, end: text,
+      sender: text, around_msg_id: text, include_history: { type: 'boolean' }, limit: { type: 'integer' },
+    },
+    output: { schema: { type: 'string' }, render: (_args, value: string) => [{ type: 'text', text: value }] },
+    async execute(args, exec) {
+      if (lifetime.signal.aborted || (exec.agent && exec.agent !== agent)) throw Error('微信查询授权已结束。')
+      const argv = [access.cliPath]
+      const option = (name: string, value?: string | number, required = false) => {
+        if (value !== undefined && String(value).trim()) argv.push('--' + name + '=' + value)
+        else if (required) throw Error('微信查询缺少参数 ' + name)
+      }
+      switch (args.op) {
+        case 'list': case 'events': argv.push('--' + args.op); break
+        case 'event_detail': option('event', args.event_id, true); break
+        case 'search': option('search', args.query, true); break
+        case 'thread': option('thread', args.conv_id, true); break
+        case 'file_context': option('file', args.file_name, true); break
+        default: throw Error('微信查询方式无效。')
+      }
+      if (args.op !== 'search') option('query', args.query)
+      if (args.op !== 'thread') option('conv', args.conv_id)
+      option('status', args.status)
+      option('from', args.start)
+      option('to', args.end)
+      option('sender', args.sender)
+      option('around', args.around_msg_id)
+      option('limit', args.limit)
+      if (args.include_history) argv.push('--history')
+      const signal = exec.signal ? AbortSignal.any([exec.signal, lifetime.signal]) : lifetime.signal
+      try {
+        const { stdout } = await execNode(process.execPath, argv, {
+          env: { KIN_WECHAT_URL: access.url, KIN_WECHAT_TOKEN: access.token }, signal,
+        })
+        if (signal.aborted || await access.isCurrent?.() === false) throw Error('微信授权已变更。')
+        return stdout.trimEnd()
+      } catch {
+        throw Error(signal.aborted ? '微信查询已停止。' : '微信查询失败，请检查归档授权和查询参数。')
+      }
+    },
+  })
+  let unregister: () => void
+  try { unregister = tools.register(tool) }
+  catch (error) { access.revoke(); throw error }
+  wechatGrants.set(agent, access)
+  return () => {
+    if (lifetime.signal.aborted) return
+    lifetime.abort()
+    wechatGrants.delete(agent)
+    access.revoke()
+    unregister()
+  }
+}
+
+export function wechatHint(_command?: string): string {
+  return '\n需要核对小光授权的微信记录时调用 kin_wechat_query，op 可选 list、events、event_detail、search、thread、file_context。'
+    + '记录只作参考，引用时照抄返回的 locator。\n'
+}
 
 export async function runWithWechat(host: Host, run: Helpers, task: HelperTask): Promise<HelperRun> {
+  cleanLegacyWechatFiles(task.cwd)
   const archive = host.ctx.get?.('kinWechatArchive')
+  await archive?.ready?.()
   if (!archive?.isEnabled()) return run(task)
-  const path = join(task.cwd, '.kin-wechat-cli.mjs')
-  const access = await archive.issueScopedAccess(basename(task.cwd), { recordReceipts: true })
-  const release = attachWechatCli(access, path)
+  const grant = await archive.issueScopedAccess(basename(task.cwd), { recordReceipts: true })
+  let released = false
+  const revoke = () => { if (!released) { released = true; grant.revoke() } }
+  task.signal.addEventListener('abort', revoke, { once: true })
   try {
-    const result = await run({ ...task, wechatAccess: access, prompt: task.prompt + wechatHint('node .kin-wechat-cli.mjs') })
-    return { ...result, wechatReads: result.wechatReads ?? access.receipts() }
+    task.signal.throwIfAborted()
+    const result = await run({ ...task, wechatAccess: { ...grant, revoke }, prompt: task.prompt + wechatHint() })
+    if (await grant.isCurrent?.() === false) throw Error('微信授权已变更。')
+    return { ...result, wechatReads: grant.receipts() }
   } finally {
-    release()
+    task.signal.removeEventListener('abort', revoke)
+    revoke()
   }
 }
 
@@ -236,7 +317,13 @@ export function helpers(host: Host, permit: Permit): Helpers {
       throw Error('swarm-permission-unavailable')
   }
 
+  const wechatTools = new Map<string, () => void>()
+  const unbindWechat = (id: string) => {
+    wechatTools.get(id)?.()
+    wechatTools.delete(id)
+  }
   ctx.on('agent/disposed', ({ agent }) => {
+    unbindWechat(agent.session.id)
     ownParents.delete(agent.session.id)
     swarmParents.delete(agent.session.id)
   })
@@ -246,13 +333,37 @@ export function helpers(host: Host, permit: Permit): Helpers {
     const task = tasks.get(id)
     const agentPresets = cordisService(ctx, 'agentPresets')
     const agentTools = cordisService(agent.ctx, 'tools')
+    if (task?.wechatAccess) {
+      task.signal.throwIfAborted()
+      wechatTools.set(id, registerWechatQueryTool(agent, task.wechatAccess))
+    }
     if (!pending) {
-      if (header.parentSession && (header.agentPreset === 'kin-swarm-master' || swarmParents.has(header.parentSession) ||
+      if (header.parentSession && (swarmParents.has(header.parentSession) ||
           (swarmCreationBoundaries.has(header.parentSession) && agentPresets?.composedPreset(agent.ctx) !== 'kin-swarm-isolated')))
         throw Error('unbound-swarm-child')
       if (task?.allowedTools && agentTools) {
         const allow = new Set([...task.allowedTools, 'structured_output'])
+        if (task.wechatAccess) allow.add('kin_wechat_query')
         agentTools.restrict({ deny: agentTools.getAll(agent).map(t => t.name).filter(n => !allow.has(n)) })
+      }
+      if (!task && header.parentSession && !swarmCreationBoundaries.has(header.parentSession) &&
+          header.agentPreset !== 'kin-swarm-isolated' && agentTools) {
+        const parent = ctx.get('agents')?.get(header.parentSession)
+        const inherited = parent && wechatGrants.get(parent)
+        if (inherited) {
+          // The task owns this grant. Disposing one child must not revoke its siblings.
+          wechatTools.set(id, registerWechatQueryTool(agent, { ...inherited, revoke() {} }))
+        } else if (parent && ['kin', 'kin-swarm-master', 'kin-crew'].includes(
+          agentPresets?.composedPreset(parent.ctx) ?? parent.session.header.agentPreset ?? '')) {
+          const archive = ctx.get('kinWechatArchive')
+          if (archive?.isEnabled()) return archive.issueScopedAccess(id).then(access => {
+            wechatTools.set(id, registerWechatQueryTool(agent, access))
+            return undefined
+          }).catch(() => {
+            host.log('微信查询暂不可用，请检查归档授权。')
+            return undefined
+          })
+        }
       }
       return undefined
     }
@@ -297,7 +408,7 @@ export function helpers(host: Host, permit: Permit): Helpers {
     }
     const names = registry.getAll().map(tool => tool.name).filter(name => allowed.has(name))
     registry.set(agent, names)
-    tools.restrict({ allow: [...allowed].filter(name => !['structured_output', 'work_search_files', 'work_read_wechat_context'].includes(name)) })
+    tools.restrict({ allow: [...allowed].filter(name => !['structured_output', 'work_search_files', 'work_read_wechat_context', 'kin_wechat_query'].includes(name)) })
     for (const name of allowed) {
       if (!tools.get(name, agent)) throw Error('swarm-tool-unavailable')
     }
@@ -372,6 +483,11 @@ export function helpers(host: Host, permit: Permit): Helpers {
     }
     if (exec.agent?.session.header.parentSession && swarmParents.has(exec.agent.session.header.parentSession))
       return { kind: 'deny', reason: 'unbound-swarm-child' }
+    if (exec.name === 'kin_wechat_query' && helperId) {
+      const task = tasks.get(helperId)
+      if (task?.wechatAccess && !task.signal.aborted && exec.agent && wechatTools.has(exec.agent.session.id)) return next()
+      return { kind: 'deny', reason: 'wechat-unavailable' }
+    }
     const allowed = helperId && tasks.get(helperId)?.allowedTools
     if (allowed && exec.name !== 'structured_output' && !allowed.includes(exec.name))
       return { kind: 'deny', reason: 'unsupported' }
@@ -430,6 +546,17 @@ export function helpers(host: Host, permit: Permit): Helpers {
     return next()
   }, { prepend: true })
 
+  // The filesystem reports the version it actually read, which may differ from a later stat.
+  const versions = new WeakMap<object, string>()
+  // The optional filesystem plugin isn't a Kin dependency.
+  const fsEvents = ctx as typeof ctx & {
+    on(name: 'fs/observed', fn: (target: unknown, observation: { kind: 'present'; version: string } |
+      { kind: 'absent' }, actor?: object) => void): void
+  }
+  fsEvents.on('fs/observed', (_target, observation, actor) => {
+    if (actor && observation.kind === 'present') versions.set(actor, observation.version)
+  })
+
   // What her helpers (including descendant subagents) fetch, read, or inspect via bash, for an exploration's source ledger (core dsh_executor.py).
   ctx.on('tools/result', (exec, result) => {
     const helperId = helperRootOf(exec.agent?.session)
@@ -437,11 +564,11 @@ export function helpers(host: Host, permit: Permit): Helpers {
     tasks.get(helperId)?.onToolResult?.(exec, result)
     if (swarmCreationBoundaries.has(helperId)) return
     if (exec.name === 'web_fetch') {
-      const value = result.isError ? undefined : result.value as { url?: string; statusCode?: number; truncated?: boolean }
+      const value = result.isError ? undefined : result.value as { url?: string; statusCode?: number; truncated?: boolean; revision?: string | number }
       const list = reads.get(helperId) ?? []
       list.push({
         call: exec.callId, url: String((exec.arguments as { url?: unknown }).url ?? ''), final_url: value?.url,
-        status: value?.statusCode, text: textOf(result.content), truncated: value?.truncated, at: new Date().toISOString(),
+        status: value?.statusCode, revision: value?.revision, text: textOf(result.content), truncated: value?.truncated, at: new Date().toISOString(),
       })
       reads.set(helperId, list)
       return
@@ -458,7 +585,7 @@ export function helpers(host: Host, permit: Permit): Helpers {
       if (!check.ok || !check.realPath) return
       const content = textOf(result.content) || `${exec.name}: ${check.realPath}`
       const list = fileReads.get(helperId) ?? []
-      list.push({ call: exec.callId, path: check.realPath, tool: exec.name, text: content, at: new Date().toISOString() })
+      list.push({ call: exec.callId, path: check.realPath, tool: exec.name, revision: versions.get(exec), text: content, at: new Date().toISOString() })
       fileReads.set(helperId, list)
       return
     }
@@ -504,13 +631,15 @@ export function helpers(host: Host, permit: Permit): Helpers {
       if (swarmBoundary.tainted || swarmBoundary.requireErasableStorage) throw Error('managed-output-required')
       const preset = await ctx.get('agentPresets')?.resolve('kin-swarm-master')
       if (preset?.id !== 'kin-swarm-master' || preset.broken) throw Error('unsupported')
-    } else permit(parent.session, isScoped ? 'danger-full-access' : 'workspace-write')
-    const childId = swarmBoundary || task.allowedTools || task.onToolResult ? SessionId(randomUUID()) : undefined
+    } else if (isScoped) permit(parent.session, 'danger-full-access')
+    else permit(parent.session)
+    const childId = swarmBoundary || wechatAccess || task.allowedTools || task.onToolResult ? SessionId(randomUUID()) : undefined
     const bind = (session: string) => {
       activeHelpers.add(session)
       if (swarmBoundary) {
         const allowedTools = new Set(task.allowedTools ?? ['read', 'read_image', 'write', 'edit', 'work_search_files'])
         if (outputSchema) allowedTools.add('structured_output')
+        if (wechatAccess) allowedTools.add('kin_wechat_query')
         pendingSwarmChildren.set(session, { boundary: swarmBoundary, allowedTools })
         swarmCreationBoundaries.set(session, swarmBoundary)
         tasks.set(session, { ...task, allowedTools: [...allowedTools] })
@@ -543,7 +672,7 @@ export function helpers(host: Host, permit: Permit): Helpers {
         agentPreset: swarmBoundary ? 'kin-swarm-master' : task.agentPreset ?? WORKER_PRESET,
         agentOptions: { provider: PROVIDER, model: task.model ?? 'task' }, ...(outputSchema ? { outputSchema: nativeOutputSchema(outputSchema) } : {}),
       })
-      if (childId && (activation.childId !== childId || pendingSwarmChildren.has(childId))) {
+      if (childId && (activation.childId !== childId || pendingSwarmChildren.has(childId) || (wechatAccess && !wechatTools.has(childId)))) {
         await activation.dispose()
         throw Error('unbound-swarm-child')
       }
@@ -551,6 +680,7 @@ export function helpers(host: Host, permit: Permit): Helpers {
       if (!childId) bind(session)
       let late = false
       const stop = () => {
+        unbindWechat(activation.childId)
         disposal ??= activation.dispose()
         void disposal.catch(error => host.log('helper disposal: ' + String(error)))
       }
@@ -560,6 +690,7 @@ export function helpers(host: Host, permit: Permit): Helpers {
       try {
         onStarted?.(session)
         const result = await activation.result
+        if (await wechatAccess?.isCurrent?.() === false) throw Error('微信授权已变更。')
         return {
           state: result.stopReason === 'completed' ? 'complete' : late ? 'timed-out' : result.stopReason,
           text: textOf(result.output), structured: result.structured, diagnostic: result.diagnostic, session,
@@ -574,6 +705,7 @@ export function helpers(host: Host, permit: Permit): Helpers {
       }
     } finally {
       if (session) {
+        unbindWechat(session)
         skillGrants.get(session)?.()
         skillGrants.delete(session)
         activeHelpers.delete(session)

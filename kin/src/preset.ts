@@ -28,7 +28,7 @@ import { PROVIDER } from './models.js'
 import { RECALL, extractLegacyContextHints, mergeMomentState, mergeStandingState, renderContext, stamp, when } from './render.js'
 import * as steward from './steward/preset.js'
 import * as talk from './talk/preset.js'
-import { attachmentPathsOf, heard, spoken, textOf, typed } from './turn.js'
+import { attachmentPathsOf, spoken, textOf, typed } from './turn.js'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -205,16 +205,10 @@ export function apply(ctx: Context) {
     'kin presence guide')
 
   ctx.effect(() => ctx.systemPrompt.section({ name: 'kin-reply-envelope', order: ctx.systemPrompt.getSectionOrder('STRUCTURED_OUTPUT'), text: REPLY_INSTRUCTION }), 'kin reply envelope')
-  ctx.on('agent/request', async ({ agent, turn, step }, next) => {
+  ctx.on('agent/request', async ({ agent, turn, step, signal }, next) => {
     const request = await next()
-    const input = heard(agent, ctx.get('attachments')).at(-1)
-    const sourceIds = [...restsOf(agent.session)].filter(id => !kin.erased.has(id)
-      && !kin.sensitiveRefs?.isSensitive([id]) && /^(?:src|mem)_/.test(id)).slice(-200)
     kin.replyTargets.set(agent.session.id, {
-      id: `note:${agent.session.id}:${turn}:${step}`,
-      sessionId: agent.session.id,
-      ...(input ? { inputId: input.id } : {}),
-      ...(sourceIds.length ? { sourceIds } : {}),
+      id: `note:${agent.session.id}:${turn}:${step}`, sessionId: agent.session.id, signal,
     })
     return request
   })
@@ -507,7 +501,9 @@ export function apply(ctx: Context) {
     const dependencies = [...new Set([...rests, ...elsewhere.map(turn => turn.source_id)])]
     const sensitive = kin.sensitiveRefs?.isSensitive(dependencies)
     const context = [here, days, away, asked, recalled, continuity, work].filter(Boolean).join('\n')
-    const text = sensitive && context ? kin.sensitiveRefs.put(context, dependencies, 'context') : context
+    const text = sensitive && context ? kin.sensitiveRefs.put(context, dependencies, 'context', {
+      sensitiveSourceIds: dependencies.filter(id => kin.sensitiveRefs.isSensitive([id])),
+    }) : context
     if (!text) {
       if (feeling !== undefined && feeling !== hints.feeling) {
         if (feeling) feelings.set(session, feeling)
@@ -655,6 +651,7 @@ export function apply(ctx: Context) {
       ;({ source_id: source } = await kin.mind.call('ingest', {
         id: message.id, text, at, session, speaker_person_id: OWNER, ...kin.scopeOf(session),
       }))
+      kin.linkMessage?.(message.id, { owner: true, sourceId: source })
       recordMessageAttachments(session, message.id, at, source, message.content)
       taken.add(message.id)
     }
@@ -674,6 +671,7 @@ export function apply(ctx: Context) {
         const text = typed(event.data, store)
         if (text && !taken.delete(event.data.id)) {
           const { source_id } = await kin.mind.call<{ source_id: string }>('ingest', { id: event.data.id, text, at, session: session.id, speaker_person_id: OWNER, ...scope })
+          kin.linkMessage?.(event.data.id, { owner: true, sourceId: source_id })
           recordMessageAttachments(session.id, event.data.id, at!, source_id, event.data.content)
         }
       } else if (event?.type === 'tool/result' && !event.data.message.isError) {
@@ -694,7 +692,14 @@ export function apply(ctx: Context) {
         })
       } else if (event?.type === 'assistant/message') {
         const text = textOf(event.data.message)
-        if (text) await kin.mind.call('observe', { id, text, at, ...scope })
+        const messageId = event.data.message.id
+        kin.linkMessage?.(messageId, { observation: id })
+        if (text && !kin.erased.has(messageId) && !kin.erased.has(id)) {
+          const receipt = await kin.mind.call<{ source_id?: string }>('observe', {
+            id, text, at, ...scope, include_source_id: true,
+          })
+          if (receipt?.source_id) await kin.observed?.(messageId, id, receipt.source_id)
+        }
       } else if (event?.type === 'compaction/end' && !event.data.error) {
         // DSH summarized the older turns, the recall blocks in them included: Core may offer those
         // memories again, and her mood is worth saying once more (unless already reset live).
@@ -723,7 +728,7 @@ export function apply(ctx: Context) {
       render: (_args, value) => [{ type: 'text', text: value }],
     },
     async execute(args, exec) {
-      // Her memories, and the notes she kept to herself about it (Core's private notes), as this conversation may see them.
+      // Tool results have no kin-context.rests. Keep the dependencies in each note's reference.
       const session = exec.agent?.session.id ?? ''
       const { channel: _channel, ...scope } = kin.scopeOf(session)
       const about = kin.sensitiveRefs?.resolveText(args.about).text ?? args.about
@@ -731,7 +736,7 @@ export function apply(ctx: Context) {
         kin.mind.call('memory-context', { query: about, ...RECALL, session, ...scope }),
         kin.mind.call<{ notes: PrivateNote[] }>('private-notes', { query: about, limit: 3, ...scope }),
       ])
-      const mine = notes.map((note) => `- ${stamp(note.at)}：${noteText(note, kin.sensitiveRefs)}`)
+      const mine = notes.map(note => `- ${stamp(note.at)}：${noteText(note, kin.sensitiveRefs)}`)
       const hints = exec.agent?.session ? hydrateSessionHints(exec.agent.session) : undefined
       const rendered = renderContext(memorySources(answer), kin.dimensions(), kin.nameOf, {
         ids: true,
@@ -742,8 +747,10 @@ export function apply(ctx: Context) {
           impressionKey: impressionDigest,
         } : {}),
       })
-      const memories = rendered.text && kin.sensitiveRefs?.isSensitive(rendered.rests)
-        ? kin.sensitiveRefs.put(rendered.text, rendered.rests, 'recall') : rendered.text
+      const memories = rendered.text && rendered.rests.length && kin.sensitiveRefs
+        ? kin.sensitiveRefs.put(rendered.text, rendered.rests, 'recall', {
+          sensitiveSourceIds: rendered.rests.filter(id => kin.sensitiveRefs.isSensitive([id])),
+        }) : rendered.text
       return [memories, mine.length ? '你当时心里记下的（只有你自己知道）：\n' + mine.join('\n') : '']
         .filter(Boolean).join('\n') || '没想起什么相关的。'
     },

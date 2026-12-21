@@ -1,6 +1,6 @@
 /** KIN's settings, on her own page: who she is, which models she speaks and works with, which inner-life parts are on. */
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
-import { api, invalidateApi, useApi, type Feature, type McpBridgeStatus, type Route, type Settings as Data, type TraitItem, type WorkspaceWatchStatus } from './api.js'
+import { api, invalidateApi, useApi, type Feature, type McpBridgeEdit, type McpBridgeStatus, type Route, type Settings as Data, type TraitItem, type WorkspaceWatchStatus } from './api.js'
 import type { AppearanceData } from './api.js'
 import { AppearanceSettings } from './AppearanceSettings.js'
 import { PathPicker } from './PathPicker.js'
@@ -346,12 +346,77 @@ function DesktopNotifyCard() {
   )
 }
 
+function BridgeEditor({ bridge, close, saved }: { bridge: McpBridgeStatus; close(): void; saved(): Promise<void> }) {
+  const [urlAction, setUrlAction] = useState<McpBridgeEdit['urlAction']>(bridge.hasUrl ? 'keep' : 'replace')
+  const [headerAction, setHeaderAction] = useState(bridge.hasHeaders ? 'keep' : 'clear')
+  const [url, setUrl] = useState('')
+  const [headers, setHeaders] = useState('')
+  const [enabled, setEnabled] = useState(bridge.enabled)
+  const [busy, setBusy] = useState(false)
+  const [problem, setProblem] = useState<string>()
+
+  const save = async () => {
+    const edit: McpBridgeEdit = { id: bridge.id, urlAction, enabled }
+    if (urlAction === 'replace') edit.url = url.trim()
+    if (urlAction === 'clear' || headerAction === 'clear') edit.clearHeaders = true
+    else if (headerAction === 'replace') {
+      try {
+        const parsed = JSON.parse(headers)
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) ||
+            Object.values(parsed).some(v => typeof v !== 'string')) throw Error()
+        edit.headers = parsed
+      } catch { return setProblem('请输入 JSON 对象，每个请求头的值都要用双引号括起来。') }
+    }
+    setBusy(true)
+    setProblem(undefined)
+    try {
+      await api('api/kin/mcp-bridges', { bridge: edit })
+      await saved()
+      close()
+    } catch (reason) { setProblem((reason as Error).message) }
+    finally { setBusy(false) }
+  }
+
+  return (
+    <div style={{ display: 'grid', gap: 10, paddingBottom: 12 }}>
+      <label>连接地址 <select value={urlAction} onChange={event => {
+        const action = event.target.value as McpBridgeEdit['urlAction']
+        setUrlAction(action)
+        setHeaderAction(action === 'keep' && bridge.hasHeaders ? 'keep' : 'clear')
+      }}>
+        {bridge.hasUrl ? <option value="keep">沿用完整地址</option> : null}
+        <option value="replace">替换地址</option>
+        {bridge.hasUrl ? <option value="clear">清除地址</option> : null}
+      </select></label>
+      {urlAction === 'replace' ? <input className="kin-field" type="password" autoComplete="off" aria-label="新的完整地址"
+        placeholder="输入完整地址，含路径和必要的认证参数" value={url} onChange={event => setUrl(event.target.value)} /> : null}
+      {urlAction === 'clear' ? <p className="kin-hint">清除地址会同时清除请求头并停用这条连接。</p> : <>
+        <label>认证请求头 <select value={headerAction} onChange={event => setHeaderAction(event.target.value)}>
+          {urlAction === 'keep' && bridge.hasHeaders ? <option value="keep">沿用请求头</option> : null}
+          <option value="replace">替换请求头</option>
+          <option value="clear">{bridge.hasHeaders ? '清除请求头' : '不使用请求头'}</option>
+        </select></label>
+        {headerAction === 'replace' ? <input className="kin-field" type="password" autoComplete="off" aria-label="新的认证请求头"
+          placeholder="输入 JSON 对象，空对象会清除请求头" value={headers} onChange={event => setHeaders(event.target.value)} /> : null}
+        <label><input type="checkbox" checked={enabled} onChange={event => setEnabled(event.target.checked)} /> 启用连接</label>
+      </>}
+      {problem ? <p className="kin-error">{problem}</p> : null}
+      <div className="kin-row-end">
+        <button type="button" className="kin-btn" disabled={busy} onClick={close}>取消</button>
+        <button type="button" className="kin-btn" data-primary="" disabled={busy || (urlAction === 'replace' && !url.trim())}
+          onClick={() => void save()}>{busy ? '保存中…' : '保存连接'}</button>
+      </div>
+    </div>
+  )
+}
+
 function ExternalBridges() {
   const { data, error, reload } = useApi<{ bridges: McpBridgeStatus[] }>('api/kin/mcp-bridges', 30_000)
   const [refreshing, setRefreshing] = useState(false)
   const [problem, setProblem] = useState<string>()
+  const [editing, setEditing] = useState<string>()
   const bridges = data?.bridges ?? []
-  if (!bridges.length && !error) return null
+  if (!bridges.length && !error && !problem) return null
   const refresh = () => {
     if (refreshing) return
     setRefreshing(true)
@@ -365,11 +430,11 @@ function ExternalBridges() {
     <section className="kin-card">
       <div className="kin-card-bar">
         <h3 className="kin-card-title">外部桥接</h3>
-        <button type="button" className="kin-btn" disabled={refreshing} onClick={refresh}>
+        <button type="button" className="kin-btn" disabled={refreshing || !!editing} onClick={refresh}>
           {refreshing ? '刷新中…' : '刷新连接'}
         </button>
       </div>
-      <p className="kin-hint">在数据目录的 mcp-bridges.json 里配置；点「刷新连接」会重新读取配置并重连，密钥与令牌不会在页面里回显。</p>
+      <p className="kin-hint">在数据目录的 mcp-bridges.json 中添加连接。这里只显示站点地址，替换地址时请重新填写所需的认证请求头。</p>
       {error ? <StaleBanner error={error} retry={reload} label="桥接状态暂时没刷新出来" /> : null}
       {bridges.map((bridge) => {
         const stateText = !bridge.enabled
@@ -380,17 +445,24 @@ function ExternalBridges() {
               ? '连接异常'
               : '等待首次发现'
         const meta = [
-          bridge.scope === 'owner-private' ? '仅与小光私聊' : '全部对话可用',
+          bridge.url || (bridge.hasUrl ? '已配置地址' : '未配置地址'),
+          bridge.hasHeaders ? '已配置请求头' : '',
           bridge.backgroundEnabled ? '后台状态感知已开' : '',
           bridge.pinnedTls ? '证书固定' : '',
         ].filter(Boolean).join(' · ')
         return (
-          <div key={bridge.id} className="kin-switch-row">
-            <div>
-              <p>{bridge.id} <span className="kin-dim">· {stateText}</span></p>
-              <span className="kin-dim">{meta}</span>
-              {bridge.enabled && bridge.lastError ? <p className="kin-error">{bridge.lastError}</p> : null}
+          <div key={bridge.id}>
+            <div className="kin-switch-row">
+              <div style={{ overflowWrap: 'anywhere' }}>
+                <p>{bridge.id} <span className="kin-dim">· {stateText}</span></p>
+                <span className="kin-dim">{meta}</span>
+                {bridge.enabled && bridge.lastError ? <p className="kin-error">{bridge.lastError}</p> : null}
+              </div>
+              <button type="button" className="kin-btn" disabled={refreshing || !!editing || !!error}
+                onClick={() => setEditing(bridge.id)}>编辑连接</button>
             </div>
+            {editing === bridge.id ? <BridgeEditor bridge={bridge} close={() => setEditing(undefined)}
+              saved={() => { invalidateApi('api/kin/mcp-bridges'); return reload() }} /> : null}
           </div>
         )
       })}

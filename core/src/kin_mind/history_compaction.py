@@ -15,8 +15,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from uuid import uuid4
 
@@ -153,6 +155,185 @@ def archive_dir(db) -> Path:
     return Path(db.root) / ARCHIVE_DIR
 
 
+CLEANED = "history-archive-erased:"
+
+
+def _cleanup_busy(conn):
+    from .erasure import history_owed
+    return bool(history_owed(conn) or conn.execute(
+        "SELECT 1 FROM jobs WHERE kind='erase_history' AND state IN ('pending','running','retry','failed') "
+        "AND json_extract(payload,'$.ids') IS NOT NULL LIMIT 1").fetchone())
+
+
+def _automatic_name(name, identity):
+    match = re.fullmatch(r"memory-precompaction-\d{8}-r(\d+)n(\d+)\.sqlite3", name)
+    return bool(match and tuple(map(int, match.groups())) == (identity["head"], identity["rows"]))
+
+
+def _managed_backups(stored):
+    backups = dict(stored.get("backups", {}))
+    name, manifest = stored.get("backup"), stored.get("manifest")
+    if name and manifest and name not in backups:
+        identity = manifest["source"]
+        if _automatic_name(name, identity):
+            path = stored.get("backup_path")
+            local = not path or Path(path).parts[-2:] == (ARCHIVE_DIR, name)
+            backups[name] = {"path": path, "source": identity,
+                             "managed": stored.get("backup_managed", local)}
+    return backups
+
+
+def _automatic(name, info):
+    # The registry key is relative to archive/. Absolute paths are retained for older readers.
+    return info.get("managed") and not info.get("retired") and _automatic_name(name, info["source"])
+
+
+def relocate_backups(conn, target, files):
+    """Rebase only automatic copies verified in the restore manifest, to their final location."""
+    if not _has_migrations(conn):
+        return
+    rows = conn.execute("SELECT scope,cursor,data FROM mind_memory_migrations WHERE name=?", (MIGRATION,)).fetchall()
+    for scope, through, raw in rows:
+        stored = json.loads(raw)
+        backups = _managed_backups(stored)
+        changed = False
+        for name, info in backups.items():
+            if not _automatic(name, info) or f"{ARCHIVE_DIR}/{name}" not in files:
+                continue
+            info["path"] = str(target / ARCHIVE_DIR / name)
+            if stored.get("backup") == name:
+                stored["backup_path"] = info["path"]
+            changed = True
+        if changed:
+            stored["backups"] = backups
+            _record(conn, scope, through, stored)
+
+
+def archive_pending(conn, ids, root=None):
+    """Unfinished IDs by managed file. Main-history coverage says nothing about these copies."""
+    if not ids:
+        return {}
+    if root is None:
+        root = Path(conn.execute("PRAGMA database_list").fetchone()[2]).parent
+    directory = Path(root) / ARCHIVE_DIR
+    if not directory.is_dir() or directory.is_symlink():
+        return {}
+    from .erasure import tombstoned_since
+    registered = set()
+    names = {p.name for p in directory.glob(ARCHIVE_STEM + "-*.sqlite3") if p.is_file()}
+    pending = {}
+    if _has_migrations(conn):
+        for scope, raw in conn.execute("SELECT scope,data FROM mind_memory_migrations WHERE name=?", (MIGRATION,)):
+            stored = json.loads(raw)
+            if stored.get("archive"):
+                registered.add(stored["archive"])
+            for name, info in _managed_backups(stored).items():
+                path = directory / name
+                if (_automatic(name, info) and path.is_file() and not path.is_symlink()
+                        and (not info.get("through") or tombstoned_since(conn, ids, info["through"]))):
+                    pending[path] = {"backup": scope, "source": info["source"]}
+    for name in sorted(names | registered):
+        path = directory / name
+        if path.name != name or not path.is_file() or path.is_symlink():
+            continue
+        known = progress_for_file(conn, name)
+        if remaining := set(ids) - known:
+            # An older compaction can leave more than one archive beside the active one.
+            if name not in registered:
+                try:
+                    with closing(_archive_connection(path)) as source:
+                        source.execute("PRAGMA busy_timeout=0")
+                        if not _belongs(conn, source):
+                            continue
+                except sqlite3.DatabaseError:
+                    # Let the worker surface the unreadable archive, without losing the deletion.
+                    pass
+            pending[path] = {"ids": remaining}
+    return pending
+
+
+def _belongs(conn, source):
+    if not source.execute("SELECT 1 FROM sqlite_master WHERE name='archive_meta'").fetchone():
+        return False
+    meta = dict(source.execute("SELECT key,value FROM archive_meta"))
+    if meta.get("source") != Path(conn.execute("PRAGMA database_list").fetchone()[2]).name:
+        return False
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='mind_events'").fetchone():
+        return True
+    for (scope,) in source.execute("SELECT DISTINCT scope FROM mind_events_v1"):
+        anchor = source.execute("SELECT revision,id FROM mind_events_v1 WHERE scope=? ORDER BY revision LIMIT 1",
+                                (scope,)).fetchone()
+        current = conn.execute("SELECT id FROM mind_events WHERE scope=? AND revision=?", (scope, anchor[0])).fetchone()
+        if current and current[0] != anchor[1]:
+            return False
+        if not current and not progress(conn, scope)["found"]:
+            return False
+    return True
+
+
+def progress_for_file(conn, name):
+    if not _has_migrations(conn):
+        return set()
+    row = conn.execute("SELECT data FROM mind_memory_migrations WHERE scope='*' AND name=?",
+                       (CLEANED + name,)).fetchone()
+    return set(json.loads(row[0])["ids"]) if row else set()
+
+
+def record_cleanup(conn, pending):
+    for path, task in pending.items():
+        if "backup" in task:
+            scope = task["backup"]
+            stored = progress(conn, scope)
+            backups = _managed_backups(stored)
+            if path.name in backups:
+                backups[path.name]["managed"] = False
+                backups[path.name]["retired"] = True
+                if stored.get("backup") == path.name:
+                    stored["backup_managed"] = False
+                stored["backups"] = backups
+                through = stored.pop("through")
+                stored.pop("found")
+                _record(conn, scope, through, stored)
+        if "ids" in task:
+            known = progress_for_file(conn, path.name) | task["ids"]
+            conn.execute("INSERT OR REPLACE INTO mind_memory_migrations VALUES(?,?,?,?)",
+                         ("*", CLEANED + path.name, len(known), dumps({"ids": sorted(known)})))
+
+
+def erase_archives(conn, pending):
+    if history.compacting(conn):
+        from eventmem.core.jobs import Wait
+        raise Wait(history.COMPACTING)
+    for path, task in pending.items():
+        if "backup" in task:
+            scope = task["backup"]
+            if _backup_identity(path, scope) != _structure(task["source"]):
+                _refuse("backup-is-not-of-this-store", backup=path.name)
+            with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as backup:
+                row = backup.execute("SELECT id,revision FROM mind_events WHERE scope=? ORDER BY revision LIMIT 1",
+                                     (scope,)).fetchone()
+                if not row or not conn.execute("SELECT 1 FROM mind_events WHERE scope=? AND id=? AND revision=?",
+                                               (scope, *row)).fetchone():
+                    _refuse("backup-is-not-of-this-store", backup=path.name)
+            path.unlink(missing_ok=True)
+            continue
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True, timeout=30)) as source:
+            source.row_factory = sqlite3.Row
+            with source:
+                source.execute("BEGIN IMMEDIATE")
+                if not _belongs(conn, source):
+                    _refuse("archive-is-not-of-this-store", archive=path.name)
+                checksum = ",data_sha256=''" if any(
+                    row[1] == "data_sha256" for row in source.execute("PRAGMA table_info(mind_events_v1)")) else ""
+                scopes = source.execute("SELECT DISTINCT scope FROM mind_events_v1 ORDER BY scope").fetchall()
+                for (scope,) in scopes:
+                    for chunk in _archive_rows(source, conn, scope, task["ids"], BATCH):
+                        for row, text, changed in chunk:
+                            if changed:
+                                source.execute(f"UPDATE mind_events_v1 SET data=?{checksum} "
+                                               "WHERE scope=? AND revision=?", (text, scope, row["revision"]))
+
+
 def _fsync(path: Path):
     handle = os.open(path, os.O_RDONLY)
     try:
@@ -168,7 +349,7 @@ def _archive_connection(path: Path, *, create=False):
     if not create:
         if not path.exists():
             _refuse("archive-missing", archive=path.name)
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30, isolation_level=None)
+        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30, isolation_level=None)
         conn.row_factory = sqlite3.Row
         return conn
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -350,7 +531,7 @@ def _structure(identity):
 
 
 def _backup_identity(path: Path, scope):
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30, isolation_level=None)
+    conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30, isolation_level=None)
     conn.row_factory = sqlite3.Row
     try:
         tables = {row[0] for row in conn.execute(
@@ -407,7 +588,7 @@ def _backup_verify(scope, path: Path, manifest, *, at):
     held = _backup_identity(path, scope)
     if _structure(held) != _structure(manifest["source"]):
         _refuse("backup-is-not-of-this-store", backup=held, store=manifest["source"])
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30, isolation_level=None)
+    conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30, isolation_level=None)
     conn.row_factory = sqlite3.Row
     try:
         try:
@@ -781,17 +962,26 @@ def compact(mind, config=None, *, apply=False, batch=BATCH, backup=None, limit=N
             identity, head = survey["identity"], survey["identity"]["head"]
         else:
             identity, head = {"rows": 0, "first": 0, "head": 0}, 0
+        from .erasure import tombstone_mark, erased_ids
+        blocked = not resuming and _cleanup_busy(conn)
+        through = tombstone_mark(conn)
+        cleared = erased_ids(conn) if not resuming and not blocked else ()
     path = _archive_file(db, stored, at)
     if resuming and not backup:
         # The backup the run started against, wherever the operator put it. A resumed run never
         # takes a new one: the store is half its own work by now, and a copy of that is not a
         # fallback — it is 1.7 GB of the wrong thing, refused only after it was written.
-        backup_path = Path(stored.get("backup_path") or archive_dir(db) / stored["backup"])
+        name = stored["backup"]
+        info = _managed_backups(stored).get(name, {})
+        backup_path = (archive_dir(db) / name if _automatic(name, info)
+                       else Path(stored.get("backup_path") or archive_dir(db) / name))
     else:
         backup_path = _backup_file(db, identity, at, backup)
     checks = preconditions(mind, config, scope=scope, backup=backup_path,
                            take_backup=backup is None and not resuming, archive_bytes=remaining,
                            identity=identity)
+    if blocked:
+        checks.append({"check": "erasure", "ready": False, "reason": "history-cleanup-pending"})
     if resuming:
         checks.append({"check": "history", "ready": not moved,
                        "reason": "history-moved-since-the-run-started" if moved
@@ -806,7 +996,8 @@ def compact(mind, config=None, *, apply=False, batch=BATCH, backup=None, limit=N
     _require(checks)
     if not resuming:
         manifest = _freeze_manifest(survey, scope, stored["through"], at=at)
-    if not backup_path.exists():
+    created = not backup_path.exists()
+    if created:
         if resuming:
             _refuse("backup-absent", backup=backup_path.name)
         _take_backup(db, backup_path)
@@ -814,13 +1005,24 @@ def compact(mind, config=None, *, apply=False, batch=BATCH, backup=None, limit=N
     # opened and proven against the frozen manifest before the run starts — and what was trusted
     # is written into the run's own record, so the basis it stood on is reviewable afterwards.
     verification = _backup_verify(scope, backup_path, manifest, at=at)
-    settled = {"archive": path.name, "backup": backup_path.name,
+    backups = _managed_backups(stored)
+    previous = backups.get(backup_path.name, {})
+    managed = backup is None and (created or previous.get("managed", False))
+    backups[backup_path.name] = {"path": str(backup_path.resolve()), "managed": managed, "source": identity,
+                                 "through": through if created else previous.get("through", 0)}
+    settled = {"archive": path.name, "backup": backup_path.name, "backups": backups, "backup_managed": managed,
                "backup_path": str(backup_path.expanduser().resolve()),
                "started_at": stored.get("started_at") or at, "updated_at": at,
                "manifest": manifest, "backup_verified": verification}
     with db.connect(write=True) as conn:
+        if not resuming and (_cleanup_busy(conn) or tombstone_mark(conn) != through):
+            if managed and created:
+                backup_path.unlink(missing_ok=True)
+            _refuse("history-cleanup-pending")
+        if cleared and not path.exists():
+            record_cleanup(conn, {path: {"ids": cleared}})
         _record(conn, scope, stored["through"], settled)
-    _set_marker(db, True)
+        conn.execute("INSERT OR REPLACE INTO meta VALUES(?,1)", (history.COMPACTION_MARKER,))
     return _run(mind, scope, at, path, shapes, settled, batch=batch, limit=limit, head=head)
 
 
@@ -1006,7 +1208,7 @@ def compact_verify(mind, *, limit=SAMPLE, deep=False, archive=None):
     source = _archive_connection(path)
     try:
         held = source.execute(
-            "SELECT revision,data,data_sha256 FROM mind_events_v1 WHERE scope=? ORDER BY revision",
+            "SELECT revision,data FROM mind_events_v1 WHERE scope=? ORDER BY revision",
             (scope,)).fetchall()
     finally:
         source.close()
@@ -1126,6 +1328,9 @@ def restore(mind, config=None, *, apply=False, batch=BATCH, archive=None):
     if not path.exists():
         _refuse("archive-missing", archive=path.name)
     checks = [_quiet_check(mind, config)]
+    with db.connect() as conn:
+        if _cleanup_busy(conn):
+            checks.append({"check": "erasure", "ready": False, "reason": "history-cleanup-pending"})
     if not apply:
         differing, scrubbed, held = [], 0, 0
         with db.connect() as conn:
@@ -1144,6 +1349,8 @@ def restore(mind, config=None, *, apply=False, batch=BATCH, archive=None):
     last = None
     for chunk in _restoring(db, scope, path, erased, batch):
         with db.connect(write=True) as conn:
+            if _cleanup_busy(conn) or erasure.erased_ids(conn) != erased:
+                _refuse("history-cleanup-pending")
             for row, text, changed in chunk:
                 held += 1
                 scrubbed += 1 if changed else 0
@@ -1167,6 +1374,8 @@ def restore(mind, config=None, *, apply=False, batch=BATCH, archive=None):
     carried = 0
     while last is not None:
         with db.connect(write=True) as conn:
+            if _cleanup_busy(conn) or erasure.erased_ids(conn) != erased:
+                _refuse("history-cleanup-pending")
             result = erasure.rewrite_history(conn, scope, erased, after=last, trusted=True, rows=batch * 8)
         carried += result["rewritten"]
         if result["state"] == "complete":
@@ -1175,6 +1384,7 @@ def restore(mind, config=None, *, apply=False, batch=BATCH, archive=None):
     with db.connect(write=True) as conn:
         _record(conn, scope, 0, {**{key: stored[key] for key in ("archive", "backup", "backup_path",
                                                                     "started_at") if key in stored},
+                                 "backups": _managed_backups(stored),
                                  "archive": path.name, "restored_at": at, "restored": restored,
                                  "erased_rows": scrubbed})
     # The history is what it was, less what was erased since, so the store is open again. The
@@ -1193,48 +1403,52 @@ def _restoring(db, scope, path, erased, batch):
     history, hundreds of megabytes of it. Every row must be readable JSON history before any
     batch is written. The walk that scrubs them starts from the
     state the store holds just before the first archived row, which a restore does not touch."""
-    from . import erasure
+    with closing(_archive_connection(path)) as source, db.connect() as conn:
+        yield from _archive_rows(source, conn, scope, erased, batch)
 
-    source = _archive_connection(path)
-    try:
-        # Syntax and database revision shape are read prerequisites, never content consistency
-        # proof. Check the whole archive first so a later malformed row cannot leave a half restore.
-        for row in source.execute("SELECT revision,data FROM mind_events_v1 WHERE scope=? ORDER BY revision", (scope,)):
-            data = _parse(row["data"])
-            if data is None:
-                _refuse("archive-row-will-not-parse", revision=row["revision"])
-            if history.is_patch(data):
-                if type(data.get("base")) is not int or data["base"] >= row["revision"]:
-                    _refuse("archive-row-parent-is-invalid", revision=row["revision"])
-            else:
-                state = history.snapshot_of(data)
-                if state is None:
-                    _refuse("archive-row-carries-no-state", revision=row["revision"])
-                if state.get("revision") not in (None, row["revision"]):
-                    _refuse("archive-row-state-belongs-to-another-revision", revision=row["revision"])
-        revisions = [row[0] for row in source.execute(
-            "SELECT revision FROM mind_events_v1 WHERE scope=? ORDER BY revision", (scope,))]
-        if not revisions:
-            return
-        with db.connect() as conn:
-            prior = conn.execute(
-                "SELECT revision FROM mind_events WHERE scope=? AND revision<? ORDER BY revision DESC LIMIT 1",
-                (scope, revisions[0])).fetchone()
-            walk = erasure.Walk.before(conn, scope, prior[0] if prior else None, erased, trusted=True)
-        for start in range(0, len(revisions), batch):
-            chunk = []
-            for row in source.execute(
-                    "SELECT revision,id,kind,occurred_at,data,data_sha256 FROM mind_events_v1"
-                    " WHERE scope=? AND revision>=? AND revision<=? ORDER BY revision",
-                    (scope, revisions[start], revisions[min(start + batch, len(revisions)) - 1])):
-                data = _parse(row["data"])
-                if data is None:
-                    _refuse("archive-row-will-not-parse", revision=row["revision"])
-                out, changed = walk.step(row["revision"], data)
-                chunk.append((row, history.canonical(out) if changed else row["data"], changed))
-            yield chunk
-    finally:
-        source.close()
+
+def _archive_rows(source, conn, scope, erased, batch):
+    from . import erasure
+    # Syntax and database revision shape are read prerequisites, never content consistency
+    # proof. Check the whole archive first so a later malformed row cannot leave a half restore.
+    for row in source.execute("SELECT revision,data FROM mind_events_v1 WHERE scope=? ORDER BY revision", (scope,)):
+        data = _parse(row["data"])
+        if data is None:
+            _refuse("archive-row-will-not-parse", revision=row["revision"])
+        if history.is_patch(data):
+            if type(data.get("base")) is not int or data["base"] >= row["revision"]:
+                _refuse("archive-row-parent-is-invalid", revision=row["revision"])
+            for op in data["patch"]:
+                if (not isinstance(op, list) or not op or op[0] not in ("set", "del")
+                        or len(op) != (2 if op[0] == "del" else 3) or not isinstance(op[1], list)
+                        or not 1 <= len(op[1]) <= history.MAX_DEPTH or not all(isinstance(k, str) for k in op[1])):
+                    _refuse("archive-row-patch-invalid", revision=row["revision"])
+        else:
+            state = history.snapshot_of(data)
+            if state is None:
+                _refuse("archive-row-carries-no-state", revision=row["revision"])
+            if state.get("revision") not in (None, row["revision"]):
+                _refuse("archive-row-state-belongs-to-another-revision", revision=row["revision"])
+    first = source.execute("SELECT min(revision) FROM mind_events_v1 WHERE scope=?", (scope,)).fetchone()[0]
+    if first is None:
+        return
+    prior = None
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='mind_events'").fetchone():
+        prior = conn.execute("SELECT max(revision) FROM mind_events WHERE scope=? AND revision<?",
+                             (scope, first)).fetchone()[0]
+    walk = erasure.Walk.before(conn, scope, prior, erased, trusted=True)
+    after = first - 1
+    while rows := source.execute(
+            "SELECT revision,id,kind,occurred_at,data FROM mind_events_v1 "
+            "WHERE scope=? AND revision>? ORDER BY revision LIMIT ?", (scope, after, batch)).fetchall():
+        chunk = []
+        for row in rows:
+            after = row["revision"]
+            out, changed = walk.step(after, _parse(row["data"]))
+            if walk.broken:
+                _refuse("archive-row-parent-is-invalid", revision=after)
+            chunk.append((row, history.canonical(out) if changed else row["data"], changed))
+        yield chunk
 
 
 def _differs(conn, scope, row):

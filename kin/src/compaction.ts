@@ -11,6 +11,7 @@ import {
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-token-meter'
 import type {} from './index.js'
+import { extractKinRefIds } from './sensitive-refs.js'
 import { IDLE_COMPACT_MS, IDLE_COMPACT_TOKENS } from './model-budget.js'
 
 const SMALL_OLDER_OVERFLOW_TOKENS = 4096
@@ -303,24 +304,35 @@ export default class KinCompactionEngine extends BasicCompactionEngine {
         if (original && wanted.has(original.id)) originals.set(original.id, original)
       }
     }
-    const archive = transcript.map(message => {
+    const sensitive = new Set<string>()
+    const collect = (ids: string[], protectedIds: string[]) => {
+      ids.forEach(id => sources.add(id))
+      protectedIds.forEach(id => sensitive.add(id))
+    }
+    const archive = transcript.flatMap(message => {
       const original = originals.get(message.id) ?? message
       if (store) {
         const source = original.source
-        const deps = source?.kind === 'kin-context' ? source.rests
-          : source?.kind === 'compact-checkpoint' ? kin.summaries.get(source.compactionId)?.rests : undefined
-        for (const id of deps ?? []) if (!kin.erased.has(id) && store.isSensitive([id])) sources.add(id)
-        for (const id of store.sourceIdsIn(original.content)) sources.add(id)
-        for (const id of store.sourceIdsIn(message.content)) sources.add(id)
+        const summary = source?.kind === 'compact-checkpoint' ? kin.summaries.get(source.compactionId) : undefined
+        const ids = kin.messageSources?.(original) ?? [
+          ...(source?.kind === 'kin-context' ? source.rests ?? [] : []),
+          ...summary?.rests ?? [], ...store.sourceIdsIn(original.content),
+        ]
+        const deps = [...new Set([...ids, ...store.sourceIdsIn(message.content)])]
+        // An old checkpoint may shadow withdrawn nodes even when its own text was written later.
+        const included = deps.filter(id => !summary || (kin.erased.get(id) ?? Infinity) >= summary.at)
+        if (included.some(id => kin.erased.has(id)) || store.isErased(included) ||
+            extractKinRefIds(JSON.stringify(original.content)).some(id => !store.get(id))) return []
+        collect(included, included.filter(id => store.isSensitive([id])))
+        message = store.resolveAllRefsInObject(message, collect)
       }
-      return createUserMessage({
-        // Keep source identities so KIN's existing deletion filter still removes erased recalls and checkpoints.
+      return [createUserMessage({
         source: original.role === 'user' && original.source ? original.source : { kind: 'kin-compaction' as const },
         content: [
           { type: 'text' as const, text: formatCompactionMessage(message) },
           ...message.content.filter(block => block.type === 'image' || block.type === 'file'),
         ],
-      })
+      })]
     })
     const messages = [createSystemMessage(INSTRUCTION), ...archive, createUserMessage({ source: { kind: 'kin-compaction' },
       content: [{ type: 'text', text: '现在请按要求的五个标题写出这份累积式上下文摘要，不要回复对话里的任何人。' }] })]
@@ -331,14 +343,14 @@ export default class KinCompactionEngine extends BasicCompactionEngine {
     if (finish.kind === 'error' || finish.kind === 'aborted') throw LlmError.fromFailure(finish.failure)
     if (finish.kind !== 'stop') throw new Error(`compaction did not finish a checkpoint: ${finish.kind}`)
     const blocks = assembler.blocks()
-    let rawOutput = store ? store.resolveAllRefsInObject(blocks, ids => {
-      for (const id of ids) sources.add(id)
-    }) : blocks
+    let rawOutput = store ? store.resolveAllRefsInObject(blocks, collect) : blocks
     validateCheckpoint(rawOutput)
     if (store && sources.size) {
-      if ([...sources].some(id => kin.erased.has(id))) throw new Error('压缩期间来源已撤回')
+      await kin.verifySources?.([...sources])
+      signal?.throwIfAborted()
+      if ([...sources].some(id => kin.erased.has(id)) || store.isErased([...sources])) throw new Error('压缩期间来源已撤回')
       const checkpoint = rawOutput.filter(block => block.type === 'text').map(block => block.text).join('\n')
-      const ref = store.put(checkpoint, [...sources], 'checkpoint')
+      const ref = store.put(checkpoint, [...sources], 'checkpoint', { sensitiveSourceIds: [...sensitive] })
       // A single reference keeps the framed replacement small. DSH checks its actual cost before commit.
       const text = CHECKPOINT_SECTIONS.map((name, i) => '## ' + name + '\n- ' + (i ? '（无）' : ref)).join('\n')
       rawOutput = [{ type: 'text', text }]

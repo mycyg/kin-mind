@@ -3,6 +3,7 @@ import { homedir, tmpdir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { z } from 'zod'
 import type { Route } from '../models.js'
+import type { PeerMode } from './swarm-contracts.js'
 import { canonicalPath, intersects } from './workspace.js'
 
 export const internalId = z.string().regex(/^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$/)
@@ -25,7 +26,8 @@ export function executionSnapshot({ backend, model, binaryPath, reasoningEffort,
 export type ExecutionSnapshot = ReturnType<typeof executionSnapshot>
 const profiles: SpecialistProfile[] = [
   { id: 'opus', enabled: true, approvalMode: 'auto', backend: 'claude-cli', model: 'opus', reasoningEffort: 'xhigh',
-    strengths: '创意、前端设计、产品规划和批判思考', weaknesses: '复杂实现需要核对实际运行结果', notes: '适合推敲方案与使用体验' },
+    strengths: '创意、前端设计、产品规划和批判思考', weaknesses: '复杂实现需要核对实际运行结果',
+    notes: '适合推敲方案与使用体验；派活与供料前需先脱敏，避免暴露中国身份/地区及相关线索' },
   { id: 'astra', enabled: true, approvalMode: 'auto', backend: 'codex-cli', model: 'gpt-6.3-astra', reasoningEffort: 'high',
     binaryPath: '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex',
     strengths: '严谨编码、调试、独立终审', weaknesses: '开放创意任务需要明确风格', notes: '终审使用独立会话' },
@@ -37,6 +39,9 @@ const profiles: SpecialistProfile[] = [
 const count = z.number().int().positive()
 export const OrchestratorConfig = z.strictObject({
   swarmEnabled: z.boolean().default(false), enableGitWorktrees: z.boolean().default(true),
+  specialistMcp: z.boolean().default(false),
+  specialistPeerAsk: z.enum(['off', 'via-kin']).default('off') satisfies z.ZodType<PeerMode>,
+  swarmSentinel: z.boolean().default(false),
   kinHostReadAccess: z.enum(['off', 'workspace-watch', 'full-home']).default('off'),
   wechatBrokerMode: z.enum(['strict', 'brokered']).default('strict'),
   kinApprovalPolicy: z.enum(['off', 'safe-auto', 'commander-full']).default('off'),

@@ -1,8 +1,8 @@
-import { appendFileSync, lstatSync, mkdirSync, readFileSync } from 'node:fs'
+import { appendFileSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
-import { isKinRef } from '../sensitive-refs.js'
+import { isKinRef, WITHDRAWN } from '../sensitive-refs.js'
 import { internalId, type OrchestratorConfig } from './orchestrator-config.js'
 import { readState, saveState } from './workspace.js'
 
@@ -69,8 +69,11 @@ export class WorkBudget {
   }
 }
 
+export const seatOutcome = z.enum(['ok', 'failed', 'timeout', 'aborted'])
 const eventSchema = z.strictObject({
   timestamp: z.string().optional(), seq: z.number().int().positive(), generation: z.number().int().positive(),
+  batchId: internalId.optional(), seatIndex: z.number().int().nonnegative().optional(),
+  seatTotal: z.number().int().positive().optional(), seatOutcome: seatOutcome.optional(), retracted: z.boolean().optional(),
   runId: internalId, specialistId: internalId, source_seq: z.number().int().positive().optional(),
   target: internalId.optional(), artifact_ids: z.array(internalId), message: z.string(),
   approval: z.strictObject({
@@ -82,6 +85,17 @@ const eventSchema = z.strictObject({
 })
 export type RoomEvent = z.infer<typeof eventSchema>
 export type WorkRoomEvent = RoomEvent
+export interface RoomBatchEntry {
+  batchId: string
+  generation: number
+  seatIndex: number
+  seatTotal: number
+  seatOutcome: z.infer<typeof seatOutcome>
+  runId: string
+  specialistId: string
+  message?: string
+}
+const committing = new Set<string>()
 export interface Participant {
   runId: string
   specialistId: string
@@ -120,37 +134,98 @@ export class WorkRoom {
     appendFileSync(this.file, JSON.stringify(value) + '\n', { mode: 0o600, flush: true })
     return value
   }
+  // No await between the fresh read and the write, including across handles to the same room.
+  private commit<T>(write: (history: RoomEvent[]) => T): T {
+    if (committing.has(this.file)) throw Error('room-commit-in-progress')
+    committing.add(this.file)
+    try { return write(this.watch()) }
+    finally { committing.delete(this.file) }
+  }
+  private replace(rows: RoomEvent[], assertValid: () => void) {
+    const temp = this.file + '.' + randomUUID() + '.tmp'
+    try {
+      writeFileSync(temp, rows.map(e => JSON.stringify(e) + '\n').join(''), { flag: 'wx', mode: 0o600, flush: true })
+      const valid: unknown = assertValid()
+      if (valid === false || valid instanceof Promise) throw Error('invalid-room-commit')
+      renameSync(temp, this.file)
+    } finally { rmSync(temp, { force: true }) }
+  }
+  appendBatch(entries: readonly RoomBatchEntry[], assertValid: () => void): RoomEvent[] {
+    return this.commit(history => {
+      const first = entries[0]
+      if (!first?.batchId || !entries.some(e => e.seatOutcome === 'ok') ||
+        new Set(entries.map(e => e.runId)).size !== entries.length ||
+        new Set(entries.map(e => e.specialistId)).size !== entries.length) throw Error('invalid-room-batch')
+      if (history.some(e => e.generation === first.generation && e.batchId === first.batchId))
+        throw Error('room-batch-already-published')
+      const rows = entries.map(({ batchId, generation, seatIndex, seatTotal, seatOutcome, runId, specialistId, message }, i) => {
+        if (!seatOutcome || generation !== first.generation || generation !== this.generation() || batchId !== first.batchId ||
+          seatIndex !== i || seatTotal !== entries.length) throw Error('invalid-room-batch')
+        const ok = seatOutcome === 'ok'
+        if (ok && !message?.trim()) throw Error('missing-seat-summary')
+        if (ok && this.sensitive && !isKinRef(message)) throw Error('reference-required')
+        return eventSchema.parse({ seq: history.length + i + 1, timestamp: new Date().toISOString(),
+          batchId, generation, seatIndex, seatTotal, seatOutcome, runId, specialistId,
+          chain: [specialistId], artifact_ids: [], kind: ok ? 'speech' : 'status',
+          message: ok ? message : '本席未提交答卷' })
+      })
+      this.replace([...history, ...rows], assertValid)
+      return rows
+    })
+  }
+  /** The host keeps source dependencies outside the public room. Include relay descendants. */
+  retractBySources(sourceIds: Iterable<string>, sourcesOf: (entry: RoomEvent) => readonly string[]) {
+    const erased = new Set(sourceIds)
+    return this.retract(entry => sourcesOf(entry).some(id => erased.has(id)))
+  }
+  retract(matches: (entry: RoomEvent) => boolean): number[] {
+    return this.commit(history => {
+      const removed = new Set<number>()
+      const rows = history.map(e => {
+        if (e.retracted || (!matches(e) && !removed.has(e.source_seq ?? 0))) return e
+        removed.add(e.seq)
+        const { timestamp, seq, generation, runId, specialistId, batchId, seatIndex, seatTotal, seatOutcome } = e
+        return eventSchema.parse({ timestamp, seq, generation, runId, specialistId, batchId, seatIndex, seatTotal,
+          seatOutcome, retracted: true, kind: 'status', message: WITHDRAWN, artifact_ids: [], chain: [] })
+      })
+      if (removed.size) this.replace(rows, () => {})
+      return [...removed]
+    })
+  }
   speak(actor: Participant, message: string, artifact_ids: string[] = [], kind: 'speech' | 'status' = 'speech',
     approval?: RoomEvent['approval']) {
     this.check(actor, message, artifact_ids)
-    const history = this.watch()
-    const parent = history.findLast(e => e.runId === actor.runId && e.generation === actor.generation && e.kind === 'relay')
-    if (parent && parent.target !== actor.specialistId) throw Error('invalid-participant')
-    return this.append({ seq: history.length + 1, runId: actor.runId, specialistId: actor.specialistId,
-      generation: actor.generation, source_seq: parent?.seq, chain: parent?.chain ?? [actor.specialistId], kind, message, artifact_ids, ...(approval && { approval }) })
+    return this.commit(history => {
+      const parent = history.findLast(e => e.runId === actor.runId && e.generation === actor.generation && e.kind === 'relay')
+      if (parent && parent.target !== actor.specialistId) throw Error('invalid-participant')
+      return this.append({ seq: history.length + 1, runId: actor.runId, specialistId: actor.specialistId,
+        generation: actor.generation, source_seq: parent?.seq, chain: parent?.chain ?? [actor.specialistId], kind, message, artifact_ids, ...(approval && { approval }) })
+    })
   }
   /** Resolve participants from host run handles. The relay event belongs to the receiving run. */
   async relay<T>(from: Participant, to: Participant, args: Relay, releaseAll: () => Promise<void>,
     dispatch: (event: RoomEvent, reservation: string) => Promise<T>) {
     const input = z.strictObject({ source_seq: z.number().int().positive(), message: z.string(),
       artifact_ids: z.array(internalId).default([]) }).parse(args)
-    const validate = () => {
+    const validate = (history: RoomEvent[]) => {
       this.check(from, input.message, input.artifact_ids)
       this.check(to, input.message, input.artifact_ids)
-      const history = this.watch()
       const parent = history[input.source_seq - 1]
-      if (!parent || parent.kind !== 'speech' || parent.runId !== from.runId ||
+      if (!parent || parent.retracted || parent.kind !== 'speech' || parent.runId !== from.runId ||
         parent.specialistId !== from.specialistId || parent.generation !== from.generation) throw Error('invalid-source')
       if (parent.chain.includes(to.specialistId) || history.some(e => e.runId === to.runId)) throw Error('relay-cycle')
-      return { history, parent }
+      return parent
     }
-    validate()
+    validate(this.watch())
     await releaseAll()
-    const { history, parent } = validate()
-    const reservation = this.budget.reserve(parent.chain.length)
-    const event = this.append({ ...input, seq: history.length + 1, generation: from.generation,
-      kind: 'relay', runId: to.runId, specialistId: from.specialistId, target: to.specialistId,
-      chain: [...parent.chain, to.specialistId] })
+    const { event, reservation } = this.commit(history => {
+      const parent = validate(history)
+      const reservation = this.budget.reserve(parent.chain.length)
+      const event = this.append({ ...input, seq: history.length + 1, generation: from.generation,
+        kind: 'relay', runId: to.runId, specialistId: from.specialistId, target: to.specialistId,
+        chain: [...parent.chain, to.specialistId] })
+      return { event, reservation }
+    })
     return dispatch(event, reservation)
   }
 }

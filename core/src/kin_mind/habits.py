@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import json
 from datetime import timedelta
+from uuid import uuid4
 
 from pydantic import Field
 
-from eventmem.core.db import Conflict, Missing, digest, dumps
+from eventmem.core.db import Conflict, Missing, dumps
 from eventmem.core.models import Model, SourceInput
 from eventmem.core.read_policy import ReadPolicy
 
@@ -174,10 +175,25 @@ class ConversationHabits:
             reason = ""
         if not isinstance(reason, str):
             raise ValueError("Reply choice reason must be text when supplied")  # noqa: TRY004 (input validation contract)
+        evidence = request.get("reason_evidence_ids", [])
+        if not isinstance(evidence, list) or any(not isinstance(i, str) or not i for i in evidence):
+            raise ValueError("Reply reason evidence must be a list of IDs")
         with self.engine.db.connect(write=True) as conn:
-            row = conn.execute("SELECT source_id FROM mind_reply_inputs WHERE scope=? AND id=?", (self.scope.key(), request["input_id"])).fetchone()
-            if not row:
+            from .erasure import tombstoned
+            # The host knows input keys before it knows every source in a burst. Resolve them
+            # under this write lock, including earlier inputs kept across a merge.
+            ids = {request["input_id"], *evidence}
+            if request["action"] == "merged" and request.get("merged_into"):
+                ids.add(request["merged_into"])
+            inputs = dict(conn.execute(
+                "SELECT id,source_id FROM mind_reply_inputs WHERE scope=? AND id IN (SELECT value FROM json_each(?))",
+                (self.scope.key(), dumps(sorted(ids)))))
+            source = inputs.get(request["input_id"])
+            if not source:
                 raise Missing("Reply choice must refer to a received owner input")
+            ids.update(inputs.values())
+            if tombstoned(conn, ids):
+                raise Conflict("Reply evidence was deleted", code="evidence-erased", kind="semantic")
             preferences = self.read(conn)
             # Too tired to answer now: putting it off is Kin's own choice even when every input is
             # otherwise answered (2026-10-26); it is offered back once Kin recovers (moment.py).
@@ -190,22 +206,24 @@ class ConversationHabits:
             state = self.mind._load(conn)
             rhythm = state.get("rhythm") or {}
             stated = rhythm.get("attention_for") if rhythm.get("attention_input_id") == request["input_id"] else None
-            original = self._input_attention(conn, request["input_id"], row[0])
+            original = self._input_attention(conn, request["input_id"], source)
             required = "urgent" if "urgent" in {stated, original} else original or stated
             if ((required in {"task", "urgent"} and request["action"] == "silent")
                     or (required == "urgent" and request["action"] == "defer")):
                 raise Conflict("Task or urgent attention must be answered or durably deferred",
                                code="reply-attention-required", target=request["input_id"])
             if request["action"] == "merged":
-                other = conn.execute("SELECT 1 FROM mind_reply_inputs WHERE scope=? AND id=?", (self.scope.key(), request.get("merged_into"))).fetchone()
-                if not other or request["merged_into"] == request["input_id"]:
+                if request.get("merged_into") not in inputs or request["merged_into"] == request["input_id"]:
                     raise Conflict("Merge target must be another received input")
             value = {"input_id": request["input_id"], "action": request["action"], "reason": reason,
-                "merged_into": request.get("merged_into"), "at": self.mind.clock(), "source_id": row[0], "preference_revision": preferences["revision"], "state": "decided",
+                "reason_evidence_ids": sorted(ids),
+                "merged_into": request.get("merged_into"), "at": self.mind.clock(), "source_id": source, "preference_revision": preferences["revision"], "state": "decided",
                 **({"resting": True} if resting else {})}
             old = conn.execute("SELECT data FROM mind_reply_choices WHERE scope=? AND input_id=?", (self.scope.key(), request["input_id"])).fetchone()
             if old:
                 current = json.loads(old[0])
+                if tombstoned(conn, current.get("reason_evidence_ids") or []):
+                    raise Conflict("Reply evidence was deleted", code="evidence-erased", kind="semantic")
                 if any(current.get(k) != value.get(k) for k in ("action", "reason", "merged_into")):
                     raise Conflict("Reply choice already recorded for this input")
                 if request["action"] == "defer":
@@ -219,7 +237,7 @@ class ConversationHabits:
                 from .state import DesireChange, contact_wait_seconds, timestamp
                 target_person = recipient.current()
                 if target_person == person_a:
-                    src_row = conn.execute("SELECT data FROM sources WHERE id=? AND deleted=0", (row[0],)).fetchone()
+                    src_row = conn.execute("SELECT data FROM sources WHERE id=? AND deleted=0", (source,)).fetchone()
                     if src_row:
                         src_meta = (json.loads(src_row[0]) or {}).get("metadata") or {}
                         candidate_person = src_meta.get("recipient_person_id") or src_meta.get("speaker_person_id")
@@ -227,9 +245,9 @@ class ConversationHabits:
                             target_person = candidate_person
                 seconds = contact_wait_seconds(request.get("retry_after_seconds", 1800))
                 state = self.mind._load(conn)
-                eid = "mind_" + digest([self.scope.key(), "reply-deferred", request["input_id"]])[:32]
+                eid = "mind_" + uuid4().hex
                 common = {"agent_version": state["agent_version"], "expected_revision": state["revision"],
-                          "evidence_ids": [row[0]], "reason": reason}
+                          "evidence_ids": [source], "reason": reason}
                 with recipient.target_scope(self.mind, target_person):
                     made = self.mind._apply_desire(conn, state, DesireChange(
                         **common, command_id=eid, action="create", kind="contact", strength=50,
@@ -240,7 +258,10 @@ class ConversationHabits:
                         **common, command_id=eid + ":wait", action="wait", desire_id=made["desire_id"],
                         wait_condition="time", retry_after_seconds=seconds), eid)
                     # Its own conversation takes it up when the time comes (the host's talk lane), never a contact attempt.
-                    state["desires"][made["desire_id"]]["held_reply"] = request["input_id"]
+                    desire = state["desires"][made["desire_id"]]
+                    desire.update(held_reply=request["input_id"], reason_evidence_ids=value["reason_evidence_ids"],
+                                  content_evidence_ids=value["reason_evidence_ids"])
+                    desire["contact_wait"]["reason_evidence_ids"] = value["reason_evidence_ids"]
                     state.update(revision=state["revision"] + 1, updated_at=self.mind.clock())
                     self.mind._save(conn, state)
                     value.update(desire_id=made["desire_id"], retry_after_seconds=seconds,
@@ -256,7 +277,6 @@ class ConversationHabits:
 
     def reply_choices(self, input_ids):
         """Reconcile explicit choices even when the model emitted no public text."""
-        from hashlib import sha256
         wanted = set(input_ids)
         if not wanted:
             return []
@@ -264,9 +284,7 @@ class ConversationHabits:
             choices = []
             for row in conn.execute("SELECT input_id,data FROM mind_reply_choices WHERE scope=?", (self.scope.key(),)):
                 identifier = row[0]
-                ledger_id = ("wechat-" + sha256(identifier[7:].encode()).hexdigest()[:32]
-                             if identifier.startswith("wechat:") else identifier)
-                if identifier not in wanted and ledger_id not in wanted:
+                if identifier not in wanted:
                     continue
                 value = json.loads(row[1])
                 if value["action"] in {"silent", "merged", "defer"}:

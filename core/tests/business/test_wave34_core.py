@@ -14,13 +14,15 @@ import time
 import types
 import wave
 from array import array
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
-from eventmem.core import Engine
-from eventmem.core.db import Conflict, Missing, dumps
+from eventmem.core import Engine, transfer
+from eventmem.core.db import Conflict, Missing, close_path, drain_path, dumps
 from eventmem.core.models import RecordInput, RevisionInput, Scope, SourceInput
 from eventmem.core.retrieval import RecallRequest, candidates
 from kin_mind import concern_archive, host, maintenance, play, recall_admission, reinforcement, window_notes
@@ -665,6 +667,236 @@ def test_sqlite_pooling_synchronous_normal_eviction_and_all_five_indexes(tmp_pat
         assert "source_blob" in p5a, p5a
         p5b = plan_text(conn, "SELECT 1 FROM records WHERE json_extract(data,'$.locator.blob')=?", ("blob_1",))
         assert "record_locator_blob" in p5b, p5b
+
+
+def _assert_closed(conn):
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        conn.execute("SELECT 1")
+
+
+@pytest.mark.parametrize("by_path", [True, False])
+@pytest.mark.parametrize("rollback", [True, False])
+def test_retiring_a_borrowed_handle_finishes_the_transaction_then_closes(tmp_path, by_path, rollback):
+    db = Engine(tmp_path / "store").db
+    outcome = pytest.raises(ValueError, match="abort write") if rollback else nullcontext()
+    with outcome, db.connect(write=True) as old:
+        if by_path:
+            close_path(db.path)
+        else:
+            db.close_pooled()
+        with db.connect() as nested:
+            assert nested is not old
+        _assert_closed(nested)
+        db.bump(old)
+        if rollback:
+            raise ValueError("abort write")
+    _assert_closed(old)
+    with db.connect() as fresh:
+        assert fresh is not old
+        assert db.generation(fresh) == (0 if rollback else 1)
+
+
+def test_external_store_replacement_retires_an_idle_handle(tmp_path):
+    db = Engine(tmp_path / "store").db
+    other = Engine(tmp_path / "replacement").db
+    with other.connect(write=True) as conn:
+        other.bump(conn)
+    other.close_pooled()
+    with db.connect() as old:
+        assert db.generation(old) == 0
+    db.root.rename(tmp_path / "previous")
+    other.root.rename(db.root)
+    with db.connect(write=True) as fresh:
+        _assert_closed(old)
+        assert db.generation(fresh) == 1
+        db.bump(fresh)
+    assert db.generation() == 2
+
+
+def test_switch_refuses_own_transaction_and_surfaces_close_failure(tmp_path, monkeypatch):
+    connect = sqlite3.connect
+
+    class FailingClose(sqlite3.Connection):
+        fail = True
+
+        def close(self):
+            if self.fail:
+                self.fail = False
+                raise sqlite3.OperationalError("close failed")
+            super().close()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", lambda *a, **kw: connect(*a, factory=FailingClose, **kw))
+        db = Engine(tmp_path / "store").db
+    with db.connect() as old, pytest.raises(Conflict, match="busy"), drain_path(db.path, timeout=0):
+        pytest.fail("switched inside a transaction")
+    with pytest.raises(sqlite3.OperationalError, match="close failed"), drain_path(db.path, timeout=0):
+        pytest.fail("switched despite failed close")
+    with drain_path(db.path, timeout=0):
+        _assert_closed(old)
+    assert db.generation() == 0
+
+
+def test_switch_drains_writer_and_idle_worker_before_reopening(tmp_path, monkeypatch):
+    paused = threading.Event()
+    writing = threading.Event()
+    idle = threading.Event()
+    connect = sqlite3.connect
+
+    class MaintenanceConnection(sqlite3.Connection):
+        def close(self):
+            super().close()
+            paused.set()
+
+    # The maintainer's idle handle closes once admission has stopped.
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", lambda *a, **kw: connect(*a, factory=MaintenanceConnection, **kw))
+        db = Engine(tmp_path / "store").db
+    with db.connect() as local:
+        assert db.generation(local) == 0
+    replacement = Engine(tmp_path / "replacement").db
+    with replacement.connect(write=True) as conn:
+        conn.execute("UPDATE meta SET value=20 WHERE key='generation'")
+    replacement.close_pooled()
+
+    def writer():
+        with db.connect(write=True) as old:
+            writing.set()
+            assert paused.wait(5)
+            db.bump(old)
+        _assert_closed(old)
+
+    def reader():
+        with db.connect() as old:
+            assert db.generation(old) == 0
+        idle.set()
+        assert paused.wait(5)
+        with db.connect(write=True) as new:
+            _assert_closed(old)
+            assert db.generation(new) == 20
+            db.bump(new)
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        futures = [workers.submit(writer), workers.submit(reader)]
+        assert writing.wait(5) and idle.wait(5)
+        with drain_path(db.path, timeout=5):
+            _assert_closed(local)
+            with closing(sqlite3.connect(db.path)) as old:
+                assert db.generation(old) == 1
+            os.replace(replacement.path, db.path)
+        for future in futures:
+            future.result(timeout=5)
+    # The last reader exited with a cached connection.
+    with drain_path(db.path, timeout=0):
+        pass
+    assert db.generation() == 21
+
+
+def test_exiting_worker_closes_idle_handles_even_with_a_retained_exception(tmp_path):
+    db = Engine(tmp_path / "store").db
+    other = Engine(tmp_path / "other").db
+    other.close_pooled()
+    other.root.rename(tmp_path / "moved")
+
+    def worker():
+        assert db.generation() == 0
+        other.generation()
+
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        failed = workers.submit(worker)
+    assert isinstance(failed.exception(), sqlite3.OperationalError)
+    with drain_path(db.path, timeout=0):
+        pass
+
+
+@pytest.mark.parametrize("idle", [False, True])
+def test_switch_timeout_preserves_the_original_and_resumes_borrowers(tmp_path, idle):
+    db = Engine(tmp_path / "store").db
+    original = db.path.stat()
+    replacement = tmp_path / "replacement.sqlite3"
+    sqlite3.connect(replacement).close()
+    ready, release = threading.Event(), threading.Event()
+
+    def hold():
+        with db.connect() as old:
+            if not idle:
+                ready.set()
+                assert release.wait(5)
+        if idle:
+            ready.set()
+            assert release.wait(5)
+            with db.connect() as new:
+                assert new is not old
+        _assert_closed(old)
+
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        task = workers.submit(hold)
+        try:
+            assert ready.wait(5)
+            with pytest.raises(Conflict, match="busy"), drain_path(db.path, timeout=0.05):
+                os.replace(replacement, db.path)
+            assert replacement.exists() and os.path.samestat(original, db.path.stat())
+            with db.connect(write=True) as conn:
+                db.bump(conn)
+        finally:
+            release.set()
+        task.result(timeout=5)
+    assert db.generation() == 1
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_restore_closes_all_stage_handles_before_publish_or_cleanup(tmp_path, monkeypatch, interrupted):
+    archive, target = tmp_path / "backup.tar.gz", tmp_path / "restored"
+    transfer.backup(Engine(tmp_path / "source"), archive)
+    target.mkdir()
+    handles = []
+    connect, rename, remove = sqlite3.connect, Path.rename, transfer.shutil.rmtree
+
+    def track(*args, **kwargs):
+        conn = connect(*args, **kwargs)
+        handles.append(conn)
+        return conn
+
+    def verify_then_move(stage, *args, **kwargs):
+        assert len(handles) >= 2  # read-only validation and the stage engine
+        for conn in handles:
+            _assert_closed(conn)
+        return (remove if interrupted else rename)(stage, *args, **kwargs)
+
+    def interrupt(*args, **kwargs):
+        raise RuntimeError("interrupted recovery")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", track)
+        if interrupted:
+            patch.setattr(transfer, "requeue_embeddings", interrupt)
+            patch.setattr(transfer.shutil, "rmtree", verify_then_move)
+            with pytest.raises(RuntimeError, match="interrupted recovery"):
+                transfer.restore(archive, target)
+            assert not any(target.iterdir())
+        else:
+            patch.setattr(Path, "rename", verify_then_move)
+            assert transfer.restore(archive, target)["status"] == "restored"
+    assert not list(tmp_path.glob(".memorypalace-restore-*"))
+    if not interrupted:
+        db = Engine(target).db
+        with db.connect(write=True) as conn:
+            db.bump(conn)
+        assert db.generation() == 1
+
+
+@pytest.mark.skipif(not hasattr(sqlite3.Connection, "setlimit"), reason="requires SQLite connection limits")
+def test_queue_repair_respects_connection_variable_limit(tmp_path):
+    from eventmem.core import repair
+
+    engine = Engine(tmp_path / "db")
+    with engine.db.connect(write=True) as conn:
+        conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 64)
+        conn.executemany("INSERT INTO dirty VALUES(?,1)", [(f"mem_{i}",) for i in range(2001)])
+        plan = repair.plan_queues(conn)
+    assert repair.apply_queues(engine, plan)["dirty"] == 2001
+    with engine.db.connect() as conn:
+        assert not conn.execute("SELECT 1 FROM dirty").fetchone()
 
 
 def test_worker_claim_idle_no_write_lock_and_vector_register_and_purge_watermark(tmp_path, monkeypatch):

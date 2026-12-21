@@ -119,7 +119,8 @@ describe('Kin memory events', () => {
     await change(field(form(), '标题'), '春季展览计划')
     await change(field(form(), '修改原因'), '补充展期')
     await click('保存', form())
-    assert.deepEqual(posts, [{ url: revise, body: {
+    const cleanupCheck = { url: root + '/action', body: { action: 'cleanup-status' } }
+    assert.deepEqual(posts, [cleanupCheck, { url: revise, body: {
       action: 'correct', id: 'graph_a', expectedRevision: 3, title: '春季展览计划', reason: '补充展期',
     } }])
     assert.equal(gets.filter((url) => url === list).length, 2)
@@ -135,13 +136,14 @@ describe('Kin memory events', () => {
     await change(select, 'graph_c')
     await change(field(form(), '合并原因'), '同一场展览')
     await click('合并', form())
-    assert.equal(posts.length, 0)
+    const cleanupCheck = { url: root + '/action', body: { action: 'cleanup-status' } }
+    assert.deepEqual(posts, [cleanupCheck])
     assert.match(textOf(form()), /将「展览计划」合并到「周末 & 展览」/)
     await click('取消', form())
-    assert.equal(posts.length, 0)
+    assert.deepEqual(posts, [cleanupCheck])
     await click('合并', form())
     await click('确认合并', form())
-    assert.deepEqual(posts, [{ url: revise, body: {
+    assert.deepEqual(posts, [cleanupCheck, { url: revise, body: {
       action: 'merge', id: 'graph_a', expectedRevision: 3, targetId: 'graph_c', targetRevision: 12, reason: '同一场展览',
     } }])
     assert.equal(row('展览计划'), undefined)

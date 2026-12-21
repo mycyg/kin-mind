@@ -1,14 +1,14 @@
 """Synthetic WeChat bridge reads, exploration sources and work-only appraisal context."""
 
-import hashlib
 import json
 from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock
+from uuid import UUID
 
 import pytest
 
 from eventmem.core import Engine
-from eventmem.core.db import digest, dumps
+from eventmem.core.db import dumps
 from eventmem.core.models import Scope, SourceInput
 from eventmem.core.read_policy import origin_of
 from eventmem.core.retrieval import tokens
@@ -95,6 +95,8 @@ def relay_exchange(monkeypatch, directory, topic, answer):
 def test_exchange_seals_only_the_item_read_by_the_helper(tmp_path, monkeypatch, url):
     directory = tmp_path / CONTEXT["execution_id"]
     topic = {"mode": "computer", "wechat_events_pulse": PULSE}
+    numbers = iter([UUID(int=i) for i in range(1, 4)])
+    monkeypatch.setattr(dsh, "uuid4", lambda: next(numbers))
     text = READ["text"] * 400
     answer = {"state": "complete", "session": "synthetic", "text": dumps(findings(url)),
               "wechat_reads": [{**READ, "text": text}, {**READ, "call": "read-2", "locator": UNREAD, "text": " "}]}
@@ -103,10 +105,13 @@ def test_exchange_seals_only_the_item_read_by_the_helper(tmp_path, monkeypatch, 
     assert report["rejected_tool_receipts"]["wechat"] == 1
     assert report["source_ledger"] == {"observed": 1}
     observed, = report["wechat_observations"]
-    evidence_id = "wechat_" + digest([directory.name, 1, READ["call"], EVENT])[:32]
+    evidence_id = "wechat_" + UUID(int=1).hex
     stored = json.loads((directory / "wechat-observations.json").read_text())
     assert len(stored) == 2 and stored[evidence_id] == observed
-    assert observed["version"] == hashlib.sha256(text.encode()).hexdigest()
+    assert stored["wechat_" + UUID(int=2).hex]["version"] is None
+    assert observed == {**CONTEXT, "evidence_id": evidence_id, "version": UUID(int=1).hex, "state": "observed",
+                        "locator": EVENT, "title": READ["title"], "adapter": "kin-wechat-reader-v1",
+                        "tool": "read_wechat_archive", "observed_at": READ["at"], "excerpt": text[:dsh.EXCERPT_CHARS]}
     assert observed["excerpt"] == text[:dsh.EXCERPT_CHARS]
     if url == UNREAD:
         assert report["state"] == "failed" and report["reason"] == "unbacked-citation"
@@ -117,6 +122,49 @@ def test_exchange_seals_only_the_item_read_by_the_helper(tmp_path, monkeypatch, 
         assert valid_source_receipt(sealed, **CONTEXT)
         assert sealed["locator"] == EVENT and sealed["evidence_id"] == evidence_id
         assert sealed["basis"] == "wechat" and sealed["version"] == observed["version"]
+
+
+def test_old_receipt_keeps_its_exact_version_and_id():
+    old = {**CONTEXT, "evidence_id": "wechat_" + "a" * 32, "version": "b" * 64, "state": "observed",
+           "locator": EVENT, "title": READ["title"], "excerpt": READ["text"], "observed_at": READ["at"],
+           "adapter": "kin-wechat-reader-v1", "tool": "read_wechat_archive"}
+    assert valid_wechat_receipt(old, **CONTEXT)
+    entry, = build_ledger({}, wechat_observations=[old], **CONTEXT)
+    assert (entry["evidence_id"], entry["version"]) == (old["evidence_id"], old["version"])
+    assert verify_citations(Findings(**findings(EVENT), evidence_map={"1": [old["evidence_id"]]}), [entry]) == ([], [])
+
+
+@pytest.mark.parametrize("kind,field,extra,locator", [
+    ("wechat", "wechat_reads", {}, EVENT),
+    ("computer", "file_reads", {"path": "/example/draft.txt"}, "/example/draft.txt"),
+    ("web", "reads", {"url": "https://example.invalid/demo", "status": 200}, "https://example.invalid/demo"),
+])
+def test_host_replays_original_capture_and_separates_independent_reads(tmp_path, monkeypatch, kind, field, extra, locator):
+    directory = tmp_path / CONTEXT["execution_id"]
+    directory.mkdir()
+    path = directory / f"{kind}-observations.json"
+    path.write_text(dumps({"fake": {"evidence_id": kind + "_" + "f" * 32, "version": "forged"}}))
+    numbers = iter([UUID(int=i) for i in range(1, 4)])
+    monkeypatch.setattr(dsh, "uuid4", lambda: next(numbers))
+    read = {**READ, **extra}
+    answer = {"state": "complete", "session": "synthetic", "text": dumps({**findings(EVENT), "sources": []}),
+              field: [read, read, {**read, "call": "read-2", "revision": 17}]}
+    topic = {"mode": "computer"}
+    send = relay_exchange(monkeypatch, directory, topic, answer)
+
+    def replay(request, on_started):
+        first = send(request, on_started)
+        original = json.loads(path.read_text())
+        path.write_text("{}")
+        assert send(request, on_started) == first
+        assert json.loads(path.read_text()) == original
+        path.write_text("{}")
+        return first
+
+    report = dsh.run_exploration(topic, directory, exchange=replay, web={"enabled": True}, workspace_roots=[tmp_path])
+    assert report["state"] == "complete"
+    assert [(row["evidence_id"], row["locator"], row["version"]) for row in report[kind + "_observations"]] == [
+        (kind + "_" + UUID(int=1).hex, locator, UUID(int=1).hex), (kind + "_" + UUID(int=2).hex, locator, "17")]
 
 
 def test_pulse_and_helper_workspace_cannot_stand_in_for_a_bridge_read(tmp_path, monkeypatch):
@@ -139,6 +187,7 @@ def test_guide_is_conditional_and_archive_can_be_available_without_a_pulse(tmp_p
 
     def exchange(request, on_started=None):
         assert dsh.WECHAT_EXPLORE_GUIDE in request["system"]
+        assert "kin_wechat_query" in request["system"] and ".kin-wechat-cli" not in request["system"]
         return {"state": "waiting", "reason": "owner-preempted"}
 
     result = dsh.run_exploration({}, tmp_path, exchange=exchange, wechat_archive_enabled=True)
@@ -165,6 +214,8 @@ def test_exploration_stores_only_verified_observations_and_routes_pulse_to_compu
         evidence_ids=[source("question")], action="create", kind="explore", exploration_target=target,
         content="Check the draft", topic="synthetic", strength=80, reason="Review requested",
         expires_at=(datetime.now(timezone.utc) + timedelta(days=1)).isoformat(), completion="Report"))
+    numbers = iter([UUID(int=i) for i in range(1, 10)])
+    monkeypatch.setattr(dsh, "uuid4", lambda: next(numbers))
     seen = []
 
     def runner(executable, topic, directory, **options):
@@ -190,6 +241,8 @@ def test_exploration_stores_only_verified_observations_and_routes_pulse_to_compu
     assert topic["wechat_events_pulse"] == options["wechat_events_pulse"] == PULSE
     sid, = report["observation_ids"]
     receipt, = report["wechat_observations"]
+    assert receipt["evidence_id"] == "wechat_" + UUID(int=1).hex
+    assert receipt["version"] == UUID(int=1).hex
     assert report["result"]["sources"][0]["receipt"]["evidence_id"] == receipt["evidence_id"]
     assert READ["text"] not in (tmp_path / "jobs" / report["id"] / "wechat-observations.json").read_text()
     stored = mind.engine.source(sid)

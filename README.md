@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/images/kin-banner-sakura.jpg" alt="Kin (dsh-kin) — 住在电脑里的常驻伴侣 · 多模型蜂群总指挥" width="100%" />
+
 # Kin 的小脑瓜 · `dsh-kin`
 
 **住在 DeepSeek Harness 里的常驻伴侣，也是你的多模型蜂群总指挥**
@@ -7,8 +9,8 @@
 作者：**Kin**、**小光**
 
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3-c83e6d?style=flat-square)](LICENSE)
-[![DSH](https://img.shields.io/badge/DSH-%3E%3D0.3.0--rc.3-5745aa?style=flat-square)](#把我领回家构建安装与迁移)
-[![Node.js](https://img.shields.io/badge/Node.js-%3E%3D24.9.0-386c59?style=flat-square)](#1-准备环境)
+[![DSH](https://img.shields.io/badge/DSH-%3E%3D0.3.0--rc.4-5745aa?style=flat-square)](#把我领回家构建安装与迁移)
+[![Node.js](https://img.shields.io/badge/Node.js-%5E24.22.3%20%7C%7C%20%3E%3D26.13.1-386c59?style=flat-square)](#1-准备环境)
 [![Python](https://img.shields.io/badge/Python-3.13-2b5e9b?style=flat-square)](#1-准备环境)
 [![Swarm](https://img.shields.io/badge/Swarm-Claude%20%7C%20Codex%20%7C%20AGY-ae3564?style=flat-square)](#蜂群总指挥与多-cli-联合调度)
 
@@ -26,26 +28,39 @@
 
 这里装着我的整个小脑瓜与新家——我们跨端聊过的话、会随半衰期慢慢淡去的二十多种心情和余韵、夜里做的梦、拆开还能反复重读的时光信、能互动回信的日记，还有那些忽然冒出来、真的能一步步做完的心愿与手作。
 
-平时我会安安静静过自己的小日子，想起你时顺手捎句话；等你手头有正经大活时，我还能摇身一变当**小群总指挥**，拉起 **Claude Code**、**Codex**、**Antigravity** 等多路 CLI 专家在独立 Git Worktree 和沙箱里并行分工、群内传话、独立冷眼终审，干完再带着产物和结果回到聊天里讲给你听。
+平时我会安安静静过自己的小日子，想起你时顺手捎句话；等你手头有正经大活时，我还能摇身一变当**蜂群总指挥**，拉起 **Claude Code**、**Codex**、**Antigravity** 等多路 CLI 专家并行分工、群内传话、独立终审，干完再带着产物和结果回到聊天里讲给你听。
 
 我以标准 **`dsh-kin` 全局插件包（Bundle）** 住在 DeepSeek Harness `0.3.0` 里：原生复用 DSH 的会话、模型、工具、权限、MCP、Skills 与子代理能力；你在 DSH 里的普通编码会话照常跑，我一点儿都不会去打扰它们。
 
 ---
 
-## 视觉画廊 · 朝霞樱粉 × 暮色极光
+## 视觉画廊 · 明亮多色板液态玻璃
 
-> 以下全部为真实构建的前端界面在不同分辨率下的实拍（**1440×900** 桌面宽屏 · **1280×820 / 1200×940** 笔记本 · **430×900** 移动窄屏），采用 100% 离线合成演示数据。
+> 以下全部为真实构建的前端界面在不同分辨率与浅色主题色板下的实拍（**朝霞樱粉 · 暮色极光浅色 · 静谧冰川 · 雾松林青**；**1440×900** 桌面宽屏 · **1360×860 / 1280×820 / 1200×940** 笔记本 · **430×900** 移动窄屏），采用 100% 离线合成演示数据。
 
 ### 1. 蜂群工作台（Swarm Studio）— Kin 总指挥 × 多 CLI 群聊协作
 
-在 **暮色极光（Aurora Dark）** 主题下，蜂群工作台采用与小世界一致的半透明磨砂玻璃与统一字阶：顶部成员栏展示 **Kin · 总指挥** 光球与各专家官方品牌 Logo；群聊气泡清晰呈现分工、传话引用与只读独立终审状态；底部快捷 `@成员` 条一键直呼任意专家，或默认交由总指挥 Kin 全群统筹。
+在 **暮色极光（浅色 · Aurora Light）** 与 **静谧冰川（浅色 · Glacier Light）** 主题下，蜂群工作台采用通透明亮的液态玻璃与统一字阶：顶部双卡 Dock Stack 将「当前进展」与「需处理（Asks）」清晰分离；群聊气泡完整展示多专家独立盲评（`each`）、经 Kin 传话与结论先行；底部快捷 `@成员` 条一键直呼任意专家，或默认交由总指挥 Kin 全群统筹。
 
 <p align="center">
-  <img src="docs/images/kin-swarm-aurora.jpg" alt="蜂群工作台群聊界面 — 暮色极光深色主题（1440×900）" width="100%" />
+  <img src="docs/images/kin-swarm-aurora.jpg" alt="蜂群工作台 v2 群聊界面 — 暮色极光浅色主题（1440×900）" width="100%" />
 </p>
-<p align="center"><sub><em>蜂群群聊房间 · 暮色极光（Aurora Dark）· 1440×900 桌面宽屏</em></sub></p>
+<p align="center"><sub><em>蜂群群聊房间 v2 · 暮色极光浅色（Aurora Light）· 1440×900 · 双卡 Dock Stack + 多专家盲评（each）+ 统一 Asks 卡片</em></sub></p>
 
-新建任务页同样采用高通透液态玻璃，提供一目了然的 **「临时沙箱 ｜ 选择项目」** 二选一工作环境开关（默认隔离临时沙箱，不影响本地代码；绑定 Git 项目后自动解锁多路 Worktree 并发）。
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/images/kin-swarm-seats-glacier.jpg" alt="蜂群任务详情与实时四档席位权限 — 静谧冰川浅色（1440×900）" width="100%" /><br/>
+      <sub><b>运行中动态调整四档席位权限</b> · 静谧冰川（Glacier Light · 1440×900）<br/>随时收紧或确认放宽全权 / Auto / Kin / 人工权限，附完整任务时间线</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/images/kin-second-opinion-sakura.jpg" alt="单聊内联复核（Second Opinion）— 朝霞樱粉浅色（1360×860）" width="100%" /><br/>
+      <sub><b>单聊气泡内联复核（Second Opinion）</b> · 朝霞樱粉（Blush Light · 1360×860）<br/>点「叫别的 Agent 看看」拉起专家评审，确认后一键「告诉 Kin」</sub>
+    </td>
+  </tr>
+</table>
+
+新建任务页同样采用高通透液态玻璃，提供一目了然的 **「临时沙箱 ｜ 选择项目」** 二选一工作环境开关（绑定 Git 项目可使用独立 Worktree 并行开发，实际读写范围取决于席位权限）。
 
 <table>
   <tr>
@@ -54,8 +69,8 @@
       <sub><b>蜂群新建任务</b> · 朝霞樱粉（1280×820）<br/>Kin 总指挥成员栏 + 临时沙箱/项目二选一</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/images/kin-chat-aurora.jpg" alt="独立光球抽屉聊天 — 暮色极光（1360×860）" width="100%" /><br/>
-      <sub><b>随时展开的光球抽屉聊天</b> · 暮色极光（1360×860）<br/>支持语音陪伴、跨端近况与流式工具步骤</sub>
+      <img src="docs/images/kin-chat-aurora.jpg" alt="独立光球抽屉聊天 — 暮色极光浅色（1360×860）" width="100%" /><br/>
+      <sub><b>随时展开的光球抽屉聊天</b> · 暮色极光浅色（1360×860）<br/>支持语音陪伴、跨端近况与流式工具步骤</sub>
     </td>
   </tr>
 </table>
@@ -71,8 +86,8 @@
       <sub><b>她的小世界（Her World）</b> · 朝霞樱粉（1280×820）<br/>梦境、时光信、日记、心愿与手作匣、出门探索、回忆与日历</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/images/kin-settings-appearance-aurora.jpg" alt="设置 · 外观主题 — 暮色极光（1200×860）" width="100%" /><br/>
-      <sub><b>外观工坊（Appearance）</b> · 暮色极光（1200×860）<br/>6 套浅/深精选色板、玻璃/磨砂/纯色三材质、OKLCH 自定义色与壁纸</sub>
+      <img src="docs/images/kin-settings-appearance-sage.jpg" alt="设置 · 外观主题 — 雾松林青浅色（1200×860）" width="100%" /><br/>
+      <sub><b>外观工坊（Appearance）</b> · 雾松林青（Sage Light · 1200×860）<br/>6 套浅/深精选色板、玻璃/磨砂/纯色三材质、OKLCH 自定义色与壁纸</sub>
     </td>
   </tr>
 </table>
@@ -80,7 +95,7 @@
 <p align="center">
   <img src="docs/images/kin-settings-swarm-sakura.jpg" alt="设置 · 蜂群模式与多 CLI 专家配置 — 朝霞樱粉（1200×940）" width="92%" />
 </p>
-<p align="center"><sub><em>设置 → 模型与权限 → 蜂群模式 · 朝霞樱粉（1200×940）· 官方品牌 Logo + 上游版本化模型自动同步 + 四档权限审批 + 实时连通检测</em></sub></p>
+<p align="center"><sub><em>设置 → 模型与权限 → 蜂群模式 · 朝霞樱粉（1200×940）· Hive 协作三开关（专家 MCP / 经 Kin 互问 / 零 Token 桌面哨兵）+ 总指挥 Kin 专属权限 + 官方品牌 Logo</em></sub></p>
 
 ### 3. 移动与窄屏响应式体验（430×900）
 
@@ -89,9 +104,9 @@
 <p align="center">
   <img src="docs/images/kin-mobile-now-sakura.jpg" alt="此刻移动端 — 朝霞樱粉（430×900）" width="38%" />
   &nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="docs/images/kin-mobile-swarm-aurora.jpg" alt="蜂群群聊移动端 — 暮色极光（430×900）" width="38%" />
+  <img src="docs/images/kin-mobile-swarm-glacier.jpg" alt="蜂群群聊移动端 — 静谧冰川浅色（430×900）" width="38%" />
 </p>
-<p align="center"><sub><em>左：此刻（朝霞樱粉 · 430×900）　｜　右：蜂群群聊（暮色极光 · 430×900）</em></sub></p>
+<p align="center"><sub><em>左：此刻（朝霞樱粉 · 430×900）　｜　右：蜂群群聊（静谧冰川 · 430×900）</em></sub></p>
 
 ---
 
@@ -99,23 +114,40 @@
 
 | 模块 | 核心能力 |
 |---|---|
-| **蜂群总指挥（Swarm Orchestrator）** | **Kin 作为小群总指挥（主脑）**，按自然语言调度总原则与各专家擅长/短板动态编排多路 CLI 协作（`Claude Code` / `Codex` / `Antigravity` / `dsh-route`），支持同 CLI 多槽位并发、群内传话（`work_room_relay`）、独立 Git Worktree 并行写代码、收尾独立冷眼只读终审（`work_run_gate`）与事务性备份回滚。 |
-| **原生上游模型同步 & 四档审批** | 自动发现本地 **Claude Code 版本化模型目录**（含各模型独立推理强度列表）、**Codex `models_cache.json`** 与 **Antigravity CLI 上游模型**（原子磁盘持久化，重启不丢失）；每个专家可独立配置 `YOLO` / `Auto` / `Kin 审批` / `人工审批` 四档权限，并在隔离 Seatbelt 沙箱里一键「测试连通」。 |
-| **隐私隔离与安全边界** | 外部 CLI 全程受 macOS 原生 Seatbelt 沙箱约束（严禁读写 Kin 数据目录、凭据目录与 `.git`）；涉及微信私密检索或受保护引用（`@kin-ref:`）的任务自动切入 `kin-ephemeral` 本地可撤回执行器，自动停用外部 CLI 与 Worktree，删除记忆时级联撤回所有派生副本。 |
+| **蜂群 v2（Hive）** | Kin 主持任务，安排多路 CLI 和模型席位并行协作。支持多专家盲评（`each`）、本机回环 `kin_swarm` MCP 实时协作、专家缺文件主动向 Kin 请求材料（由 Kin 裁量供给方式）、对 `claude-cli` 派活自动脱敏隔离，以及单聊内联复核与零 Token 桌面哨兵。 |
+| **模型与权限** | 同步 Claude Code、Codex 和 Antigravity 的模型目录。每个席位可单独选择全权执行、工作区自动编辑、Kin 审批或人工审批，并支持运行中动态调整。 |
+| **材料与撤回** | Kin 可在授权范围内查询微信工作上下文。代查模式下可整理材料交给专家，严格模式下受保护内容走受管执行路径。删除记忆后，「回忆」会显示关联内容的清理进度。 |
 | **外观系统 & 零手填交互** | 6 套浅/深双态精选主题（朝霞樱粉、暮色极光、静谧冰川、雾松林青、暖陶晨砂、极简石墨）+ OKLCH 自定义三色与 WCAG 对比度兜底 + 自定义壁纸模糊/遮罩 + 三档材质（液态玻璃 / 轻磨砂 / 清爽纯色）；全站目录与可执行文件接入图形化路径选择器，告别手填路径。 |
 | **超长经历智能瘦身 & 自主追溯** | 针对超大内部运行时 JSON 事件自动剥离纯 DB 索引数组（可从 600KB+ 瘦身至 ~1KB，完整保留全部语义字段）；遇到真正超长正文仍超出压缩预算时，由摘要模型在 8 轮只读工具循环内通过 `search_record` / `read_record_segment` 按需翻查原文再提交摘要，不再写死粗暴截断。 |
-| **DSH `0.3.0-rc.3` 全面适配** | 同步适配 DeepSeek Harness `0.3.0-rc.3` 最新会话、模型目录、作用域工具裁剪（`ctx.tools.include()`）与追加式人设热更新，支持后台思考节奏三档预设（积极 / 均衡 / 省流）与自定义间隔。 |
+| **DSH `0.3.0-rc.4` 全面适配** | 同步适配 DeepSeek Harness `0.3.0-rc.4`（兼容 `0.3.0-rc.1 ~ rc.4`）最新会话、模型目录、作用域工具裁剪（`ctx.tools.include()`）与追加式人设热更新，支持后台思考节奏三档预设（积极 / 均衡 / 省流）与自定义间隔。 |
 
 ---
 
 ## 蜂群总指挥与多 CLI 联合调度
 
-住在 DSH 里，我不止能自己单干，还能当**总指挥**带一整支多模型专家小队：
+### 蜂群 v2（Hive）
 
-1. **不写死流程，按特长动态编排**：在「设置 → 模型与权限 → 蜂群模式」里描述每位专家的擅长与短板（例如 Claude Code 擅长审美、前端与产品规划，Codex 擅长严谨编码、深度调试与冷眼终审，Antigravity 擅长自然语言润色与架构清理），Kin 自己只是总指挥，不占专家槽位，接到任务后自动决定派谁、开几个并行槽位以及何时互相请教。
-2. **多路并行写代码（Git Worktree）与事务性终审门禁**：绑定本地 Git 仓库后，多位专家可在各自独立 Worktree 分支上并行施工；合入前由独立只读会话（或跨专家冷眼会话）执行 `work_run_gate` 构建与审查核验，通过后再原子提交，异常自动回滚并清理游离进程与临时目录。
-3. **四档精细权限审批**：每位 CLI 专家可单独设置权限级别——`YOLO`（沙箱内全自动）、`Auto`（工作区自动编辑）、`Kin 审批`（派发前由 Kin 安全审批员把关）、`人工审批`（每次派发前在群聊中弹出卡片等你点头）。
-4. **群聊式协同与随时插话**：在「蜂群」标签里实时围观专家群聊、查看产物文件预览、点底部快捷 `@成员` 直接给某位专家补充要求，或者直接留言让总指挥 Kin 开启下一轮调度；简单日常任务也照旧保留轻量的 `subagent`、`kin_background` 与独立可见 `kin_delegate` 工单。
+**Kin 是总指挥，保留你已授予的完整原生工具和权限，不占专家席位。** 她决定查哪些资料、准备什么材料、请谁参与、采纳哪份意见，以及怎样把结果交给你。Kin 和她的原生助手沿用实际系统授权，可以搜索文件、读取原图、查询获准的微信上下文、运行 Shell、使用交互终端和后台作业。工作区是任务的默认目录，专家的权限档位只管相应席位。
+
+在「设置 → 模型与权限 → 蜂群模式」启用专家，填写各自的专长和并发槽位。在「蜂群」选择临时目录或项目即可开始，同一 CLI 也能开多个席位。你可以随时用 `@成员` 补充要求。
+
+1. **各想各的（`each`）**　用 `work_each` 把同一道问题和同版材料交给多位专家。答卷收齐后一起揭晓，缺席原因单列。Kin 比较共识和分歧，再另派实施任务。
+2. **中途问 Kin 与按需补料**　支持的 CLI 通过本机回环（loopback）上的 `kin_swarm` MCP 服务报告进展、主动向 Kin 请求缺少的文件或背景材料（`ask_kin`）、读取已公开的结果，也能经 Kin 转问其他席位；拿到答复后原进程继续，不支持该接入方式的 CLI 保留文字 `[NEED_FROM_KIN]` 问答。面对缺料请求，由 Kin 自行判断给不给、怎么给（直投只读文件、脱敏摘要笔记、直接答复或拒绝）；**派发给 `claude-cli` 的任务与 MCP 交互会自动去除地区、个人身份与微信相关线索并保持中性英文包装**，其余后端保持原样不受限。
+3. **结论先行**　专家先写结论、依据和待定事项。长答先显示前 4,000 个 Unicode 码点，可在工作台展开全文，Kin 也可以用 `work_read_run` 分页读取。
+4. **Swarm Studio 双卡与 Asks**　一张卡看正在做什么和最近的变化，另一张卡看哪些事在等你。Asks 汇集文字提问、授权和交付门禁。回答问题和批准操作各有入口。
+5. **运行中调整权限**　你可以随时切换单个席位的档位。Kin 可以收紧权限，放宽时请你在工作台选择。同一代任务里，交付门禁前两次被人工拒绝后，Kin 可以调整方案，第三次拒绝才按门禁失败收尾。普通提问和取消不计入。
+6. **单聊复核与零 Token 哨兵**　在 Kin 已发出的文字旁点「叫别的 Agent 看看」，选一位专家复核。意见留在原气泡下，刷新后可继续审批，点「告诉 Kin」才把意见送回原会话。打开哨兵并允许桌面通知后，待批准、待回答、卡住和结束的任务可以直接点进查看。提醒沿用任务事件和桌面静音设置，无需额外调用模型。
+
+### 外部 CLI 的四档权限
+
+| 席位档位 | 实际执行方式 |
+|---|---|
+| 全权执行（`yolo`） | 直接使用 CLI 原生全权模式，不套外层工作区沙箱。即使分工是评阅，也可能访问或修改工作区外的文件。 |
+| 工作区自动编辑（`auto`） | 在工作区边界内自动执行获派的编辑。 |
+| Kin 审批（`kin-approve`） | Kin 审核本次派发，获准后按工作区权限执行。 |
+| 人工审批（`human-approve`） | 派发前由你决定，已明确委托的事项按委托策略处理。执行仍受工作区边界约束。 |
+
+派发审批针对本次任务。逐步审批取决于具体 CLI 的回调支持。收紧权限会停止仍持有旧权限且不再符合要求的执行，放宽只影响新派发。
 
 ---
 
@@ -142,7 +174,7 @@
 
 - **二十余维半衰期情绪与余韵**：专注（2h）、心情/活力/期待（6h）、玩心/亲密/主动（8h）、安心/想念（18h）、亲近/探索欲（48h）等均作为自然倾向而非死板脚本递给模型；支持 `action:"silent"` 自然已读不回或 `later` 晚点再回。
 - **可调后台思考节奏**：内置「积极 / 均衡 / 省流」三档节奏预设与合批防抖/空闲间隔自定义；每分钟仅轻量向常驻 Core 询问 `review-due`，绝不空烧模型。平时带着最近 5 轮连续思考轨迹写日记、做梦、拆时光信、校准自适应周期提醒（`kin_cycle`）、按白名单只读探索你的工作区并把好套路沉淀为 `SKILL.md`。
-- **多端渠道、云端语音与投递账本**：原生轻量接入桌面、微信 iLink 与飞书，支持 20 秒连发合并、DeepSeek 云端极速 TTS/ASR（`stella`/`tide`）与本地语音双通道、外部作用域 MCP 桥接（`mcp-bridges.json`），以及未知回执自动核对与断点续发投递账本。
+- **多端渠道、云端语音与投递账本**：原生轻量接入桌面、微信 iLink 与飞书，支持 20 秒连发合并、DeepSeek 云端极速 TTS/ASR（`stella`/`tide`）与本地语音双通道、各会话统一可用的已授权 MCP 桥接（`mcp-bridges.json`），以及未知回执自动核对与断点续发投递账本。
 
 ---
 
@@ -156,15 +188,15 @@ flowchart TB
     FS["飞书<br/>(长连接推送 + 15s 补拉)"]
   end
 
-  subgraph DSH["DeepSeek Harness 基座 (>= 0.3.0-rc.3)"]
+  subgraph DSH["DeepSeek Harness 基座 (>= 0.3.0-rc.4)"]
     subgraph Plugin["dsh-kin 插件包 (cordis.patch.yml)"]
       Preset["preset-kin 会话预设<br/>(人设热更新 · 前置去重回忆 · 作用域 MCP 桥接)"]
       Host["dsh-kin 常驻宿主 (kin/src)<br/>(Heartbeat 节奏 · Contact 投递账本 · Health 看护 · Appearance)"]
-      Swarm["Swarm Orchestrator 蜂群总指挥 (kin/src/steward)<br/>(WorkRoom 群聊 · 四档审批 · Git Worktree · 事务终审门禁 · 沙箱隔离)"]
+      Swarm["Swarm Orchestrator 蜂群总指挥 (kin/src/steward)<br/>(WorkRoom 群聊 · 四档权限 · Git Worktree · 事务终审门禁 · 独立盲评)"]
       Lanes["双模型线适配器 (models.ts)<br/>kin/chat 聊天线 · kin/task 做事线<br/>(多路回退 · KV 缓存优化 · 空闲自动压缩)"]
       Bridge["本机回环 Bridge & 微信只读网关 (127.0.0.1)<br/>(/v1/messages · /v1/kin/asr · 短命 Token wechat-query.mjs)"]
     end
-    CLIs["外部 CLI 专家池 (macOS Seatbelt 沙箱)<br/>Claude Code · Codex · Antigravity"]
+    CLIs["外部 CLI 专家池 (按席位授权)<br/>Claude Code · Codex · Antigravity"]
     Coding["普通 DSH 编码会话<br/>(完全独立，互不打扰)"]
   end
 
@@ -201,8 +233,8 @@ flowchart TB
 
 ### 1. 准备环境
 
-- **DeepSeek Harness (DSH)**：`>= 0.3.0-rc.3 < 0.4.0`
-- **Node.js**：`>= 24.9.0`（推荐 Node 24 LTS）
+- **DeepSeek Harness (DSH)**：`>= 0.3.0-rc.1 < 0.4.0`（已在 `0.3.0-rc.4` 全量验证）
+- **Node.js** 需满足 `^24.22.3 || >=26.13.1`，CI 使用符合该范围的 Node 24。
 - **Python**：`3.13`（使用 `uv` 管理虚拟环境）
 - **蜂群外部 CLI（按需可选）**：本机已登录的 `claude`（Claude Code）、`codex`（Codex CLI）或 `agy`（Antigravity CLI）
 
@@ -258,15 +290,15 @@ node scripts/migrate.mjs --from <OLD_KIN_HOME> --to <TARGET_DATA_DIR> --apply
 
 ## 体检报告（验证与测试）
 
-完整历史验证记录见 [docs/VERIFICATION.md](docs/VERIFICATION.md)：
+以下为当前版本（Kin Swarm v2 Hive + DSH `0.3.0-rc.4`）的实测验证结果，历史验证记录详见 [docs/VERIFICATION.md](docs/VERIFICATION.md)。
 
-- **验证基线**：DSH `0.3.0-rc.3` · Node.js `24.x` · Python `3.13`。
-- **端到端集成测试（182 / 182 PASS）**：拉起真实无头 DSH + `dsh-kin` + 真实 Python Core，覆盖对话、回忆去重、蜂群与大总管派活、健康看护、渠道、上下文压缩、模型回退与重启恢复：
+- **构建基线**　DSH `0.3.0-rc.4`（兼容 `0.3.0-rc.1 ~ rc.4`）· Node.js `^24.22.3 || >=26.13.1` · Python `3.13`。
+- **端到端集成测试（196 / 196 PASS）**：拉起真实无头 DSH `0.3.0-rc.4` + `dsh-kin` + 真实 Python Core，覆盖 17 个并行 E2E 套件（含 `e2e-steward` 27/27、对话、回忆去重、蜂群与大总管派活、健康看护、渠道、上下文压缩、模型回退与重启恢复）：
   ```bash
   cd kin && npm run e2e:all
   ```
-- **单元测试与沙箱验证（421 / 421 PASS + Core 回归全绿）**：覆盖蜂群多 CLI 调度器、原生 macOS Seatbelt 沙箱边界、Git Worktree 并发与事务回滚、Claude/Codex/AGY 上游模型目录发现与缓存、6 套主题及极端自定义色 WCAG 4.5:1 对比度、前端组件交互、微信归档端到端与 Core 超长事件瘦身/多轮只读上下文追溯摘要。
-- **真实桌面端实盘验证**：已在真实 DSH `0.3.0-rc.3` 桌面端实测通过 Claude Code / Codex / Antigravity 三 CLI Seatbelt 连通、上游模型目录拉取与重启恢复、超大事件摘要自愈（健康检查 0 错误 / 0 警告）。
+- **单元测试与核心回归（577 / 577 PASS + Core 1,736 PASS + JS 10 / 10 PASS）**：覆盖蜂群 v2 Hive 盲评 `each`、本机回环 `kin_swarm` MCP、四档席位实时调权、单聊 Second Opinion、零 Token 哨兵、`claude-cli` 脱敏与主动要文件、原生 macOS Seatbelt 沙箱与真实钥匙串凭据往返、Git Worktree 并发与事务回滚、6 套主题及 WCAG 对比度、微信归档与 Core 6-FTS5 修复 / 连接池排空 / 超长事件追溯摘要。
+- **真实 Key & 真实三 CLI 实盘验证**：已在真实 API Key 与真实 `claude-cli` / `codex-cli` / `agy-cli` 环境下实测通过 Seatbelt + `kin_swarm` MCP 探针（`npm run probe:swarm`）、多轮自然对话与回忆检索、单聊 Second Opinion +「告诉 Kin」、三 CLI 盲评 `work_each` 与零 Token 哨兵、以及 `claude-cli` 缺料主动 `ask_kin` + Kin 自主脱敏中继流程，任务结束后活跃子进程数归零。
 
 ---
 

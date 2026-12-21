@@ -1,44 +1,8 @@
-import type { ActiveSpecialistRun } from '../api.js'
+import type { ApprovalMode, Work as WorkItem, WorkFile } from '../api.js'
+export type { Work as WorkItem, WorkFile, WorkApproval, WaitingApproval } from '../api.js'
 export { ago, clock, day } from '../time.js'
 
-export interface WorkFile { name: string; path: string; size?: number; mtimeMs?: number; url?: string }
-export interface WorkApproval { id: string; question: string; detail?: string; fullDetail?: string; askedAt: number }
-export interface WaitingApproval { id: string; tool: string; summary: string; detail?: string }
-
 export const hasEmbeddedAgyEffort = (modelId: string) => /-(?:none|minimal|xhigh|high|medium|low|max|ultra|persistent)$/i.test(modelId.trim())
-
-export interface WorkItem {
-  id: string
-  label: string
-  generation?: number
-  swarm?: boolean
-  scratch?: boolean
-  allowedSpecialists?: string[]
-  activeRuns?: ActiveSpecialistRun[]
-  spokenSpecialists?: string[]
-  enableWorktrees?: boolean
-  auditMode?: 'cross-specialist' | 'independent-session'
-  pendingApprovalCount?: number
-  tainted?: 'wechat-sensitive' | false
-  labelRef?: string
-  resultRef?: string
-  gateVerdict?: string
-  roomCount?: number
-  folder: string
-  state: 'running' | 'done' | 'stopped' | 'failed' | 'interrupted'
-  started: string
-  ended?: string
-  result?: string
-  progress?: string
-  files?: WorkFile[]
-  stagedInputs?: Array<{ name: string; bytes: number; note?: string; stagedAt?: string }>
-  waiting?: WaitingApproval[]
-  pendingApproval?: WorkApproval | null
-  crew?: {
-    members: { name: string; status: 'running' | 'inactive' | 'provisioning' | 'failed'; job?: string }[]
-    tasks: { title: string; status: 'pending' | 'in_progress' | 'completed' | 'deleted'; owner?: string }[]
-  }
-}
 
 export const STATES: Record<WorkItem['state'], string> = { running: '在做', done: '做完了', stopped: '停下了', failed: '没做成', interrupted: '断在半路' }
 export const MEMBERS = { running: '在做', inactive: '歇着', provisioning: '刚叫来', failed: '没叫来' }
@@ -73,6 +37,37 @@ export function workFileUrl(id: string, file: WorkFile) {
 }
 
 export function needsAttention(item: WorkItem) {
-  return !!(item.pendingApprovalCount || item.waiting?.length || item.pendingApproval) || item.state === 'failed' || item.state === 'interrupted'
+  return !!(item.awaitingAdjustment || item.adjustment || item.asks?.length || item.pendingApprovalCount || item.waiting?.length || item.pendingApproval) || item.state === 'failed' || item.state === 'interrupted'
     || item.gateVerdict === 'needs_revision' || item.gateVerdict === 'worktree_merge_conflict'
+}
+
+export const approvals: Record<ApprovalMode, string> = {
+  yolo: '全权执行', auto: '工作区自动编辑', 'kin-approve': 'Kin 审批', 'human-approve': '人工审批',
+}
+
+export function seatOf(item: WorkItem, target?: string) {
+  return item.seatStates?.find(seat => seat.specialistId === target)
+}
+
+// A transport retry reuses the exact confirmation, including its original seat revision.
+// After a conflict the next explicit send creates a new confirmation.
+export function tellAttempt(item: WorkItem, text: string, target: string | undefined, approveHuman: boolean,
+  previous?: TellAttempt): TellAttempt {
+  const { id, generation: expectedGeneration } = item
+  const expectedSeatRev = seatOf(item, target)?.seatRev ?? 0
+  const intent = JSON.stringify([id, text, target, approveHuman, item.swarm])
+  if (previous?.intent === intent) return previous
+  const requestId = crypto.randomUUID()
+  const body = item.swarm
+    ? { id, text, target, structuredTarget: true, approveHuman, expectedGeneration, requestId,
+        ...(expectedSeatRev ? { expectedSeatRev } : {}) }
+    : { id, message: text, expectedGeneration, requestId }
+  return { intent, requestId, body }
+}
+
+export interface TellAttempt {
+  intent: string
+  requestId: string
+  body: { id: string; requestId: string; expectedGeneration?: number; expectedSeatRev?: number
+    message?: string; text?: string; target?: string; structuredTarget?: boolean; approveHuman?: boolean }
 }

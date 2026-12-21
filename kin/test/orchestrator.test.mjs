@@ -49,7 +49,7 @@ async function bundle(name, contents, options = {}) {
   return import(pathToFileURL(outfile).href)
 }
 const modules = ['orchestrator-config', 'orchestrator', 'host-staging', 'backends', 'workspace', 'room', 'worktree',
-  'ephemeral-runner', 'work', 'create', 'helpers', 'preset', 'index'].map(m => './steward/' + m)
+  'ephemeral-runner', 'mcp-server', 'work', 'create', 'helpers', 'preset', 'index'].map(m => './steward/' + m)
 const kin = await bundle('offline', [...modules, './models', './sensitive-refs'].map(m =>
   "export * from '" + m + ".ts'").join('\n'))
 const { OrchestratorConfig, BackendSlots, WorkBudget, SensitiveRefStore, KinModel } = kin
@@ -57,7 +57,19 @@ const { OrchestratorConfig, BackendSlots, WorkBudget, SensitiveRefStore, KinMode
 // Keep the process-wide offline switch set. Only this second bundle sees the enabled
 // branch. Its child-process adapter accepts a fixed set of local shell probes only.
 const probes = ['echo "429 [y/N]"', 'echo "[y/N]" >&2; sleep 3', 'sleep 3',
-  'while :; do echo \'{"event":"ping"}\'; sleep 0.04; done', 'sleep 3 >/dev/null 2>&1 &']
+  'while :; do echo \'{"event":"ping"}\'; sleep 0.04; done', 'sleep 3 >/dev/null 2>&1 &',
+  'sleep 3 & echo "$!"', 'printf "%s" "$KIN_TEST_GRANT"', 'while :; do echo retry >&2; sleep 0.04; done']
+const reviewCli = `#!/bin/sh
+while IFS= read -r line; do :; done
+echo '{"type":"result","result":"review finished"}'
+`
+const testCli = [
+  '#!/bin/sh',
+  'printf "%s\\n" "$@" >&2',
+  'echo written > candidate 2>/dev/null || :',
+  'echo written > ../outside 2>/dev/null || :',
+  'echo \'{"event":"result","result":{"status":"SUCCESS","response":"checked"}}\'',
+].join('\n')
 const native = existsSync('/usr/bin/sandbox-exec') &&
   spawnSync('/bin/ps', ['-p', String(process.pid)]).status === 0 &&
   spawnSync('/usr/bin/sandbox-exec', ['-p', '(version 1)(allow default)(deny file-write*)', '--', '/bin/sh', '-c', 'echo probe']).status === 0
@@ -69,12 +81,25 @@ const local = await bundle('local', "export * from './steward/orchestrator.ts'\n
     b.onLoad({ filter: /.*/, namespace: 'probe' }, () => ({ contents: [
       "import * as cp from 'node:child_process'",
       "import assert from 'node:assert/strict'",
+      "import { readFileSync } from 'node:fs'",
       'const children = new Map()',
       'export function spawn(bin, args, opts) {',
       "  assert.equal(bin, '/bin/sh')",
-      "  assert.deepEqual(args.slice(-3, -1), ['/bin/sh', '-c'])",
-      '  assert.ok(' + JSON.stringify(probes) + '.includes(args.at(-1)))',
-      '  const child = cp.spawn(bin, ' + (native ? 'args' : '[...args.slice(0,3), ...args.slice(-3)]') + ', opts)',
+      "  const entry = args[3] === '/usr/bin/sandbox-exec' ? 7 : 3",
+      "  if (args[entry]?.endsWith('/review-cli')) {",
+      '    assert.equal(entry, 7)',
+      '    assert.ok(args[entry].startsWith(' + JSON.stringify(tmp + '/') + '))',
+      '    assert.equal(readFileSync(args[entry], "utf8"), ' + JSON.stringify(reviewCli) + ')',
+      ...native ? [] : ['    args = [...args.slice(0,3), ...args.slice(entry)]'],
+      "  } else if (args[entry]?.endsWith('/fixture-cli')) {",
+      '    assert.ok(args[entry].startsWith(' + JSON.stringify(tmp + '/') + '))',
+      '    assert.equal(readFileSync(args[entry], "utf8"), ' + JSON.stringify(testCli) + ')',
+      '  } else {',
+      "    assert.deepEqual(args.slice(-3, -1), ['/bin/sh', '-c'])",
+      '    assert.ok(' + JSON.stringify(probes) + '.includes(args.at(-1)))',
+      ...native ? [] : ['    args = [...args.slice(0,3), ...args.slice(-3)]'],
+      '  }',
+      '  const child = cp.spawn(bin, args, opts)',
       '  children.set(String(child.pid), child)',
       '  return child',
       '}',
@@ -83,7 +108,13 @@ const local = await bundle('local', "export * from './steward/orchestrator.ts'\n
       native ? '  return cp.spawnSync(bin, args, opts)' : [
         '  const child = children.get(args[1])',
         '  assert.ok(child)',
-        "  if (child.exitCode !== null || child.signalCode) return {status:1, stdout:''}",
+        "  if (child.exitCode !== null || child.signalCode) {",
+        "    try { process.kill(-child.pid, 0) } catch (error) {",
+        "      if (error.code === 'ESRCH') return {status:1, stdout:''}",
+        "      if (error.code !== 'EPERM') throw error",
+        "    }",
+        "    return {status:0, stdout:'1 ' + args[1] + ' Mon Jan 01 00:00:00 2024'}",
+        "  }",
         "  return {status:0, stdout:args[1] + ' ' + args[1] + ' Mon Jan 01 00:00:00 2024'}",
       ].join('\n'),
       '}',
@@ -211,6 +242,64 @@ test('#4 a saturated backend does not block another, cancellation removes a queu
   assert.equal(started, true)
   free()
   other()
+})
+
+test('expanding capacity grants B before C, drops stale tickets and never preempts on shrink', { timeout: 3000 }, async () => {
+  for (const dimension of ['global', 'work', 'backend']) {
+    const capacity = n => ({ maxGlobalSlots: dimension === 'global' ? n : 3,
+      maxSlotsPerWork: dimension === 'work' ? n : 3, backendSlots: { a: dimension === 'backend' ? n : 3 } })
+    const pool = new BackendSlots(capacity(1))
+    const order = []
+    const take = (id, s = signal()) => pool.acquire('a', 'work', s, id).then(free => { order.push(id); return free })
+    const a = await take('A')
+    const stale = take('stale')
+    const abort = new AbortController()
+    const cancelled = take('cancel', abort.signal)
+    const b = take('B')
+    abort.abort(Error('cancelled'))
+    await assert.rejects(cancelled, /cancelled/)
+    pool.refreshCapacity(capacity(2), id => id !== 'stale')
+    pool.refreshCapacity(capacity(1))
+    const c = take('C')
+    await assert.rejects(stale, /config-changed/)
+    const release = await b
+    assert.deepEqual(order, ['A', 'B'])
+    a()
+    a()
+    await tick()
+    assert.deepEqual(order, ['A', 'B'])
+    release()
+    ;(await c)()
+    assert.deepEqual(order, ['A', 'B', 'C'])
+  }
+})
+
+test('parked writers reject queued and new overlaps, retaining the lock until release', { timeout: 3000 }, async t => {
+  const { ws, dir } = fixture(t)
+  const locks = new kin.WorkspaceCoordinator()
+  const done = Promise.withResolvers()
+  let control
+  const running = locks.withLock(ws, () => done.promise, signal(), value => { control = value })
+  const sibling = join(dir, 'sibling')
+  const blocked = [], cancelled = new AbortController()
+  const attempts = [ws, join(ws, 'child'), dir].map((root, i) => locks.withLock(root, () => assert.fail('concurrent write'),
+    cancelled.signal, { runId: String(i), onParkedBlocked: (by, id) => blocked.push([by, id]) }))
+  const tail = locks.withLock(sibling, () => 'released')
+  control.park('owner')
+  cancelled.abort()
+  for (const wait of attempts) await assert.rejects(wait, { message: 'workspace-parked', blockedBy: 'owner' })
+  assert.deepEqual(blocked, [['owner', '0'], ['owner', '1'], ['owner', '2']])
+  assert.equal(await tail, 'released')
+  await assert.rejects(locks.acquire(ws), { blockedBy: 'owner' })
+  assert.equal(await locks.withLock(sibling, () => 'free'), 'free')
+  control.unpark()
+  let entered = false
+  const after = locks.withLock(ws, () => { entered = true })
+  await tick()
+  assert.equal(entered, false)
+  done.resolve()
+  await Promise.all([running, after])
+  assert.equal(entered, true)
 })
 
 test('#5 fallback releases the only slot, never cycles or upgrades rights, obeys terminal reasons', { timeout: 3000 }, async t => {
@@ -610,7 +699,11 @@ test('#19 isolated prompts exclude global context and queued writes recheck thei
   t.after(dispose)
   const path = put(join(f.ws, 'shared'), 'original')
   const exec = { name: 'edit', arguments: { file_path: path }, agent, signal: signal() }
-  assert.equal(guards[0]({ ...exec, name: 'send_message' }), 'unsupported')
+  const send = { ...exec, name: 'send_message' }
+  assert.equal(guards[0](send), undefined)
+  const original = t.mock.fn(() => ({ kind: 'allow' }))
+  assert.deepEqual(await f.handlers['tools/pre-execute'].reduceRight((next, hook) => () => hook(send, next), original)(), { kind: 'allow' })
+  assert.equal(original.mock.callCount(), 1)
   const cold = { session: { id: 'cold', header: { agentPreset: 'kin-swarm-isolated' } } }
   assert.equal(guards[0]({ ...exec, agent: cold }), 'unbound-work')
   const release = await f.api.runner.locks.acquire(f.ws)
@@ -708,6 +801,10 @@ test('#22 drift and stale generations fail closed, restart rolls back or quarant
     chmodSync(f.file, 0o755)
     const { commitId } = await f.run()
     const path = journalPath(f, commitId)
+    const backup = join(f.data, 'swarm-state/commit-backups', commitId, '0')
+    assert.equal(existsSync(backup), false)
+    // Reconstruct an interrupted commit with its pre-commit bytes still present.
+    put(backup, 'draft')
     save(path, { ...json(path), state: state === 'tampered' ? 'committing' : state })
     if (state === 'tampered') {
       put(join(f.data, 'swarm-state/commit-backups', commitId, '0'), 'wrong')
@@ -721,6 +818,46 @@ test('#22 drift and stale generations fail closed, restart rolls back or quarant
       assert.equal(statSync(f.file).mode & 0o777, 0o755)
     }
   }
+})
+
+test('commit backup retirement verifies both journal formats and leaves pending or disputed bytes intact', async t => {
+  const f = gateFixture(t)
+  const { commitId } = await f.run()
+  const direct = journalPath(f, commitId)
+  const backups = join(f.data, 'swarm-state/commit-backups')
+  const dir = join(backups, commitId)
+  const file = put(join(dir, '0'), 'draft')
+  const row = json(direct)
+  for (const state of ['committing', 'partial_failure']) {
+    save(direct, { ...row, state })
+    kin.cleanupCommitBackups(f.data)
+    assert.equal(read(file), 'draft')
+  }
+  save(direct, row)
+  put(file, 'unrelated')
+  assert.throws(() => kin.cleanupCommitBackups(f.data), /recovery-conflict/)
+  assert.equal(read(file), 'unrelated')
+  put(file, 'draft')
+  await f.api.recover()
+  assert.equal(existsSync(dir), false)
+  assert.equal(read(f.file), 'final')
+  save(direct, { ...row, state: 'rolled_back' })
+  put(file, 'draft')
+  kin.cleanupCommitBackups(f.data)
+  assert.equal(existsSync(dir), false)
+  const orphan = join(backups, randomUUID())
+  mkdirSync(orphan, { mode: 0o700 })
+  writeFileSync(join(orphan, '0'), 'pre-journal', { mode: 0o600 })
+  const unrelated = put(join(backups, 'not-managed', '0'), 'keep')
+  kin.cleanupCommitBackups(f.data)
+  assert.equal(existsSync(orphan), false)
+  assert.equal(read(unrelated), 'keep')
+  const failed = randomUUID()
+  assert.throws(() => kin.writeCommitBackups(f.data, failed, path => {
+    put(join(path, '0'), 'draft')
+    throw Error('journal failed')
+  }), /journal failed/)
+  assert.equal(existsSync(join(backups, failed)), false)
 })
 
 test('#23 AGY success requires a result, clean diagnostics, exit zero and a real polish edit', () => {
@@ -740,6 +877,30 @@ test('#23 AGY success requires a result, clean diagnostics, exit zero and a real
     assert.equal(kin.assessAgy(failed, true, true).health, 'failed')
   assert.equal(kin.assessAgy(r, false, true).health, 'failed')
 })
+test('AGY keeps only complete ordinary answers with exclusively local tool refusals', () => {
+  const final = { event: 'result', result: { status: 'SUCCESS', response: 'summary', denied_actions: [{ action: 'read_file' }] } }
+  const step = { event: 'step_update', step_update: { state: 'ERROR', step_type: 'tool',
+    tool_info: { name: 'write_file', error: { message: 'permission denied' } } } }
+  const run = (...frames) => ok(frames.map(frame => JSON.stringify(frame)).join('\n'))
+  const r = run({ event: 'init', conversation_id: 'session' }, step, final)
+  const output = kin.assessAgy(r, false, false)
+  assert.equal(output.health, 'completed')
+  assert.equal(output.nativeId, 'session')
+  assert.equal(output.response, 'summary\n\n以下操作未获授权，未能完成：write_file、read_file')
+  for (const purpose of ['polish', 'gate-audit', 'audit', 'blind', 'opinion'])
+    assert.equal(kin.assessAgy(r, true, purpose).health, 'permission-denied')
+  for (const bad of [{ ...r, code: 1 }, { ...r, stdout: '{\n' + r.stdout }, { ...r, stderr: 'permission denied' },
+    run({ event: 'error', message: 'blocked' }, final),
+    run({ ...final, result: { ...final.result, denied_actions: [{ action: 'login' }] } }),
+    run({ ...final, result: { ...final.result, response: '' } })]) {
+    assert.equal(kin.assessAgy(bad, true, 'ordinary').health, 'permission-denied')
+    assert.equal(kin.assessAgy(bad, true, 'ordinary').response, undefined)
+  }
+  for (const bad of [run({ event: 'result', result: { response: 'ok' } }),
+    run({ event: 'error', message: 'failed' }, { event: 'result', result: { status: 'SUCCESS', response: 'ok' } })])
+    assert.equal(kin.assessAgy(bad, true, 'audit').health, 'failed')
+})
+
 test('#24 exact CLI read/write, resume and diagnostic arguments without launching any CLI', async t => {
   const f = fixture(t)
   const req = backend => ({ ...f.binding(), profile: { backend, model: 'demo', reasoningEffort: 'high' } })
@@ -752,6 +913,10 @@ test('#24 exact CLI read/write, resume and diagnostic arguments without launchin
     '--disable-slash-commands', '--permission-prompts', 'none', '--strict-mcp-config', '--no-session-persistence']
   assert.deepEqual(kin.cliArguments(req('claude-cli')), [...common, '--restricted', '--tools', 'Read,Glob,Grep', '--disallowedTools', 'Bash,Edit,Write'])
   assert.deepEqual(kin.cliArguments({ ...req('claude-cli'), write: true }), [...common, '--permission-mode', 'acceptEdits'])
+  const persistent = common.slice(0, -1)
+  const readOnly = ['--restricted', '--tools', 'Read,Glob,Grep', '--disallowedTools', 'Bash,Edit,Write']
+  assert.deepEqual(kin.cliArguments({ ...req('claude-cli'), ephemeral: false }), [...persistent, ...readOnly])
+  assert.deepEqual(kin.cliArguments({ ...req('claude-cli'), resume: id }), [...persistent, ...readOnly, '--resume', id])
   const calls = []
   const runner = stubRunner(f, async r => { calls.push(r.argv); return ok() })
   for (const action of ['auth', 'clean', 'models']) await local.cliDiagnostic(runner, req('agy-cli'), action, 'cid')
@@ -850,6 +1015,147 @@ test('#29a local shell lifecycle detects prompts, silence, heartbeat stalls and 
   await assert.rejects(f.api.runner.recover(), /recovery-conflict/)
   assert.equal(json(path)[0].state, 'recovery-conflict')
 })
+test('Codex retains sessions while rotating the live login link without copying or chmod', async t => {
+  const f = fixture(t)
+  const runner = new local.HostProcessRunner(f.data, sandbox())
+  const prev = process.env.CODEX_HOME
+  const first = put(join(f.dir, 'first', 'auth.json'), 'synthetic-first')
+  chmodSync(first, 0o640)
+  const second = put(join(f.dir, 'second', 'auth.json'), 'synthetic-second')
+  const home = () => runner.prepareCodexHome({ workId: 'job', ephemeral: false }).dir
+  try {
+    process.env.CODEX_HOME = dirname(first)
+    const dir = home(), link = join(dir, 'auth.json')
+    const session = put(join(dir, 'sessions', 'session'), 'keep')
+    assert.equal(fs.readlinkSync(link), first)
+    assert.equal(statSync(first).mode & 0o777, 0o640)
+    renameSync(put(first + '.next', 'rotated'), first)
+    assert.equal(read(link), 'rotated')
+    process.env.CODEX_HOME = dirname(second)
+    assert.equal(home(), dir)
+    assert.equal(fs.readlinkSync(link), second)
+    assert.equal(read(link), 'synthetic-second')
+    const script = join(root, 'scripts/kin-swarm-mcp.mjs')
+    const argv = ['/bin/sh', '--mcp-config', JSON.stringify({ command: process.execPath, args: [script] })]
+    const profile = (await local.confine(sandbox(), argv, f.boundary, false, undefined, dir, 'codex-cli'))[2]
+    for (const file of [script, process.execPath, second])
+      assert.ok(profile.includes('(allow file-read-data (subpath ' + JSON.stringify(realpathSync(file)) + '))'))
+    assert.ok(!profile.includes('(allow file-read-data (subpath ' + JSON.stringify(dirname(second)) + '))'))
+    renameSync(put(link + '.replacement', 'stale'), link)
+    assert.equal(home(), dir)
+    assert.equal(fs.readlinkSync(link), second)
+    rmSync(second)
+    assert.equal(home(), dir)
+    assert.equal(fs.lstatSync(link, { throwIfNoEntry: false }), undefined)
+    put(link, 'stale')
+    assert.equal(home(), dir)
+    assert.equal(existsSync(link), false)
+    assert.equal(read(session), 'keep')
+    assert.equal(read(first), 'rotated')
+    runner.clearWork('job')
+    assert.equal(existsSync(dir), false)
+  } finally {
+    if (prev === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = prev
+  }
+})
+
+test('parked CLI resets both clocks, still drains prompts and observes budget aborts', { timeout: 6000 }, async t => {
+  const f = fixture(t)
+  const host = new local.HostProcessRunner(f.data, sandbox())
+  for (const [index, expected] of [[2, 'silent'], [3, 'stalled'], [7, 'stalled'], [1, 'interactive'], [2, 'budget']]) {
+    const ready = Promise.withResolvers()
+    const controller = new AbortController()
+    let control
+    const running = local.execExternalCli(host, { ...f.binding(), signal: controller.signal, runId: 'park',
+      argv: ['/bin/sh', '-c', probes[index]], write: false, silenceMs: index === 2 ? 140 : 300, stallMs: 160,
+      onParkControl(c) { control = c; c.setParked(true) },
+      onHealth(state) { if (state === 'running') ready.resolve() } })
+    await Promise.race([ready.promise, running])
+    if (expected === 'budget') {
+      controller.abort(Error('budget-exhausted'))
+      await assert.rejects(running, /budget-exhausted/)
+    } else if (expected === 'interactive') {
+      assert.equal((await running).health, expected)
+    } else {
+      await sleep(380)
+      assert.equal(kin.readActiveProcsStrict(f.data).length, 1)
+      const resume = Date.now()
+      control.setParked(false)
+      const result = await running
+      assert.equal(result.health, expected)
+      assert.ok(Date.now() - resume >= 125)
+      if (index === 3) assert.match(result.stdout, /ping/)
+      if (index === 7) assert.match(result.stderr, /retry/)
+    }
+    assert.deepEqual(kin.readActiveProcsStrict(f.data), [])
+  }
+})
+
+test('dispatch issues one child-only grant after locking and revokes on exit, start failure or cancellation', async t => {
+  const f = fixture(t)
+  const host = new local.HostProcessRunner(f.data, sandbox())
+  const req = { ...f.binding(), runId: 'run', generation: 9, backend: 'claude-cli', purpose: 'ordinary',
+    approvedMode: 'yolo', write: false, argv: ['/bin/sh', '-c', probes[2]], silenceMs: 1500, stallMs: 2000 }
+  for (const mode of ['exit', 'cancel', 'spawn', 'stale', 'late']) {
+    const controller = new AbortController()
+    let prepared = 0, revoked = 0, current = true
+    const release = await host.locks.acquire(f.ws)
+    const run = local.execExternalCli(host, { ...req, signal: controller.signal,
+      beforeStart() { if (!current) throw Error('config-changed') },
+      async prepareLaunch(ctx) {
+        prepared++
+        assert.equal(ctx.cwd, f.ws)
+        assert.equal(ctx.env.HOME, process.env.HOME)
+        assert.equal(ctx.env.TMPDIR, process.env.TMPDIR)
+        assert.equal(ctx.env.KIN_TEST_GRANT, undefined)
+        assert.deepEqual(ctx.argv, req.argv)
+        if (mode === 'late') controller.abort(Error('cancelled'))
+        return { argv: ['/bin/sh', '-c', probes[6]], env: { KIN_TEST_GRANT: mode === 'spawn' ? '\0' : 'fixture' },
+          revoke() { revoked++ } }
+      },
+      onHealth(state) {
+        if (state !== 'running') return
+        assert.equal(kin.readActiveProcsStrict(f.data)[0].generation, 9)
+        if (mode === 'cancel') {
+          controller.abort(Error('cancelled'))
+          assert.equal(revoked, 1)
+        }
+        if (mode === 'stale') current = false
+      } })
+    await tick()
+    assert.equal(prepared, 0)
+    release()
+    if (mode === 'exit') assert.equal((await run).stdout, 'fixture')
+    else await assert.rejects(run, mode === 'spawn' ? /null bytes/i : mode === 'stale' ? /config-changed/ : /cancelled/)
+    assert.equal(prepared, 1)
+    assert.equal(revoked, 1)
+    assert.equal(process.env.KIN_TEST_GRANT, undefined)
+    assert.deepEqual(kin.readActiveProcsStrict(f.data), [])
+  }
+  const seen = []
+  const maintenance = stubRunner(f, async request => {
+    for (const key of ['approvedMode', 'prepareLaunch', 'onParkControl', 'onLockControl']) assert.equal(request[key], undefined)
+    seen.push(request.purpose)
+    return ok()
+  })
+  const leaked = { ...req, profile: { backend: 'agy-cli' }, prepareLaunch: assert.fail, onParkControl: assert.fail, onLockControl: assert.fail }
+  await local.cliDiagnostic(maintenance, leaked, 'models')
+  await local.cliDiagnostic(maintenance, leaked, 'clean', 'session')
+  await local.workExecCommand(maintenance, leaked, 'build')
+  assert.deepEqual(seen, ['diagnostic', 'clean', 'command'])
+})
+
+test('leader exit stops a descendant holding both pipes before close', { timeout: 2500 }, async t => {
+  const f = fixture(t)
+  let pgid
+  const result = await processProbe(f, 5, row => { pgid = row.pgid })
+  assert.equal(result.health, 'completed')
+  assert.match(result.stdout.trim(), /^\d+$/)
+  assert.throws(() => process.kill(-pgid, 0), { code: 'ESRCH' })
+  assert.deepEqual(kin.readActiveProcsStrict(f.data), [])
+})
+
 test('#29b native Seatbelt and ps verify orphan group termination and restart reclamation',
   { skip: !native && 'requires usable sandbox-exec and ps on macOS' }, async t => {
     const f = fixture(t)
@@ -893,7 +1199,7 @@ function repository(t, init = true) {
 test('#30 real Git admission rejects dirty, nested, unborn, transformed and special trees', async t => {
   const f = repository(t)
   const check = kin.assertSafeWorktreeGitSemantics
-  const outside = mkdtempSync('/tmp/kin-plain-')
+  const outside = mkdtempSync(join(tmpdir(), 'kin-plain-'))
   try { assert.throws(() => check(outside), /unsupported-not-git/) }
   finally { rmSync(outside, { recursive: true }) }
   assert.throws(() => check(mkdir(join(f.ws, 'sub'))), /unsupported-subdir/)
@@ -992,12 +1298,15 @@ test('#32 conflicting integrations preserve patches and staging without modifyin
       assert.match(read(patch), /diff --git/)
     }
     assert.ok(f.manager.list().find(x => x.role === 'staging').preserve)
+    assert.deepEqual(f.manager.list().filter(x => x.preserve).map(x => x.runId).sort(), [stage.runId, a.runId, b.runId])
     assert.equal(f.git('status', '--porcelain', '--untracked-files=all'), '')
     assert.equal(read(join(f.ws, 'story')), base)
     if (reason === 'text-conflict') {
       await f.manager.recover()
       assert.ok(existsSync(stage.wtDir))
-      assert.deepEqual(f.manager.list().map(x => x.runId), [stage.runId])
+      assert.deepEqual(f.manager.list().map(x => x.runId).sort(), [stage.runId, a.runId, b.runId])
+      assert.equal(read(join(a.wtDir, 'story')), 'overlap0')
+      assert.equal(read(join(b.wtDir, 'story')), 'overlap1')
       assert.ok(r.patchPaths.every(p => existsSync(p)))
     }
   }
@@ -1020,10 +1329,21 @@ test('#33 restart forgets uncreated reservations, rolls back T3 and quarantines 
   assert.ok(!existsSync(join(f.ws, 'data')))
   const [journal] = kin.readCommitJournalStrict(f.data)
   assert.equal(journal.commitId, commitId)
+  const backups = join(f.data, 'swarm-state/commit-backups', commitId)
+  assert.equal(existsSync(backups), false)
+  // Recreate an interrupted commit with its original, still-live rollback bytes.
+  journal.entries.forEach(({ path }, i) => put(join(backups, String(i)), path === 'story' ? base : 'x\0y'))
+  const collision = journalPath(f, commitId)
+  save(collision, { commitId, root: f.ws, state: 'committing', attempted: 0, entries: [], receipt })
+  await assert.rejects(f.manager.recover(), /recovery-conflict/)
+  assert.equal(read(join(f.ws, 'story')), 'changed')
+  assert.ok(existsSync(join(backups, '0')))
+  rmSync(collision)
   save(join(f.data, 'swarm-state/commit-journal.json'), [{ ...journal, state: 'committing' }])
   save(records, f.manager.list().map(r => r.runId === stage.runId ? { ...r, state: 'committing', commitId } : r))
   await kin.createOrchestrator(f.host).recover()
   assert.equal(kin.readCommitJournalStrict(f.data)[0].state, 'rolled_back')
+  assert.equal(existsSync(backups), false)
   assert.equal(read(join(f.ws, 'story')), base)
   assert.equal(read(join(f.ws, 'data')), 'x\0y')
   assert.deepEqual(f.manager.list(), [])
@@ -1127,7 +1447,7 @@ function creation(t, opts = {}) {
   const claim = { state: 'claimed', run: { id: 'creation_run', fence: 3 }, plan: { id: 'plan', goal: 'compose' },
     step: { id: 'step', goal: 'draft' }, brief: {}, provenance: opts.provenance ?? {} }
   const folder = mkdir(join(data, 'KIN/creations'))
-  const step = join(hash('plan').slice(0, 24), hash('step').slice(0, 24))
+  const step = join('p_' + Buffer.from('plan').toString('hex'), 's_' + Buffer.from('step').toString('hex'))
   const managed = join(folder, '.kin-sensitive', step)
   const manifest = join(data, 'swarm-state/pending-creation-reviews.json')
   const reviews = () => existsSync(manifest) ? json(manifest) : []
@@ -1546,14 +1866,23 @@ test('#36d review intents precede settlement, recovery verifies inputs, client h
 })
 
 const approvalLabels = {
-  yolo: 'YOLO（沙箱内全自动）',
+  yolo: '全权执行',
   auto: 'Auto（工作区自动编辑）',
   'kin-approve': 'Kin 审批（派发前由 Kin 把关）',
   'human-approve': '人工审批（每次需小光点头）',
 }
 
-test('#37a approval tiers preserve read-only CLI flags and Seatbelt Git protection even for YOLO writes', async t => {
-  const { boundary, ws } = fixture(t)
+test('#37a exact CLI arguments and actual execution of both roles at all four approval levels', async t => {
+  const f = fixture(t)
+  const { boundary, ws } = f
+  const binaryPath = put(join(ws, 'fixture-cli'), testCli)
+  chmodSync(binaryPath, 0o700)
+  const previousHome = process.env.CODEX_HOME
+  process.env.CODEX_HOME = mkdir(join(f.dir, 'login'))
+  t.after(() => {
+    if (previousHome === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previousHome
+  })
   const defaults = OrchestratorConfig.parse({}).specialists
   assert.ok(defaults.every(p => p.approvalMode === 'auto'))
   const profile = { ...defaults[0] }
@@ -1570,17 +1899,47 @@ test('#37a approval tiers preserve read-only CLI flags and Seatbelt Git protecti
     '--ignore-rules', '-c', 'approval_policy="never"', '--json', '-m', 'demo', '-']
   for (const approvalMode of Object.keys(approvalLabels)) {
     assert.equal(parseMode({ ...profile, approvalMode }), approvalMode)
-    const argv = (backend, write) => kin.cliArguments({ boundary, write, prompt: 'check', profile: { backend, model: 'demo', approvalMode } })
-    assert.deepEqual(argv('claude-cli', false), [...standard, '--restricted', '--tools', 'Read,Glob,Grep', '--disallowedTools', 'Bash,Edit,Write'])
-    assert.deepEqual(argv('agy-cli', false), [...agy, '--mode', 'plan', '--print=check'])
-    assert.deepEqual(argv('codex-cli', false), codex)
     const yolo = approvalMode === 'yolo'
-    assert.deepEqual(argv('claude-cli', true), yolo
-      ? [...claude, ...strict, '--permission-mode', 'bypassPermissions', '--allow-dangerously-skip-permissions']
-      : [...standard, '--permission-mode', 'acceptEdits'])
-    assert.deepEqual(argv('agy-cli', true), yolo
-      ? [...agy, '--dangerously-skip-permissions', '--mode', 'auto', '--print=check'] : [...agy, '--mode', 'accept-edits', '--print=check'])
-    assert.deepEqual(argv('codex-cli', true), codex)
+    for (const write of [false, true]) {
+      const expected = {
+        'claude-cli': yolo
+          ? [...claude, ...strict, '--permission-mode', 'bypassPermissions', '--allow-dangerously-skip-permissions']
+          : write ? [...standard, '--permission-mode', 'acceptEdits']
+          : [...standard, '--restricted', '--tools', 'Read,Glob,Grep', '--disallowedTools', 'Bash,Edit,Write'],
+        'agy-cli': yolo ? [...agy, '--dangerously-skip-permissions', '--mode', 'auto', '--print=check']
+          : [...agy, '--mode', write ? 'accept-edits' : 'plan', '--print=check'],
+        'codex-cli': codex,
+      }
+      for (const [backend, args] of Object.entries(expected)) {
+        const req = { ...f.binding(), write, prompt: 'check', approvedMode: approvalMode,
+          boundary: write ? boundary : { ...boundary, writableRoots: [] }, purpose: write ? 'polish' : 'audit',
+          runId: 'probe', candidatePaths: ['candidate'], silenceMs: 2000, stallMs: 4000,
+          profile: { backend, model: 'demo', enabled: true, approvalMode: yolo ? 'auto' : 'yolo' } }
+        assert.deepEqual(kin.cliArguments(req), args)
+        const candidate = put(join(ws, 'candidate'), 'initial')
+        const outside = put(join(f.dir, 'outside'), 'initial')
+        const policies = []
+        const host = new local.HostProcessRunner(f.data, sandbox({ confine(argv, policy) {
+          policies.push(policy.mode)
+          assert.deepEqual(argv, [binaryPath, ...args.slice(1)])
+          const allow = write ? '(allow file-write* (subpath ' + JSON.stringify(ws) + '))' : ''
+          return { enforcement: 'full', argv: ['/usr/bin/sandbox-exec', '-p',
+            '(version 1)(allow default)(deny file-write*)(allow file-write* (literal "/dev/null"))' + allow, '--', ...argv] }
+        } }))
+        const result = await local.runSpecialist({ host }, { ...req, profile: { ...req.profile, binaryPath } })
+        assert.deepEqual(policies, yolo ? [] : [write ? 'workspace-write' : 'read-only'])
+        if (yolo || native) {
+          assert.equal(result.code, 0, result.stderr)
+          assert.deepEqual(result.stderr.split('\n').slice(0, args.length - 1), args.slice(1))
+          assert.equal(read(candidate), yolo || write ? 'written\n' : 'initial')
+          if (yolo || write) assert.deepEqual(result.changedPaths, [candidate])
+        }
+        assert.equal(read(outside), yolo ? 'written\n' : 'initial')
+        if (!yolo && !write) assert.equal(read(candidate), 'initial')
+      }
+    }
+    const argv = (backend, write) => kin.cliArguments({ boundary, write, prompt: 'check', approvedMode: approvalMode,
+      profile: { backend, model: 'demo', approvalMode } })
     if (yolo) for (const backend of ['claude-cli', 'agy-cli', 'codex-cli']) {
       const args = argv(backend, true)
       const confined = await local.confine(sandbox(), args, boundary, true)
@@ -1757,7 +2116,7 @@ function draftBackend(calls) {
     return req.write ? ok() : passed()
   }
 }
-function swarmHost(t, { restart, config, setup, engine = kin } = {}) {
+function swarmHost(t, { restart, config, setup, engine = kin, synthetic } = {}) {
   const calls = []
   let register
   const f = workHost(t, f => {
@@ -1768,7 +2127,7 @@ function swarmHost(t, { restart, config, setup, engine = kin } = {}) {
         file: restart.host.file, load: restart.host.load, save: restart.host.save })
     }
     f.host.conversation = async () => ({ sessionId: 'parent' })
-    const deps = { synthetic: draftBackend(calls) }
+    const deps = { synthetic: synthetic ?? draftBackend(calls) }
     if (engine === local) deps.runner = stubRunner(f, async req => { calls.push(req); return ok() })
     const api = engine.createOrchestrator(f.host, deps)
     register = api.registerMasterTools
@@ -1868,6 +2227,32 @@ for (const action of ['allow', 'reject', 'stop', 'tell', 'forget', 'change']) {
       await answer(action !== 'reject')
     }
     await tick()
+    if (action === 'reject') {
+      const seen = new Set([approvalId])
+      const use = masterTools(t, f, b)
+      for (const count of [1, 2]) {
+        const waiting = await f.view()
+        assert.equal(waiting.state, 'running')
+        assert.equal(waiting.gateVerdict, undefined)
+        assert.equal(waiting.gateRejections, count)
+        assert.equal(waiting.pendingApprovalCount, 0)
+        assert.equal(f.sent.filter(m => m.source?.summary === '交付待调整').length, count)
+        assert.equal(f.calls.length, 1)
+        f.status('running')
+        f.ctx.permissionPresets = { current: () => 'danger-full-access' }
+        const retry = use('work_run_gate', { candidatePaths, auditSpecialistId: 'neon' }).preflight()
+        await until(async () => (await f.view()).pendingApprovalCount === 1)
+        const nextId = (await f.view()).pendingApproval.id
+        assert.ok(!seen.has(nextId))
+        seen.add(nextId)
+        await f.post('answer', { approvalId: nextId, allow: false })
+        assert.equal((await retry).kind, 'deny')
+        f.complete()
+        await tick()
+      }
+      assert.equal(f.sent.filter(m => m.source?.summary === '交付待调整').length, 2)
+      assert.equal(f.ledger().worker.gateRejections, 3)
+    }
     if (action !== 'tell') await until(() => f.ledger().worker.state !== 'running')
     const view = await f.view()
     assert.equal(view.pendingApprovalCount, 0)
@@ -2623,9 +3008,12 @@ test('DSH approval snapshots reject changes to the same specialist for calls and
   const use = masterTools(t, f, f.lookup())
   const call = use('work_call_specialist', writeDraft())
   const gate = use('work_run_gate', { candidatePaths })
-  for (const tool of [call, gate]) assert.equal((await tool.preflight()).kind, 'ask')
+  assert.equal((await call.preflight()).kind, 'ask')
+  assert.deepEqual(await gate.preflight(), { kind: 'deny', reason: 'gate-active' })
   f.api.saveConfig({ ...f.api.config(), specialists: profiles({ neon: { ...human, reasoningEffort: 'changed' } }) })
   assert.equal(JSON.parse(await call.run()).reason, 'config-changed')
+  assert.equal((await gate.preflight()).kind, 'ask')
+  f.api.saveConfig({ ...f.api.config(), specialists: profiles({ neon: human }) })
   assert.equal(JSON.parse(await gate.run()).reason, 'config-changed')
   assert.deepEqual(f.calls, [])
 })
@@ -3237,15 +3625,23 @@ test('commander brokered WeChat keeps CLI slots, bounds replies, and withdraws o
   assert.ok(!work.tainted)
   assert.deepEqual(calls[0], { op: 'search', query: 'example', record_observation: true, run_id: work.id })
   await assert.rejects(f.launch({ ...body, wechatQuery: 'different' }), { status: 409 })
-  assert.match(JSON.stringify(f.sent), /sample-context/)
+  assert.match(JSON.stringify(f.sent), /@kin-ref:/)
+  assert.doesNotMatch(JSON.stringify(f.sent), /sample-context/)
+  assert.match(f.refs.resolveText(JSON.stringify(f.sent)).text, /sample-context/)
   assert.doesNotMatch(JSON.stringify(f.sent), /hidden-observation|hidden-metadata|src_alpha/)
   assert.equal(repo.git('status', '--porcelain'), '')
   const b = f.lookup()
   const use = masterTools(t, f, b)
+  const first = await f.api.runSpecialistTool(b, { specialistId: 'neon', prompt: 'first' })
+  const seqA = b.room.watch().find(r => r.runId === first.runId).seq
+  b.askOwner({ askId: 'choiceA', question: 'Choose A' })
+  assert.deepEqual(b.sourceIds(), [A])
   await assert.rejects(use('work_read_wechat_context', {}).run(), /query-required/)
   for (const args of [{ op: 'thread', conv_id: 'conv', around_msg_id: 'msg', limit: 3 },
     { op: 'events' }, { op: 'file_context', file_name: 'input' }, { query: 'other' }]) {
-    const text = await use('work_read_wechat_context', args).run()
+    const stored = await use('work_read_wechat_context', args).run()
+    assert.ok(kin.isKinRef(stored))
+    const text = f.refs.resolveText(stored).text
     assert.ok(text.length <= 12000)
     assert.doesNotMatch(text, /hidden-|src_beta/)
     assert.ok(JSON.parse(text))
@@ -3260,16 +3656,80 @@ test('commander brokered WeChat keeps CLI slots, bounds replies, and withdraws o
   assert.doesNotMatch(f.calls[0].prompt, /sample-context/)
   assert.equal(f.calls[0].boundary.inputsDir, b.boundary.inputsDir)
   assert.ok(f.calls[0].boundary.readOnlyRoots.includes(b.boundary.inputsDir))
+  assert.equal(f.calls.at(-1).write, true)
+  assert.doesNotMatch(f.calls.at(-1).prompt, /sample-context/)
+  assert.equal(f.calls.at(-1).boundary.inputsDir, b.boundary.inputsDir)
+  assert.ok(f.calls.at(-1).boundary.readOnlyRoots.includes(b.boundary.inputsDir))
   assert.match(JSON.stringify(b.room.watch()), /总指挥 Kin 查阅了授权微信记录/)
   await f.api.worktrees.remove(result.worktreeRunId)
+  const seqB = b.room.watch().find(r => r.runId === result.runId).seq
+  await b.room.relay({ ...b.room.watch()[seqB - 1], purpose: 'ordinary' },
+    { runId: 'relay_dep', generation: 1, specialistId: 'task', purpose: 'ordinary' },
+    { source_seq: seqB, message: 'check' }, async () => {}, async () => {})
+  const last = b.room.watch().length
+  b.askOwner({ askId: 'choiceB', question: 'Choose B' })
+  f.ctx.sessions = { flush: async () => true }
+  f.agent.steer = m => f.agent.inbox.nextStep.push(m)
+  await Promise.all(['A', 'B'].map(key => f.post('reply', { askId: 'choice' + key, text: 'decision' + key,
+    expectedGeneration: 1, requestId: 'req' + key })))
+  await tick()
+  const delivery = f.ledger().worker.pendingDelivery
+  assert.deepEqual(delivery.itemIds, ['choiceA', 'choiceB'])
+  assert.doesNotMatch(JSON.stringify(delivery), /decision[AB]/)
+  assert.deepEqual(delivery.msg.content.map(m => JSON.parse(f.refs.get(m.text).text).text), ['decisionA', 'decisionB'])
   await f.forgot([B])
-  assert.equal((await f.view()).label, kin.WITHDRAWN)
-  assert.equal((await f.view()).tainted, 'wechat-sensitive')
-  assert.equal((await f.view()).state, 'stopped')
-  assert.ok(b.signal.aborted && f.agent.cancelled)
-  assert.equal(f.api.room(work.id), undefined)
+  assert.deepEqual(f.ledger().worker.pendingDelivery, delivery)
+  assert.equal(f.refs.get(delivery.msg.content[1].text), null)
+  assert.equal(JSON.parse(f.refs.get(delivery.msg.content[0].text).text).text, 'decisionA')
+  assert.deepEqual(b.sourceIds(), [A])
+  assert.equal(b.room.watch()[seqA - 1].seq, seqA)
+  assert.equal(b.room.watch()[seqA - 1].retracted, undefined)
+  assert.equal(b.room.watch()[seqB - 1].retracted, true)
+  assert.equal(b.room.watch()[last - 1].retracted, true)
+  assert.throws(() => f.api.readRun(b, result.runId), /unavailable/)
+  assert.equal(f.api.readRun(b, first.runId).text, first.response)
+  assert.ok(existsSync(b.boundary.inputsDir) && existsSync(b.room.budget.dir))
+  assert.ok(!b.signal.aborted && !f.agent.cancelled)
+  assert.equal((await f.api.runSpecialistTool(b, { specialistId: 'neon', prompt: 'continue' })).health, 'completed')
+  f.events.push({ type: 'user/message', data: f.agent.inbox.nextStep.shift() })
+  for (const hook of f.handlers['session/event']) hook(f.agent.session, f.events.at(-1))
+  await tick()
+  assert.equal(f.ledger().worker.pendingDelivery, undefined)
+  const restarted = swarmHost(t, { restart: f })
+  await tick()
+  assert.equal(restarted.api.room(work.id).watch()[seqB - 1].retracted, true)
+  assert.equal(restarted.api.readRun(b, first.runId).text, first.response)
+})
+
+test('legacy brokered work whose whole input depends on B is withdrawn in full', async t => {
+  const f = swarmHost(t, { config: { wechatBrokerMode: 'brokered' } })
+  const body = { ...projectJob(f), requestId: randomUUID() }
+  const { work } = await f.launch(body)
+  const b = f.lookup()
+  const legacy = f.ledger()
+  legacy.worker.sourceIds = [B]
+  delete legacy.worker.dependencies
+  f.host.save('work.json', legacy)
+  const restored = swarmHost(t, { restart: f })
+  await tick()
+  await restored.forgot([B])
+  assert.equal((await restored.view()).label, kin.WITHDRAWN)
+  assert.equal((await restored.view()).state, 'stopped')
   assert.ok(!existsSync(b.boundary.inputsDir) && !existsSync(b.room.budget.dir))
-  await assert.rejects(f.launch(body), { status: 409 })
+  await assert.rejects(restored.launch(body), { status: 409 })
+  const running = swarmHost(t, { config: { wechatBrokerMode: 'brokered' } })
+  const live = await running.steward.background(task)
+  live.launchRequestId = body.requestId
+  live.sourceIds = [B]
+  const original = running.lookup()
+  await running.forgot([B])
+  assert.equal((await running.view()).label, kin.WITHDRAWN)
+  assert.equal((await running.view()).tainted, 'wechat-sensitive')
+  assert.equal((await running.view()).state, 'stopped')
+  assert.ok(original.signal.aborted && running.agent.cancelled)
+  assert.equal(running.api.room(live.id), undefined)
+  assert.ok(!existsSync(original.boundary.inputsDir) && !existsSync(original.room.budget.dir))
+  await assert.rejects(running.launch(body), { status: 409 })
 })
 
 test('commander brokered missing archive continues, while references retain strict isolation', async t => {
@@ -3356,8 +3816,13 @@ test('commander safe-auto delegates routine commands and human specialists but e
   receipt('work_exec_command', 'escalate')
   const exec = { name: 'write', agent: { session: { id: b.workId } }, arguments: { file_path: join(f.dir, 'outside') },
     signal: signal(), callId: randomUUID() }
-  assert.equal((await f.handlers['tools/pre-execute'][0](exec, () => ({ kind: 'ask' }))).kind, 'ask')
-  receipt('write', 'escalate')
+  const before = b.room.watch()
+  let delegated = 0
+  const native = { kind: 'ask', reason: 'native policy' }
+  assert.equal(await f.handlers['tools/pre-execute'][0](exec, () => { delegated++; return native }), native)
+  assert.equal(delegated, 1)
+  assert.deepEqual(b.room.watch(), before)
+  receipt('work_exec_command', 'escalate')
   assert.deepEqual(reviews.map(r => r.action), ['work_exec_command', 'work_call_specialist'])
   const risk = extra => kin.isHighRiskApproval({ workspaceRoot: f.ws, prompt: 'review', ...extra }, f.data)
   for (const cmd of ['rm -fr dir', 'rm -r dir', 'git push', 'git reset --hard', 'git clean -df', 'sudo echo',
@@ -3436,4 +3901,553 @@ test('commander ignores malformed, empty or oversized specialist requests and le
     assert.equal((await run(purpose)).needsFromKin, undefined)
     assert.equal(prompt, 'review')
   }
+})
+
+test('Hive Studio and Kin enforce all four seat modes and monotonic revisions across a model round trip', async t => {
+  const f = swarmHost(t)
+  await f.launch(projectJob(f))
+  const b = f.lookup(), use = masterTools(t, f, b)
+  const seat = (mode, expectedSeatRev) => ({ expectedGeneration: 1, specialistId: 'neon', mode,
+    expectedSeatRev, configVersion: f.api.configVersion(), requestId: randomUUID() })
+  const change = mode => use('work_seat_mode', { specialistId: 'neon', mode }).run()
+  const state = async () => (await f.view()).seatStates[0]
+  assert.deepEqual(await state(), { specialistId: 'neon', mode: 'auto', seatRev: 0 })
+  await assert.rejects(change('yolo'), /owner-required/)
+  const request = seat('yolo', 0)
+  assert.equal((await f.post('seat', request)).seatRev, 1)
+  assert.equal((await f.post('seat', request)).seatRev, 1)
+  await assert.rejects(f.post('seat', seat('auto', 0)), { status: 409 })
+  const write = await f.api.runSpecialistTool(b, writeDraft())
+  assert.equal(write.health, 'completed')
+  assert.equal(f.calls.at(-1).approvedMode, 'yolo')
+  for (const [i, mode] of ['auto', 'kin-approve', 'human-approve'].entries()) {
+    assert.equal(JSON.parse(await change(mode)).seatRev, i + 2)
+    assert.equal((await state()).mode, mode)
+  }
+  await assert.rejects(change('auto'), /owner-required/)
+  const before = f.api.config()
+  f.api.saveConfig({ ...before, specialists: profiles({ neon: { model: 'different' } }) })
+  f.api.saveConfig(before)
+  assert.equal((await state()).seatRev, 6)
+  assert.equal(kin.createOrchestrator(f.host).seatStates(b)[0].seatRev, 6)
+  assert.throws(() => f.api.saveConfig({ ...before, globalExecRev: { neon: 0 } }))
+  await assert.rejects(f.post('tell', { expectedGeneration: 1, expectedSeatRev: 4, message: 'inspect',
+    structuredTarget: true, target: 'neon', approveHuman: true, requestId: randomUUID() }), { status: 409 })
+  assert.equal(f.calls.length, 1)
+})
+
+test('Hive abandoning an adjusted gate is explicit, standalone and waits for the turn to end', async t => {
+  const f = swarmHost(t, { config: { specialists: profiles({ neon: human }) } })
+  await f.launch(projectJob(f))
+  const b = f.lookup(), use = masterTools(t, f, b)
+  const abandon = extra => use('work_run_gate', { action: 'abandon', ...extra })
+  assert.equal((await abandon().preflight()).kind, 'deny')
+  await f.api.runSpecialistTool(b, { ...writeDraft(), humanApproved: true })
+  f.complete()
+  await f.post('answer', { approvalId: (await f.view()).pendingApproval.id, allow: false })
+  await tick()
+  f.status('running')
+  assert.equal((await abandon({ candidatePaths }).preflight()).kind, 'deny')
+  await assert.rejects(abandon({ buildCommand: 'echo test' }).run(), /invalid-abandon/)
+  const stop = abandon()
+  assert.equal((await stop.preflight()).kind, 'allow')
+  assert.deepEqual(JSON.parse(await stop.run()), { abandoned: true })
+  await tick()
+  assert.equal((await f.view()).state, 'running')
+  f.complete()
+  await until(() => f.ledger().worker.state === 'failed')
+  assert.equal(f.ledger().worker.gateVerdict, 'failed')
+  assert.equal(f.ledger().worker.gateRejections, 1)
+  assert.equal(f.calls.length, 1)
+})
+
+function mailbox(f, a = f.ctx.agents.get('worker')) {
+  const emit = (type, data) => {
+    const event = { type, data, seq: Number(a.session.seq) }
+    if (a.session.id === 'worker') f.events.push(event)
+    for (const handler of f.handlers['session/event']) handler(a.session, event)
+  }
+  const queue = a.inbox.nextStep
+  a.inbox.remove = id => {
+    const index = queue.findIndex(m => m.id === id)
+    if (index < 0) return false
+    queue.splice(index, 1)
+    for (const hook of f.handlers['agent/inbox/discarded']) hook({ agent: a, message: { id } })
+    return true
+  }
+  a.inbox.splice = (_, index, count, added) => queue.splice(index, count, ...added)
+  a.send = (msg, _, wake) => { queue.push(msg); if (wake) a.status = 'running' }
+  a.steer = msg => a.send(msg, 'next-step', true)
+  a.inject = msg => a.send(msg, 'next-step', false)
+  const claim = (msg, turn) => {
+    for (const hook of f.handlers['agent/inbox/claimed']) hook({ agent: a, message: msg, turn })
+  }
+  return { emit, queue, claim }
+}
+
+test('Hive owner question, kin_work_reply, notice lease and four delivery states share one message', async t => {
+  const f = swarmHost(t, { config: { swarmSentinel: true } })
+  const { queue, emit, claim } = mailbox(f)
+  f.ctx.sessions = { flush: async () => true }
+  await f.launch(projectJob(f))
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() })
+  const use = masterTools(t, f, f.lookup())
+  const { askId } = JSON.parse(await use('work_ask_owner', { question: 'choose one', specialistId: 'neon', proposedMode: 'yolo' }).run())
+  const board = JSON.parse(await use('work_board', {}).run())
+  assert.equal(board.asks[0].kind, 'question')
+  assert.equal(board.asks[0].question, 'choose one')
+  assert.equal((await f.get('work')).notices, undefined)
+  t.mock.timers.tick(20001)
+  await tick()
+  const [n] = (await f.get('work', { offset: 12 })).notices
+  assert.equal(n.eventId, askId)
+  const notice = (windowId, action, claimId) => f.post('notice', { windowId, action, claimId, eventId: askId, expectedGeneration: 1 })
+  const lease = await notice('one', 'claim')
+  await assert.rejects(notice('two', 'claim'), { status: 409 })
+  t.mock.timers.tick(10000)
+  const renewed = await notice('one', 'claim', lease.claimId)
+  assert.equal(renewed.claimId, lease.claimId)
+  assert.ok(renewed.expiresAt > lease.expiresAt)
+  await notice('one', 'release', lease.claimId)
+  const lost = await notice('two', 'claim')
+  t.mock.timers.tick(20001)
+  const replacement = await notice('one', 'claim')
+  await assert.rejects(notice('two', 'ack', lost.claimId), { status: 409 })
+  await notice('one', 'ack', replacement.claimId)
+  assert.equal((await f.get('work')).notices, undefined)
+  const owner = { session: { id: 'parent', seq: 1, eventAt: () => ({ type: 'user/message',
+    data: { id: 'answer', source: { kind: 'user' }, content: [{ type: 'text', text: 'use blue' }] } }) } }
+  f.ctx.agents.set('parent', owner)
+  const tools = {}
+  kin.apply({ ...f.ctx, tools: { register(tool) { tools[tool.name] = tool } },
+    systemPrompt: { section() {}, getSectionOrder: () => 1 } })
+  const reply = text => tools.kin_work_reply.execute({ askId, text }, { agent: owner })
+  await assert.rejects(reply('invented'), /原文/)
+  assert.deepEqual(JSON.parse(await reply('use blue')), { askId, accepted: true })
+  assert.deepEqual(JSON.parse(await reply('use blue')), { askId, accepted: true })
+  await assert.rejects(f.post('reply', { expectedGeneration: 1, askId, text: 'other', requestId: randomUUID() }), { status: 409 })
+  await tick()
+  const [msg] = queue
+  assert.equal(queue.length, 1)
+  assert.equal(msg.source.kind, 'kin-work-delivery')
+  assert.equal(JSON.stringify(f.ledger()).includes('use blue'), false)
+  assert.equal((await f.view()).seatStates[0].mode, 'auto')
+  f.status('idle')
+  await tick()
+  assert.equal(queue.length, 1)
+  const picked = queue.shift()
+  claim(picked, 1)
+  t.mock.timers.tick(1000)
+  await tick()
+  assert.equal(queue.length, 0)
+  assert.equal(f.ledger().worker.pendingDelivery.msg.id, msg.id)
+  emit('user/message', picked)
+  await tick()
+  assert.equal(f.ledger().worker.pendingDelivery, undefined)
+  assert.equal(f.api.liveRuns.hasPendingDelivery('worker', 1), false)
+})
+
+test('Hive pure inject is held without waking; returned and missing claims fail once without automatic retries', async t => {
+  const f = swarmHost(t)
+  const { claim, queue, emit } = mailbox(f)
+  f.ctx.sessions = { flush: async () => true }
+  await f.launch(projectJob(f))
+  const b = f.lookup()
+  b.askOwner({ askId: 'question', question: 'choose' })
+  const hint = { id: 'hint', source: { kind: 'note' }, content: [{ type: 'text', text: 'hint' }] }
+  f.agent.inject(hint)
+  f.status('idle')
+  await tick()
+  assert.deepEqual(queue, [])
+  assert.equal(f.ledger().worker.held[0].message.id, hint.id)
+  f.status('running')
+  const fail = t.mock.method(f.api.liveRuns, 'failDelivery')
+  await f.post('reply', { askId: 'question', text: 'choice', expectedGeneration: 1, requestId: 'reply' })
+  await tick()
+  assert.deepEqual(queue.shift(), hint)
+  const msg = queue.shift()
+  claim(msg, 2)
+  const returned = { ...hint, id: 'returned' }
+  claim(returned, 2)
+  queue.push(returned)
+  emit('turn/end', { turn: 2, reason: { kind: 'completed' } })
+  await tick()
+  assert.equal(fail.mock.callCount(), 1)
+  assert.equal(f.api.liveRuns.hasPendingDelivery('worker', 1), false)
+  assert.deepEqual(queue, [])
+  assert.equal(f.ledger().worker.state, 'failed')
+  assert.deepEqual(f.ledger().worker.held.map(h => h.message.id), [msg.id, 'returned'])
+})
+
+test('Hive managed output erasure preserves a replacement at the original name', async t => {
+  const f = archiveHost(t)
+  const { work: { id } } = await f.launch({ task: f.refs.put('draft', [A]), scratch: true, ...neonOnly })
+  await until(() => f.ledger()[id].state !== 'running')
+  const [path] = f.ledger()[id].files
+  renameSync(path, path + '.displaced')
+  put(path, 'replacement')
+  await f.forgot([A])
+  assert.equal(read(path), 'replacement')
+})
+
+test('Hive private model and CLI seats receive the same frozen material in distinct read-only contexts', async t => {
+  const f = fixture(t, { specialistMcp: true })
+  const offered = [], dirs = []
+  const api = kin.createOrchestrator(f.host, { synthetic: async req => {
+    const dir = req.boundary.workspaceRoot
+    dirs.push(dir)
+    assert.deepEqual(req.boundary.readableRoots, [dir])
+    assert.deepEqual(req.boundary.writableRoots, [])
+    assert.equal(req.boundary.allowShell, false)
+    assert.equal(req.purpose, 'blind')
+    assert.equal(req.prepareLaunch, undefined)
+    assert.equal(req.write, false)
+    assert.equal(req.ephemeral, true)
+    return ok(req.profile.id + ' ' + read(join(dir, 'fact.txt')))
+  } })
+  f.host.model.stream = req => {
+    offered.push(req)
+    return blocks({ type: 'text', text: 'model answer' })
+  }
+  const b = f.binding(api)
+  b.boundary.inputsDir = kin.ensureInputsDir(api.config().externalWorkRoot, 'work', f.data)
+  const use = masterTools(t, { ...f, api }, b)
+  await use('work_stage_note', { filename: 'fact.txt', content: 'isolated fact 713' }).run()
+  const review = JSON.parse(await use('work_each', { seats: ['astra', 'task', 'neon'], prompt: 'evaluate' }).run())
+  assert.deepEqual(review.seats.map(s => s.summary), ['astra isolated fact 713', 'model answer', 'neon isolated fact 713'])
+  assert.equal(offered.length, 1)
+  assert.deepEqual(offered[0].tools, [])
+  assert.match(JSON.stringify(offered[0].messages), /isolated fact 713/)
+  assert.equal(new Set([...dirs, b.boundary.inputsDir, f.ws]).size, 4)
+  assert.ok(dirs.every(dir => !existsSync(dir)))
+  assert.equal(read(join(b.boundary.inputsDir, 'fact.txt')), 'isolated fact 713')
+  assert.deepEqual(b.room.watch().slice(1).map(e => e.seatIndex), [0, 1, 2])
+})
+
+function privateReview(api, specialistId, kind = 'opinion', extra = {}) {
+  const dispatch = kind === 'blind' ? { kind, batchId: 'batch', seatIndex: 0 } : { kind, requestId: 'review' }
+  return api.runPrivate(dispatch, { workId: 'work', generation: 1, specialistId, prompt: 'review',
+    signal: signal(), isCurrent: () => true, budget: api.createRoom('work', 1).budget,
+    materials: { sourceIds: [], files: [] }, ...extra })
+}
+
+test('Hive auto blind and opinion reviews launch a local CLI through read-only confinement', async t => {
+  const f = fixture(t)
+  const binaryPath = put(join(f.ws, 'review-cli'), reviewCli)
+  chmodSync(binaryPath, 0o700)
+  const policies = []
+  const api = local.createOrchestrator(f.host, { sandbox: sandbox({ confine(argv, policy) {
+    policies.push(policy)
+    assert.equal(argv[0], binaryPath)
+    assert.ok(argv.includes('--restricted'))
+    return sandbox().confine(argv)
+  } }) })
+  api.saveConfig({ ...api.config(), specialists: profiles({ opus: { binaryPath, approvalMode: 'auto' } }) })
+  for (const kind of ['blind', 'opinion']) {
+    const result = await privateReview(api, 'opus', kind)
+    assert.equal(result.health, 'completed', result.stderr)
+    assert.equal(result.response, 'review finished')
+  }
+  assert.equal(policies.length, 2)
+  for (const policy of policies) {
+    assert.equal(policy.mode, 'read-only')
+    assert.deepEqual(policy.additionalWritableRoots, [])
+    assert.equal(existsSync(policy.workspaceRoot), false)
+  }
+})
+
+test('Hive private CLI reviews require the successful terminal event of their backend', async t => {
+  const f = fixture(t)
+  const home = process.env.CODEX_HOME
+  process.env.CODEX_HOME = mkdir(join(f.dir, 'login'))
+  t.after(() => { if (home === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = home })
+  let output
+  const api = local.createOrchestrator(f.host, { runner: stubRunner(f, async () => ok(output)) })
+  const partial = '{"type":"item.completed","item":{"type":"agent_message","text":"draft"}}'
+  for (const [id, incomplete, complete] of [
+    ['astra', partial, partial + '\n{"type":"turn.completed"}'],
+    ['opus', 'partial text', '{"type":"result","result":"final"}'],
+  ]) {
+    output = incomplete
+    const failed = await privateReview(api, id)
+    assert.equal(failed.health, 'failed')
+    assert.equal(failed.response, undefined)
+    output = complete
+    const result = await privateReview(api, id)
+    assert.equal(result.health, 'completed', result.stderr)
+    assert.equal(result.response, id === 'astra' ? 'draft' : 'final')
+  }
+})
+
+test('Hive tightening a live yolo review seat aborts its full-access invocation', { timeout: 3000 }, async t => {
+  const f = fixture(t)
+  const started = Promise.withResolvers()
+  const api = local.createOrchestrator(f.host, { runner: stubRunner(f, async req => {
+    req.onHealth('running')
+    started.resolve(req)
+    await new Promise(resolve => req.signal.addEventListener('abort', resolve, { once: true }))
+    return ok('{"type":"result","result":"late"}')
+  }) })
+  const seatModes = { opus: 'yolo' }, seatRevs = { opus: 1 }
+  const pending = privateReview(api, 'opus', 'blind', { seatModes, seatRevs })
+  const req = await started.promise
+  assert.equal(req.approvedMode, 'yolo')
+  assert.ok(req.argv.includes('bypassPermissions'))
+  seatModes.opus = 'auto'
+  seatRevs.opus++
+  api.refreshSeats()
+  assert.equal(req.signal.aborted, true)
+  assert.equal(req.signal.reason.message, 'config-changed')
+  assert.equal((await pending).health, 'permission-denied')
+})
+
+test('Hive withdrawing a recalled result cancels outstanding memory and conversation deliveries', async t => {
+  const f = swarmHost(t, { config: { swarmSentinel: true, wechatBrokerMode: 'brokered' } })
+  const work = await f.steward.background(task)
+  const artifact = Promise.withResolvers(), owner = Promise.withResolvers(), told = [], remembered = []
+  f.host.mind.call = async (op, data) => {
+    if (op === 'memory-context') return { rendered_text: JSON.stringify({ id: 'fact', text: 'example', rests_on: [B] }) }
+    if (data.kind === 'artifact-created') return artifact.promise
+    remembered.push(data)
+    return {}
+  }
+  await f.lookup().recallMemory('example')
+  const resolve = f.ctx.sessionController.resolveAgent
+  f.ctx.sessionController.resolveAgent = id => id === 'parent' ? owner.promise : resolve(id)
+  put(join(work.folder, 'document.txt'), 'example')
+  f.events.push({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'recalled answer' }] } } })
+  f.complete()
+  await until(() => work.state === 'done')
+  assert.equal(work.result, 'recalled answer')
+  assert.ok(work.resultSources.includes(B))
+  assert.deepEqual(work.owed, { memory: 'completed', word: true })
+  await f.forgot([B])
+  artifact.resolve({})
+  owner.resolve({ agent: { followup: msg => told.push(msg) } })
+  await tick()
+  assert.deepEqual(remembered.filter(r => r.kind === 'task-result'), [])
+  assert.deepEqual(told, [])
+  const saved = f.ledger().worker
+  for (const key of ['result', 'resultRef', 'resultSources', 'owed', 'files', 'artifacts']) assert.equal(saved[key], undefined, key)
+  assert.equal((await f.view()).result, undefined)
+  assert.equal((await f.get('work')).notices, undefined)
+  assert.equal(saved.state, 'done')
+})
+
+for (const scratch of [true, false]) test('Hive ordinary reference replay and withdrawal in ' + (scratch ? 'managed scratch' : 'owner project'), async t => {
+  const f = swarmHost(t)
+  const ref = f.refs.put('example', [A], 'note', { sensitiveSourceIds: [] })
+  const body = { task: 'read ' + ref, label: 'example', requestId: randomUUID(), ...(scratch ? { scratch } : { folder: f.ws }) }
+  const { work } = await f.launch(body)
+  assert.ok(!work.tainted)
+  const { taskRef, taskText, labelText } = f.ledger().worker.launchSpec
+  assert.equal(taskText, undefined)
+  assert.equal(labelText, undefined)
+  assert.deepEqual(JSON.parse(f.refs.get(taskRef).text), { task: body.task, label: body.label })
+  assert.equal((await f.launch(body)).work.id, work.id)
+  for (const change of [{ task: 'rewrite ' + ref }, { label: 'different' }])
+    await assert.rejects(f.launch({ ...body, ...change }), { status: 409 })
+  assert.equal(f.sent.length, 1)
+  const file = put(join(work.folder, 'document.txt'), 'example')
+  const idle = Promise.withResolvers(), children = Promise.withResolvers()
+  f.agent.whenIdle = () => idle.promise
+  f.ctx.subagents = { drainDescendants: () => children.promise }
+  const pending = f.forgot([A])
+  await tick()
+  assert.equal(existsSync(file), true)
+  idle.resolve()
+  await tick()
+  assert.equal(existsSync(file), true)
+  children.resolve()
+  await pending
+  assert.equal(existsSync(work.folder), !scratch)
+  if (!scratch) assert.equal(read(file), 'example')
+  assert.equal(f.refs.get(taskRef), null)
+  await assert.rejects(f.launch(body), { status: 409 })
+})
+
+test('Hive malformed seat, reply, output and notice requests report HTTP 400', async t => {
+  const f = swarmHost(t)
+  for (const [route, body] of Object.entries({
+    seat: { mode: 'invalid', specialistId: 'neon', expectedSeatRev: 0, requestId: 'seat', configVersion: 1 },
+    reply: { askId: 'choice', requestId: 'reply', text: ' ' },
+    output: { runId: 'run', offset: -1 },
+    notice: { eventId: 'event', action: 'invalid', windowId: 'window' },
+  })) await assert.rejects(f.post(route, { expectedGeneration: 1, ...body }), { name: 'BadRequestError', status: 400 })
+})
+
+for (const outcome of ['normal', 'config change', 'exit failure']) {
+  test('Hive stop during rotation settles the work after ' + outcome, async t => {
+    const f = swarmHost(t)
+    const item = await f.steward.background(task)
+    const idle = Promise.withResolvers()
+    f.agent.whenIdle = () => idle.promise
+    const sending = f.steward.tell(item.id, 'review', { target: 'neon', expectedGeneration: 1 })
+    await tick()
+    assert.equal(item.generation, 2)
+    f.steward.stop(item.id)
+    assert.equal(item.state, 'running')
+    if (outcome === 'config change') f.api.saveConfig({ ...f.api.config(), specialists: profiles({ neon: human }) })
+    if (outcome === 'exit failure') idle.reject(Error('exit failed'))
+    else idle.resolve()
+    await assert.rejects(sending, outcome === 'normal' ? /work-stopped/ : outcome === 'config change' ? /approval-mode-changed/ : /exit failed/)
+    await tick()
+    assert.equal(item.state, 'stopped')
+    assert.equal(f.ledger().worker.state, 'stopped')
+    assert.equal(f.sent.length, 1)
+    assert.deepEqual(f.runtime.filter(e => e.kind === 'task-result').map(e => e.operation_status), ['aborted'])
+  })
+}
+
+test('Hive desktop polling alone raises a stalled wait once and respects acknowledgement', async t => {
+  const parked = Promise.withResolvers()
+  const f = swarmHost(t, { config: { swarmSentinel: true }, synthetic: async req => {
+    const run = f.api.liveRuns.find('worker', 1, req.runId)
+    const answer = run.ask({ kind: 'ask_kin', question: 'which file?', idempotencyKey: 'which' }, req.signal, Date.now() + 60000)
+    parked.resolve(run)
+    await answer
+    return ok()
+  } })
+  mailbox(f)
+  await f.launch(projectJob(f))
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const run = f.api.liveRuns.start(f.lookup(), { specialistId: 'neon', prompt: 'check' })
+  t.after(() => run.cancel())
+  await parked.promise
+  const [{ waitId: eventId }] = run.openWaits()
+  t.mock.timers.tick(19999)
+  assert.equal((await f.get('work')).notices, undefined)
+  t.mock.timers.tick(1)
+  for (let i = 0; i < 2; i++) assert.deepEqual((await f.get('work', { offset: 12 })).notices,
+    [{ id: 'worker', expectedGeneration: 1, kind: 'stalled', eventId }])
+  const input = { expectedGeneration: 1, eventId, windowId: 'desktop' }
+  const { claimId } = await f.post('notice', { ...input, action: 'claim' })
+  await f.post('notice', { ...input, action: 'ack', claimId })
+  assert.equal((await f.get('work')).notices, undefined)
+  run.answer(eventId, 'first', 'kin')
+  await run.completion
+})
+
+test('Hive a single owner message answers two questions with independent receipts and a shared withdrawal source', async t => {
+  const f = swarmHost(t)
+  mailbox(f)
+  await f.launch(projectJob(f))
+  const message = { type: 'user/message', data: { id: 'answer', source: { kind: 'user' },
+    content: [{ type: 'text', text: 'first blue, second red' }] } }
+  f.ctx.agents.set('parent', { session: { id: 'parent', seq: 1, eventAt: () => message } })
+  const b = f.lookup()
+  for (const askId of ['first', 'second']) b.askOwner({ askId, question: 'choose' })
+  for (const [askId, text] of [['first', 'blue'], ['second', 'red'], ['first', 'blue']])
+    assert.deepEqual(f.steward.reply('parent', askId, text), { askId, accepted: true })
+  const { replies } = f.ledger().worker
+  assert.deepEqual(replies.map(r => r.requestId), ['answer:first', 'answer:second'])
+  for (const r of replies) assert.ok(f.refs.get(r.text).sourceIds.includes('answer'))
+  await f.forgot(['answer'])
+  assert.deepEqual(f.ledger().worker.replies, [])
+  for (const r of replies) assert.equal(f.refs.get(r.text), null)
+})
+
+test('Hive stop holds the completion notice until the automatic audit exits', { timeout: 3000 }, async t => {
+  const started = Promise.withResolvers(), exit = Promise.withResolvers()
+  const f = swarmHost(t, { config: { swarmSentinel: true }, synthetic: async req => {
+    started.resolve(req)
+    await exit.promise
+    return passed()
+  } })
+  const item = await f.steward.background(task)
+  const binding = f.lookup()
+  put(join(item.folder, 'report.txt'), 'draft')
+  f.complete()
+  const req = await started.promise
+  assert.ok(f.api.exclusive(binding))
+  f.steward.stop(item.id)
+  await tick()
+  assert.equal(req.signal.aborted, true)
+  assert.equal(item.state, 'running')
+  assert.equal((await f.get('work')).notices, undefined)
+  exit.resolve()
+  await until(() => item.state === 'stopped')
+  assert.equal(f.api.exclusive(binding), false)
+  assert.deepEqual((await f.get('work')).notices.map(n => n.kind), ['completion'])
+})
+
+test('Hive applies claude-cli desensitization and neutral framing only to claude-cli while enabling proactive file asks', async t => {
+  const f = fixture(t)
+  const seen = []
+  const api = kin.createOrchestrator(f.host, {
+    synthetic: async req => { seen.push(req); return ok('reviewed') },
+  })
+  api.saveConfig({ ...api.config(), swarmEnabled: true, specialistMcp: true })
+  const b = f.binding(api)
+  const inputsDir = kin.ensureInputsDir(api.config().externalWorkRoot, b.workId, f.data)
+  Object.assign(b.boundary, { inputsDir, readableRoots: [f.ws, inputsDir], readOnlyRoots: [inputsDir] })
+
+  // 1. Master prompt injects claude-cli desensitization only when claude-cli is eligible, and guides Kin on file asks.
+  const withClaude = api.buildMasterPrompt('review architecture', { workId: b.workId, folder: f.ws, inputsDir })
+  assert.match(withClaude, /对 opus（claude-cli）的专项脱敏规则/)
+  assert.match(withClaude, /其他非 claude-cli 专家无需这条额外脱敏/)
+  assert.match(withClaude, /主动找你要；由你（Kin）自行判断给不给以及怎么给/)
+  const withoutClaude = api.buildMasterPrompt('review architecture', {
+    workId: b.workId, folder: f.ws, allowedSpecialists: ['astra'],
+  })
+  assert.doesNotMatch(withoutClaude, /专项脱敏规则|claude-cli/)
+  assert.match(withoutClaude, /主动找你要；由你（Kin）自行判断给不给以及怎么给/)
+
+  // 2. Ordinary dispatch and private review send neutral English (no Chinese / WeChat / owner cues) to claude-cli only.
+  await api.runSpecialistTool(b, { specialistId: 'opus', prompt: 'Inspect neutral draft.' })
+  await api.runSpecialistTool(b, { specialistId: 'astra', prompt: '检查草稿。' })
+  await api.runPrivate({ kind: 'blind', batchId: 'b1', seatIndex: 0 }, {
+    workId: b.workId, generation: 1, specialistId: 'opus', signal: b.signal, isCurrent: b.isCurrent,
+    budget: b.room.budget, materials: { revision: 1, files: [], sourceIds: [] }, prompt: 'Review plan.',
+  })
+  await api.runPrivate({ kind: 'blind', batchId: 'b1', seatIndex: 1 }, {
+    workId: b.workId, generation: 1, specialistId: 'astra', signal: b.signal, isCurrent: b.isCurrent,
+    budget: b.room.budget, materials: { revision: 1, files: [], sourceIds: [] }, prompt: '审方案。',
+  })
+  const [opusOrd, astraOrd, opusPriv, astraPriv] = seen
+  assert.doesNotMatch(opusOrd.prompt, /[\u4e00-\u9fff]|wechat/i)
+  assert.match(opusOrd.prompt, /proactively ask Kin.*MANIFEST\.json|MANIFEST\.json.*proactively ask Kin/s)
+  assert.match(astraOrd.prompt, /由 Kin 判断给不给、怎么给/)
+  assert.doesNotMatch(opusPriv.prompt, /[\u4e00-\u9fff]|wechat/i)
+  assert.match(opusPriv.prompt, /Independent read-only review/)
+  assert.match(astraPriv.prompt, /独立只读评阅/)
+
+  // 3. Loopback MCP bridge omits the wechat field from ask_kin when neutral=true (claude-cli) and keeps it otherwise.
+  const { spawn } = await import('node:child_process')
+  const { createInterface } = await import('node:readline')
+  const server = new kin.SwarmMcpServer({
+    onAsk: () => 'ok', onStep: () => {}, onReadOutput: () => ({ text: '', offset: 0 }),
+  })
+  t.after(() => server.close())
+  const listTools = async neutral => {
+    const grant = await server.issueGrant({
+      workId: b.workId, generation: 1, runId: 'r-' + neutral, specialistId: neutral ? 'opus' : 'astra',
+      attemptId: 'a-' + neutral, peerAsk: 'via-kin', stepApproval: false, neutral,
+    })
+    const proc = spawn(process.execPath, [join(root, 'scripts/kin-swarm-mcp.mjs')], {
+      cwd: f.ws, env: { PATH: process.env.PATH, ...grant.env }, stdio: ['pipe', 'pipe', 'ignore'],
+    })
+    const lines = createInterface({ input: proc.stdout })[Symbol.asyncIterator]()
+    const send = (method, id, params) => proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', method, id, params }) + '\n')
+    try {
+      send('initialize', 1, { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } })
+      await lines.next()
+      send('notifications/initialized')
+      send('tools/list', 2, {})
+      const res = JSON.parse((await lines.next()).value)
+      return res.result.tools
+    } finally {
+      proc.stdin.end()
+      grant.revoke()
+      await new Promise(r => proc.once('close', r))
+    }
+  }
+  const claudeTools = await listTools(true)
+  const codexTools = await listTools(false)
+  const claudeAsk = claudeTools.find(x => x.name === 'ask_kin')
+  const codexAsk = codexTools.find(x => x.name === 'ask_kin')
+  assert.equal('wechat' in claudeAsk.inputSchema.properties, false)
+  assert.equal('files' in claudeAsk.inputSchema.properties, true)
+  assert.doesNotMatch(JSON.stringify(claudeTools), /[\u4e00-\u9fff]|wechat/i)
+  assert.equal('wechat' in codexAsk.inputSchema.properties, true)
 })

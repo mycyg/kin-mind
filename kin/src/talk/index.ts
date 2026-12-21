@@ -36,6 +36,7 @@ export interface Held {
   sourceId: string
   desireId: string
   reason: string
+  reasonEvidenceIds?: string[]
   at: string
   due: string
   /** Its conversation already has it back; only Core's wish is left to settle. */
@@ -46,6 +47,9 @@ export interface Talk {
   /** Core's chat tools; none when her mind could not say. */
   readonly tools: Promise<CoreTool[]>
   hold(reply: Held): void
+  trackedSources(): string[]
+  ownerInputIds(): string[]
+  held(): Held[]
   readPersona(): string
   savePersona(text: string): Promise<void>
 }
@@ -96,7 +100,29 @@ export function createToolsLoader(
 
 export function talk(host: Host) {
   const { ctx, mind } = host
-  const held = host.load<Held[]>('replies.json', [])
+  let held = host.load<Held[]>('replies.json', [])
+  const deps = (reply: Held) => [...new Set([reply.sourceId, reply.inputId, ...reply.reasonEvidenceIds ?? []])]
+  const valid = (reply: Held) => {
+    const ids = deps(reply)
+    return !ids.some(id => host.model.erased.has(id)) && !host.sensitiveRefs.isErased(ids)
+  }
+  const current = (reply: Held) => held.includes(reply) && valid(reply)
+  let dirty = false
+  const save = () => {
+    dirty = true
+    host.save('replies.json', held)
+    dirty = false
+  }
+  const erase = (ids: readonly string[]) => {
+    const gone = new Set(ids)
+    const kept = held.filter(reply => valid(reply) && !deps(reply).some(id => gone.has(id)))
+    if (kept.length === held.length && !dirty) return
+    held = kept
+    save()
+  }
+  host.onForgot(erase)
+  // The previous process may have persisted the deletion before rewriting the queue.
+  try { erase([]) } catch (error) { host.log('talk: replies rewrite pending: ' + (error as Error).message) }
 
   /** One of her conversations' agents; a conversation that cannot be reached throws. */
   const agentOf = async (sessionId: string) => {
@@ -115,9 +141,13 @@ export function talk(host: Host) {
       return loadTools()
     },
     hold(reply) {
-      held.push(reply)
-      host.save('replies.json', held)
+      if (!valid(reply)) return
+      if (!held.some(item => item.desireId === reply.desireId)) held.push(structuredClone(reply))
+      save()
     },
+    trackedSources: () => [...new Set(held.flatMap(deps))],
+    ownerInputIds: () => held.map(reply => reply.inputId),
+    held: () => structuredClone(held.filter(valid)),
     readPersona: () => host.persona(),
     savePersona: (text) => host.savePersona(text),
   } satisfies Talk)
@@ -127,6 +157,9 @@ export function talk(host: Host) {
   // The conversation has it first: one that cannot be reached leaves the reply held and the wish open, and is
   // tried again next minute; `handed`, noted the moment the conversation has it, keeps a second try from putting it there twice.
   host.heartbeat.every('replies', async () => {
+    await host.ready
+    await host.swarmRecoveryReady?.()
+    erase([])
     // At the dev pace (index.ts `pace`) the wait Core set passes faster too.
     const due = held.filter((reply) => Date.parse(reply.at) + host.ms(Date.parse(reply.due) - Date.parse(reply.at)) <= Date.now())
     if (!due.length) return
@@ -134,34 +167,43 @@ export function talk(host: Host) {
     let lastError: string | undefined
     for (const reply of due) {
       try {
+        if (!current(reply)) continue
         const kinSvc = ctx.get('kin')
         const { channel: _ch, ...scope } = kinSvc ? kinSvc.scopeOf(reply.sessionId) : {}
         // Re-read projected state per item in this conversation's recipient scope so secondary-contact
         // deferred replies (e.g. a friend on Feishu) are found and settled instead of silently dropped.
         const { state } = await mind.call('read', { projection: 'page', ...scope })
+        if (!current(reply)) continue
         const wish = (state.desires as { id: string; status: string }[]).find((desire) => desire.id === reply.desireId)
         if (wish && ['wanted', 'waiting'].includes(wish.status)) {
           const agent = await agentOf(reply.sessionId)
+          if (!current(reply)) continue
           if (!reply.handed) {
-            const text = `（${stamp(reply.at)}，你想晚点再回这条：「${reply.text}」——当时想的是：${reply.reason}。`
+            const words = `（${stamp(reply.at)}，你想晚点再回这条：「${reply.text}」——当时想的是：${reply.reason}。`
               + '现在可以接着回了；已经不必回的话，用 kin_reply 选不回。）'
+            const rests = deps(reply)
+            const text = host.sensitiveRefs.put(words, rests, 'held-reply', {
+              sensitiveSourceIds: rests.filter(id => host.sensitiveRefs.isSensitive([id])),
+            })
+            if (!current(reply)) continue
             agent.followup(createUserMessage({
-              content: [{ type: 'text', text }], source: { kind: 'kin-context', form: 'snapshot', sections: [{ name: 'kin-context', text }] },
+              content: [{ type: 'text', text }], source: { kind: 'kin-context', form: 'snapshot', rests, sections: [{ name: 'kin-context', text }] },
             }))
             reply.handed = true
-            host.save('replies.json', held)
+            save()
           }
           // Kept by its session before the wish is settled: a failure here is tried again without handing it twice.
           await ctx.get('sessions')?.flush(agent.session)
+          if (!current(reply)) continue
           const done = await mind.call('chat-tool', { name: 'manage_desire', arguments: { request: {
             command_id: 'reply-later:' + reply.inputId, agent_version: state.agent_version, expected_revision: state.revision,
             action: 'complete', desire_id: reply.desireId, evidence_ids: [reply.sourceId], reason: '回到原来的对话里接着回',
           } }, ...scope })
           if (done.isError) throw new Error(done.content[0].text)
         }
-        const idx = held.indexOf(reply)
-        if (idx >= 0) held.splice(idx, 1)
-        host.save('replies.json', held)
+        if (!current(reply)) continue
+        held.splice(held.indexOf(reply), 1)
+        save()
         settled++
       } catch (error) {
         lastError = (error as Error).message
@@ -175,9 +217,11 @@ export function talk(host: Host) {
   // Her page: what waits on the owner, and the owner's say over how she answers and whether she tires.
   host.route('/api/kin/talk', {
     GET: async () => {
+      await host.ready
+      await host.swarmRecoveryReady?.()
       const overview = await mind.call('state-overview', { query: '' })
       return {
-        held: held.length,
+        held: held.filter(valid).length,
         replyChoice: overview.conversation_habits?.preferences?.reply_choice ?? 'always',
         energy: overview.energy_context ?? { enabled: false },
       }

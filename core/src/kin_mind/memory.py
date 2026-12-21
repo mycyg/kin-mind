@@ -377,19 +377,30 @@ def _store_key(path):
 
 
 def search_text(node):
-    text = " ".join(str(node.get(k, "")) for k in ("title", "topic", "summary", "name", "path", "task_ids", "about_ids"))
-    return text + " " + " ".join(b.get("text", "") for b in (node.get("bubbles") or {}).values() if isinstance(b, dict))
+    from .erasure import ERASED
+    if node.get("state") == "deleted":
+        return ""
+    words = [node.get(k) for k in ("title", "topic", "summary", "name", "text", "content")]
+    words.extend(b.get("text") for b in (node.get("bubbles") or {}).values() if isinstance(b, dict))
+    body = " ".join(w.replace(ERASED, "") for w in words if isinstance(w, str)).strip()
+    if not body or set(body.split()).issubset(node.get("task_ids") or ()):
+        return ""
+    path = str(node.get("path") or "").replace(ERASED, "")
+    return " ".join([body, path, *(str(node[k]) for k in ("task_ids", "about_ids") if node.get(k))])
 
 
 def index_node(conn, rowid, node):
     """The node's index row, removed by rowid once the index is aligned, by a scan before."""
     aligned = bool(conn.execute("SELECT 1 FROM meta WHERE key=?", (SEARCH_ALIGNED,)).fetchone())
+    tokens = tokenize(search_text(node))
     if aligned:
         conn.execute("DELETE FROM mind_memory_search WHERE rowid=?", (rowid,))
-        conn.execute("INSERT INTO mind_memory_search(rowid,id,tokens) VALUES(?,?,?)", (rowid, node["id"], tokenize(search_text(node))))
+        if tokens:
+            conn.execute("INSERT INTO mind_memory_search(rowid,id,tokens) VALUES(?,?,?)", (rowid, node["id"], tokens))
     else:
         conn.execute("DELETE FROM mind_memory_search WHERE id=?", (node["id"],))
-        conn.execute("INSERT INTO mind_memory_search(id,tokens) VALUES(?,?)", (node["id"], tokenize(search_text(node))))
+        if tokens:
+            conn.execute("INSERT INTO mind_memory_search(id,tokens) VALUES(?,?)", (node["id"], tokens))
 
 
 def member_title(record):
@@ -403,7 +414,7 @@ def align_search(conn):
     conn.execute("DELETE FROM mind_memory_search")
     rows = conn.execute("SELECT rowid,id,data FROM mind_memory_nodes").fetchall()
     conn.executemany("INSERT INTO mind_memory_search(rowid,id,tokens) VALUES(?,?,?)",
-                     [(row[0], row[1], tokenize(search_text(json.loads(row[2])))) for row in rows])
+                     [(row[0], row[1], tokens) for row in rows if (tokens := tokenize(search_text(json.loads(row[2]))))])
     conn.execute("INSERT OR IGNORE INTO meta VALUES(?,1)", (SEARCH_ALIGNED,))
     return len(rows)
 

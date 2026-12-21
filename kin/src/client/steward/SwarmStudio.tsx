@@ -1,7 +1,8 @@
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import {
   api, extractClientKinRefs, useApi, useSensitiveRefs, type FsListData, type OrchestratorConfigData,
-  type SpecialistProfile, type WorkRoomMessage, type WorkRoomResponse, type WorkSummaryCounts,
+  type SpecialistProfile, type WorkRoomMessage, type WorkRoomResponse, type WorkSummary,
+  type ApprovalMode, type SeatState, type WorkOutput, type OwnerReply,
 } from '../api.js'
 import { Close, Helper, Swarm } from '../icons.js'
 import { detectBrand, SpecialistLogo, specialistLabel } from './brand-icons.js'
@@ -10,15 +11,14 @@ import { PathPicker, truncateMiddle } from '../PathPicker.js'
 import { copyText, RichText } from '../RichText.js'
 import {
   ago, clock, day, folderName, formatSize, hasEmbeddedAgyEffort, needsAttention, workFileName, workFileUrl, workFolder,
-  type WaitingApproval, type WorkFile, type WorkItem,
+  approvals, seatOf, tellAttempt, type TellAttempt, type WorkFile, type WorkItem,
 } from './work-helpers.js'
 
 const filters = { all: '全部', running: '进行中', attention: '待处理', done: '已完成' }
 type Filter = keyof typeof filters
-type WorkList = { work: WorkItem[]; total: number; hasMore: boolean; summary: WorkSummaryCounts }
 type Resolve = (text: string) => string
 type Position = { top: number; pinned: boolean; seen: number }
-type Draft = { message: string; target?: string; attempt?: { requestId: string; signature: string }; sending?: boolean; error?: string }
+type Draft = { message: string; target?: string; attempt?: TellAttempt; sending?: boolean; error?: string }
 
 // Page owns these across Dock changes. Standalone studios keep their own session.
 export function useStudioSession(initialWorkId?: string) {
@@ -27,6 +27,8 @@ export function useStudioSession(initialWorkId?: string) {
     trees: useState(true), query: useState(''), members: useState<string[]>(), advanced: useState(false),
     busy: useState(false), error: useState<string>(), probe: useState(false), selection: useRef(0),
     attempt: useRef<{ body: string; requestId: string }>(),
+    seatDrafts: useState(() => new Map<string, SeatDraft>()),
+    answers: useState(() => new Map<string, AskDraft>()),
     drafts: useState(() => new Map<string, Draft>()),
     selected: useState(initialWorkId), created: useState<WorkItem>(),
     positions: useRef(new Map<string, Position>()), railTop: useRef(0), launchTop: useRef(0),
@@ -42,7 +44,6 @@ function expertName(id: string, profiles: SpecialistProfile[]) {
     ? nameOf(id) + ' (' + id + ')' : nameOf(id)
 }
 const roles = { work: '正在执行任务', audit: '正在只读复核', polish: '正在润色' }
-const approvals = { yolo: '沙箱内全自动', auto: '工作区自动编辑', 'kin-approve': 'Kin 审批', 'human-approve': '人工审批' }
 const verdicts: Record<string, string> = {
   passed: '复核通过', needs_revision: '需要修改', worktree_merge_conflict: '合并冲突', failed: '复核未完成', interrupted: '复核未完成',
 }
@@ -50,11 +51,16 @@ const verdicts: Record<string, string> = {
 function actions(item: WorkItem) {
   return (item.activeRuns ?? []).filter(run => run.generation === (item.generation ?? 1)).map(run => {
     const independent = run.role === 'audit' && (run.auditMode ?? item.auditMode) === 'independent-session'
-    return { id: run.runId, independent, title: nameOf(run.specialistId) + ' ' + (independent ? '正在独立会话复核' : roles[run.role]) }
+    const mode = seatOf(item, run.specialistId)?.mode
+    const role = independent ? '正在独立会话复核' : run.role === 'audit' && mode === 'yolo' ? '正在复核' : roles[run.role]
+    return { id: run.runId, independent, mode, title: nameOf(run.specialistId) + ' ' + role }
   })
 }
 
 function statusOf(item: WorkItem) {
+  if (item.blind) return '盲评中 · 已完成 ' + item.blind.completed + '/' + item.blind.total
+  if (item.awaitingAdjustment || item.adjustment) return '门禁待调整'
+  if (item.asks?.length) return item.asks[0].kind === 'question' ? '等你回答' : '待人工确认'
   if (item.pendingApprovalCount || item.waiting?.length || item.pendingApproval) return '待人工确认'
   const verdict = verdicts[item.gateVerdict ?? '']
   if (verdict && item.gateVerdict !== 'passed') return verdict
@@ -89,8 +95,8 @@ function Studio({ session, onSelect, onOpenSettings, onRefresh, warmth = .5 }: S
   const { filter: [filter, setFilter], limit: [limit, setLimit], positions, railTop } = session
   // Refetch the whole visible prefix. Changes in server priority cannot strand duplicates between pages.
   const route = `api/kin/work?scope=all&state=${filter}&limit=${limit}&offset=0`
-  const list = useApi<WorkList>(route, 4_000)
-  const last = useRef<{ filter: Filter; data: WorkList }>()
+  const list = useApi<WorkSummary>(route, 4_000)
+  const last = useRef<{ filter: Filter; data: WorkSummary }>()
   useEffect(() => {
     if (list.data) last.current = { filter, data: list.data }
   }, [list.data])
@@ -117,19 +123,34 @@ function Studio({ session, onSelect, onOpenSettings, onRefresh, warmth = .5 }: S
       anchor.current = { id: selected, filter, index }
     }
   }, [selected, filter, index])
-  // A selected task can leave the current filter after an approval or a stop.
-  const outside = useApi<WorkList>(selected && page && !match && (filter !== 'all' || page.hasMore)
-    ? `api/kin/work?scope=all&state=all&limit=${Math.max(30, page.summary.total)}` : undefined, 4_000)
-  const current = match ?? outside.data?.work.find(i => i.id === selected)
+  // Exact lookup also covers notification targets beyond the visible page.
+  const [dockId, setDockId] = useState<string>()
+  const exact = selected && page && (!match || dockId === selected || page.summary?.priorityWorkId === selected || index >= 12)
+  const outside = useApi<WorkSummary>(exact ? 'api/kin/work?id=' + encodeURIComponent(selected) : undefined, 4_000)
+  const located = outside.data?.work?.find(i => i.id === selected)
+  const newest = match && (match.generation ?? 1) > (located?.generation ?? 0) ? match : located ?? match
+  // The host's attention filter excludes gates waiting for Kin to revise a plan.
+  const running = page?.summary?.running ?? 0
+  const incomplete = running > items.filter(i => i.state === 'running').length
+  const activePage = useApi<WorkSummary>(incomplete
+    ? 'api/kin/work?scope=all&state=running&limit=' + running : undefined, 4_000)
+  const listed = new Set(items.map(i => i.id))
+  const dockItems = items.concat(activePage.data?.work?.filter(i => !listed.has(i.id)) ?? [])
+  const priority = page?.summary?.priorityWorkId
+  const missing = priority && priority !== selected && !dockItems.some(i => i.id === priority)
+  const priorityView = useApi<WorkSummary>(missing ? 'api/kin/work?id=' + encodeURIComponent(priority) : undefined, 4_000)
+  const urgent = priorityView.data?.work?.find(i => i.id === priority)
   const previous = useRef<WorkItem>()
+  const prior = previous.current?.id === selected ? previous.current : undefined
+  const current = newest && prior && (prior.generation ?? 1) > (newest.generation ?? 1) ? prior : newest
   useLayoutEffect(() => {
     if (current) previous.current = current
-    if (current && created?.id === current.id) setCreated(undefined)
+    if (current && created?.id === current.id && (created.generation ?? 1) <= (current.generation ?? 1)) setCreated(undefined)
   }, [current, created])
-  const loading = !page || ((filter !== 'all' || page.hasMore) && !outside.data)
-  const item = current ?? (created?.id === selected ? created : undefined)
-    ?? (previous.current?.id === selected && loading ? previous.current : undefined)
-  const { resolve } = useSensitiveRefs(items.flatMap(i => [i.labelRef, i.label, i.progress]))
+  const loading = !page || (!!exact && !outside.data)
+  const item = created && created.id === selected && (created.generation ?? 1) > (current?.generation ?? 0)
+    ? created : current ?? (loading ? prior : undefined)
+  const { resolve } = useSensitiveRefs(items.flatMap(i => [i.labelRef, i.label, i.blind ? undefined : i.progress]))
   useLayoutEffect(() => {
     if (rail.current?.clientHeight) rail.current.scrollTop = railTop.current
   }, [detail, !!page])
@@ -142,13 +163,15 @@ function Studio({ session, onSelect, onOpenSettings, onRefresh, warmth = .5 }: S
     session.refresh.current = includeConfig => {
       void list.reload()
       void outside.reload()
+      void priorityView.reload()
+      void activePage.reload()
       if (includeConfig) void config.reload()
       onRefresh?.()
     }
     return () => { session.refresh.current = undefined }
-  }, [list.reload, outside.reload, config.reload, onRefresh])
+  }, [list.reload, outside.reload, priorityView.reload, activePage.reload, config.reload, onRefresh])
   const refresh = () => session.refresh.current?.()
-  const error = list.error || outside.error
+  const error = list.error || outside.error || priorityView.error || activePage.error
   return (
     <div className="kin-studio" data-detail={detail ? '' : undefined}>
       <aside className="ks-rail" aria-label="任务列表">
@@ -174,6 +197,10 @@ function Studio({ session, onSelect, onOpenSettings, onRefresh, warmth = .5 }: S
         </div>
         {error && <button className="ks-btn ks-danger" title={error} onClick={refresh}>任务刷新失败，重试</button>}
         <div className="ks-tasks" ref={rail} onScroll={e => { if (e.currentTarget.clientHeight) railTop.current = e.currentTarget.scrollTop }}>
+          <DockStack items={dockItems} selected={item} priority={urgent} select={id => {
+            setDockId(id)
+            select(id)
+          }} />
           {items.map(row => (
             <button key={row.id} className="ks-task" aria-current={row.id === selected} onClick={() => select(row.id)}>
               <strong>{resolve(row.labelRef ?? row.label)}</strong>
@@ -196,12 +223,75 @@ function Studio({ session, onSelect, onOpenSettings, onRefresh, warmth = .5 }: S
             select(next.id)
             refresh()
           }} />
-        {item ? <Room key={item.id} item={item} config={config.data} warmth={warmth} positions={positions.current}
+        {item ? <Room key={JSON.stringify([item.id, item.generation])} item={item} config={config.data} warmth={warmth} positions={positions.current}
           session={session} error={error} />
           : selected && <p className="ks-muted">{error ? '暂时无法读取任务' : loading ? '正在读取任务…' : '任务已不在列表中'}</p>}
       </section>
     </div>
   )
+}
+
+
+function elapsed(since: string) {
+  const seconds = Math.max(0, Math.floor((Date.now() - Date.parse(since)) / 1000))
+  if (!Number.isFinite(seconds)) return ''
+  if (seconds < 60) return seconds + ' 秒'
+  const minutes = Math.floor(seconds / 60)
+  return minutes < 60 ? minutes + ' 分钟' : Math.floor(minutes / 60) + ' 小时 ' + minutes % 60 + ' 分钟'
+}
+
+const phases = { preflight: '准备中', queued: '排队中', starting: '启动中', running: '执行中', parked: '等待中', ending: '收尾中', ended: '已结束' }
+
+function Progress({ item }: { item: WorkItem }) {
+  const lines = item.blind ? [] : (item.doing ?? []).map(run => {
+    const progress = run.progress
+    const waits = run.waits?.map(wait => {
+      if (wait.kind === 'permission') return '等审批'
+      if (wait.kind === 'peer') return '等 Kin 转问 ' + nameOf(wait.to) + ' · ' + wait.question
+      return '等 Kin 补充 · ' + [...wait.questions, ...wait.files, ...wait.wechat].join('、')
+    })
+    const step = progress && progress.text + (progress.count > 1 ? ' ×' + progress.count : '')
+    return [nameOf(run.specialistId), step || phases[run.state], waits?.join(' / ')].filter(Boolean).join(' · ')
+  })
+  const recent = !item.blind ? item.recent?.message : undefined
+  const { resolve } = useSensitiveRefs([...lines, recent, item.blind ? undefined : item.progress])
+  if (item.blind) return <span>{statusOf(item)}</span>
+  return <>
+    {lines.length ? lines.map((line, index) => <span key={index}>{resolve(line)}</span>) : <span>{resolve(statusOf(item))}</span>}
+    {recent && <span>最近 · {resolve(recent)}</span>}
+    {item.still?.running && <small>仍在运行 · {elapsed(item.still.since)}</small>}
+  </>
+}
+
+function DockStack({ items, selected, priority, select }: {
+  items: WorkItem[]; selected?: WorkItem; priority?: WorkItem; select: (id: string) => void
+}) {
+  const rows = new Map(items.map(i => [i.id, i]))
+  if (priority) rows.set(priority.id, priority)
+  if (selected) rows.set(selected.id, selected)
+  const active = selected?.state === 'running' ? selected : items.find(i => i.state === 'running') ?? selected ?? items[0]
+  const pending = [...rows.values()].filter(i => i.awaitingAdjustment || i.adjustment || i.pendingApprovalCount || cardsFor(i).length)
+  const { resolve } = useSensitiveRefs([...rows.values()].map(i => i.labelRef ?? i.label))
+  return <div className="ks-dock-stack">
+    <section className="ks-dock-card" aria-label="当前进展">
+      <strong>当前进展</strong>
+      {active ? <button onClick={() => select(active.id)}>
+        <b>{resolve(active.labelRef ?? active.label)}</b>
+        <Progress item={active} />
+      </button> : <span>暂无任务</span>}
+    </section>
+    <section className="ks-dock-card" aria-label="需处理的事项">
+      <strong>需处理 · {pending.length} 项任务</strong>
+      {pending.length ? pending.map(row => {
+        const labels: string[] = cardsFor(row).map(a => a.kind === 'question' ? '提问' : a.gate ? '门禁审批' : '审批')
+        if (row.awaitingAdjustment || row.adjustment) labels.push('门禁待调整')
+        return <button key={row.id} onClick={() => select(row.id)}>
+          <b>{resolve(row.labelRef ?? row.label)}</b>
+          <span>{labels.join(' · ') || statusOf(row)}</span>
+        </button>
+      }) : <span>暂无待处理事项</span>}
+    </section>
+  </div>
 }
 
 function Dialog({ title, children, close, panel }: { title: string; children: ReactNode; close: () => void; panel?: boolean }) {
@@ -355,12 +445,14 @@ function Launch({ session, config, hidden, recent, onLaunch, openSettings, warmt
           disabled={picking} onClick={() => void pickRecent(path)}>{truncateMiddle(folderName(path), 24)}</button>)}
       </div>
       <p className="ks-workspace-status" role="status">
-        {!folder ? '当前在临时沙箱运行（独立隔离，不影响本地项目）'
+        {!folder ? selected.some(p => p.approvalMode === 'yolo') ? '当前使用临时工作区' : '当前在临时沙箱运行（独立隔离，不影响本地项目）'
           : sensitive ? '当前绑定项目目录，已启用隐私隔离'
           : canTree && trees ? '当前绑定项目目录，支持直接编辑与 Worktree 并发'
           : '当前绑定项目目录，可直接编辑项目文件'}
       </p>
+      {selected.some(p => p.approvalMode === 'yolo') && <p className="ks-notice">全权执行的专家可访问工作区以外的文件。</p>}
       {advanced && <div className="ks-advanced">
+        <span>同一任务只能选蜂群或原生团队中的一种。</span>
         <label><input type="checkbox" disabled={!canTree} checked={canTree && trees} onChange={e => setTrees(e.target.checked)} /> Git Worktree</label>
         {!canTree && !sensitive && <span>{!config?.enableGitWorktrees ? '需在模型与权限中开启' : '请选择 Git 仓库'}</span>}
         <input className="ks-input" placeholder="微信检索（可选）" aria-label="微信检索" value={query} onChange={e => setQuery(e.target.value)} />
@@ -405,22 +497,25 @@ function Room({ item, config, warmth, positions, session, error }: {
   session: StudioSession; error?: string
 }) {
   const { id, generation = 1, files = [], stagedInputs = [] } = item
-  const approval = firstApproval(item)
+  const asks = cardsFor(item)
   const withdrawn = item.label === '（内容已撤回）'
-  const room = useApi<WorkRoomResponse>(item.swarm && !withdrawn ? 'api/kin/work/room?id=' + encodeURIComponent(id) : undefined, 4_000)
-  const messages = !withdrawn && room.data?.workId === id ? room.data.messages : []
-  const { resolve } = useSensitiveRefs([item.labelRef, item.label, item.progress, item.resultRef, item.result, approval?.summary,
-    approval?.reason, approval?.detail, ...messages.flatMap(m => [m.message, m.approval?.action, m.approval?.reason])])
+  const concealed = withdrawn || !!item.blind
+  const room = useApi<WorkRoomResponse>(item.swarm && !concealed ? 'api/kin/work/room?id=' + encodeURIComponent(id) : undefined, 4_000)
+  const messages = !concealed && room.data?.workId === id && room.data.generation === generation ? room.data.messages : []
+  const { resolve } = useSensitiveRefs([item.labelRef, item.label, ...(concealed ? [] : [item.progress, item.resultRef, item.result]),
+    ...asks.flatMap(q => [q.summary, q.reason, q.detail]), ...messages.flatMap(m => [m.message, m.approval?.action, m.approval?.reason])])
   const [stopping, setStopping] = useState<number>()
   const [stopError, setStopError] = useState<string>()
   const [details, setDetails] = useState(false)
   const [preview, setPreview] = useState<string>()
-  useEffect(() => { setPreview(undefined) }, [generation, withdrawn])
+  useEffect(() => { setPreview(undefined) }, [generation, concealed])
   const folder = workFolder(item)
-  const allowed = item.swarm && !item.tainted
-    ? config?.specialists.filter(p => p.enabled && (!item.allowedSpecialists || item.allowedSpecialists.includes(p.id))) ?? [] : []
+  const allowed = item.swarm && !item.tainted && !concealed
+    ? config?.specialists.filter(p => p.enabled && (item.seatStates ? !!seatOf(item, p.id)
+      : !item.allowedSpecialists || item.allowedSpecialists.includes(p.id)))
+      .map(p => ({ ...p, approvalMode: seatOf(item, p.id)?.mode ?? p.approvalMode })) ?? [] : []
   const artifact = files.find(file => file.path === preview)
-  const active = actions(item)
+  const active = concealed ? [] : actions(item)
   const verdict = verdicts[item.gateVerdict ?? '']
   const reload = (includeConfig = false) => { session.refresh.current?.(includeConfig); void room.reload() }
   const stop = async () => {
@@ -433,64 +528,197 @@ function Room({ item, config, warmth, positions, session, error }: {
       setStopError(failure(reason))
     } finally { reload() }
   }
-  const note = item.state === 'running' ? item.progress : item.resultRef ?? item.result
+  const note = item.blind ? statusOf(item) : item.state === 'running' ? item.progress : item.resultRef ?? item.result
   const running = item.state === 'running'
   return <div className="ks-room">
     <header className="ks-head">
       <div className="ks-row">
         <h2 title={resolve(item.labelRef ?? item.label)}>{resolve(item.labelRef ?? item.label)}</h2>
-        <button className="ks-btn" onClick={() => setPreview('')}>产物 {files.length}</button>
-        <button className="ks-btn" aria-label="任务详情与刷新" onClick={() => setDetails(true)}>···</button>
+        {!concealed && <button className="ks-btn" onClick={() => setPreview('')}>产物 {files.length}</button>}
+        <button className="ks-btn" aria-label="任务详情与刷新" onClick={() => setDetails(true)}>
+          {!concealed && !!item.seatStates?.length ? '席位与详情' : '详情'}
+        </button>
         {running ? <button className="ks-btn ks-danger" onClick={stop} disabled={stopping === generation}>
           {stopping === generation ? '正在停止…' : '停下'}
         </button> : <span>{resolve(statusOf(item))}</span>}
       </div>
       <div className="ks-row">
-        {item.swarm && <div className="ks-room-roster" role="group" aria-label="群成员">
+        {item.swarm && !concealed && <div className="ks-room-roster" role="group" aria-label="群成员">
           <span className="ks-room-lead" title="Kin · 总指挥"><Orb size={20} warmth={warmth} /><em>Kin · 总指挥</em></span>
           {allowed.map(p => <span key={p.id} title={expertName(p.id, allowed)}>
             <SpecialistLogo {...p} size={22} />
           </span>)}
         </div>}
         <span className="ks-cut">{folder} · 第 {generation} 轮{active.length ? ' · ' + active.map(a => a.title).join('、') : ''}
-          {stagedInputs.length > 0 && ` · 已投喂 ${stagedInputs.length} 份资料`}</span>
+          {!concealed && stagedInputs.length > 0 && ` · 已投喂 ${stagedInputs.length} 份资料`}</span>
         {(room.error || error || stopError) && <button className="ks-btn ks-danger" title={stopError || room.error || error}
           onClick={() => { setStopError(undefined); reload() }}>{stopError ? '叫停失败' : '刷新中断'}，重试刷新</button>}
       </div>
     </header>
-    {details && <Dialog title="任务详情" close={() => setDetails(false)}>
+    {details && <Dialog panel title="任务详情" close={() => setDetails(false)}>
       <h3>{resolve(item.labelRef ?? item.label)}</h3>
-      <p>{folder === '临时工作区' ? folder : item.folder}</p>
-      {item.swarm && <p>总指挥 · Kin（主脑统筹）</p>}
-      {item.tainted ? <p>隐私隔离模式</p> : item.swarm && <p>允许参与 · {allowed.map(p => expertName(p.id, allowed)).join('、') || '暂无'}</p>}
-      <p>正在执行 · {active.map(a => a.title).join('、') || '暂无'}</p>
-      <p>已发言 · {item.spokenSpecialists?.map(nameOf).join('、') || '暂无'}</p>
-      {stagedInputs.length > 0 && <section>
-        <strong>已投喂只读材料 · {stagedInputs.length} 个</strong>
-        <ul>{stagedInputs.map(({ name, bytes, note }, index) => (
-          <li key={index}>{name} <small className="kin-dim">{formatSize(bytes) || '0 B'}{note && ' · ' + note}</small></li>
-        ))}</ul>
-      </section>}
-      <button className="ks-btn ks-primary" onClick={() => { reload(); setDetails(false) }}>刷新</button>
+      <div className="ks-progress"><Progress item={item} /></div>
+      {!concealed && <>
+        <p>{folder === '临时工作区' ? folder : item.folder}</p>
+        {item.swarm ? <p>总指挥 · Kin（主脑统筹）</p> : (item.team || item.crew) && <p>原生团队任务，不能同时启用蜂群。</p>}
+        {item.tainted ? <p>隐私隔离模式</p> : item.swarm && <p>允许参与 · {allowed.map(p => expertName(p.id, allowed)).join('、') || '暂无'}</p>}
+        <p>正在执行 · {active.map(a => a.title).join('、') || '暂无'}</p>
+        <p>已发言 · {item.spokenSpecialists?.map(nameOf).join('、') || '暂无'}</p>
+        {!item.tainted && item.seatStates?.map(seat => <Seat key={seat.specialistId}
+          item={item} seat={seat} session={session} refresh={reload} />)}
+        <Timeline item={item} messages={messages} resolve={resolve} />
+        {stagedInputs.length > 0 && <section>
+          <strong>已投喂只读材料 · {stagedInputs.length} 个</strong>
+          <ul>{stagedInputs.map(({ name, bytes, note }, index) => (
+            <li key={index}>{name} <small className="kin-dim">{formatSize(bytes) || '0 B'}{note && ' · ' + note}</small></li>
+          ))}</ul>
+        </section>}
+      </>}
+      <button className="ks-btn ks-primary" onClick={() => reload(true)}>刷新</button>
     </Dialog>}
     <Feed id={id} profiles={config?.specialists ?? []} positions={positions} messages={messages} resolve={resolve} warmth={warmth}>
       {note && !messages.some(m => m.message === note) && <RichText text={resolve(note)} />}
-      {!withdrawn && !room.data && item.swarm && !room.error && <p className="ks-muted">正在读取任务群…</p>}
+      {!concealed && !room.data && item.swarm && !room.error && <p className="ks-muted">正在读取任务群…</p>}
       {!messages.length && !note && !active.length && !room.error && (room.data || !item.swarm) && <p className="ks-muted">还没有消息</p>}
       {active.map(run => <div key={run.id} className="ks-action">{run.title}
-        {run.independent && <small>使用全新只读会话，不沿用刚才的工作上下文</small>}
+        {run.independent && <small>使用全新{run.mode !== 'yolo' && '只读'}会话，不沿用刚才的工作上下文</small>}
+        {run.mode && <small>{approvals[run.mode]}</small>}
       </div>)}
-      {verdict && <p className="ks-action">{verdict}</p>}
-      {!!files.length && <Files files={files} id={id} open={setPreview} />}
+      {!concealed && verdict && <p className="ks-action">{verdict}</p>}
+      {!concealed && !!files.length && <Files files={files} id={id} open={setPreview} />}
     </Feed>
-    <Approval key={id + ':' + generation} item={item} question={approval} refresh={reload} resolve={resolve} />
-    {(item.swarm || running) && !withdrawn && <Composer item={item} experts={allowed} profiles={config?.specialists ?? []} warmth={warmth} session={session} refresh={reload} />}
-    {preview !== undefined && <Dialog panel title={preview ? '产物预览' : '任务产物'} close={() => setPreview(undefined)}>
+    {!withdrawn && <Approval item={item} asks={asks} session={session} refresh={reload} resolve={resolve} openSeats={() => setDetails(true)} />}
+    {(item.swarm || running) && !concealed && <Composer item={item} experts={allowed} profiles={config?.specialists ?? []} warmth={warmth} session={session} refresh={reload} />}
+    {!concealed && preview !== undefined && <Dialog panel title={preview ? '产物预览' : '任务产物'} close={() => setPreview(undefined)}>
       {preview && <button className="ks-btn" onClick={() => setPreview('')}>← 全部产物</button>}
       {preview ? <Artifact key={JSON.stringify([generation, preview, artifact?.size, artifact?.mtimeMs])} file={artifact} files={files} id={id} />
         : files.length ? <Files files={files} id={id} open={setPreview} /> : <p>暂时没有产物</p>}
     </Dialog>}
   </div>
+}
+
+
+type SeatRequest = {
+  id: string; expectedGeneration: number; specialistId: string; expectedSeatRev: number
+  configVersion: number; mode: ApprovalMode; requestId: string
+}
+type SeatDraft = { mode?: ApprovalMode; attempt?: SeatRequest; pending?: boolean; error?: string; receipt?: SeatState }
+
+function Seat({ item, seat, session, refresh }: {
+  item: WorkItem; seat: SeatState; session: StudioSession; refresh: (includeConfig?: boolean) => void
+}) {
+  const { id, generation = 1, configVersion } = item
+  const { specialistId, seatRev } = seat
+  const key = JSON.stringify([id, generation, specialistId])
+  const [drafts, setDrafts] = session.seatDrafts
+  const draft = drafts.get(key) ?? {}
+  const update = (next: SeatDraft) => setDrafts(all => new Map(all).set(key, next))
+  const mode = draft.mode ?? seat.mode
+  const rolesHere = item.activeRuns?.filter(run => run.generation === generation && run.specialistId === specialistId)
+    .map(run => ({ work: '执行', audit: '复核', polish: '润色' })[run.role])
+  const apply = async () => {
+    if (!configVersion || draft.pending || !draft.mode) return
+    const attempt = draft.attempt ?? { id, expectedGeneration: generation, specialistId,
+      expectedSeatRev: seatRev, configVersion, mode, requestId: crypto.randomUUID() }
+    update({ mode, attempt, pending: true })
+    try {
+      const result = await api<SeatState>('api/kin/work/seat', attempt)
+      if (result?.specialistId !== specialistId || result.mode !== mode || !Number.isSafeInteger(result.seatRev)
+        || result.seatRev !== attempt.expectedSeatRev + 1) throw Error('未收到匹配的席位回执，请重试。')
+      update({ receipt: result })
+    } catch (error) {
+      const conflict = (error as { status?: number }).status === 409
+      update({ mode, attempt: conflict ? undefined : attempt,
+        error: conflict ? '席位设置有变，已保留你的选择。请刷新核对后重新确认。' : failure(error) })
+    } finally { refresh(true) }
+  }
+  return <section className="ks-seat">
+    <strong>{nameOf(specialistId)} · {rolesHere?.join('、') || '未派发'}</strong>
+    <span>当前 · {approvals[seat.mode]}</span>
+    {item.state === 'running' && configVersion !== undefined && <>
+      <div className="ks-row">
+        <select aria-label={nameOf(specialistId) + ' 席位权限'} value={mode} disabled={draft.pending}
+          onChange={e => update({ mode: e.target.value as ApprovalMode })}>
+          {Object.entries(approvals).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+        </select>
+        <button className="ks-btn ks-primary" disabled={draft.pending || (!draft.attempt && mode === seat.mode)}
+          onClick={apply}>{draft.pending ? '调整中…' : '确认调整'}</button>
+      </div>
+      {mode === 'yolo' && <small>全权执行可在工作区外操作。</small>}
+      {draft.error && <p className="ks-danger" role="alert">{draft.error}</p>}
+      {draft.receipt && draft.receipt.seatRev >= seatRev && <small role="status">已调整为{approvals[draft.receipt.mode]}</small>}
+    </>}
+  </section>
+}
+
+function Output({ item, runId }: { item: WorkItem; runId: string }) {
+  const [output, setOutput] = useState<WorkOutput>()
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState<string>()
+  const read = async () => {
+    if (loading) return
+    const offset = output?.nextOffset
+    setLoading(true)
+    setError(undefined)
+    try {
+      const page = await api<WorkOutput>('api/kin/work/output', { id: item.id,
+        expectedGeneration: item.generation ?? 1, runId, offset })
+      if (page?.runId !== runId || typeof page.text !== 'string' || !Number.isSafeInteger(page.codePoints))
+        throw Error('全文回执不完整')
+      const size = Array.from(page.text).length
+      const end = (offset ?? 0) + size
+      if (size > 4000 || end > page.codePoints || (output && page.codePoints !== output.codePoints)
+        || (end === page.codePoints ? page.nextOffset !== undefined : !size || page.nextOffset !== end))
+        throw Error('全文分页不完整')
+      setOutput({ ...page, text: (output?.text ?? '') + page.text })
+    } catch (reason) {
+      const status = (reason as { status?: number }).status
+      if (status && status < 500) setOutput(undefined)
+      setError('未能读取全文。' + failure(reason))
+    } finally { setLoading(false) }
+  }
+  return <div className="ks-output">
+    {output && <pre>{output.text}</pre>}
+    {error && <p className="ks-danger" role="alert">{error}</p>}
+    {(!output || output.nextOffset !== undefined) && <button className="ks-btn" disabled={loading} onClick={read}>
+      {loading ? '读取中…' : output ? '加载更多' : '查看全文'}
+    </button>}
+    {output && <button className="ks-btn" disabled={loading} onClick={() => setOutput(undefined)}>收起全文</button>}
+  </div>
+}
+
+function Timeline({ item, messages, resolve }: { item: WorkItem; messages: WorkRoomMessage[]; resolve: Resolve }) {
+  const events = messages.filter(m => m.generation === (item.generation ?? 1))
+  const rows: { event: WorkRoomMessage; count: number }[] = []
+  for (const event of events) {
+    const last = rows.at(-1)
+    if (last && event.kind === 'status' && !event.approval && last.event.kind === 'status' && !last.event.approval &&
+        last.event.runId === event.runId && last.event.specialistId === event.specialistId && last.event.message === event.message)
+      last.count++
+    else rows.push({ event, count: 1 })
+  }
+  const recent = item.recent
+  const missing = recent && recent.runId !== item.auditRunId && !events.some(e => e.seq === recent.seq)
+  return <>
+    {!!item.gateRejections && <p>本轮门禁已拒绝 {item.gateRejections} 次{item.awaitingAdjustment && ' · 待调整'}</p>}
+    {item.auditRunId && <section><strong>终审报告</strong><Output key={item.auditRunId} item={item} runId={item.auditRunId} /></section>}
+    {missing && recent.runId && resolve(recent.message) !== '（内容已撤回）' && <Output key={recent.runId} item={item} runId={recent.runId} />}
+    <details className="ks-timeline">
+      <summary>时间线 · {events.length} 条</summary>
+      {rows.map(({ event, count }) => {
+        const text = resolve(event.message)
+        const readable = !event.retracted && text !== '（内容已撤回）' && event.kind === 'speech' &&
+          !['master', 'owner', 'kin', 'kin-approver'].includes(event.specialistId) &&
+          (!event.seatOutcome || event.seatOutcome === 'ok') && event.runId !== item.auditRunId
+        return <div key={event.seq}>
+          <strong>{nameOf(event.specialistId)}</strong>
+          {event.timestamp && <time>{clock(event.timestamp)}</time>}
+          <p>{text}{count > 1 && <b> ×{count}</b>}</p>
+          {readable && <Output key={event.runId} item={item} runId={event.runId} />}
+        </div>
+      })}
+    </details>
+  </>
 }
 
 function groups(messages: WorkRoomMessage[]) {
@@ -633,73 +861,113 @@ function Feed({ id, profiles, messages, positions, resolve, warmth, children }: 
 
 const seenApprovals = new Set<string>()
 
-type ApprovalCard = Pick<WaitingApproval, 'id' | 'summary' | 'detail'> & { reason?: string }
 
-function firstApproval({ waiting, pendingApproval: legacy }: WorkItem): ApprovalCard | undefined {
-  const first = waiting?.[0]
-  if (!first) return legacy ? { id: legacy.id, summary: legacy.question, detail: legacy.fullDetail ?? legacy.detail } : undefined
-  const sameLegacy = legacy?.id === first.id ? legacy : undefined
-  const full = sameLegacy?.fullDetail
-  const extra = sameLegacy?.detail
-  const detail = full || first.detail || extra
-  const reason = extra && detail && extra.endsWith('\n' + detail) ? extra.slice(0, -detail.length - 1)
-    : extra && detail && !detail.includes(extra) && extra !== first.summary ? extra : undefined
-  return { ...first, detail, reason }
+type AskCard = {
+  id: string; kind: 'approval' | 'question'; summary: string; detail?: string; reason?: string
+  gate?: boolean; specialistId?: string; proposedMode?: ApprovalMode
+}
+type AskDraft = { text?: string; requestId?: string; pending?: AskCard; error?: string; receipt?: string }
+
+function cardsFor({ asks, waiting, pendingApproval: legacy }: WorkItem): AskCard[] {
+  const rows = asks ?? waiting?.map(a => ({ ...a, kind: 'approval' as const }))
+  if (!rows?.length && !asks && legacy) return [{ id: legacy.id, kind: 'approval', summary: legacy.question,
+    detail: legacy.fullDetail ?? legacy.detail }]
+  return (rows ?? []).map((row): AskCard => {
+    if (row.kind === 'question') return { ...row, id: row.askId, summary: row.question }
+    const same = legacy?.id === row.id ? legacy : undefined
+    const extra = same?.detail
+    const detail = same?.fullDetail || row.detail || extra
+    const reason = extra && detail && extra.endsWith('\n' + detail) ? extra.slice(0, -detail.length - 1)
+      : extra && detail && !detail.includes(extra) && extra !== row.summary ? extra : undefined
+    return { ...row, detail, reason, gate: row.tool === 'work_run_gate' }
+  })
 }
 
-function Approval({ item, question, resolve, refresh }: {
-  item: WorkItem; question?: ApprovalCard; resolve: Resolve; refresh: () => void
+function Approval({ item, asks, session, resolve, refresh, openSeats }: {
+  item: WorkItem; asks: AskCard[]; session: StudioSession; resolve: Resolve; refresh: () => void; openSeats: () => void
 }) {
-  const { generation = 1 } = item
-  const [pending, setPending] = useState<ApprovalCard>()
-  const [result, setResult] = useState<{ id: string; text: string; failed?: boolean }>()
+  const { id, generation = 1 } = item
+  const [answers, setAnswers] = session.answers
+  const key = (askId: string) => JSON.stringify([id, generation, askId])
+  const [selected, setSelected] = useState<string>()
+  const unresolved = asks.filter(a => !answers.get(key(a.id))?.receipt)
+  const question = unresolved.find(a => a.id === selected) ?? unresolved[0]
   const previous = useRef(question?.id)
-  const current = pending ?? question
+  const previousDraft = previous.current && answers.get(key(previous.current))
+  const current = (previousDraft && previousDraft.pending) || question
   const card = useRef<HTMLDivElement>(null)
-  useEffect(() => {
-    if (!question && previous.current && !pending) {
-      const id = previous.current
-      setResult(last => last?.id === id && !last.failed ? last : { id, text: '这次确认已失效' })
-    }
-    if (!pending) previous.current = question?.id
-  }, [question?.id, pending])
   useLayoutEffect(() => {
-    if (!current || seenApprovals.has(current.id) || !card.current) return
+    if (!current) return
+    previous.current = current.id
+    if (seenApprovals.has(current.id) || !card.current) return
     seenApprovals.add(current.id)
     if (!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
       card.current.animate?.([{ opacity: 0, transform: 'translateY(4px)' }, { opacity: 1, transform: 'translateY(0)' }],
         { duration: 160, easing: 'cubic-bezier(.23, 1, .32, 1)' })
     }
   }, [current?.id])
-  const answer = async (allow: boolean) => {
-    if (!question || pending) return
-    setPending(question)
-    setResult(undefined)
+  const adjusting = item.awaitingAdjustment || item.adjustment
+  const adjustment = adjusting && <div className="ks-adjust">门禁待调整 · 已拒绝 {item.gateRejections ?? 0} 次，等 Kin 修改方案</div>
+  if (!current) return <div className="ks-receipt" role="status">
+    {previousDraft ? previousDraft.receipt || previousDraft.error || '这次确认已失效' : previous.current && '这次确认已失效'}
+    {adjustment}
+  </div>
+  const askId = current.id
+  const draft = answers.get(key(askId)) ?? {}
+  const pending = !!draft.pending
+  const update = (next: AskDraft) => setAnswers(all => new Map(all).set(key(askId), next))
+  const text = draft.text?.trim()
+  const submit = async (allow?: boolean) => {
+    if (pending || (current.kind === 'question' ? !text : allow === undefined)) return
+    const requestId = draft.requestId ?? crypto.randomUUID()
+    const attempt = { text: draft.text, requestId }
+    update({ ...attempt, pending: current })
     try {
-      const res = await api<{ answered: boolean; allow: boolean }>('api/kin/work/answer',
-        { id: item.id, approvalId: question.id, expectedGeneration: generation, allow })
-      if (res?.answered !== true || res.allow !== allow) throw new Error('未收到与本次决定一致的审批回执。')
-      setResult({ id: question.id, text: allow ? '已允许这一次' : '已拒绝' })
+      if (current.kind === 'question') {
+        const body: OwnerReply = { id, expectedGeneration: generation, askId, requestId, text: text! }
+        const res = await api<{ accepted: boolean; askId: string }>('api/kin/work/reply', body)
+        if (res?.accepted !== true || res.askId !== askId) throw Error('未收到这道问题的答复回执。')
+        update({ receipt: '已答复 Kin' })
+      } else {
+        const res = await api<{ answered: boolean; allow: boolean }>('api/kin/work/answer',
+          { id, approvalId: askId, expectedGeneration: generation, allow })
+        if (res?.answered !== true || res.allow !== allow) throw Error('未收到与本次决定一致的审批回执。')
+        update({ receipt: allow ? '已允许这一次' : '已拒绝' })
+      }
     } catch (error) {
-      setResult({ id: question.id, failed: true, text: failure(error) })
-    } finally { setPending(undefined); refresh() }
+      update({ ...attempt, error: (error as { status?: number }).status === 409 ? '这项请求有变化，请刷新核对。' : failure(error) })
+    } finally { refresh() }
   }
-  if (!current || (current.id === result?.id && !result.failed)) {
-    return <div className="ks-receipt" role="status">{result?.text}</div>
-  }
+  const waitingRun = item.doing?.find(run => run.waits?.some(wait => wait.kind === 'permission' && wait.approvalId === askId))
+  const seat = seatOf(item, current.specialistId ?? waitingRun?.specialistId)
   return <div className="ks-approval-wrap">
-    <div className="ks-approval" key={current.id} role="alert" ref={card}>
-      <strong>{resolve(current.summary)}</strong>
+    {adjustment}
+    {unresolved.length > 1 && <div className="ks-ask-tabs" role="group" aria-label="待处理事项">
+      {unresolved.map((a, i) => <button key={a.id} className="ks-btn" disabled={pending} aria-pressed={a.id === askId}
+        onClick={() => setSelected(a.id)}>{i + 1} · {a.kind === 'question' ? '提问' : a.gate ? '门禁' : '审批'}</button>)}
+    </div>}
+    <div className="ks-approval" key={askId} role="alert" ref={card}>
+      <strong>{current.gate && '门禁审批 · '}{resolve(current.summary)}</strong>
       {current.reason && <p>{resolve(current.reason)}</p>}
       {current.detail && current.detail !== current.summary && <details className="ks-approve-detail">
         <summary>查看完整审批内容</summary>
         <pre>{resolve(current.detail)}</pre>
       </details>}
-      {result?.id === current.id && result.failed && <p>确认失败，可重试。{result.text}</p>}
-      <div className="ks-row">
-        <button className="ks-btn" disabled={!!pending} onClick={() => answer(false)}>拒绝</button>
-        <button className="ks-btn" disabled={!!pending} onClick={() => answer(true)}>{pending ? '处理中…' : '允许这一次'}</button>
-      </div>
+      {seat && !item.blind && <p>{nameOf(seat.specialistId)} · {approvals[seat.mode]}
+        {current.proposedMode && <button className="ks-btn" onClick={openSeats}>建议改为{approvals[current.proposedMode]} · 查看席位</button>}
+      </p>}
+      {draft.error && <p>{current.kind === 'question' ? '答复失败，可重试。' : '确认失败，可重试。'}{draft.error}</p>}
+      {current.kind === 'question' ? <>
+        <textarea rows={2} aria-label="回答 Kin" placeholder="写下你的答复…" value={draft.text ?? ''} disabled={pending}
+          onChange={e => update({ text: e.target.value })} />
+        <div className="ks-row">
+          {current.proposedMode && <span>文字答复不会更改权限。</span>}
+          <button className="ks-btn" disabled={pending || !text} onClick={() => submit()}>{pending ? '处理中…' : '发送答复'}</button>
+        </div>
+      </> : <div className="ks-row">
+        <button className="ks-btn" disabled={pending} onClick={() => submit(false)}>拒绝</button>
+        <button className="ks-btn" disabled={pending} onClick={() => submit(true)}>{pending ? '处理中…' : '允许这一次'}</button>
+      </div>}
     </div>
   </div>
 }
@@ -747,23 +1015,21 @@ function Composer({ item, experts, profiles, warmth, session, refresh }: {
   const send = async () => {
     if (disabled) return
     const text = draft.message.trim()
-    const signature = JSON.stringify([text, target?.id ?? '', generation, human])
-    const attempt = draft.attempt?.signature === signature ? draft.attempt : { requestId: crypto.randomUUID(), signature }
+    const attempt = tellAttempt({ ...item, generation }, text, target?.id, human, draft.attempt)
     const { requestId } = attempt
     update({ ...draft, attempt, sending: true, error: undefined })
     setAnchor(undefined)
     try {
-      const res = await api<{ sent: boolean }>('api/kin/work/tell', { id, text, target: target?.id,
-        structuredTarget: true, expectedGeneration: generation, approveHuman: human, requestId })
+      const res = await api<{ sent: boolean }>('api/kin/work/tell', attempt.body)
       if (res?.sent !== true) throw new Error('未收到发送回执，已保留草稿。请核对任务进度后重试。')
       update({ message: '' }, requestId)
       refresh()
     } catch (reason) {
-      const conflict = (reason as { status?: number }).status === 409 || /generation-conflict|\b409\b/.test(failure(reason))
+      const conflict = (reason as { status?: number }).status === 409
       const detail = failure(reason)
-      const error = detail === 'approval-mode-changed' ? '审批方式已变更，请核对后再发送。'
-        : conflict ? '任务已换轮或配置已变更，请核对后重试。' + (detail === 'generation-conflict' ? '' : detail) : detail
-      update({ ...draft, attempt, sending: false, error }, requestId)
+      const error = detail === 'approval-mode-changed' ? '审批方式已变更，请刷新核对后再发送。'
+        : conflict ? '任务已换轮或配置已变更，请刷新核对后重新发送。' + (detail === 'generation-conflict' ? '' : detail) : detail
+      update({ ...draft, attempt: conflict ? undefined : attempt, sending: false, error }, requestId)
       refresh(true)
     }
   }
@@ -791,7 +1057,7 @@ function Composer({ item, experts, profiles, warmth, session, refresh }: {
         {draft.target && <button className="ks-btn ks-chip" disabled={busy} onClick={() => { change(draft.message); box.current?.focus() }}
           aria-label="移除收件人">
           <SpecialistLogo id={draft.target} backend={target?.backend} model={target?.model} size={16} />
-          @{recipientName(draft.target)} <Close size={13} />
+          @{recipientName(draft.target)} {target && item.seatStates && approvals[target.approvalMode ?? 'auto']} <Close size={13} />
         </button>}
         <div className="ks-row">
           {!!recipients.length && <button className="ks-btn" disabled={busy} aria-label="选择收件人" aria-expanded={open}

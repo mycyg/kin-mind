@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, opendirSync,
+import { chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync, readdirSync,
   readSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join, matchesGlob, relative, sep } from 'node:path'
@@ -17,7 +17,13 @@ export interface HostFindOptions {
 }
 export interface HostFindHit { path: string; name: string; bytes: number; mtimeMs: number }
 type HostContext = { mode: KinHostReadAccess; watchRoots: readonly string[]; dataDir: string }
-type StageContext = { inputsDir: string; workId: string }
+export interface StageContext {
+  inputsDir: string
+  workId: string
+  sourceIds?: readonly string[]
+  onMaterialChange?: (change: MaterialChange) => void
+  ownership?: (name: string) => ManagedMaterial | undefined
+}
 const MiB = 1024 * 1024
 
 const secretNames = new Set(['.ssh', '.aws', '.gnupg', '.kube', '.password-store', '.kin-sensitive',
@@ -178,10 +184,10 @@ const stagedName = z.string().refine(name => !/[\\\x00-\x1f]/.test(name) &&
   'invalid-staged-name')
 const entrySchema = z.strictObject({
   name: stagedName, bytes: z.number().int().nonnegative().max(25 * MiB), sha256: z.string().regex(/^[a-f0-9]{64}$/),
-  stagedAt: z.iso.datetime(), note: z.string().optional(),
+  revision: z.number().int().positive().optional(), stagedAt: z.iso.datetime(), note: z.string().optional(),
 })
 const manifestSchema = z.strictObject({
-  workId: internalId, inputsDir: z.string().startsWith('/'), entries: z.array(entrySchema).max(64),
+  revision: z.number().int().nonnegative().optional(), workId: internalId, inputsDir: z.string().startsWith('/'), entries: z.array(entrySchema).max(64),
 }).refine(({ entries }) => new Set(entries.map(e => fold(e.name))).size === entries.length &&
   entries.reduce((total, e) => total + e.bytes, 0) <= 100 * MiB, 'staged-input-limit')
 export type StagedManifestEntry = z.infer<typeof entrySchema>
@@ -204,26 +210,6 @@ function writeAtomic(dir: string, path: string, bytes: Buffer, mode: number) {
   } finally { rmSync(temp, { force: true }) }
 }
 
-function stageBytes(name: string, bytes: Buffer, note: string | undefined, ctx: StageContext): StagedManifestEntry {
-  stagedName.parse(name)
-  const dir = canonicalPath(ctx.inputsDir)
-  if (dir !== expandRootPath(ctx.inputsDir) || !lstatSync(dir).isDirectory()) throw Error('invalid-inputs-dir')
-  const file = join(dir, 'MANIFEST.json')
-  const prior = readInputsManifest(dir)
-  if (prior ? prior.workId !== ctx.workId : lstatSync(file, { throwIfNoEntry: false }))
-    throw Error('invalid-inputs-manifest')
-  const entry = { name, bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'),
-    stagedAt: new Date().toISOString(), ...(note !== undefined && { note }) }
-  const entries = (prior?.entries ?? []).filter(e => fold(e.name) !== fold(name))
-  const manifest = manifestSchema.parse({ inputsDir: dir, workId: ctx.workId, entries: [...entries, entry] })
-  const path = join(dir, name)
-  if (canonicalPath(path) !== path) throw Error('invalid-staged-path')
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
-  writeAtomic(dir, path, bytes, 0o444)
-  writeAtomic(dir, file, Buffer.from(JSON.stringify(manifest)), 0o644)
-  return entry
-}
-
 export function stageHostFile(args: { sourcePath: string; targetName?: string; note?: string },
   ctx: HostContext & StageContext): StagedManifestEntry {
   const { bytes } = readHostBytes(args.sourcePath, ctx, 25 * MiB)
@@ -234,4 +220,215 @@ export function stageHostFile(args: { sourcePath: string; targetName?: string; n
 export function stageNoteFile(args: { filename: string; content: string; note?: string }, ctx: StageContext): StagedManifestEntry {
   if (Buffer.byteLength(args.content, 'utf8') > 512 * 1024) throw Error('staged-note-too-large')
   return stageBytes(args.filename, Buffer.from(args.content, 'utf8'), args.note, ctx)
+}
+
+// These receipts belong to the host. Only revision numbers go into MANIFEST.json.
+export interface ManagedMaterial {
+  inputsDir: string
+  workId: string
+  dirId: string
+  name: string
+  revision: number
+  fileId: string
+  sourceIds: string[]
+}
+export type MaterialChange = ManagedMaterial & (
+  | { phase: 'pending'; temp: string; entry: StagedManifestEntry; previousId?: string }
+  | { phase: 'committed' | 'removed' }
+)
+type PendingMaterial = Extract<MaterialChange, { phase: 'pending' }>
+const changing = new Set<string>()
+function serial<T>(dir: string, change: () => T): T {
+  if (changing.has(dir)) throw Error('material-change-in-progress')
+  changing.add(dir)
+  try { return change() }
+  finally { changing.delete(dir) }
+}
+
+function identity(path: string, directory = false) {
+  const stat = lstatSync(path, { bigint: true, throwIfNoEntry: false })
+  if (!stat) return undefined
+  if (directory ? !stat.isDirectory() : !stat.isFile() || stat.nlink !== 1n) throw Error('material-ownership-conflict')
+  return [stat.dev, stat.ino, stat.birthtimeNs, ...(directory ? [] : [stat.mtimeNs, stat.size])].join('-')
+}
+
+function checkedManifest(dir: string, workId: string) {
+  if (canonicalPath(dir) !== dir || !identity(dir, true)) throw Error('invalid-inputs-dir')
+  const manifest = readState(join(dir, 'MANIFEST.json'), manifestSchema, null)
+  if (manifest && (manifest.inputsDir !== dir || manifest.workId !== workId)) throw Error('invalid-inputs-manifest')
+  return manifest ?? manifestSchema.parse({ inputsDir: dir, workId, entries: [] })
+}
+function saveManifest(manifest: StagedManifest) {
+  const dir = manifest.inputsDir
+  writeAtomic(dir, join(dir, 'MANIFEST.json'), Buffer.from(JSON.stringify(manifest)), 0o644)
+}
+function materialPath(dir: string, name: string) {
+  const path = join(dir, stagedName.parse(name))
+  if (canonicalPath(path) !== path) throw Error('invalid-staged-path')
+  return path
+}
+export function materialRevision(inputsDir: string) {
+  const manifest = readInputsManifest(inputsDir)
+  if (!manifest && lstatSync(join(inputsDir, 'MANIFEST.json'), { throwIfNoEntry: false }))
+    throw Error('invalid-inputs-manifest')
+  return manifest?.revision ?? 0
+}
+
+function replacement(prior: StagedManifest, entry: StagedManifestEntry) {
+  const entries = prior.entries.filter(e => fold(e.name) !== fold(entry.name))
+  return manifestSchema.parse({ ...prior, revision: entry.revision, entries: [...entries, entry] })
+}
+
+function finishReplacement(pending: PendingMaterial, notify?: StageContext['onMaterialChange']) {
+  const { phase, temp, entry, previousId, ...owner } = pending
+  const { inputsDir: dir, workId, name, revision, fileId } = owner
+  const prior = checkedManifest(dir, workId)
+  if (identity(dir, true) !== owner.dirId || entry.name !== name || entry.revision !== revision ||
+    !/^\.[a-f0-9-]{36}$/.test(temp)) throw Error('material-ownership-conflict')
+  const path = materialPath(dir, name), staged = join(dir, temp)
+  const current = identity(path)
+  if ((prior.revision ?? 0) === revision - 1) {
+    const next = replacement(prior, entry)
+    const ready = identity(staged)
+    if (ready) {
+      if (ready !== fileId || current !== previousId) throw Error('material-ownership-conflict')
+      renameSync(staged, path)
+    } else if (current !== fileId) throw Error('material-replacement-missing')
+    saveManifest(next)
+  } else if (current !== fileId || !prior.entries.some(e => e.name === name && e.revision === revision))
+    throw Error('material-revision-conflict')
+  notify?.({ ...owner, phase: 'committed' })
+  return owner
+}
+
+/** Replay the host's pending receipt on either side of the file rename. */
+export function recoverMaterialChange(pending: PendingMaterial, notify?: StageContext['onMaterialChange']) {
+  return serial(pending.inputsDir, () => finishReplacement(pending, notify))
+}
+
+function stageBytes(name: string, bytes: Buffer, note: string | undefined, ctx: StageContext): StagedManifestEntry {
+  stagedName.parse(name)
+  const dir = canonicalPath(ctx.inputsDir)
+  if (dir !== expandRootPath(ctx.inputsDir)) throw Error('invalid-inputs-dir')
+  return serial(dir, () => {
+    const prior = checkedManifest(dir, ctx.workId)
+    const old = prior.entries.find(e => fold(e.name) === fold(name))
+    // Use the stored spelling on both case-sensitive and case-insensitive volumes.
+    name = old?.name ?? name
+    const revision = (prior.revision ?? 0) + 1
+    const entry = { name, revision, bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'),
+      stagedAt: new Date().toISOString(), ...(note !== undefined && { note }) }
+    replacement(prior, entry)
+    const path = materialPath(dir, name)
+    const previousId = identity(path)
+    const owned = ctx.ownership?.(name)
+    if ((previousId && !old) || (owned && (owned.inputsDir !== dir || owned.workId !== ctx.workId ||
+      owned.revision !== old?.revision || owned.fileId !== previousId || owned.dirId !== identity(dir, true))))
+      throw Error('material-ownership-conflict')
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
+    const temp = '.' + randomUUID(), staged = join(dir, temp)
+    let pending: PendingMaterial
+    try {
+      writeFileSync(staged, bytes, { flag: 'wx', mode: 0o444, flush: true })
+      pending = { phase: 'pending', inputsDir: dir, dirId: identity(dir, true)!, workId: ctx.workId,
+        name, revision, temp, entry, previousId, fileId: identity(staged)!, sourceIds: [...new Set(ctx.sourceIds)] }
+      ctx.onMaterialChange?.(pending)
+    } catch (error) { rmSync(staged, { force: true }); throw error }
+    try { finishReplacement(pending, ctx.onMaterialChange) }
+    finally { if (!ctx.onMaterialChange) rmSync(staged, { force: true }) }
+    return entry
+  })
+}
+
+export function removeManagedMaterial(owner: ManagedMaterial, notify?: StageContext['onMaterialChange']) {
+  const { inputsDir: dir, name, revision } = owner
+  return serial(dir, () => {
+    const complete = (superseded = false) => {
+      notify?.({ ...owner, phase: 'removed' })
+      return { cleanup: 'complete' as const, revision, superseded }
+    }
+    if (!identity(dir, true)) return complete()
+    if (identity(dir, true) !== owner.dirId) throw Error('material-ownership-conflict')
+    const manifest = checkedManifest(dir, owner.workId)
+    const entry = manifest.entries.find(e => e.name === name)
+    const path = materialPath(dir, name)
+    const current = identity(path)
+    if (entry?.revision !== revision) {
+      if (entry?.revision && entry.revision > revision && current !== owner.fileId) return complete(true)
+      if (!entry && !current) return complete()
+      throw Error('material-revision-conflict')
+    }
+    if (current && current !== owner.fileId) throw Error('material-ownership-conflict')
+    if (current) rmSync(path)
+    saveManifest({ ...manifest, revision: (manifest.revision ?? 0) + 1, entries: manifest.entries.filter(e => e !== entry) })
+    return complete()
+  })
+}
+
+export function freezeMaterials(ctx: StageContext) {
+  const dir = canonicalPath(ctx.inputsDir)
+  return serial(dir, () => {
+    const manifest = checkedManifest(dir, ctx.workId)
+    const sources = new Set(ctx.sourceIds)
+    const files = manifest.entries.map(entry => {
+      const path = materialPath(dir, entry.name)
+      const owner = ctx.ownership?.(entry.name)
+      const id = identity(path)
+      if (!id || (owner && (owner.revision !== entry.revision || owner.fileId !== id ||
+        owner.inputsDir !== dir || owner.workId !== ctx.workId || owner.dirId !== identity(dir, true))))
+        throw Error('material-unavailable: ' + entry.name)
+      const bytes = readFileSync(path)
+      if (bytes.length !== entry.bytes || createHash('sha256').update(bytes).digest('hex') !== entry.sha256)
+        throw Error('material-changed: ' + entry.name)
+      for (const source of owner?.sourceIds ?? []) sources.add(source)
+      return { entry, bytes }
+    })
+    return { revision: manifest.revision ?? 0, files, sourceIds: [...sources] }
+  })
+}
+
+export interface ManagedInputsDir {
+  inputsDir: string
+  dirId: string
+  runId: string
+  revision: number
+  sourceIds: string[]
+}
+type FrozenMaterials = ReturnType<typeof freezeMaterials>
+
+/** Supply a fresh directory from ensureInputsDir, never the shared Work inputs directory. */
+export function copyFrozenInputs(frozen: FrozenMaterials, runId: string, inputsDir: string,
+  onManagedDir?: (owner: ManagedInputsDir) => void) {
+  const dir = canonicalPath(inputsDir)
+  if (dir !== inputsDir || basename(dir) !== internalId.parse(runId) || readdirSync(dir).length)
+    throw Error('invalid-run-inputs-dir')
+  const owner = { inputsDir: dir, dirId: identity(dir, true)!, runId, revision: frozen.revision,
+    sourceIds: [...frozen.sourceIds] }
+  try {
+    onManagedDir?.(owner)
+    for (const { entry, bytes } of frozen.files) {
+      const path = materialPath(dir, entry.name)
+      mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
+      writeAtomic(dir, path, bytes, 0o444)
+    }
+    const names = frozen.files.map(f => f.entry.name)
+    return { owner, workspaceRoot: dir, cwd: dir, readableRoots: [dir], files: names }
+  } catch (error) { removeManagedInputsDir(owner); throw error }
+}
+
+export function stageRunInputs(frozen: FrozenMaterials, runId: string, externalWorkRoot: string,
+  dataDir: string, onManagedDir?: (owner: ManagedInputsDir) => void) {
+  if (lstatSync(inputsDirFor(externalWorkRoot, runId), { throwIfNoEntry: false })) throw Error('run-inputs-dir-exists')
+  return copyFrozenInputs(frozen, runId, ensureInputsDir(externalWorkRoot, runId, dataDir), onManagedDir)
+}
+
+export function removeManagedInputsDir(owner: ManagedInputsDir) {
+  const { inputsDir: dir, dirId, runId } = owner
+  const current = identity(dir, true)
+  if (current) {
+    if (canonicalPath(dir) !== dir || current !== dirId || basename(dir) !== internalId.parse(runId))
+      throw Error('run-inputs-ownership-conflict')
+    rmSync(dir, { recursive: true })
+  }
+  return { cleanup: 'complete' as const, runId }
 }

@@ -66,7 +66,7 @@ CODE_VALUES = {"role": frozenset({"user", "assistant", "system", "tool", "develo
 # The files of the directory that carry words, beside `result-N.json`, one an attempt.
 FILES = ("input.json", "continuation.json", "checkpoint.json", "receipt.json",
          "computer-observations.json", "computer-use-observations.json", "web-observations.json",
-         "computer-reader.json")
+         "computer-reader.json", "wechat-observations.json")
 RESULTS = "result-*.json"
 # The text of each page the web reader fetched: text whole, never a structure of ours.
 PAGES = "web-content/*.txt"
@@ -74,6 +74,7 @@ PAGES = "web-content/*.txt"
 LEFT = ("*.tmp", "web-content/*.tmp")
 # Written once the directory has lost its words, so that a later sweep passes it by.
 MARKER = "words-removed.json"
+MARKER_VERSION = 2
 # A settled run keeps only its conclusion -- the receipt and the marker -- once its words have been
 # gone this many days; everything else of its directory moves into the owner's Trash.
 KEEP_DAYS = 7
@@ -104,7 +105,7 @@ def keys_of(value, found=None):
     return found
 
 
-def without_words(value):
+def without_words(value, *, observation=False):
     """`value` with every string that does not name or classify something replaced by ERASED; its
     keys, numbers, booleans and nulls as they were."""
     keys = frozenset(keys_of(value))
@@ -115,6 +116,8 @@ def without_words(value):
         if isinstance(item, list):
             return [walk(inner, key) for inner in item]
         if isinstance(item, str):
+            if observation and key in {"title", "excerpt", "snippet", "text", "summary", "body"}:
+                return ERASED
             return item if kept(item, key, keys) else ERASED
         return item
 
@@ -139,7 +142,7 @@ def scrub_file(path, *, whole=False):
             return False
         left = ERASED
     else:
-        left = without_words(value)
+        left = without_words(value, observation=path.name == "wechat-observations.json")
         if left == value:
             return False
     atomic_write(path, dumps(left))
@@ -156,9 +159,17 @@ def scrub(directory, *, state=None):
     for pattern in (RESULTS, *LEFT):
         changed += [str(path.relative_to(directory)) for path in sorted(directory.glob(pattern)) if scrub_file(path)]
     changed += [str(path.relative_to(directory)) for path in sorted(directory.glob(PAGES)) if scrub_file(path, whole=True)]
-    atomic_write(directory / MARKER, dumps({"state": state if isinstance(state, str) and kept(state, "state") else None,
+    atomic_write(directory / MARKER, dumps({"version": MARKER_VERSION, "state": state if isinstance(state, str) and kept(state, "state") else None,
                                            "files": sorted(changed)}))
     return changed
+
+
+def complete(directory):
+    try:
+        marker = json.loads((directory / MARKER).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(marker, dict) and marker.get("version") == MARKER_VERSION
 
 
 def sweep(root, settled):
@@ -171,8 +182,10 @@ def sweep(root, settled):
         return []
     done = []
     for directory in sorted(root.iterdir()):
-        if directory.name in settled and directory.is_dir() and not (directory / MARKER).exists():
+        if directory.name in settled and directory.is_dir() and not directory.is_symlink():
             try:
+                if complete(directory):
+                    continue
                 scrub(directory, state=settled[directory.name])
             except OSError:
                 continue
@@ -210,7 +223,7 @@ def archive(root, settled, *, days=KEEP_DAYS, now=None, trash=None):
     for directory in sorted(root.iterdir()):
         marker = directory / MARKER
         try:
-            if directory.name not in settled or not marker.is_file() or marker.stat().st_mtime > now - days * 86400:
+            if directory.name not in settled or not complete(directory) or marker.stat().st_mtime > now - days * 86400:
                 continue
             rest = [path for path in directory.iterdir() if path.name not in CONCLUSION]
             if not rest:
@@ -231,7 +244,15 @@ def erased_runs(conn, ids):
     their words once it has committed. A run names its directory as `workdir`; one still running
     settles its own (Explorations.run), and one that names none is found by the host's sweep at its
     next start (OPS-03)."""
-    from .erasure import mentions
+    from .erasure import cites, mentions, _field_cites
+
+    def depends_on(value):
+        if isinstance(value, list):
+            return any(depends_on(item) for item in value)
+        if isinstance(value, dict):
+            return (cites(value, ids) or any(_field_cites(value, key, ids) for key in value)
+                    or any(depends_on(item) for item in value.values()))
+        return False
 
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mind_explorations'").fetchone():
         return {}
@@ -240,10 +261,14 @@ def erased_runs(conn, ids):
         if row["state"] == "running":
             continue
         try:
-            workdir = json.loads(row["data"]).get("workdir")
+            data = json.loads(row["data"])
+            if not depends_on(data):
+                continue
+            workdir = data.get("workdir")
         except (ValueError, AttributeError):
             continue
-        if isinstance(workdir, str) and Path(workdir).name == row["id"]:
+        if (isinstance(workdir, str) and Path(workdir).name == row["id"]
+                and Path(workdir).is_dir() and not Path(workdir).is_symlink() and not complete(Path(workdir))):
             found[workdir] = row["state"]
     return found
 
@@ -254,8 +279,9 @@ def sweep_erased(found):
     done = []
     for workdir, state in sorted(found.items()):
         directory = Path(workdir)
-        try:
-            done += sweep(directory.parent, {directory.name: state})
-        except OSError:
-            continue
+        if directory.is_symlink():
+            raise OSError("Exploration directory was replaced")
+        if not complete(directory):
+            scrub(directory, state=state)
+            done.append(directory.name)
     return done

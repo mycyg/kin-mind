@@ -1,8 +1,9 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { accessSync, chmodSync, constants, copyFileSync, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import { accessSync, chmodSync, constants, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, readlinkSync, rmSync, symlinkSync, unlinkSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { delimiter, dirname, isAbsolute, join } from 'node:path'
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { setTimeout as sleep } from 'node:timers/promises'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-tools'
@@ -13,9 +14,10 @@ import { setApprovalPolicy } from '@deepseek-ai/dsh-user-approval'
 import type { Writable } from 'node:stream'
 import type { SandboxPolicy, ConfinedArgv, SandboxBackendDescription } from '@deepseek-ai/dsh-sandbox'
 import { z } from 'zod'
-import { internalId, type Backend, type OrchestratorConfig, type SpecialistProfile } from './orchestrator-config.js'
+import type { ParkControl } from './swarm-contracts.js'
+import { internalId, type ApprovalMode, type Backend, type OrchestratorConfig, type SpecialistProfile } from './orchestrator-config.js'
 import { canonicalPath, checkEffectiveWritableRootOverlap, guardedPath, inside, intersects, readState, saveState,
-  workspaceCoordinator, type ExecutionBoundary, type WorkspaceCoordinator } from './workspace.js'
+  workspaceCoordinator, type ExecutionBoundary, type LockOptions, type WorkspaceCoordinator } from './workspace.js'
 
 export const isExternalExecDisabled = () => process.env.KIN_SWARM_DISABLE_EXTERNAL_EXEC === '1'
 function assertOnline() {
@@ -147,12 +149,47 @@ export async function confine(sandbox: Sandbox, argv: string[], boundary: Execut
       'Library/Application Support/antigravity', 'Library/Application Support/Antigravity', 'Library/Keychains', '.local/bin', '.config'] : []
   const allowed = new Set([workspaceRoot, ...boundary.readableRoots.map(canonicalPath),
     ...runtime.map(name => join(home, name))])
-  if (runtimeWritableDir) allowed.add(canonicalPath(runtimeWritableDir))
+  if (runtimeWritableDir) {
+    allowed.add(canonicalPath(runtimeWritableDir))
+    const login = join(runtimeWritableDir, 'auth.json')
+    if (backend === 'codex-cli' && existsSync(login)) allowed.add(realpathSync(login))
+  }
+  if (backend === 'claude-cli' && typeof process.getuid === 'function') {
+    const claudeTmp = join(canonicalPath('/tmp'), 'claude-' + process.getuid())
+    allowed.add(claudeTmp)
+    scratchRule += ' (allow file-write* (subpath ' + JSON.stringify(claudeTmp) + '))'
+  }
+  const addNodePrefix = (binPath: string) => {
+    const real = realpathSync(binPath)
+    allowed.add(real)
+    const dir = dirname(real)
+    const prefix = basename(dir) === 'bin' ? dirname(dir) : dir
+    if (inside(prefix, home) && prefix !== home) allowed.add(prefix)
+  }
+  if (backend && argv.some(arg => arg.includes('kin-swarm-mcp.mjs'))) {
+    const script = join(dirname(fileURLToPath(import.meta.resolve('dsh-kin/package.json'))), 'scripts/kin-swarm-mcp.mjs')
+    if (argv.some(arg => arg === process.execPath || arg.includes(JSON.stringify(process.execPath)))) addNodePrefix(process.execPath)
+    if (argv.some(arg => arg === script || arg.includes(JSON.stringify(script)))) allowed.add(realpathSync(script))
+  }
   const executable = argv[0] && executablePath(resolveCliExecutable(argv[0]))
-  if (executable && (inside(executable, home) || [...tempRoots].some(root => inside(executable, root)))) {
+  if (executable) {
     const parent = dirname(executable)
     // A temporary script or a shell executable does not authorize its siblings.
-    allowed.add(runtime.length && inside(parent, home) && parent !== home ? parent : executable)
+    if (runtime.length && inside(parent, home) && parent !== home) {
+      allowed.add(parent)
+      if (basename(parent) === 'bin') {
+        const pkg = dirname(parent)
+        if (inside(pkg, home) && pkg !== home) allowed.add(pkg)
+      }
+      const nm = executable.indexOf('/lib/node_modules/')
+      if (nm > 0) {
+        const prefix = executable.slice(0, nm)
+        if (inside(prefix, home) && prefix !== home) allowed.add(prefix)
+      }
+      if (backend === 'codex-cli') addNodePrefix(process.execPath)
+    } else {
+      allowed.add(executable)
+    }
   }
   for (const root of allowed) {
     if (intersects(root, data) && !(exemptChild && inside(root, workspaceRoot))) continue
@@ -179,7 +216,7 @@ export async function confine(sandbox: Sandbox, argv: string[], boundary: Execut
 }
 
 const processSchema = z.strictObject({
-  workId: internalId, runId: internalId, workspaceRoot: z.string().startsWith('/'),
+  workId: internalId, runId: internalId, generation: z.number().int().nonnegative().optional(), workspaceRoot: z.string().startsWith('/'),
   pid: z.number().int().min(2).nullable(), pgid: z.number().int().min(2).nullable(), startTime: z.string().min(1).nullable(),
   state: z.enum(['starting', 'running', 'recovery-conflict']),
 }).refine(p => p.pid === p.pgid && (p.pid ? !!p.startTime : !p.startTime && p.state !== 'running'))
@@ -211,16 +248,24 @@ function killGroup(pgid: number) {
 
 async function terminate(p: ActiveProc, liveHandle: boolean) {
   if (!p.pgid || !p.pid || !p.startTime) throw Error('recovery-conflict')
-  const members = group(p.pgid)
-  if (!members.length) return
-  const leader = members.find(m => m.pid === p.pid)
-  if (leader ? leader.startTime !== p.startTime : !liveHandle) throw Error('recovery-conflict')
-  killGroup(p.pgid)
-  for (let i = 0; i < 40; i++) {
-    if (!group(p.pgid).length) return
-    await sleep(50)
+  let denied: unknown
+  for (let i = 0; i <= 40; i++) {
+    const members = group(p.pgid)
+    if (!members.length) return
+    const leader = members.find(m => m.pid === p.pid)
+    if (leader ? leader.startTime !== p.startTime : !liveHandle && !i) throw Error('recovery-conflict')
+    // A child may finish forking as its parent receives the first group signal.
+    if (!i || (liveHandle && !leader && !denied)) {
+      try { killGroup(p.pgid) }
+      catch (error) {
+        // A group in the middle of exiting can refuse signals. Only an empty group confirms exit.
+        if ((error as NodeJS.ErrnoException).code !== 'EPERM') throw error
+        denied = error
+      }
+    }
+    if (i < 40) await sleep(50)
   }
-  throw Error('recovery-conflict')
+  throw Error('recovery-conflict', { cause: denied })
 }
 
 export type Health = 'queued' | 'starting' | 'running' | 'silent' | 'stalled' | 'rate-limited' | 'auth-required' |
@@ -235,10 +280,18 @@ export function childEnvironment(env: NodeJS.ProcessEnv, backend?: Backend) {
   const extra = backend === 'codex-cli' ? /^(?:CODEX|OPENAI)_/
     : backend === 'claude-cli' ? /^(?:CLAUDE|ANTHROPIC)_/
     : backend === 'agy-cli' ? /^(?:AGY|ANTIGRAVITY|GEMINI|GOOGLE|CLOUD)_/ : undefined
-  return Object.fromEntries(Object.entries(env).filter(([key]) => base.test(key) || extra?.test(key)))
+  return Object.fromEntries(Object.entries(env).filter((pair): pair is [string, string] =>
+    pair[1] !== undefined && (base.test(pair[0]) || !!extra?.test(pair[0]))))
 }
 
-export interface CliRequest {
+interface LaunchChanges { argv?: string[]; env?: Record<string, string>; revoke: () => void }
+export interface CliRequest extends LockOptions {
+  generation?: number
+  approvedMode?: ApprovalMode
+  purpose?: 'specialist' | 'audit' | 'polish' | 'diagnostic' | 'clean' | 'command' | 'blind' | 'opinion' | 'gate-audit' | 'ordinary'
+  onParkControl?: (control: ParkControl) => void
+  prepareLaunch?: (ctx: { argv: string[]; env: Record<string, string>; cwd: string; boundary: ExecutionBoundary;
+    backend: Backend; approvedMode?: ApprovalMode }) => Promise<LaunchChanges | undefined> | LaunchChanges | undefined
   backend?: Backend
   workId: string
   runId: string
@@ -373,14 +426,19 @@ export function safeDiagnosticWarning(signal: AbortSignal) {
 function createIsolatedCodexHome() {
   const dir = canonicalPath(mkdtempSync(join(tmpdir(), 'kin-codex-home-')))
   chmodSync(dir, 0o700)
-  const sourceHome = process.env.CODEX_HOME || join(homedir(), '.codex')
-  const auth = join(sourceHome, 'auth.json')
-  if (existsSync(auth)) {
-    const target = join(dir, 'auth.json')
-    copyFileSync(auth, target)
-    chmodSync(target, 0o600)
-  }
   return dir
+}
+
+function syncCodexLogin(dir: string) {
+  if (!lstatSync(dir).isDirectory() || realpathSync(dir) !== dir) throw Error('invalid-codex-home')
+  const source = resolve(process.env.CODEX_HOME || join(homedir(), '.codex'), 'auth.json')
+  const dest = join(dir, 'auth.json')
+  if (canonicalPath(dirname(source)) === dir) throw Error('invalid-codex-home')
+  const current = lstatSync(dest, { throwIfNoEntry: false })
+  const loggedIn = existsSync(source)
+  if (current?.isSymbolicLink() && loggedIn && readlinkSync(dest) === source) return
+  if (current) unlinkSync(dest)
+  if (loggedIn) symlinkSync(source, dest)
 }
 
 const activeCodexHomes = new Set<string>()
@@ -408,19 +466,22 @@ export class HostProcessRunner {
     this.codexHomes.delete(workId)
     untrackCodexHome(dir)
   }
-  private prepareCodexHome(spec: { workId: string; ephemeral: boolean }) {
-    if (spec.ephemeral) {
-      const dir = createIsolatedCodexHome()
-      trackCodexHome(dir)
-      return { dir, cleanup: () => untrackCodexHome(dir) }
-    }
-    let dir = this.codexHomes.get(spec.workId)
+  prepareCodexHome({ workId, ephemeral }: { workId: string; ephemeral: boolean }) {
+    let dir = ephemeral ? undefined : this.codexHomes.get(workId)
     if (!dir || !existsSync(dir)) {
       dir = createIsolatedCodexHome()
       trackCodexHome(dir)
-      this.codexHomes.set(spec.workId, dir)
+      if (!ephemeral) this.codexHomes.set(workId, dir)
     }
-    return { dir, cleanup: () => {} }
+    try { syncCodexLogin(dir) }
+    catch (error) {
+      if (ephemeral) untrackCodexHome(dir)
+      throw error
+    }
+    return { dir, cleanup: () => {
+      if (ephemeral) untrackCodexHome(dir)
+      else if (existsSync(dir)) syncCodexLogin(dir)
+    } }
   }
   private record(p: ActiveProc, remove = false) {
     const list = readActiveProcsStrict(this.dataDir).filter(r => r.runId !== p.runId)
@@ -436,118 +497,195 @@ export class HostProcessRunner {
     if (readActiveProcsStrict(this.dataDir).some(p => intersects(p.workspaceRoot, canonicalPath(root)))) throw Error('writer-active')
   }
   async recover() {
+    const failures: unknown[] = []
     for (const p of readActiveProcsStrict(this.dataDir)) {
       try { await terminate(p, false); this.record(p, true) }
-      catch (error) { this.conflict(p, error) }
+      catch (error) {
+        this.locks.quarantine(p.workspaceRoot)
+        this.record({ ...p, state: 'recovery-conflict' })
+        failures.push(error)
+      }
     }
+    if (failures.length) throw new AggregateError(failures, 'recovery-conflict')
   }
-  async [launch](req: CliRequest): Promise<ProcessResult> {
+  async [launch](req: CliRequest, env: Record<string, string>, revoke: () => void): Promise<ProcessResult> {
     const { signal, boundary, runId, workId, onHealth } = req
     const workspaceRoot = canonicalPath(boundary.workspaceRoot)
     if (canonicalPath(boundary.dataDir) !== canonicalPath(this.dataDir)) throw Error('invalid-data-root')
-    const codex = req.codexHome ? this.prepareCodexHome(req.codexHome) : undefined
+    const resolvedArgv = [resolveCliExecutable(req.argv[0]), ...req.argv.slice(1)]
+    const argv = fullAccess(req) ? resolvedArgv : await confine(this.sandbox, resolvedArgv, boundary, req.write, signal,
+      req.codexHome ? env.CODEX_HOME : undefined, req.backend)
+    revalidate(req)
+    if (readActiveProcsStrict(this.dataDir).some(p => p.runId === runId)) throw Error('duplicate-run')
+    const p: ActiveProc = { workspaceRoot, runId, workId, generation: req.generation,
+      pid: null, pgid: null, startTime: null, state: 'starting' }
+    this.record(p)
+    // The child cannot exec the backend until its PID and start time are durable.
+    let child
     try {
-      const resolvedArgv = req.argv.length ? [resolveCliExecutable(req.argv[0]), ...req.argv.slice(1)] : req.argv
-      const argv = await confine(this.sandbox, resolvedArgv, boundary, req.write, signal, codex?.dir, req.backend)
-      signal.throwIfAborted()
-      assertOnline()
-      if (readActiveProcsStrict(this.dataDir).some(p => p.runId === runId)) throw Error('duplicate-run')
-      req.beforeStart?.()
-      const p: ActiveProc = { workspaceRoot, runId, workId, pid: null, pgid: null, startTime: null, state: 'starting' }
-      this.record(p)
-      // The child cannot exec the backend until its PID and start time are durable.
-      const child = spawn('/bin/sh', ['-c', 'read -r ready <&3 && exec 3<&- && exec "$@"', 'kin', ...argv], {
-        cwd: workspaceRoot, detached: true, stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
-        env: { ...childEnvironment(process.env, req.backend), ...(codex && { CODEX_HOME: codex.dir }) },
+      child = spawn('/bin/sh', ['-c', 'read -r ready <&3 && exec 3<&- && exec "$@"', 'kin', ...argv], {
+        cwd: workspaceRoot, detached: true, stdio: ['pipe', 'pipe', 'pipe', 'pipe'], env,
       })
-      const gate = child.stdio[3] as Writable
-      let stdout = '', stderr = '', diagnostic = '', last = Date.now(), progress = last
-      let stopped: Health | undefined
-      let fault: unknown
-      let finish!: () => void
-      const ended = new Promise<void>(resolve => { finish = resolve })
-      const failed = (error: Error) => { fault = error; finish() }
-      child.once('error', failed).once('exit', finish)
-      gate.on('error', failed)
-      child.stdin.on('error', failed)
-      const closed = new Promise<void>(resolve => child.once('close', () => resolve()).once('error', () => resolve()))
-      child.stdout.setEncoding('utf8').on('data', (text: string) => {
-        stdout += text
-        last = Date.now()
-        if (!/^\s*\{.*"event"\s*:\s*"(heartbeat|ping)".*\}\s*$/.test(text)) progress = last
-      })
-      child.stderr.setEncoding('utf8').on('data', (text: string) => {
-        stderr += text
-        last = Date.now()
-        if (text !== diagnostic) { diagnostic = text; progress = last }
-        if (/\[y\/N\]\s*$/i.test(stderr)) { stopped = 'interactive'; finish() }
-      })
-      const timer = setInterval(() => {
-        if (Date.now() - last >= req.silenceMs) stopped = 'silent'
-        else if (Date.now() - progress >= req.stallMs) stopped = 'stalled'
-        if (stopped) finish()
-      }, Math.max(1, Math.min(1000, req.silenceMs, req.stallMs)))
-      signal.addEventListener('abort', finish, { once: true })
+    } catch (error) {
+      this.record(p, true)
+      throw error
+    }
+    const gate = child.stdio[3] as Writable
+    let parked = false
+    let stdout = '', stderr = '', diagnostic = '', last = Date.now(), progress = last
+    let pendingOutput = '', pendingDiagnostic = ''
+    let stopped: Health | undefined
+    let fault: unknown
+    let finish!: () => void
+    const ended = new Promise<void>(resolve => { finish = resolve })
+    const failed = (error: Error) => { fault ??= error; finish() }
+    child.once('error', failed).once('exit', finish)
+    gate.on('error', failed)
+    child.stdin.on('error', failed)
+    const closed = new Promise<void>(resolve => child.once('close', () => resolve()))
+    child.stdout.on('error', failed)
+    child.stderr.on('error', failed)
+    child.stdout.setEncoding('utf8').on('data', (text: string) => {
+      stdout += text
+      last = Date.now()
+      const lines = (pendingOutput + text).split(/\r?\n/)
+      pendingOutput = lines.pop()!
+      if (pendingOutput && (!pendingOutput.trimStart().startsWith('{') || pendingOutput.trimEnd().endsWith('}'))) {
+        lines.push(pendingOutput)
+        pendingOutput = ''
+      }
+      for (const line of lines) {
+        if (!line.trim()) continue
+        const event = line.includes('"event"') && parseCliEvents(line)[0]?.event
+        if (event !== 'heartbeat' && event !== 'ping') progress = last
+      }
+    })
+    child.stderr.setEncoding('utf8').on('data', (text: string) => {
+      stderr += text
+      last = Date.now()
+      const lines = (pendingDiagnostic + text).split(/\r?\n/)
+      pendingDiagnostic = lines.pop()!
+      for (const line of lines) {
+        if (line.trim() && line !== diagnostic) { diagnostic = line; progress = last }
+      }
+      if (/\[y\/N\]\s*$/i.test(stderr)) { stopped = 'interactive'; finish() }
+    })
+    const timer = setInterval(() => {
+      if (parked) return
+      if (Date.now() - last >= req.silenceMs) stopped = 'silent'
+      else if (Date.now() - progress >= req.stallMs) stopped = 'stalled'
+      if (stopped) finish()
+    }, Math.max(1, Math.min(1000, req.silenceMs, req.stallMs)))
+    signal.addEventListener('abort', finish, { once: true })
+    try {
+      req.onParkControl?.({ setParked(value) {
+        if (parked && !value) last = progress = Date.now()
+        parked = value
+      } })
+      if (child.pid) {
+        const leader = group(child.pid).find(m => m.pid === child.pid)
+        if (!leader) throw Error('recovery-conflict')
+        p.pid = p.pgid = child.pid
+        p.startTime = leader.startTime
+        p.state = 'running'
+        this.record(p)
+        signal.throwIfAborted()
+        onHealth?.('running')
+        revalidate(req)
+        gate.end('ready\n')
+        child.stdin.end(req.input ?? '')
+      }
+      await ended
+    } finally {
+      clearInterval(timer)
+      signal.removeEventListener('abort', finish)
+      revoke()
       try {
-        if (child.pid) {
-          const leader = group(child.pid).find(m => m.pid === child.pid)
-          if (!leader) throw Error('recovery-conflict')
-          p.pid = p.pgid = child.pid
-          p.startTime = leader.startTime
-          p.state = 'running'
-          this.record(p)
-          signal.throwIfAborted()
-          onHealth?.('running')
-          signal.throwIfAborted()
-          assertOnline()
-          gate.end('ready\n')
-          child.stdin.end(req.input ?? '')
-        }
-        await ended
-      } finally {
-        clearInterval(timer)
-        signal.removeEventListener('abort', finish)
-        gate.destroy()
         try {
           if (p.pid) await terminate(p, true)
           else if (child.pid) killGroup(child.pid)
-          await closed
-          this.record(p, true)
-        } catch (error) { this.conflict(p, error) }
-      }
-      signal.throwIfAborted()
-      if (fault) throw fault
-      const code = child.exitCode
-      const health = stopped ?? (code === 0 ? 'completed' : /permission denied|not permitted/i.test(stderr) ? 'permission-denied'
-        : /rate.limit|\b429\b/i.test(stderr) ? 'rate-limited'
-        : /unauthorized|login required|\b401\b/i.test(stderr) ? 'auth-required' : 'failed')
-      return { code, stdout, stderr, health }
-    } finally { codex?.cleanup() }
+        } finally { gate.destroy() }
+        await closed
+        this.record(p, true)
+      } catch (error) { this.conflict(p, error) }
+    }
+    signal.throwIfAborted()
+    if (fault) throw fault
+    const code = child.exitCode
+    const health = stopped ?? (code === 0 ? 'completed' : /permission denied|not permitted/i.test(stderr) ? 'permission-denied'
+      : /rate.limit|\b429\b/i.test(stderr) ? 'rate-limited'
+      : /unauthorized|login required|\b401\b/i.test(stderr) ? 'auth-required' : 'failed')
+    return { code, stdout, stderr, health }
   }
+}
+
+function dispatch(req: CliRequest) {
+  return !!req.backend?.endsWith('-cli') && !!req.purpose &&
+    ['ordinary', 'specialist', 'audit', 'gate-audit', 'polish', 'blind', 'opinion'].includes(req.purpose)
+}
+function fullAccess(req: CliRequest) {
+  return dispatch(req) && req.approvedMode === 'yolo'
+}
+function revalidate(req: CliRequest) {
+  req.signal.throwIfAborted()
+  req.beforeStart?.()
+  req.signal.throwIfAborted()
+  assertOnline()
 }
 
 export async function execExternalCli(host: HostProcessRunner, req: CliRequest) {
   assertOnline()
   req.signal.throwIfAborted()
   req.onHealth?.('queued')
+  const writer = req.write || fullAccess(req)
   const start = async () => {
-    req.beforeStart?.()
+    revalidate(req)
     req.onHealth?.('starting')
     const paths = req.agy?.candidates ?? req.candidatePaths
-    const changes = req.write === true && paths?.length ? trackCandidates(req.boundary, paths) : undefined
-    const raw = await host[launch](req)
-    const changedPaths = changes?.()
-    const result = req.agy ? assessAgy(raw, !!changedPaths?.length, req.agy.polish) : raw
-    if (changedPaths) result.changedPaths = changedPaths
-    req.onHealth?.(result.health)
-    return result
+    const boundary = fullAccess(req) ? { ...req.boundary, writableRoots: [req.boundary.workspaceRoot] } : req.boundary
+    const changes = writer && paths?.length ? trackCandidates(boundary, paths) : undefined
+    const env = childEnvironment(process.env, req.backend)
+    const codex = req.codexHome ? host.prepareCodexHome(req.codexHome) : undefined
+    if (codex) env.CODEX_HOME = codex.dir
+    let prepared: LaunchChanges | undefined
+    let revokeFailure: unknown
+    const revoke = () => {
+      const grant = prepared
+      prepared = undefined
+      try { grant?.revoke() } catch (error) { revokeFailure = error }
+    }
+    try {
+      if (req.backend && dispatch(req) && req.prepareLaunch && (req.purpose === 'ordinary' || req.purpose === 'specialist')) {
+        revalidate(req)
+        prepared = await req.prepareLaunch({ argv: [...req.argv], env: { ...env }, cwd: canonicalPath(req.boundary.workspaceRoot),
+          boundary: req.boundary, backend: req.backend, approvedMode: req.approvedMode })
+        req.signal.addEventListener('abort', revoke, { once: true })
+        revalidate(req)
+      }
+      const raw = await host[launch](prepared?.argv ? { ...req, argv: prepared.argv } : req, { ...env, ...prepared?.env }, revoke)
+      const changedPaths = changes?.()
+      const result = req.agy ? assessAgy(raw, !!changedPaths?.length, req.agy.polish ? 'polish' : req.purpose ?? 'ordinary') : raw
+      if (changedPaths) result.changedPaths = changedPaths
+      req.onHealth?.(result.health)
+      return result
+    } finally {
+      req.signal.removeEventListener('abort', revoke)
+      revoke()
+      if (codex && !readActiveProcsStrict(host.dataDir).some(p => p.runId === req.runId)) codex.cleanup()
+      if (revokeFailure) throw revokeFailure
+    }
   }
-  return req.write ? host.locks.withLock(req.boundary.lockRoot ?? req.boundary.workspaceRoot, start, req.signal) : start()
+  return writer ? host.locks.withLock(req.boundary.lockRoot ?? req.boundary.workspaceRoot, start, req.signal, req) : start()
+}
+
+function maintenanceRequest(req: Omit<CliRequest, 'argv' | 'write'>) {
+  const { workId, generation, runId, boundary, signal, silenceMs, stallMs, beforeStart, onHealth } = req
+  return { workId, generation, runId, boundary, signal, silenceMs, stallMs, beforeStart, onHealth }
 }
 export function workExecCommand(host: HostProcessRunner, req: Omit<CliRequest, 'argv' | 'write'>, command: string) {
   const denial = preExecuteWorkCommand(req.boundary)
   if (denial) throw Error(denial.reason)
-  return execExternalCli(host, { ...req, backend: undefined, codexHome: undefined, argv: ['/bin/bash', '-c', command], write: true })
+  return execExternalCli(host, { ...maintenanceRequest(req), purpose: 'command', argv: ['/bin/bash', '-c', command], write: true })
 }
 
 export interface SpecialistRequest extends Omit<CliRequest, 'argv' | 'input'> {
@@ -555,22 +693,20 @@ export interface SpecialistRequest extends Omit<CliRequest, 'argv' | 'input'> {
   prompt: string
   resume?: string
   ephemeral?: boolean
-  purpose?: 'gate-audit' | 'polish' | 'ordinary'
   needsApproval?: boolean
 }
 export function cliArguments(req: SpecialistRequest) {
   const { profile: p, resume, write, ephemeral } = req
-  const approval = p.approvalMode ?? 'auto'
-  const bypass = write && approval === 'yolo'
+  const bypass = (req.approvedMode ?? p.approvalMode) === 'yolo'
   const binary = p.binaryPath ?? p.backend.replace(/-cli$/, '')
-  if (resume && (ephemeral || req.purpose === 'gate-audit' || req.boundary.tainted || req.boundary.requireErasableStorage))
+  if (resume && (ephemeral || req.purpose === 'audit' || req.purpose === 'gate-audit' || req.boundary.tainted || req.boundary.requireErasableStorage))
     throw Error('unsupported')
   if (resume) internalId.parse(resume)
   const model = p.model.trim()
   switch (p.backend) {
     case 'codex-cli':
       if (resume) z.uuid().parse(resume)
-      // HostProcessRunner always confines codex inside outer macOS Seatbelt (read-only or workspace-write + .git deny).
+      // Non-yolo calls use the outer Seatbelt policy.
       // Passing codex's inner -s fails with nested sandbox_apply EPERM on macOS; --dangerously-bypass-approvals-and-sandbox
       // is explicitly designed for externally sandboxed hosts.
       return [binary, 'exec', '-C', canonicalPath(req.boundary.workspaceRoot), '--dangerously-bypass-approvals-and-sandbox',
@@ -582,8 +718,8 @@ export function cliArguments(req: SpecialistRequest) {
         ...(p.reasoningEffort ? ['--effort', p.reasoningEffort] : []),
         '--disable-slash-commands', ...(bypass ? [] : ['--permission-prompts', 'none']), '--strict-mcp-config',
         ...(!resume && ephemeral !== false ? ['--no-session-persistence'] : []),
-        ...(!write ? ['--restricted', '--tools', 'Read,Glob,Grep', '--disallowedTools', 'Bash,Edit,Write']
-          : bypass ? ['--permission-mode', 'bypassPermissions', '--allow-dangerously-skip-permissions']
+        ...(bypass ? ['--permission-mode', 'bypassPermissions', '--allow-dangerously-skip-permissions']
+          : !write ? ['--restricted', '--tools', 'Read,Glob,Grep', '--disallowedTools', 'Bash,Edit,Write']
           : ['--permission-mode', 'acceptEdits']),
         ...(resume ? ['--resume', resume] : [])]
     case 'agy-cli':
@@ -603,7 +739,8 @@ export function cliDiagnostic(host: HostProcessRunner, req: SpecialistRequest, a
     : action === 'auth' ? backend === 'codex-cli' ? ['login', 'status']
       : backend === 'agy-cli' ? ['login', '--status'] : ['auth', 'status']
     : ['--version']
-  return execExternalCli(host, { ...req, backend, candidatePaths: undefined, agy: undefined, argv: [binaryPath ?? backend.slice(0, -4), ...args], write: action === 'clean' })
+  return execExternalCli(host, { ...maintenanceRequest(req), backend, purpose: action === 'clean' ? 'clean' : 'diagnostic',
+    argv: [binaryPath ?? backend.slice(0, -4), ...args], write: action === 'clean' })
 }
 export function parseCliEvents(stdout: string) {
   return stdout.split(/\r?\n/).flatMap(line => {
@@ -621,7 +758,7 @@ export function trackCandidates(boundary: ExecutionBoundary, paths: readonly str
   return () => [...before].flatMap(([path, mark]) => {
     if (guardedPath(boundary, path, true) !== path) throw Error('invalid-candidate')
     const after = fingerprint(path)
-    return after && after !== mark ? [path] : []
+    return after !== mark ? [path] : []
   })
 }
 function fingerprint(file: string) {
@@ -630,26 +767,58 @@ function fingerprint(file: string) {
   if (!stat.isFile() || stat.nlink !== 1) throw Error('invalid-candidate')
   return createHash('sha256').update(readFileSync(file)).digest('hex')
 }
-export function assessAgy(result: ProcessResult, changed: boolean, polish: boolean) {
+export function assessAgy(result: ProcessResult, changed: boolean, purpose: boolean | CliRequest['purpose'] = false): ProcessResult {
+  const ordinary = purpose === false || purpose === 'ordinary' || purpose === 'specialist'
+  const polish = purpose === true || purpose === 'polish'
   const events = parseCliEvents(result.stdout)
   const final = events.findLast(e => e.event === 'result')
   const payload = final?.result as { status?: string; error?: unknown; conversation_id?: string; response?: string; denied_actions?: unknown[] } | undefined
   const denied = /denied|not permitted|refus(?:e|al)|permission required|not allowed|blocked|拒绝|未授权|无权/i
-  // Under outer Seatbelt, agy logs expected home-state persistence failures to stderr even when the turn succeeds.
-  const agyStateLog = /(?:antigravity-cli|Application Support\/antigravity|attempt to write a readonly database)/i
-  const effectiveStderr = result.stderr.split(/\r?\n/).filter(line => !agyStateLog.test(line)).join('\n')
-  const refusal = (Array.isArray(payload?.denied_actions) && payload.denied_actions.length > 0) ||
-    denied.test(effectiveStderr) || denied.test(String(payload?.status ?? payload?.error ?? '')) || events.some(e => {
-    if (e.event === 'result' || e.event === 'init') return false
-    if (denied.test(String(e.error ?? e.status ?? ''))) return true
-    const step = e.step_update as { state?: string; tool_info?: { error?: unknown } } | undefined
-    if (step) return step.state === 'ERROR' && denied.test(JSON.stringify(step.tool_info?.error ?? step))
-    return denied.test(JSON.stringify(e))
-  })
-  return { ...result, health: refusal ? 'permission-denied' as const
-    : !final || result.code !== 0 || final.error || final.success === false || payload?.error || (payload?.status && payload.status !== 'SUCCESS') ||
-      (polish && !changed) ? 'failed' as const : result.health,
-    nativeId: payload?.conversation_id, response: payload?.response }
+  // Seatbelt may prevent AGY from persisting its own conversation state and its Go runtime emits non-fatal glog lines.
+  const stateLog = /(?:antigravity-cli|Application Support\/antigravity|attempt to write a readonly database|^[IWE]\d{4} \d{2}:\d{2}:\d{2}\.\d+\s+\d+ [\w.-]+\.go:\d+\])/i
+  const diagnostics = result.stderr.split(/\r?\n/).filter(line => !stateLog.test(line)).join('\n')
+  let globalDenial = denied.test(diagnostics) || result.health === 'permission-denied'
+  let failed = /\b(?:error|fatal|failed)\b/i.test(diagnostics) || result.code !== 0 || result.health !== 'completed' ||
+    events.length !== result.stdout.split(/\r?\n/).filter(line => line.trim()).length ||
+    events.at(-1) !== final || events.filter(e => e.event === 'result').length !== 1 ||
+    payload?.status !== 'SUCCESS' || typeof payload.response !== 'string' || !payload.response.trim() || (polish && !changed)
+  const actions = new Set<string>()
+  for (const e of events) {
+    const step = e.step_update as { state?: string; step_type?: string; tool_info?: { name?: string; error?: unknown }; error?: unknown } | undefined
+    if (typeof e.event !== 'string' || e.success === false) failed = true
+    const error = e.error || (e.event === 'error' && e.message)
+    if (denied.test(JSON.stringify([error, e.status, e.event]))) {
+      if (e.event === 'tool' && typeof e.name === 'string' && e.name.trim()) actions.add(e.name)
+      else globalDenial = true
+    } else if (error || e.event === 'error' || e.status === 'ERROR' || e.status === 'FAILED') failed = true
+    if (step) {
+      const toolError = step.tool_info?.error
+      if (denied.test(JSON.stringify([step.state, step.error, toolError]))) {
+        if (step.step_type === 'tool' && step.tool_info) actions.add(step.tool_info.name || '工具调用')
+        else globalDenial = true
+      } else if (step.state === 'ERROR' || step.state === 'FAILED' || step.error || toolError) failed = true
+    }
+  }
+  if (payload?.error) failed = true
+  if (denied.test(JSON.stringify([payload?.status, payload?.error]))) globalDenial = true
+  if (payload?.denied_actions != null) {
+    if (!Array.isArray(payload.denied_actions)) globalDenial = true
+    else for (const item of payload.denied_actions) {
+      const action = item as { action?: string; tool_name?: string; scope?: string }
+      const name = action?.tool_name ?? action?.action
+      if (typeof name !== 'string' || !name.trim() || (action.scope && action.scope !== 'tool') ||
+          (!action.tool_name && action.scope !== 'tool' && !/^(?:read_file|write_file|edit_file|run_command|list_directory|search_files)$/.test(name)))
+        globalDenial = true
+      else actions.add(name)
+    }
+  }
+  const refused = globalDenial || (actions.size > 0 && (!ordinary || failed))
+  const health = refused ? 'permission-denied' : result.health !== 'completed' ? result.health : failed ? 'failed' : 'completed'
+  const init = events.find(e => e.event === 'init')?.init as { conversation_id?: string } | undefined
+  const nativeId = payload?.conversation_id ?? init?.conversation_id ?? events.find(e => typeof e.conversation_id === 'string')?.conversation_id
+  const response = health !== 'completed' ? undefined : actions.size
+    ? payload!.response + '\n\n以下操作未获授权，未能完成：' + [...actions].join('、') : payload!.response
+  return { ...result, health, nativeId: typeof nativeId === 'string' ? nativeId : undefined, response }
 }
 
 export interface Activation {
@@ -667,7 +836,7 @@ export async function runSpecialist(services: BackendServices, req: SpecialistRe
   const unsupported: ProcessResult = { health: 'unsupported', code: null, stdout: '', stderr: '' }
   signal.throwIfAborted()
   if (!profile.enabled || boundary.tainted || boundary.requireErasableStorage || profile.backend === 'kin-ephemeral' ||
-      (req.purpose === 'gate-audit' && (req.resume || req.write))) return unsupported
+      ((req.purpose === 'gate-audit' || req.purpose === 'audit') && (req.resume || req.write))) return unsupported
   if (profile.backend !== 'dsh-route' && (boundary.strictIsolation || boundary.writeScope === 'strict-roots-only')) return unsupported
   if (services.synthetic) {
     req.beforeStart?.()
@@ -691,63 +860,82 @@ export async function runSpecialist(services: BackendServices, req: SpecialistRe
     const dispose = () => disposal ??= Promise.resolve().then(() => handle.dispose())
     let abort!: () => void
     const cancelled = new Promise<never>((_, reject) => { abort = () => reject(signal.reason) })
+    const outcome = Promise.race([cancelled, handle.result]).then(result => ({ result }), error => ({ error }))
     signal.addEventListener('abort', abort, { once: true })
     try {
       signal.throwIfAborted()
-      const result = await Promise.race([handle.result, cancelled])
+      req.onHealth?.('running')
+      const settled = await outcome
       signal.throwIfAborted()
-      return result
+      if ('error' in settled) throw settled.error
+      return settled.result
     } finally {
       signal.removeEventListener('abort', abort)
       await dispose()
     }
   }
   assertOnline()
-  const result = await execExternalCli(services.host, { ...req, backend: profile.backend, argv: cliArguments(req),
+  const result = await execExternalCli(services.host, { ...req, purpose: req.purpose ?? 'specialist', backend: profile.backend, argv: cliArguments(req),
     input: profile.backend === 'agy-cli' ? undefined : req.prompt,
     agy: profile.backend === 'agy-cli' ? { candidates: req.candidatePaths ?? [], polish: req.purpose === 'polish' } : undefined,
-    codexHome: profile.backend === 'codex-cli' ? { workId: req.workId, ephemeral: !!req.ephemeral || req.purpose === 'gate-audit' } : undefined })
+    codexHome: profile.backend === 'codex-cli' ? { workId: req.workId, ephemeral: !!req.ephemeral || req.purpose === 'gate-audit' || req.purpose === 'audit' } : undefined })
   if (profile.backend !== 'agy-cli') {
     const events = parseCliEvents(result.stdout)
     const nativeId = events.find(e => typeof e.thread_id === 'string')?.thread_id ??
       events.find(e => typeof e.session_id === 'string')?.session_id
     const last = events.findLast(e => e.type === 'result' || e.type === 'turn.completed' || e.type === 'turn.failed' || e.type === 'error')
-    const health = last && (last.type === 'turn.failed' || last.type === 'error' || (last.type === 'result' && last.is_error)) && result.health === 'completed'
-      ? 'failed' as const : result.health
+    const complete = profile.backend === 'codex-cli' ? last?.type === 'turn.completed'
+      : last?.type === 'result' && !last.is_error
+    const health = result.health === 'completed' && !complete ? 'failed' as const : result.health
     return { ...result, health, nativeId: typeof nativeId === 'string' ? nativeId : undefined }
   }
   return result
 }
 
+type Capacity = Pick<OrchestratorConfig, 'maxGlobalSlots' | 'backendSlots' | 'maxSlotsPerWork'>
+type Slot = { backend: Backend; workId: string; tag?: string }
+
 /** Share one pool across Works. Skip saturated backends without overtaking a runnable waiter. */
 export class BackendSlots {
-  private active = new Set<{ backend: Backend; workId: string }>()
-  private waiting = new Set<() => void>()
-  constructor(private config: Pick<OrchestratorConfig, 'maxGlobalSlots' | 'backendSlots' | 'maxSlotsPerWork'>) {}
+  private active = new Set<Slot>()
+  private waiting = new Set<Slot & { signal: AbortSignal; cancel(reason: unknown): void; start(): void }>()
+  constructor(private config: Capacity) {}
 
-  acquire(backend: Backend, workId: string, signal: AbortSignal): Promise<() => void> {
+  refreshCapacity(config = this.config, valid?: (tag: string) => boolean) {
+    this.config = config
+    for (const ticket of this.waiting) {
+      if (ticket.signal.aborted) ticket.cancel(ticket.signal.reason)
+      else if (valid && ticket.tag !== undefined && !valid(ticket.tag)) ticket.cancel(Error('config-changed'))
+    }
+    for (const ticket of this.waiting) {
+      if (this.active.size >= config.maxGlobalSlots) break
+      const active = [...this.active]
+      if (active.filter(a => a.backend === ticket.backend).length >= config.backendSlots[ticket.backend] ||
+          active.filter(a => a.workId === ticket.workId).length >= config.maxSlotsPerWork) continue
+      ticket.start()
+    }
+  }
+
+  acquire(backend: Backend, workId: string, signal: AbortSignal, tag?: string): Promise<() => void> {
     return new Promise((resolve, reject) => {
       signal.throwIfAborted()
-      const cancel = () => {
-        this.waiting.delete(start)
-        reject(signal.reason)
+      const slot = { backend, workId, tag }
+      const abort = () => ticket.cancel(signal.reason)
+      const remove = () => {
+        signal.removeEventListener('abort', abort)
+        return this.waiting.delete(ticket)
       }
-      const start = () => {
-        const active = [...this.active]
-        if (active.length >= this.config.maxGlobalSlots ||
-            active.filter(a => a.backend === backend).length >= this.config.backendSlots[backend] ||
-            active.filter(a => a.workId === workId).length >= this.config.maxSlotsPerWork) return
-        this.waiting.delete(start)
-        signal.removeEventListener('abort', cancel)
-        const slot = { backend, workId }
-        this.active.add(slot)
-        resolve(() => {
-          if (this.active.delete(slot)) for (const launch of this.waiting) launch()
-        })
+      const ticket = { ...slot, signal,
+        cancel: (reason: unknown) => { if (remove()) reject(reason) },
+        start: () => {
+          if (!remove()) return
+          this.active.add(slot)
+          resolve(() => { if (this.active.delete(slot)) this.refreshCapacity() })
+        },
       }
-      this.waiting.add(start)
-      signal.addEventListener('abort', cancel, { once: true })
-      start()
+      this.waiting.add(ticket)
+      signal.addEventListener('abort', abort, { once: true })
+      this.refreshCapacity()
     })
   }
 }

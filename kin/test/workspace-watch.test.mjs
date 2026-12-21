@@ -86,9 +86,12 @@ describe('workspace-watch read-only scanner & path guard', () => {
     assert.equal(watchMod.scanWorkspaceActivity({ enabled: true, roots: [], windowHours: 48 }), null)
   })
 
-  it('disables redundant dsh-tool-schedule plugin in preset-kin so Kin uses its own unified calendar tools', () => {
+  it('keeps Kin calendar tools alongside full native toolset in preset-kin and preset-kin-swarm-master', () => {
     const patch = readFileSync(join(kinRoot, 'cordis.patch.yml'), 'utf8')
-    assert.ok(!patch.includes('@deepseek-ai/dsh-tool-schedule'), 'preset-kin should rely on Kin calendar tools instead of dsh-tool-schedule')
+    assert.ok(patch.includes('dsh-kin/preset'), 'preset-kin should retain Kin unified calendar and persona preset')
+    for (const plugin of ['@deepseek-ai/dsh-tool-schedule', '@deepseek-ai/dsh-tool-bash', '@deepseek-ai/dsh-tool-jobs', '@deepseek-ai/dsh-tool-document']) {
+      assert.ok(patch.includes(plugin), `cordis.patch.yml should enable native plugin ${plugin} for Kin`)
+    }
   })
 
   it('supports allowWrite nested paths, blocks symlink-dir escapes and runtime dataDir, and gates helper tools cleanly', async () => {

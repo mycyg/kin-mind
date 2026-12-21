@@ -103,16 +103,21 @@ def rebuild_step(engine, job, payload):
             data = json.loads(row["data"])
             words = (tokenize(data["title"] + " " + data["content"])
                      if not row["deleted"] and engine._indexable(conn, data) else None)
-            entries.append((row["rowid"], row["id"], row["revision"], words))
+            entries.append((row["rowid"], row["id"], row["revision"], row["data"], words))
     base = payload.get("base") or job["unique_key"]
 
     def apply(conn):
-        for rowid, rid, revision, words in entries:
-            current = conn.execute("SELECT revision,deleted FROM records WHERE rowid=?", (rowid,)).fetchone()
-            if current is None or current["revision"] != revision:
+        for rowid, rid, revision, raw, words in entries:
+            current = conn.execute("SELECT id,revision,deleted,data FROM records WHERE rowid=?", (rowid,)).fetchone()
+            if current is None or current["id"] != rid or current["revision"] != revision:
                 continue  # changed since it was read: its own save indexed it
             conn.execute("DELETE FROM search WHERE rowid=?", (rowid,))
-            if words is not None and not current["deleted"]:
+            if current["deleted"]:
+                continue
+            data = json.loads(current["data"])
+            if engine._indexable(conn, data):
+                if words is None or current["data"] != raw:
+                    words = tokenize(data["title"] + " " + data["content"])
                 conn.execute("INSERT INTO search(rowid,id,tokens) VALUES(?,?,?)", (rowid, rid, words))
         if len(entries) == REBUILD_BATCH:
             last = entries[-1][0]
@@ -816,6 +821,8 @@ class Worker:
             # the mind's state as well, a batch at a time; see kin_mind.erasure.
             from kin_mind.erasure import history_step
 
+            if payload.get("blobs") or payload.get("workdirs"):
+                engine.clean_files(job["id"])
             return history_step(engine, payload)
         raise ValueError(f"Unknown job kind: {kind}")
 

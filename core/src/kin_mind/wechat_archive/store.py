@@ -125,12 +125,73 @@ def _message(row: sqlite3.Row) -> WeChatMessage:
     return WeChatMessage(**fields)
 
 
+def _message_tokens(msg):
+    words = [msg.sender_name, msg.text, msg.file_name, msg.media_summary]
+    if msg.quote:
+        words.extend(str(v) for v in msg.quote.values())
+    for item in msg.forward_items:
+        words.extend((item.sender_name, item.text, item.file_name))
+    return tokenize(" ".join(filter(None, words)))
+
+
+def _sync_indexes(db, *, write):
+    from .events import _event, _event_text
+
+    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    changes = {}
+    for table in ("wx_messages", "wx_episodes", "wx_events"):
+        index = table + "_fts"
+        if table not in tables:
+            continue
+        old = dict(db.execute(f"SELECT rowid,tokens FROM {index}")) if index in tables else {}
+        add = {}
+        for row in db.execute(f"SELECT rowid,* FROM {table}"):
+            fields = dict(row)
+            key = fields.pop("rowid")
+            if table == "wx_messages":
+                tokens = _message_tokens(_message(fields))
+            elif table == "wx_episodes":
+                tokens = tokenize(fields.get("text") or fields["summary"])
+            else:
+                fields.setdefault("conv_ids_json", "[]")
+                fields.setdefault("conv_names_json", "[]")
+                fields.setdefault("timeline_json", "[]")
+                tokens = tokenize(_event_text(_event(fields)))
+            if old.get(key) == tokens:
+                del old[key]
+            else:
+                add[key] = tokens
+        if old or add or index not in tables:
+            changes[index] = len(old.keys() | add.keys())
+            if write:
+                db.executemany(f"DELETE FROM {index} WHERE rowid=?", [(key,) for key in old])
+                db.executemany(f"INSERT INTO {index}(rowid,tokens) VALUES(?,?)", add.items())
+    return changes
+
+
+def repair_indexes(data_dir, *, write=False):
+    path = Path(data_dir) / "wechat-archive.sqlite3"
+    if not path.is_file():
+        return {}
+    if write:
+        store = WeChatArchiveStore(data_dir)
+        migrated = store.ensure_event_schema()
+        if migrated is not None:
+            return migrated
+        with store._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            return _sync_indexes(db, write=True)
+    from eventmem.core.repair import ReadOnlyStore
+    with ReadOnlyStore(path, immutable_if_idle=True).connect() as db:
+        return _sync_indexes(db, write=False)
+
+
 def _scope(conv_ids):
     clauses = ["c.tier IN ('query','memory')"]
     values = []
     if conv_ids is not None:
-        values = list(conv_ids)
-        clauses.append("c.internal_id IN (" + ",".join("?" for _ in values) + ")")
+        values.append(json.dumps(list(conv_ids)))
+        clauses.append("c.internal_id IN (SELECT value FROM json_each(?))")
     return clauses, values
 
 
@@ -271,12 +332,7 @@ class WeChatArchiveStore:
                     if fields[name] is not None:
                         fields[name] = json.dumps(fields[name], ensure_ascii=False)
                 rowid = db.execute(_UPSERT, fields).fetchone()[0]
-                words = [msg.sender_name, msg.text, msg.file_name, msg.media_summary]
-                if msg.quote:
-                    words.extend(str(v) for v in msg.quote.values())
-                for item in msg.forward_items:
-                    words.extend((item.sender_name, item.text, item.file_name))
-                tokens = tokenize(" ".join(filter(None, words)))
+                tokens = _message_tokens(msg)
                 db.execute(
                     "INSERT OR REPLACE INTO wx_messages_fts(rowid,tokens) VALUES(?,?)", (rowid, tokens)
                 )
@@ -430,8 +486,13 @@ class WeChatArchiveStore:
             },
         }
         with self._connect() as db:
-            if self._meta(db, "schema_version") == "3":
+            if self._meta(db, "schema_version") == "3" and self._meta(db, "fts_aligned"):
                 return
+            if self._meta(db, "schema_version") == "3":
+                db.execute("BEGIN IMMEDIATE")
+                changes = _sync_indexes(db, write=True)
+                db.execute("INSERT OR REPLACE INTO wx_meta VALUES('fts_aligned','1')")
+                return changes
             db.execute("BEGIN IMMEDIATE")
             for table, definitions in columns.items():
                 existing = {r[1] for r in db.execute(f"PRAGMA table_info({table})")}
@@ -456,7 +517,10 @@ class WeChatArchiveStore:
                        conv_names_json=json_array((SELECT display_name FROM wx_conversations c
                        WHERE c.internal_id=wx_events.conv_id)) WHERE conv_ids_json='[]'""")
             self._backfill_timelines(db)
+            changes = _sync_indexes(db, write=True)
+            db.execute("INSERT OR REPLACE INTO wx_meta VALUES('fts_aligned','1')")
             db.execute("UPDATE wx_meta SET value='3' WHERE key='schema_version'")
+            return changes
 
     @staticmethod
     def _backfill_timelines(db):
@@ -586,7 +650,21 @@ class WeChatArchiveStore:
                 ),
             )
 
-    def erase_archive(self, *, conv_id=None, event_id=None, all_data=False):
+    def pending_purges(self):
+        with self._connect() as db:
+            return [json.loads(row[0]) for row in db.execute(
+                "SELECT value FROM wx_meta WHERE key GLOB 'purge:*' ORDER BY rowid")]
+
+    def save_purge(self, task):
+        with self._connect() as db:
+            db.execute("UPDATE wx_meta SET value=? WHERE key=?", (json.dumps(task), "purge:" + task["opId"]))
+
+    def ack_purge(self, op_id):
+        with self._connect() as db:
+            db.execute("DELETE FROM wx_meta WHERE key=? AND json_extract(value,'$.complete')=1",
+                       ("purge:" + op_id,))
+
+    def erase_archive(self, *, conv_id=None, event_id=None, all_data=False, freeze=None, scope=None):
         """Forget the selected evidence, retaining the settings row and import exclusions."""
         self.ensure_event_schema()
         with self._connect() as db:
@@ -603,6 +681,13 @@ class WeChatArchiveStore:
                         (all_data, conv_id, conv_id, conv_id),
                     )
                 )
+            conversations = ([row[0] for row in db.execute("SELECT internal_id FROM wx_conversations")]
+                             if all_data else [conv_id] if conv_id else [])
+            observations = freeze(targets | set(conversations), all_data) if freeze else []
+            task = {"opId": secrets.token_hex(16), "scope": scope, "event_ids": sorted(targets),
+                    "conv_ids": conversations, "conv_id": conv_id, "event_id": event_id, "all": all_data,
+                    "observations": observations, "deleted_source_ids": [], "deleted_record_ids": [],
+                    "deleted_observations": len(observations), "complete": False}
             db.executemany(
                 "INSERT OR IGNORE INTO wx_tombstones(kind,key) VALUES('event',?)", [(i,) for i in targets]
             )
@@ -645,8 +730,8 @@ class WeChatArchiveStore:
                 if all_data:
                     db.execute("""DELETE FROM wx_meta WHERE key IN ('last_sync_at','last_error',
                                'last_eventize_at','last_consolidate_at','events_since_consolidate')""")
+            task.update(deleted_events=events, deleted_episodes=episodes, deleted_messages=messages)
+            db.execute("INSERT INTO wx_meta VALUES(?,?)", ("purge:" + task["opId"], json.dumps(task)))
         return targets, {
-            "deleted_events": events,
-            "deleted_episodes": episodes,
-            "deleted_messages": messages,
+            key: task[key] for key in ("opId", "deleted_events", "deleted_episodes", "deleted_messages")
         }

@@ -11,7 +11,7 @@ import { closeSync, createReadStream, mkdirSync, openSync, readSync, realpathSyn
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
 import { z } from 'zod'
-import { isKinRef, type SensitiveFileEntry } from '../sensitive-refs.js'
+import { creationRevision, isKinRef, type SensitiveFileEntry } from '../sensitive-refs.js'
 import type { Orchestrator } from './orchestrator.js'
 import { canonicalPath, guardedPath, inside, readState, saveState, type ExecutionBoundary } from './workspace.js'
 import type { Host } from '../index.js'
@@ -211,10 +211,15 @@ function pendingReviews(host: Host) {
 // releasing its startup gate, or that call could discard their review inputs.
 // Reopening reviews waits for the full host tombstone pass in recoverReviews.
 export async function recoverCreationManifests(host: Host) {
+  host.sensitiveRefs.recoverCreationWrites()
   const pending = pendingReviews(host)
   const entries = pending.list()
   if (!entries.length) return
   await host.ready
+  const root = creationRoot(host)
+  for (const entry of entries) {
+    if (legacyWorkspace(entry, root)) await verifyReview(host, entry, root, true)
+  }
   const source_ids = [...new Set(entries.flatMap(e => e.runtime_source_ids))]
   if (source_ids.length) {
     const { deleted } = await host.mind.call<{ deleted: string[] }>('deleted-sources', { source_ids })
@@ -224,33 +229,73 @@ export async function recoverCreationManifests(host: Host) {
 }
 
 function reviewInput(host: Host, entry: Review) {
+  // A classic helper can also have protected inputs, without a managed workspace.
+  const protectedReview = entry.sensitive || (isKinRef(entry.summary) && isKinRef(entry.verification) && isKinRef(entry.remaining))
   const resolve = (value: unknown) => {
-    if (!entry.sensitive) return value
+    if (!protectedReview) return value
     const record = isKinRef(value) && host.sensitiveRefs.get(value)
     if (!record || record.sourceIds.some(id => !entry.runtime_source_ids.includes(id) || host.model.erased.has(id)))
       return fail('source-erased')
     return record.text
   }
-  const lines = (value: string | string[]) => strings.parse(entry.sensitive ? JSON.parse(String(resolve(value))) : value)
+  const lines = (value: string | string[]) => strings.parse(protectedReview ? JSON.parse(String(resolve(value))) : value)
   return { summary: z.string().parse(resolve(entry.summary)), artifacts: entry.artifacts.map(a => a.relative),
     verification: lines(entry.verification), remaining: lines(entry.remaining) }
 }
 
-async function verifyReview(host: Host, entry: Review, root: string) {
-  const { workspace, runId, artifacts, receipt, sensitive } = entry
-  const expected = join(canonicalPath(root), sensitive ? '.kin-sensitive' : '', digest(entry.planId), digest(entry.stepId))
-  if (canonicalPath(workspace) !== expected || receipt.workspace !== workspace || receipt.run_id !== runId) return false
-  const files = sensitive && host.sensitiveRefs.listSensitiveCreationEntries().find(d => d.dirPath === expected)?.files
-  const checked = await inspectCreationOutputAsync(reviewInput(host, entry), workspace, runId, receipt)
-  return checked.ok && checked.result.artifacts.every((file, i) => {
+function creationRoot(host: Host) {
+  const configured = host.load<{ creation_directory?: string }>('mind-config.json', {}).creation_directory?.trim()
+  return canonicalPath(configured || join(host.config.dataDir, 'KIN', 'creations'))
+}
+
+function creationKeys(planId: string, stepId: string) {
+  return { planKey: 'p_' + Buffer.from(planId, 'utf8').toString('hex'),
+    stepKey: 's_' + Buffer.from(stepId, 'utf8').toString('hex') }
+}
+
+function legacyWorkspace(entry: Review, root: string) {
+  const base = entry.sensitive ? join(root, '.kin-sensitive') : root
+  const parts = relative(base, entry.workspace).split(sep)
+  return parts.length === 2 && parts.every(part => /^[a-f0-9]{24}$/.test(part))
+}
+
+async function verifyReview(host: Host, entry: Review, root: string, manifestOnly = false) {
+  const { workspace, runId, artifacts, receipt, sensitive, planId, stepId } = entry
+  const { planKey, stepKey } = creationKeys(planId, stepId)
+  const expected = join(root, sensitive ? '.kin-sensitive' : '', planKey, stepKey)
+  const legacy = legacyWorkspace(entry, root)
+  if ((!legacy && workspace !== expected) || canonicalPath(workspace) !== workspace ||
+      receipt.workspace !== workspace || receipt.run_id !== runId) return false
+  const refs = host.sensitiveRefs
+  if (!lstatSync(workspace, { throwIfNoEntry: false })?.isDirectory() ||
+      artifacts.some(a => a.path !== resolve(workspace, a.relative) || relative(workspace, a.path) !== a.relative ||
+        !inside(a.path, workspace) || canonicalPath(a.path) !== a.path)) return false
+  const revisions = artifacts.map(a => creationRevision(a.path))
+  const input = { summary: '', artifacts: artifacts.map(a => a.relative) }
+  const checked = await inspectCreationOutputAsync(input, workspace, runId, receipt)
+  if (!checked.ok || canonicalPath(workspace) !== workspace) return false
+  const dir = refs.listCreationEntries().find(d => d.dirPath === workspace)
+  if (dir && ((dir.sensitive !== false) !== sensitive || (dir.root &&
+    (dir.root !== root || dir.planId !== planId || dir.stepId !== stepId)))) return false
+  if (!checked.result.artifacts.every((file, i) => {
     const a = artifacts[i]
-    const indexed = files && files[file.relative]
-    return a.artifact_id === file.artifact_id && a.path === file.path && a.relative === file.relative &&
+    const indexed = dir && Object.hasOwn(dir.files, file.relative) ? dir.files[file.relative] : undefined
+    return revisions[i] && creationRevision(file.path) === revisions[i] &&
+      a.artifact_id === file.artifact_id && a.path === file.path && a.relative === file.relative &&
       a.bytes === file.bytes && a.sha256 === file.sha256 && sensitive === a.sensitive &&
       a.source_ids.every(id => entry.runtime_source_ids.includes(id)) &&
-      (!sensitive || (indexed && indexed.absPath === file.path && indexed.sourceIds.length === a.source_ids.length &&
-        indexed.sourceIds.every(id => a.source_ids.includes(id))))
-  })
+      (!indexed?.revision || indexed.revision === revisions[i]) &&
+      (!sensitive || (legacy && !indexed) || (indexed && indexed.absPath === file.path &&
+        indexed.sourceIds.length === a.source_ids.length && indexed.sourceIds.every(id => a.source_ids.includes(id))))
+  })) return false
+  if (legacy && !dir?.root) {
+    refs.restoreCreation(workspace, { root, planId, stepId }, runId, sensitive, artifacts.map((a, i) => ({
+      ...dir?.files[a.relative], relativePath: a.relative, absPath: a.path, revision: revisions[i], runId,
+      sourceIds: a.source_ids.length ? a.source_ids : entry.runtime_source_ids,
+    })))
+  }
+  if (!manifestOnly) reviewInput(host, entry)
+  return true
 }
 
 function creationBoundary(host: Host, workspace: string, readOnlyRoots: string[], skillsDir?: string, sensitive = false): ExecutionBoundary {
@@ -297,13 +342,40 @@ function checkWorkspace(host: Host, workspace: string) {
   scan(workspace)
 }
 
+function protectedIds(host: Host, sources: Iterable<string>) {
+  return [...sources].filter(id => host.sensitiveRefs.isSensitive([id]) || id.startsWith('wechat:'))
+}
+
+function beginWriting(host: Host, claimed: Claimed, root: string, workspace: string, sources: Set<string>, sensitive: boolean) {
+  if (canonicalPath(workspace) !== workspace) fail('creation-anomalous-dependency')
+  host.sensitiveRefs?.registerCreationDir(workspace, [...sources], claimed.run.id, {
+    sensitive, sensitiveSourceIds: protectedIds(host, sources), begin: true,
+    location: { root, planId: claimed.plan.id, stepId: claimed.step.id },
+  })
+}
+
+function observedSources(host: Host, answer: unknown) {
+  const value = (answer as { value?: unknown })?.value ?? answer
+  const read = value as { sourceIds?: unknown; source_ids?: unknown }
+  const reported = ids.safeParse(read?.sourceIds ?? read?.source_ids)
+  return [...(reported.success ? reported.data : []), ...host.sensitiveRefs.sourceIdsIn(answer)]
+}
+
+function addObserved(host: Host, workspace: string, sources: Set<string>, observed: string[]) {
+  const added = observed.filter(id => !sources.has(id))
+  if (!added.length) return
+  added.forEach(id => sources.add(id))
+  if (added.some(id => host.model.erased.has(id))) fail('source-erased')
+  host.sensitiveRefs.appendCreationDirSources(workspace, added, { sensitiveSourceIds: protectedIds(host, added) })
+}
+
 async function runSwarm(host: Host, run: Helpers, orch: Orchestrator, claimed: Claimed, root: string,
   activity: ReturnType<typeof scanWorkspaceActivity>, sources: Set<string>, signal: AbortSignal,
   onStarted: () => void, skillsDir?: string) {
   const runId = claimed.run.id
-  const planHash = digest(claimed.plan.id), stepHash = digest(claimed.step.id)
-  const ordinary = join(root, planHash, stepHash)
-  const managed = join(root, '.kin-sensitive', planHash, stepHash)
+  const { planKey, stepKey } = creationKeys(claimed.plan.id, claimed.step.id)
+  const ordinary = join(root, planKey, stepKey)
+  const managed = join(root, '.kin-sensitive', planKey, stepKey)
   const refs = host.sensitiveRefs
   const provenance = claimed.provenance
   const config = orch.config()
@@ -317,18 +389,16 @@ async function runSwarm(host: Host, run: Helpers, orch: Orchestrator, claimed: C
   const archive = host.ctx.get?.('kinWechatArchive')
   const canQuery = archive?.isEnabled()
   const data = JSON.stringify(creationPrompt(claimed, activity))
-  const refInfo = refs.resolveText(data)
-  if (refInfo.hadErased) fail('creation-anomalous-dependency')
-  refInfo.hydratedSourceIds.forEach(id => sources.add(id))
   if (canonicalPath(managed) !== managed) fail('creation-anomalous-dependency')
-  const prior = refs.getCreationDirSources(managed)
+  const dir = refs.listSensitiveCreationEntries().find(d => d.dirPath === managed)
+  const prior = dir?.dirSourceIds ?? []
   if (prior.some(id => host.model.erased.has(id))) fail('source-erased')
   if (lstatSync(managed, { throwIfNoEntry: false })) {
-    const dir = refs.listSensitiveCreationEntries().find(d => d.dirPath === managed)
     for (const name of readdirSync(managed)) {
       const file = dir?.files[name]
       const st = lstatSync(join(managed, name))
-      if (!file || !st.isFile() || st.nlink !== 1 || file.sourceIds.some(id => !prior.includes(id)))
+      if (!file || !st.isFile() || st.nlink !== 1 || file.sourceIds.some(id => !prior.includes(id)) ||
+          (file.revision && creationRevision(file.absPath) !== file.revision))
         fail('creation-anomalous-dependency')
     }
   }
@@ -393,13 +463,14 @@ async function runSwarm(host: Host, run: Helpers, orch: Orchestrator, claimed: C
         onToolResult(exec, answer) {
           const value = (answer as { value?: unknown })?.value ?? answer
           if ((answer as { isError?: boolean })?.isError) return
-          const read = value as { sourceIds?: unknown; source_ids?: unknown }
-          const reported = ids.safeParse(read?.sourceIds ?? read?.source_ids)
-          const observed = [...(reported.success ? reported.data : []), ...refs.sourceIdsIn(answer)]
+          const observed = observedSources(host, answer)
           if (exec.name === 'work_read_wechat_context' || refs.isSensitive(observed) || observed.some(id => id.startsWith('wechat:'))) {
             switchToWechat(String((exec.arguments as { query?: string })?.query ?? ''), observed)
             if (observed.length) observedContext = JSON.stringify(value)
-          } else if (!active.aborted && ['write', 'edit'].includes(exec.name)) {
+            return
+          }
+          addObserved(host, ordinary, sources, observed)
+          if (!active.aborted && ['write', 'edit'].includes(exec.name)) {
             const path = (exec.arguments as { file_path?: string })?.file_path
             if (path && inside(resolve(ordinary, path), ordinary)) progress.push(path)
           }
@@ -419,7 +490,6 @@ async function runSwarm(host: Host, run: Helpers, orch: Orchestrator, claimed: C
   if (launches >= limit) fail('budget-exhausted')
   const boundary = creationBoundary(host, managed, roots, undefined, true)
   if (!sources.size && prior.length) prior.forEach(id => sources.add(id))
-  refs.registerCreationDir(managed, [...sources], runId)
   const readWechat = async (term: string, abort: AbortSignal) => {
     abort.throwIfAborted()
     if (!archive?.isEnabled()) return fail('unsupported')
@@ -435,8 +505,11 @@ async function runSwarm(host: Host, run: Helpers, orch: Orchestrator, claimed: C
     return { text: JSON.stringify(answer), sourceIds: observed }
   }
   const release = await orch.slots.acquire('kin-ephemeral', runId, budget)
+  let writing = false
   try {
     budget.throwIfAborted()
+    beginWriting(host, claimed, root, managed, sources, true)
+    writing = true
     onStarted()
     let prompt = SWARM_BRIEF + data
     if (query !== undefined) {
@@ -449,18 +522,23 @@ async function runSwarm(host: Host, run: Helpers, orch: Orchestrator, claimed: C
     }
     if (!sources.size && !canQuery) fail('creation-anomalous-dependency')
     const made = await orch.ephemeral.run({ runId, workId: runId, signal: budget, model, prompt,
-      boundary, sourceIds: [...sources], creation: { directory: root, planHash, stepHash, schema: CREATION_EPHEMERAL_SCHEMA },
+      boundary, sourceIds: [...sources], sensitiveSourceIds: protectedIds(host, sources),
+      onSources: observed => observed.forEach(id => sources.add(id)),
+      creation: { directory: root, planKey, stepKey, schema: CREATION_EPHEMERAL_SCHEMA },
       readWechat: canQuery ? readWechat : undefined })
     budget.throwIfAborted()
     made.sourceIds.forEach(id => sources.add(id))
     return result(managed, made.thread_id, made.structured, true, made.files)
-  } finally { release() }
+  } finally {
+    release()
+    if (writing) refs.finishCreation(managed, runId)
+  }
 }
 
 export function creating(host: Host, run: Helpers, skillsDir?: string, orchestrator?: Orchestrator) {
   const { mind } = host
   const settings = () => host.load<{ creation_directory?: string; companion?: { shared_session?: boolean } }>('mind-config.json', {})
-  const root = settings().creation_directory?.trim() || join(host.config.dataDir, 'KIN', 'creations')
+  const root = creationRoot(host)
   const owner = 'kin-creator-' + randomBytes(4).toString('hex')
   const pending = pendingReviews(host)
   let current: { runId: string; title: string; since: string; stop: AbortController; sources: Set<string>; done: Promise<void> } | null = null
@@ -471,8 +549,7 @@ export function creating(host: Host, run: Helpers, skillsDir?: string, orchestra
   host.onForgot?.(async erasedIds => {
     const hit = (sources: Set<string>) => erasedIds.some(id => sources.has(id))
     const active = current
-    const affected = active && (hit(active.sources) || host.sensitiveRefs.listSensitiveCreationEntries()
-      .some(d => d.runId === active.runId && hit(new Set(d.dirSourceIds))))
+    const affected = active && hit(active.sources)
     if (affected) {
       active.title = ''
       active.stop.abort('source-erased')
@@ -480,6 +557,8 @@ export function creating(host: Host, run: Helpers, skillsDir?: string, orchestra
     if (hit(lastSources)) { last = null; lastSources.clear() }
     pending.remove(e => hit(new Set([...e.runtime_source_ids, ...e.artifacts.flatMap(a => a.source_ids)])))
     if (affected) await active.done
+    if (host.sensitiveRefs.listCreationEntries().some(d => d.pending && hit(new Set(d.pending.sourceIds))))
+      throw Error('创作写入尚未结束，待清理')
   })
 
   async function execute(fence: Fence, until: number, title: string, sources: Set<string>,
@@ -575,7 +654,7 @@ export function creating(host: Host, run: Helpers, skillsDir?: string, orchestra
       const fence = { run_id: entry.runId, owner: token.owner, fence: token.fence }
       const sources = new Set(entry.runtime_source_ids)
       if ([...sources].some(id => host.model.erased.has(id))) { drop(); continue }
-      if (entry.sensitive) {
+      if (sources.size) {
         const { deleted } = await mind.call<{ deleted: string[] }>('deleted-sources', { source_ids: [...sources] })
         if (deleted.length) { await host.forgot(deleted); drop(); continue }
       }
@@ -618,6 +697,7 @@ export function creating(host: Host, run: Helpers, skillsDir?: string, orchestra
         if (!ids.safeParse(list).success) fail('creation-anomalous-dependency')
         list.forEach(id => sources.add(id))
       }
+      host.sensitiveRefs?.track(provenance?.sensitive_source_ids ?? [])
       const begun = Date.now()
       const watch = normalizeWorkspaceConfig(host.load<WorkspaceWatchConfig>(WORKSPACE_WATCH_FILE, DEFAULT_WORKSPACE_WATCH))
       watch.roots = sanitizeExploreRoots(watch.roots, host.config.dataDir)
@@ -628,26 +708,66 @@ export function creating(host: Host, run: Helpers, skillsDir?: string, orchestra
         started = true
         void mind.call('plan-started', fence).catch(error => host.log('creation start not recorded: ' + String(error)))
       }
-      check()
+      const payload = creationPrompt(claimed, activity)
+      const refs = host.sensitiveRefs
+      const includeRefs = (value: unknown) => {
+        const resolved = refs?.resolveText(JSON.stringify(value))
+        if (resolved?.hadErased) fail('creation-anomalous-dependency')
+        resolved?.hydratedSourceIds.forEach(id => sources.add(id))
+      }
+      includeRefs(payload)
+      const checkLive = () => {
+        check()
+        if (refs?.isErased([...sources]) || [...sources].some(id => host.model.erased.has(id))) fail('source-erased')
+      }
+      checkLive()
+      const runOrdinary: Helpers = async task => {
+        beginWriting(host, claimed, root, task.cwd, sources, false)
+        let drained = true
+        try {
+          const result = await run(task)
+          if (refs && !task.signal.aborted)
+            addObserved(host, task.cwd, sources, refs.sourceIdsIn([result.structured, result.wechatReads]))
+          return result
+        } catch (error) {
+          // If helper disposal failed, recovery must reconcile the final bytes after exit.
+          if ((error as Error)?.message === 'helper-drain-failed') drained = false
+          throw error
+        } finally {
+          if (drained) refs?.finishCreation(task.cwd, lease.id)
+        }
+      }
       const classic = async () => {
-        const workspace = join(root, digest(plan.id), digest(step.id))
+        const { planKey, stepKey } = creationKeys(plan.id, step.id)
+        const workspace = join(root, planKey, stepKey)
+        if (canonicalPath(workspace) !== workspace) fail('creation-anomalous-dependency')
         mkdirSync(workspace, { recursive: true, mode: 0o700 })
-        const wechat = host.ctx.get?.('kinWechatArchive')?.pulseSnapshot()
-        const payload = creationPrompt(claimed, activity)
-        const made = await runWithWechat(host, run, {
+        const made = await runWithWechat(host, async task => {
+          const archive = host.ctx.get?.('kinWechatArchive')
+          const wechat = archive ? await archive.pulseSnapshot() : null
+          if (task.wechatAccess?.isCurrent && !await task.wechatAccess.isCurrent()) fail('wechat-authorization-changed')
+          if (wechat) includeRefs(wechat)
+          checkLive()
+          return runOrdinary({ ...task,
+            prompt: task.prompt + JSON.stringify({ ...payload, ...(wechat ? { wechat_events_pulse: wechat } : {}) }),
+            onToolResult(_exec, answer) {
+              if (refs && !(answer as { isError?: boolean })?.isError)
+                addObserved(host, workspace, sources, observedSources(host, answer))
+            },
+          })
+        }, {
           label: '创作：' + plan.goal, cwd: workspace, timeoutMs: TIMEOUT_MS, signal, onStarted,
           outputSchema: CREATION_SCHEMA, artifactBounds,
           readOnlyRoots: watch.enabled ? watch.roots : [], writableDirs: skillsDir ? [workspace, skillsDir] : [workspace],
-          allowBash: true, prompt: BRIEF + (skillsDir ? '\n' + skillsGuide(skillsDir) + '\n' : '') +
-            JSON.stringify({ ...payload, ...(wechat ? { wechat_events_pulse: wechat } : {}) }),
+          allowBash: true, prompt: BRIEF + (skillsDir ? '\n' + skillsGuide(skillsDir) + '\n' : ''),
         })
         return { workspace, complete: made.state === 'complete', structured: made.structured, files: undefined,
           receipt: { executor: 'dsh-helper', model: 'kin/task', thread_id: made.session,
             ...(made.wechatReads?.length ? { wechat_reads: made.wechatReads } : {}) } }
       }
-      const made = swarm ? await runSwarm(host, run, swarm, claimed, canonicalPath(root), activity, sources, signal, onStarted, skillsDir)
+      const made = swarm ? await runSwarm(host, runOrdinary, swarm, claimed, root, activity, sources, signal, onStarted, skillsDir)
         : await classic()
-      check()
+      checkLive()
       const { workspace, files } = made
       const sensitive = !!files
       const receipt = { ...made.receipt, run_id: lease.id, workspace, exit_code: made.complete ? 0 : null, elapsed_ms: Date.now() - begun }
@@ -656,8 +776,9 @@ export function creating(host: Host, run: Helpers, skillsDir?: string, orchestra
         const boundary = creationBoundary(host, workspace, [])
         if (Array.isArray(paths)) for (const path of paths) guardedPath(boundary, path)
       }
+      includeRefs(made.structured ?? {})
       const checked = await inspectCreationOutputAsync(made.structured, workspace, lease.id, receipt)
-      check()
+      checkLive()
       if (!checked.ok || !made.complete) return { workspace, failed: { state: 'failed',
         reason: !made.complete || checked.ok ? 'native-run-incomplete' : checked.reason,
         receipt, checkpoint: workspace, runtime_source_ids: [...sources] } }
@@ -668,12 +789,14 @@ export function creating(host: Host, run: Helpers, skillsDir?: string, orchestra
         if (sensitive && (!file || !file.sourceIds.length || file.sourceIds.some(id => !sources.has(id)))) fail('creation-anomalous-dependency')
         return { ...a, source_ids: file?.sourceIds ?? runtime_source_ids, per_artifact_provenance: !!file, sensitive }
       })
-      const protect = (value: string) => host.sensitiveRefs.put(value, runtime_source_ids, 'creation-review')
+      const sensitiveSourceIds = protectedIds(host, sources)
+      const protectedReview = sensitive || sensitiveSourceIds.length > 0
+      const protect = (value: string) => refs.put(value, runtime_source_ids, 'creation-review', { sensitiveSourceIds })
       const entry = review.parse({ runId: lease.id, owner, fence: lease.fence, planId: plan.id, stepId: step.id,
         workspace, receipt, artifacts, runtime_source_ids, produced_at, sensitive,
-        summary: sensitive ? protect(summary) : summary,
-        verification: sensitive ? protect(JSON.stringify(verification)) : verification,
-        remaining: sensitive ? protect(JSON.stringify(remaining)) : remaining })
+        summary: protectedReview ? protect(summary) : summary,
+        verification: protectedReview ? protect(JSON.stringify(verification)) : verification,
+        remaining: protectedReview ? protect(JSON.stringify(remaining)) : remaining })
       return { entry, workspace }
     })
   }, { everyMinutes: 2 })
@@ -685,8 +808,6 @@ export function creating(host: Host, run: Helpers, skillsDir?: string, orchestra
     resumePendingCreationReviews,
   }
 }
-
-const digest = (value: string) => createHash('sha256').update(value).digest('hex').slice(0, 24)
 
 function classifyInvalidCreation(value: unknown) {
   const raw = value as { artifacts?: unknown } | null | undefined

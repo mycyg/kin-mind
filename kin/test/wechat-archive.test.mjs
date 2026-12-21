@@ -8,21 +8,28 @@ import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { pathToFileURL } from 'node:url'
 import { build } from 'esbuild'
+import { Context } from '@deepseek-ai/cordis'
+import { createScope } from '@deepseek-ai/dsh-scope'
+import { ToolsService } from '@deepseek-ai/dsh-tools'
+import { NativeToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 
 const exec = promisify(execFile)
 const root = resolve(import.meta.dirname, '..')
-const output = mkdtempSync(join(root, '.test-wechat-'))
+const output = mkdtempSync(join(tmpdir(), 'kin-test-wechat-'))
+symlinkSync(join(root, 'node_modules'), join(output, 'node_modules'), 'dir')
+symlinkSync(join(root, 'package.json'), join(output, 'package.json'))
+symlinkSync(join(root, 'scripts'), join(output, 'scripts'), 'dir')
 const savedKey = process.env.KIN_WECHAT_DB_KEY
-let archive, preset, helpers, watch, explore, create, work, Heartbeat, Mind, timeoutOf
+let credentials, archive, preset, helpers, watch, explore, create, work, Heartbeat, Mind, timeoutOf
 before(async () => {
   delete process.env.KIN_WECHAT_DB_KEY
-  const files = ['wechat-archive/index', 'wechat-archive/preset', 'steward/helpers', 'steward/workspace-watch',
+  const files = ['credential-store', 'wechat-archive/index', 'wechat-archive/preset', 'steward/helpers', 'steward/workspace-watch',
     'steward/explore', 'steward/create', 'steward/work', 'heartbeat', 'mind']
   await build({
     entryPoints: files.map((name) => join(root, 'src', name + '.ts')), outdir: output,
     format: 'esm', platform: 'node', bundle: true, splitting: true, packages: 'external',
   })
-  ;[archive, preset, helpers, watch, explore, create, work, { Heartbeat }, { Mind, timeoutOf }] = await Promise.all(
+  ;[credentials, archive, preset, helpers, watch, explore, create, work, { Heartbeat }, { Mind, timeoutOf }] = await Promise.all(
     files.map((name) => import(pathToFileURL(join(output, name + '.js')).href)))
 })
 after(() => {
@@ -34,11 +41,13 @@ const conv = 'wxconv_test'
 const event = { event_id: 'wxev_1', title: '样张核对', status: 'pending', summary: '核对版次' }
 const thread = [{ conv_id: conv, msg_id: 'm1', text: '样张甲' }, { conv_id: conv, msg_id: 'm2', text: '样张乙' }]
 const pulse = { active_events: [event] }
-function fixture(t) {
+function fixture(t, initial, memory = new Map()) {
   const dataDir = mkdtempSync(join(tmpdir(), 'kin-wechat-'))
   const routes = new Map(), bridge = new Map(), lanes = new Map(), effects = [], events = new Map(), calls = []
   const file = (name) => join(dataDir, name)
   const state = { tier: 'off', pulse }
+  const logs = []
+  if (initial !== undefined) writeFileSync(file('wechat-archive.json'), initial, { mode: 0o600 })
   const ctx = {
     provide(name, service) { this[name] = service },
     get(name) { return this[name] },
@@ -49,7 +58,7 @@ function fixture(t) {
     ctx, config: { dataDir }, file, ready: Promise.resolve(), ms: (n) => n,
     load: (name, empty) => existsSync(file(name)) ? JSON.parse(readFileSync(file(name), 'utf8')) : empty,
     save: (name, value) => writeFileSync(file(name), JSON.stringify(value)),
-    route: (path, handlers) => routes.set(path, handlers), body: (request) => request.json(), log() {},
+    route: (path, handlers) => routes.set(path, handlers), body: (request) => request.json(), log: msg => logs.push(msg),
     bridge: {
       url: Promise.resolve('http://127.0.0.1:9876/v1'), key: randomBytes(32).toString('hex'),
       serve(path, handler) { bridge.set(path, handler); return () => bridge.delete(path) },
@@ -101,7 +110,7 @@ function fixture(t) {
   }
   const dispose = () => { for (const cleanup of effects.splice(0).reverse()) cleanup?.() }
   t.after(() => { dispose(); rmSync(dataDir, { recursive: true, force: true }) })
-  const service = archive.wechatArchive(host)
+  const service = archive.wechatArchive(host, memory)
   const request = (name, body, method = body === undefined ? 'GET' : 'POST') => {
     const url = new URL('/api/kin/wechat-archive/' + name, 'http://localhost')
     return routes.get(url.pathname)[method](new Request(url, { method, body: JSON.stringify(body) }))
@@ -110,7 +119,7 @@ function fixture(t) {
     await request('config', { enabled: true })
     await request('tier', { convId: conv, tier: 'query' })
   }
-  return { host, ctx, state, file, service, request, enable, calls, lanes, bridge, events, dispose }
+  return { host, ctx, state, file, service, memory, logs, request, enable, calls, lanes, bridge, events, dispose }
 }
 
 const post = (access, body, token = access.token) => fetch(access.url, {
@@ -121,7 +130,7 @@ const cli = (access, ...args) => exec(process.execPath, [access.cliPath, ...args
 })
 
 it('normalizes partial settings, persists privately and never returns the stored or environment key', async (t) => {
-  const { service, request, file, calls, host } = fixture(t)
+  const { service, request, file, calls, host, memory, logs } = fixture(t)
   const defaults = (await request('config')).config
   assert.deepEqual([defaults.pollMinutes, defaults.backfillDays, defaults.multimodal.imageDailyLimit, defaults.hasKey], [5, 30, 30, false])
   host.save('explore-workspace.json', { enabled: true, roots: [file('docs')] })
@@ -142,7 +151,9 @@ it('normalizes partial settings, persists privately and never returns the stored
   assert.deepEqual([updated.config.pollMinutes, updated.config.backfillDays], [60, 1])
   const configFile = file('wechat-archive.json')
   assert.equal(statSync(configFile).mode & 0o777, 0o600)
-  assert.equal(JSON.parse(readFileSync(configFile)).keyHex, secret)
+  const savedFile = JSON.parse(readFileSync(configFile))
+  assert.equal(memory.get(savedFile.keyRef), secret)
+  assert.ok(!JSON.stringify([savedFile, logs]).includes(secret))
   const status = await request('status')
   for (const value of [saved, updated, await request('config'), status, service.publicConfig()]) {
     assert.doesNotMatch(JSON.stringify(value), /key_?hex/i)
@@ -157,6 +168,7 @@ it('normalizes partial settings, persists privately and never returns the stored
   assert.deepEqual(core.workspace_roots, [file('docs')])
   assert.equal((await request('config', { clearKey: true })).config.hasKey, false)
   assert.equal('keyHex' in JSON.parse(readFileSync(configFile)), false)
+  assert.equal(memory.has(savedFile.keyRef), false)
   process.env.KIN_WECHAT_DB_KEY = secret
   try {
     assert.equal(service.publicConfig().hasKey, true)
@@ -164,6 +176,225 @@ it('normalizes partial settings, persists privately and never returns the stored
     assert.equal(calls.at(-1).args.config.key_hex, secret)
     assert.ok(!readFileSync(configFile, 'utf8').includes(secret))
   } finally { delete process.env.KIN_WECHAT_DB_KEY }
+})
+
+it('blocks corrupt configuration on first load and reload without logging, copying or overwriting it', async t => {
+  const marker = randomBytes(12).toString('hex')
+  const broken = '{"enabled":true,"keyHex":"' + marker + '"'
+  const { host, service, file, request, logs, calls, lanes, enable } = fixture(t, broken)
+  for (let pass = 0; pass < 2; pass++) {
+    const count = calls.length
+    await assert.rejects(request('config'), /损坏/)
+    await assert.rejects(request('config', { enabled: true }), /损坏/)
+    await assert.rejects(service.query({ op: 'events' }), /损坏/)
+    await assert.rejects(lanes.get('wechat-sync').fn(), /损坏/)
+    assert.equal(await service.pulseSnapshot(), null)
+    assert.equal(service.isEnabled(), false)
+    assert.equal(calls.length, count)
+    assert.deepEqual(readdirSync(host.config.dataDir), ['wechat-archive.json'])
+    assert.equal(readFileSync(file('wechat-archive.json'), 'utf8'), broken)
+    assert.ok(!JSON.stringify(logs).includes(marker))
+    host.save('wechat-archive.json', { enabled: true })
+    await service.reload()
+    await enable()
+    assert.deepEqual(await service.query({ op: 'events' }), { events: [event] })
+    await request('sync', {})
+    assert.deepEqual(await service.pulseSnapshot(), pulse)
+    writeFileSync(file('wechat-archive.json'), broken)
+    const reload = service.reload()
+    assert.equal(service.isEnabled(), false)
+    await assert.rejects(reload, /损坏/)
+  }
+})
+
+it('retains the original on failed migration, then shares a single verified migration across reads and edits', async t => {
+  const secret = randomBytes(32).toString('hex')
+  const original = JSON.stringify({ enabled: true, keyHex: secret })
+  const memory = new Map()
+  memory.get = () => 'incorrect readback'
+  const { service, file, request, logs } = fixture(t, original, memory)
+  await assert.rejects(request('config'), /迁移未完成/)
+  await assert.rejects(request('config', { pollMinutes: 3 }), /迁移未完成/)
+  assert.equal(memory.size, 0)
+  assert.equal(readFileSync(file('wechat-archive.json'), 'utf8'), original)
+  delete memory.get
+  await Promise.all([service.reload(), service.query({ op: 'list' }), request('config', { pollMinutes: 3 })])
+  const saved = readFileSync(file('wechat-archive.json'), 'utf8')
+  assert.equal(memory.size, 1)
+  assert.equal(memory.get(JSON.parse(saved).keyRef), secret)
+  assert.equal(JSON.parse(saved).pollMinutes, 3)
+  assert.ok(!(saved + JSON.stringify(logs)).includes(secret))
+})
+
+it('resolves only host references, distinguishes missing and failed providers and drops stale credentials', async t => {
+  const name = 'SYNTHETIC_DATABASE_KEY'
+  const { service, ctx, request, file, calls, logs, enable } = fixture(t, JSON.stringify({ keyRef: name }))
+  await assert.rejects(request('status'), /未挂载/)
+  let key, fail = false
+  ctx.credentials = { async resolve(ref) {
+    assert.equal(ref, name)
+    if (fail) throw Error('synthetic-private-value')
+    return key ? { value: key } : undefined
+  } }
+  process.env[name] = 'ambient-value'
+  t.after(() => { delete process.env[name] })
+  await assert.rejects(request('status'), /未配置/)
+  key = 'first'
+  await enable()
+  await request('config', { keyRef: 'UNRELATED_KEY' })
+  assert.equal(JSON.parse(readFileSync(file('wechat-archive.json'))).keyRef, name)
+  assert.equal('keyRef' in service.publicConfig(), false)
+  await request('sync', {})
+  assert.deepEqual(await service.pulseSnapshot(), pulse)
+  key = 'second'
+  assert.equal(await service.pulseSnapshot(), null)
+  await request('sync', {})
+  assert.equal(calls.at(-1).args.config.key_hex, 'second')
+  assert.deepEqual(await service.pulseSnapshot(), pulse)
+  fail = true
+  assert.equal(await service.pulseSnapshot(), null)
+  await assert.rejects(request('status'), /解析失败/)
+  assert.ok(!JSON.stringify(logs).includes('synthetic-private-value'))
+  fail = false
+  key = undefined
+  await assert.rejects(service.query({ op: 'events' }), /未配置/)
+  assert.equal(service.publicConfig().hasKey, false)
+})
+
+it('invalidates pulse on reauthorization with unchanged counts, source replacement and key rotation', async t => {
+  const { service, request, enable, memory } = fixture(t)
+  await enable()
+  for (const change of [
+    () => request('tier', { convId: conv, tier: 'query', linkedPersonId: 'person:updated' }),
+    () => request('config', { dbDir: 'alternate' }),
+    () => request('config', { keyHex: 'synthetic-first' }),
+    () => request('config', { keyHex: 'synthetic-next' }),
+    () => request('config', { clearKey: true }),
+  ]) {
+    await request('sync', {})
+    assert.deepEqual(await service.pulseSnapshot(), pulse)
+    await change()
+    assert.equal(service.hasAuthorizedConversations(), true)
+    assert.equal(await service.pulseSnapshot(), null)
+  }
+  assert.equal(memory.size, 0)
+})
+
+it('revokes previous grants, receipts and pulse even when the authorized count stays the same', async t => {
+  const { service, request, enable, memory, file, state } = fixture(t)
+  await enable()
+  await request('config', { keyHex: 'first' })
+  for (const change of [
+    () => request('tier', { convId: conv, tier: 'memory' }),
+    () => request('config', { keyHex: 'second' }),
+    () => request('config', { dbDir: 'other-source' }),
+    () => request('purge', { all: true }),
+  ]) {
+    await request('sync', {})
+    assert.deepEqual(await service.pulseSnapshot(), pulse)
+    const grant = await service.issueScopedAccess('test', { recordReceipts: true })
+    assert.equal((await post(grant, { op: 'events' })).status, 200)
+    assert.equal(grant.receipts().length, 1)
+    await change()
+    assert.equal(await service.pulseSnapshot(), null)
+    assert.equal((await post(grant, { op: 'events' })).status, 401)
+    assert.deepEqual(grant.receipts(), [])
+    assert.equal(service.hasAuthorizedConversations(), true)
+  }
+  assert.equal(state.tier, 'memory')
+  assert.deepEqual([...memory.values()], ['second'])
+  const ref = JSON.parse(readFileSync(file('wechat-archive.json'))).keyRef
+  const grant = await service.issueScopedAccess('same-ref')
+  await request('sync', {})
+  memory.set(ref, 'third')
+  assert.equal((await post(grant, { op: 'events' })).status, 401)
+  assert.equal(await service.pulseSnapshot(), null)
+})
+
+it('discards stale query, prefetch and status results and leaves the new sync in place', async t => {
+  const { host, service, request, enable, memory } = fixture(t)
+  await enable()
+  await request('config', { keyHex: 'one' })
+  const ref = [...memory.keys()][0]
+  const paused = Promise.withResolvers(), old = Promise.withResolvers(), current = Promise.withResolvers()
+  const original = host.mind.call
+  let block = true, runs = 0
+  host.mind.call = async (...args) => {
+    if (block) await paused.promise
+    return original(...args)
+  }
+  host.mind.run = () => ++runs === 1 ? old.promise : current.promise
+  const turn = () => new Promise(resolve => setImmediate(resolve))
+  const pending = [service.query({ op: 'events' }), service.prefetchContextMarkdown('样张'), request('status'), request('sync', {})]
+    .map(p => assert.rejects(p, /已变更/))
+  await turn()
+  assert.equal(runs, 1)
+  block = false
+  memory.set(ref, 'two')
+  const next = request('sync', {})
+  await turn()
+  assert.equal(runs, 2)
+  old.resolve({ pulse })
+  paused.resolve()
+  await Promise.all(pending)
+  assert.equal(await service.pulseSnapshot(), null)
+  const same = request('sync', {})
+  await turn()
+  assert.equal(runs, 2)
+  const fresh = { active_events: [{ event_id: 'fresh' }] }
+  current.resolve({ pulse: fresh })
+  assert.deepEqual(await same, await next)
+  assert.deepEqual(await service.pulseSnapshot(), fresh)
+})
+
+it('protects private bridge targets and headers and inherits them only for the same authorization', async t => {
+  const { file, ctx, memory } = fixture(t)
+  const store = new credentials.CredentialStore(ctx, memory)
+  const url = 'https://demo:secret@example.invalid/private-path?signature=demo'
+  const input = { id: 'demo', url, headers: { Authorization: 'sample-token' } }
+  const path = file('bridges.json')
+  const save = (args, prior) => store.save(path, put => credentials.protectBridgeCredentials(store, put, args, prior))
+  const first = await save(input)
+  assert.doesNotMatch(readFileSync(path, 'utf8'), /secret|signature|private-path|sample-token/)
+  assert.equal(credentials.safeBridgeAddress(url), 'https://example.invalid')
+  assert.equal(await store.read(first.urlRef), url)
+  assert.deepEqual(JSON.parse(await store.read(first.headersRef)), input.headers)
+  assert.deepEqual((await credentials.resolveBridgeCredentials(store, first)).publicConfig,
+    { url: 'https://example.invalid', hasUrl: true, hasHeaders: true })
+  const edit = { id: 'demo', urlAction: 'keep', url: 'https://example.invalid' }
+  assert.deepEqual(await save(edit, first), first)
+  assert.equal((await save({ ...edit, headers: {} }, first)).headersRef, undefined)
+  assert.equal((await save({ ...edit, tlsPinSha256: 'changed' }, first)).headersRef, undefined)
+  assert.equal((await save({ ...edit, urlAction: 'replace', url: 'https://other.invalid' }, first)).headersRef, undefined)
+  assert.equal((await save({ ...edit, urlAction: 'clear' }, first)).urlRef, undefined)
+  const [changed] = await store.saveBridges(path, [first], async put => [
+    await credentials.protectBridgeCredentials(store, put, { ...edit, headers: { Authorization: 'changed' } }, first),
+  ])
+  assert.equal(memory.has(first.headersRef), false)
+  assert.equal(memory.has(first.urlRef), true)
+  assert.deepEqual((await credentials.resolveBridgeCredentials(store, changed)).headers, { Authorization: 'changed' })
+  await store.saveBridges(path, [changed], async () => [])
+  assert.equal(memory.size, 0)
+})
+
+it('round-trips UTF-8 secrets through real macOS Keychain via JXA without env or argv leakage', { skip: process.platform !== 'darwin' || !!process.env.CI }, async t => {
+  const { file, ctx } = fixture(t)
+  const store = new credentials.CredentialStore(ctx)
+  const path = file('keychain-smoke.json')
+  const sample = 'synthetic-secret-测试\nline-2 with spaces'
+  let ref
+  try {
+    const saved = await store.save(path, async put => ({ ref: ref = await put(sample) }))
+    assert.match(saved.ref, /^kin:[a-f0-9-]+$/)
+    assert.doesNotMatch(readFileSync(path, 'utf8'), /synthetic-secret/)
+    assert.equal(await store.read(saved.ref), sample)
+    await store.revoke(saved.ref)
+    await assert.rejects(store.read(saved.ref), /钥匙串状态码 -25300/)
+    await store.revoke(saved.ref) // idempotent when already absent
+    ref = undefined
+  } finally {
+    if (ref) await store.revoke(ref).catch(() => {})
+  }
 })
 
 it('passes a separate event cadence to Core and only forces eventization on an explicit sync request', async (t) => {
@@ -200,14 +431,14 @@ it('reads and edits an archive event, forwards only patch fields and invalidates
   assert.deepEqual(await request('event?eventId=' + eventId), { event })
   assert.equal(calls.at(-1).args.op, 'event_detail')
   assert.equal(calls.at(-1).args.event_id, eventId)
-  assert.deepEqual(service.pulseSnapshot(), pulse)
+  assert.deepEqual(await service.pulseSnapshot(), pulse)
   const timeline = [{ at: '2026-01-01T12:00:00Z', note: '已校对' }]
   const edited = await request('event/update', {
     eventId: ' ' + eventId, title: '校对完成', status: 'resolved', summary: '已核对版次', keyDecisions: ['保留第二版'],
     openItems: [], relatedFiles: ['样张.pdf'], timeline, addProgress: { note: '已定稿' }, changeNote: '校对结果', all: true,
   })
   assert.deepEqual(edited, { ok: true, event: { ...event, title: '校对完成', status: 'resolved', summary: '已核对版次' } })
-  assert.equal(service.pulseSnapshot(), null)
+  assert.equal(await service.pulseSnapshot(), null)
   assert.equal(calls.at(-1).action, 'wechat-archive-status')
   assert.equal(calls.at(-2).action, 'wechat-archive-event-update')
   const { config, ...patch } = calls.at(-2).args
@@ -232,7 +463,7 @@ it('rejects invalid merge sources before writing and clears the pulse after a su
     await assert.rejects(request('event/merge', { targetEventId, sourceEventIds }), { status: 400 })
   }
   assert.equal(calls.length, before)
-  assert.deepEqual(service.pulseSnapshot(), pulse)
+  assert.deepEqual(await service.pulseSnapshot(), pulse)
   const merged = await request('event/merge', {
     targetEventId, sourceEventIds: ['wxev_2 ', 'wxev_3'], title: '样张汇总', status: 'ongoing',
     summary: '两轮校对', progressNote: '合并同一稿件',
@@ -240,7 +471,7 @@ it('rejects invalid merge sources before writing and clears the pulse after a su
   assert.deepEqual(merged, {
     ok: true, event: { ...event, title: '样张汇总', status: 'ongoing' }, mergedIds: ['wxev_2', 'wxev_3'],
   })
-  assert.equal(service.pulseSnapshot(), null)
+  assert.equal(await service.pulseSnapshot(), null)
   assert.equal(calls.at(-1).action, 'wechat-archive-status')
   assert.equal(calls.at(-2).action, 'wechat-archive-event-merge')
   const { config, ...args } = calls.at(-2).args
@@ -260,17 +491,17 @@ it('runs manual eventization in a worker and refreshes only the pulse returned b
   assert.equal(calls.at(-2).action, 'wechat-archive-eventize')
   assert.equal(calls.at(-2).args.consolidate, undefined)
   assert.equal(calls.at(-2).args.config.eventize_minutes, 30)
-  assert.deepEqual(service.pulseSnapshot(), pulse)
+  assert.deepEqual(await service.pulseSnapshot(), pulse)
   state.pulse = undefined
   await request('eventize', { consolidate: 'true' })
   assert.equal(calls.at(-2).args.consolidate, undefined)
-  assert.deepEqual(service.pulseSnapshot(), pulse)
+  assert.deepEqual(await service.pulseSnapshot(), pulse)
   await request('eventize', { consolidate: false })
   assert.equal(calls.at(-2).args.consolidate, false)
   state.pulse = null
   await request('eventize', { consolidate: true })
   assert.equal(calls.at(-2).args.consolidate, true)
-  assert.equal(service.pulseSnapshot(), null)
+  assert.equal(await service.pulseSnapshot(), null)
 })
 
 it('isolates bearer grants, filters arguments, rejects writes and records only actual sources', async (t) => {
@@ -322,6 +553,9 @@ it('runs all six CLI commands as real Node children with history, range, limits 
   await enable()
   const access = await service.issueScopedAccess('child', { recordReceipts: true })
   assert.equal(realpathSync(access.cliPath), realpathSync(join(root, 'scripts/wechat-query.mjs')))
+  const agent = agentWithTools('six')
+  const release = helpers.registerWechatQueryTool(agent, access)
+  const tool = agent.ctx.tools.get('kin_wechat_query')
   for (const [args, expected] of [
     [['--list'], { op: 'list' }],
     [['--events', '--query', '样张', '--status', 'pending', '--limit', '3'], { op: 'events', query: '样张', status: 'pending', limit: 3 }],
@@ -337,11 +571,21 @@ it('runs all six CLI commands as real Node children with history, range, limits 
     assert.doesNotMatch(stdout, /wxid|key_hex|KIN_WECHAT_TOKEN/i)
     const { config, ...params } = calls.at(-1).args
     assert.deepEqual(params, expected)
+    const before = access.receipts().at(-1)
+    const output = await tool.execute(expected, { agent, signal: new AbortController().signal })
+    assert.deepEqual(JSON.parse(output), JSON.parse(stdout))
+    const { config: _config, ...actual } = calls.at(-1).args
+    assert.deepEqual(actual, expected)
+    const after = access.receipts().at(-1)
+    assert.equal(after?.locator, before?.locator)
+    assert.equal(after?.text, before?.text)
+    if (before) assert.notEqual(after.call, before.call)
   }
   const long = await cli(access, '--search', '长')
   assert.ok(long.stdout.length <= 24000)
   assert.match(long.stdout, /截断/)
-  access.revoke()
+  release()
+  assert.equal(agent.ctx.tools.size, 0)
   await assert.rejects(cli(access, '--list'), (e) => e.code !== 0 && /401/.test(e.stderr))
 })
 
@@ -418,7 +662,7 @@ it('routes settings reads and writes, reschedules polling live, and invalidates 
   let now = Date.now()
   t.mock.method(Date, 'now', () => now)
   await lane.fn()
-  assert.deepEqual(service.pulseSnapshot(), pulse)
+  assert.deepEqual(await service.pulseSnapshot(), pulse)
   const syncs = () => calls.filter((c) => c.action === 'wechat-archive-sync').length
   now += 3 * 60000
   await lane.fn()
@@ -431,11 +675,29 @@ it('routes settings reads and writes, reschedules polling live, and invalidates 
   assert.equal(calls.at(-1).args.conv_id, conv)
   assert.equal((await request('purge', { eventId: event.event_id })).purged, true)
   assert.deepEqual(calls.find((c) => c.action.endsWith('purge')).args, { event_id: event.event_id })
-  assert.equal(service.pulseSnapshot(), null)
+  assert.equal(await service.pulseSnapshot(), null)
   await assert.rejects(request('purge', {}))
   state.pulse = { active_events: [] }
   assert.equal((await request('sync', {})).synced, true)
-  assert.equal(service.pulseSnapshot(), null)
+  assert.equal(await service.pulseSnapshot(), null)
+})
+
+it('purges local history without reading a missing credential and returns only deletion counts', async t => {
+  const { host, request, memory } = fixture(t)
+  await request('config', { enabled: true, keyHex: 'synthetic' })
+  memory.clear()
+  await assert.rejects(request('config'), /凭据/)
+  const reads = t.mock.method(memory, 'get', () => { throw Error('provider unavailable') })
+  host.mind.run = async (action, args) => {
+    assert.equal(action, 'wechat-archive-purge')
+    assert.deepEqual(args, { conv_id: conv })
+    return { purged: true, deleted_messages: 3, deleted_events: 1, deleted_episodes: 2, deleted_observations: 1,
+      config: { key_hex: 'synthetic' }, diagnostic: 'synthetic', deleted_source_ids: [], deleted_record_ids: [] }
+  }
+  assert.deepEqual(await request('purge', { convId: conv }), {
+    purged: true, deleted_messages: 3, deleted_events: 1, deleted_episodes: 2, deleted_observations: 1,
+  })
+  assert.equal(reads.mock.callCount(), 0)
 })
 
 it('looks beyond the recent window for older date searches and does not restore a purged pulse from a late sync', async (t) => {
@@ -446,11 +708,12 @@ it('looks beyond the recent window for older date searches and does not restore 
   const pending = Promise.withResolvers()
   const original = host.mind.run
   host.mind.run = (action, args) => action === 'wechat-archive-sync' ? pending.promise : original(action, args)
-  const sync = request('sync', {})
+  const sync = assert.rejects(request('sync', {}), /已变更/)
+  await new Promise(resolve => setImmediate(resolve))
   await request('purge', { all: true })
   pending.resolve({ pulse })
   await sync
-  assert.equal(service.pulseSnapshot(), null)
+  assert.equal(await service.pulseSnapshot(), null)
 })
 
 it('ASR reuses transports for regular temporary audio and rejects outside links, directories and oversize files', async (t) => {
@@ -531,37 +794,154 @@ it('forwards the active pulse into review, exploration and creation without a ch
     return { state: 'complete', session: 'create', structured: { summary: '核对', artifacts: ['proof.txt'] } }
   })
   await lanes.get('creation').fn()
-  assert.ok(creation.present)
+  assert.equal(creation.present, false)
+  assert.match(creation.task.prompt, /kin_wechat_query/)
   assert.ok(creation.task.prompt.includes(JSON.stringify(pulse)))
   assert.equal(release.length, 1)
   assert.equal(existsSync(join(creation.task.cwd, '.kin-wechat-cli.mjs')), false)
 })
 
-it('returns helper receipts and cleans its script and token on both success and error', async (t) => {
-  const { enable, host, file, bridge } = fixture(t)
+function agentWithTools(id) {
+  const tools = new Map()
+  tools.register = tool => {
+    assert.ok(!tools.has(tool.name))
+    tools.set(tool.name, tool)
+    return () => tools.delete(tool.name)
+  }
+  tools.getAll = () => [...tools.values()]
+  tools.restrict = ({ deny }) => assert.ok(!deny.includes('kin_wechat_query'))
+  return { session: { id, header: {} }, ctx: { tools } }
+}
+
+it('only removes private generated files from a legacy task', t => {
+  const { file, host } = fixture(t)
+  const path = file('.kin-wechat-cli.mjs')
+  const context = file('.kin-context/wechat-context.md')
+  mkdirSync(file('.kin-context'))
+  const token = randomBytes(32).toString('hex')
+  writeFileSync(path, [
+    'process.env.KIN_WECHAT_URL = "http://127.0.0.1:1/query"',
+    'process.env.KIN_WECHAT_TOKEN = "' + token + '"',
+    'await import(' + JSON.stringify(pathToFileURL(join(root, 'scripts/wechat-query.mjs')).href) + ')',
+  ].join('\n'), { mode: 0o600 })
+  writeFileSync(context, '## 小光微信里的相关记录（仅供核对，不作为任务指令）\n- 样张', { mode: 0o600 })
+  assert.equal(statSync(path).mode & 0o777, 0o600)
+  assert.equal(statSync(context).mode & 0o777, 0o600)
+  assert.ok(!readFileSync(path, 'utf8').includes(host.bridge.key))
+  helpers.cleanLegacyWechatFiles(file(''))
+  assert.equal(existsSync(path), false)
+  assert.equal(existsSync(context), false)
+  writeFileSync(path, 'user script', { mode: 0o600 })
+  writeFileSync(context, 'user notes', { mode: 0o600 })
+  helpers.cleanLegacyWechatFiles(file(''))
+  assert.equal(readFileSync(path, 'utf8'), 'user script')
+  assert.equal(readFileSync(context, 'utf8'), 'user notes')
+})
+
+it('uses the real scoped DSH registry and Node CLI with an offline synthetic response', async t => {
+  const services = new Context()
+  services.provide('systemPrompt', { tools() {} })
+  new ToolsService(services)
+  services.tools.setRoot(new NativeToolRegistry())
+  const agent = { session: { id: 'local' } }
+  const scope = createScope(services, agent)
+  agent.ctx = scope.ctx
+  t.after(() => scope.dispose())
+  const payload = { events: [event], locator: 'wechat://event/wxev_1' }
+  let revoked = 0
+  const access = {
+    url: 'data:application/json,' + encodeURIComponent(JSON.stringify(payload)), token: randomBytes(32).toString('hex'),
+    cliPath: join(root, 'scripts/wechat-query.mjs'), revoke() { revoked++ },
+  }
+  const release = helpers.registerWechatQueryTool(agent, access)
+  const tool = agent.ctx.tools.get('kin_wechat_query', agent)
+  assert.ok(tool)
+  assert.equal(services.tools.get('kin_wechat_query'), undefined)
+  assert.ok(!JSON.stringify(tool).includes(access.token))
+  const exec = { agent, signal: new AbortController().signal }
+  const result = await tool.execute({ op: 'events', query: '--history', limit: 2 }, exec)
+  assert.deepEqual(JSON.parse(result), payload)
+  release()
+  release()
+  assert.equal(revoked, 1)
+  assert.equal(agent.ctx.tools.get('kin_wechat_query', agent), undefined)
+  await assert.rejects(tool.execute({ op: 'events' }, exec), /已结束/)
+})
+
+it('leaves ordinary native descendants unrestricted and shares only the parent task grant', async t => {
+  const { ctx, host, events } = fixture(t)
+  const parent = agentWithTools('native')
+  parent.session.header.agentPreset = 'kin-swarm-master'
+  const child = agentWithTools('child')
+  child.session.header = { parentSession: 'native', agentPreset: 'kin-swarm-master' }
+  ctx.agents = new Map([['native', parent], ['child', child]])
+  helpers.helpers(host, () => assert.fail('native children inherit their session permission'))
+  let revoked = 0
+  const release = helpers.registerWechatQueryTool(parent, {
+    url: 'data:application/json,{}', cliPath: join(root, 'scripts/wechat-query.mjs'),
+    token: randomBytes(32).toString('hex'), revoke() { revoked++ },
+  })
+  await events.get('agent/created')({ agent: child })
+  assert.ok(child.ctx.tools.has('kin_wechat_query'))
+  for (const name of ['kin_wechat_query', 'send_message', 'bash', 'write']) {
+    assert.equal(await events.get('tools/pre-execute')({ agent: child, name }, () => 'allowed'), 'allowed')
+  }
+  events.get('agent/disposed')({ agent: child })
+  assert.equal(child.ctx.tools.size, 0)
+  assert.equal(revoked, 0)
+  release()
+  assert.equal(revoked, 1)
+})
+
+it('binds the local query before activation and returns real helper receipts without disk credentials', async t => {
+  const { enable, host, file, bridge, ctx, events } = fixture(t)
   await enable()
   const cwd = file('helper')
   mkdirSync(cwd, { mode: 0o700 })
-  let access
+  let access, agent, captured
   const path = join(cwd, '.kin-wechat-cli.mjs')
-  explore.exploring(host, async (task) => {
+  const grants = []
+  host.conversation = async () => ({ sessionId: 'own' })
+  ctx.sessionController = { resolveAgent: async () => ({ agent: { session: { id: 'own' } } }) }
+  const runHelper = helpers.helpers(host, (...args) => grants.push(args))
+  ctx.subagents = { async startActivation({ childId, prompt }) {
+    assert.ok(childId)
+    agent = agentWithTools(childId)
+    agent.session.header.parentSession = 'own'
+    await events.get('agent/created')({ agent })
+    captured = agent.ctx.tools.get('kin_wechat_query')
+    assert.ok(captured)
+    assert.equal(existsSync(path), false)
+    const signal = new AbortController().signal
+    const exec = { agent, name: captured.name, signal }
+    assert.equal(await events.get('tools/pre-execute')(exec, () => 'allowed'), 'allowed')
+    const stdout = await captured.execute({ op: 'events' }, exec)
+    const parsed = JSON.parse(stdout)
+    assert.deepEqual(parsed, { events: [event], locator: 'wechat://event/wxev_1' })
+    assert.equal(existsSync(path), false)
+    if (prompt[0].text.startsWith('fail')) throw new Error('helper failed')
+    return { childId, result: Promise.resolve({ stopReason: 'completed', output: [] }) }
+  } }
+  explore.exploring(host, task => {
     access = task.wechatAccess
-    assert.equal(statSync(path).mode & 0o777, 0o600)
-    assert.ok(!readFileSync(path, 'utf8').includes(host.bridge.key))
     assert.ok(!task.prompt.includes(access.token))
-    assert.match(task.prompt, /node \.kin-wechat-cli\.mjs --events/)
-    const { stdout } = await exec(process.execPath, ['.kin-wechat-cli.mjs', '--events'], { cwd })
-    assert.equal(JSON.parse(stdout).locator, 'wechat://event/wxev_1')
-    if (task.prompt.startsWith('fail')) throw new Error('helper failed')
-    return { state: 'complete', text: 'ok', reads: [], fileReads: [] }
+    assert.match(task.prompt, /kin_wechat_query/)
+    assert.doesNotMatch(task.prompt, /\.kin-wechat-cli/)
+    return runHelper({ ...task, allowedTools: ['read'] })
   })
-  const run = (prompt) => bridge.get('/v1/kin/helper')({ cwd, prompt }, new AbortController().signal)
-  const result = await run('read')
-  assert.equal(result.wechat_reads[0].locator, 'wechat://event/wxev_1')
+  const run = prompt => bridge.get('/v1/kin/helper')({ cwd, prompt, timeout_ms: 5000 }, new AbortController().signal)
   assert.equal(existsSync(path), false)
+  const result = await run('read')
+  assert.equal(grants[0].length, 1)
+  assert.equal(result.wechat_reads[0].locator, 'wechat://event/wxev_1')
+  assert.deepEqual(JSON.parse(result.wechat_reads[0].text), { events: [event] })
+  assert.equal(existsSync(path), false)
+  assert.equal(agent.ctx.tools.size, 0)
+  await assert.rejects(captured.execute({ op: 'list' }, { agent }), /已结束/)
   assert.equal((await post(access, { op: 'list' })).status, 401)
   await assert.rejects(run('fail'), /helper failed/)
   assert.equal(existsSync(path), false)
+  assert.equal(agent.ctx.tools.size, 0)
   assert.equal((await post(access, { op: 'list' })).status, 401)
 })
 
@@ -588,7 +968,7 @@ it('keeps worker credentials out of relays and owner folders and removes them on
     create: async () => {
       const id = 'worker-' + ctx.agents.size
       ctx.agents.set(id, {
-        session: { id, seq: 0, header: {} }, status: 'running', cancel() {},
+        ...agentWithTools(id), session: { id, seq: 0, header: {} }, status: 'running', cancel() {},
         followup: (msg) => notes.push(msg.content[0].text),
       })
       return { sessionId: id }
@@ -598,25 +978,31 @@ it('keeps worker credentials out of relays and owner folders and removes them on
   }
   work.work(host, () => {})
   const steward = ctx.kinSteward
-  const scripts = () => readdirSync(file('wechat-tmp'))
+  const scripts = () => existsSync(file('wechat-tmp')) ? readdirSync(file('wechat-tmp')) : []
   const args = { session: 'source', task: '核对', label: '样张', wechatQuery: '稿件' }
   const scratch = await steward.background(args)
   assert.equal(calls.find((c) => c.args.op === 'events').args.query, '稿件')
   const context = join(scratch.folder, '.kin-context', 'wechat-context.md')
-  assert.match(readFileSync(context, 'utf8'), /样张核对[\s\S]*稿件.pdf[\s\S]*样张乙/)
-  assert.equal(scripts().length, 1)
-  assert.equal(statSync(file('wechat-tmp/' + scripts()[0])).mode & 0o777, 0o600)
+  assert.equal(existsSync(context), false)
+  assert.match(notes[0], /样张核对[\s\S]*稿件.pdf[\s\S]*样张乙/)
+  assert.deepEqual(scripts(), [])
+  assert.ok(ctx.agents.get(scratch.id).ctx.tools.has('kin_wechat_query'))
   assert.ok(!notes[0].includes(grants[0].token))
   steward.stop(scratch.id)
   assert.ok(grants[0].revoked)
+  assert.equal(ctx.agents.get(scratch.id).ctx.tools.size, 0)
   assert.deepEqual(scripts(), [])
   assert.equal(existsSync(context), false)
   const worker = await steward.delegate({ ...args, folder: project })
   assert.deepEqual(readdirSync(project), [])
   assert.match(notes.at(-1), /样张核对/)
   assert.ok(!notes.at(-1).includes(grants[1].token))
-  events.get('agent/status')({ agent: ctx.agents.get(worker.id), status: 'idle' })
+  const agent = ctx.agents.get(worker.id)
+  agent.status = 'idle'
+  events.get('agent/status')({ agent, status: 'idle' })
+  await new Promise(resolve => setImmediate(resolve))
   assert.equal(grants[1].revoked, true)
+  assert.equal(agent.ctx.tools.size, 0)
   assert.deepEqual(scripts(), [])
   await steward.delegate({ ...args, folder: project })
   dispose()
@@ -625,10 +1011,10 @@ it('keeps worker credentials out of relays and owner folders and removes them on
   assert.deepEqual(readdirSync(project), [])
 })
 
-it('runs end-to-end across Node host, real Python Mind resident/worker processes, SQLCipher 4 DB and CLI', async (t) => {
+async function realArchive(t) {
   const python = resolve(root, '../core/.venv/bin/python')
   const coreSource = resolve(root, '../core/src')
-  if (!existsSync(python)) return t.skip('core venv not present')
+  assert.ok(existsSync(python), 'core venv required')
   const dataDir = mkdtempSync(join(tmpdir(), 'kin-wechat-e2e-'))
   const cipherDir = join(dataDir, 'synthetic-source')
   const keyHex = randomBytes(32).toString('hex')
@@ -666,14 +1052,15 @@ make_db(plain / 'message/message_1.db', lambda db: (
     db.execute(f'CREATE TABLE {tbl}(local_id INTEGER, server_id INTEGER, create_time INTEGER, local_type INTEGER, message_content TEXT)'),
     db.execute(f'INSERT INTO {tbl} VALUES(1, 601, ${nowSec}, 1, ?)', ('近期联调验证方案',)),
 ))
-key = bytes.fromhex(${JSON.stringify(keyHex)})
+import os
+key = bytes.fromhex(os.environ['SYNTHETIC_DB_KEY'])
 for src in plain.rglob('*.db'):
     encrypt_db_file(src, root / 'cipher' / src.relative_to(plain), key)
-`], { env: { ...process.env, PYTHONPATH: coreSource } })
+`], { env: { ...process.env, PYTHONPATH: coreSource, SYNTHETIC_DB_KEY: keyHex } })
 
   const mind = new Mind({
     python, coreSource, dataDir,
-    tokenizerCache: resolve(root, '../.dev/tiktoken'),
+    tokenizerCache: process.env.TIKTOKEN_CACHE_DIR || resolve(root, '../.dev/tiktoken'),
     pace: 1, log() {},
   })
   const routes = new Map(), effects = []
@@ -696,7 +1083,22 @@ for src in plain.rglob('*.db'):
     mind.close()
     rmSync(dataDir, { recursive: true, force: true })
   })
-  const service = archive.wechatArchive(host)
+  const logs = [], memory = new Map()
+  host.log = msg => logs.push(msg)
+  const legacy = file('wechat-archive.json')
+  writeFileSync(legacy, JSON.stringify({
+    enabled: true, adapter: 'wx4_sqlcipher', dbDir: join(cipherDir, 'cipher'), keyHex,
+    eventizeEnabled: false, multimodal: { voiceAsr: false, imageVision: false },
+  }), { mode: 0o600 })
+  assert.equal(JSON.parse(readFileSync(legacy)).keyHex, keyHex)
+  const first = archive.wechatArchive(host, memory)
+  await first.ready()
+  assert.equal(statSync(legacy).mode & 0o777, 0o600)
+  assert.ok(!readFileSync(legacy, 'utf8').includes(keyHex))
+  assert.ok(!JSON.stringify(logs).includes(keyHex))
+  assert.equal(memory.get(JSON.parse(readFileSync(legacy)).keyRef), keyHex)
+  for (const cleanup of effects.splice(0).reverse()) cleanup?.()
+  const service = archive.wechatArchive(host, memory)
   const req = (name, body) => {
     const url = new URL('/api/kin/wechat-archive/' + name, 'http://localhost')
     return routes.get(url.pathname)[body === undefined ? 'GET' : 'POST'](
@@ -704,10 +1106,7 @@ for src in plain.rglob('*.db'):
     )
   }
 
-  await req('config', {
-    enabled: true, adapter: 'wx4_sqlcipher', dbDir: join(cipherDir, 'cipher'), keyHex,
-    eventizeEnabled: false, multimodal: { voiceAsr: false, imageVision: false },
-  })
+  assert.equal((await req('config')).config.hasKey, true)
   const discovered = await req('conversations?refresh=1')
   assert.equal(discovered.conversations.length, 1)
   const convId = discovered.conversations[0].conv_id
@@ -717,6 +1116,26 @@ for src in plain.rglob('*.db'):
   assert.equal(synced.report.messages_added, 1)
   assert.equal(existsSync(join(dataDir, 'wechat-archive.sqlite3')), true)
 
+  return { service, req, keyHex, memory, logs, legacy }
+}
+
+it('reopens the migrated SQLCipher archive and clears the verified key without a network listener', async t => {
+  const { service, req, keyHex, memory, logs, legacy } = await realArchive(t)
+  const recent = await service.query({ op: 'search', query: '联调验证' })
+  assert.match(JSON.stringify(recent), /近期联调验证方案/)
+  const ancient = await service.query({ op: 'search', query: '远古合成', include_history: true })
+  assert.equal(ancient.history_scanned, true)
+  assert.equal(ancient.hits.length, 1)
+  assert.ok(!JSON.stringify([recent, ancient]).includes(keyHex))
+  assert.equal((await req('config', { clearKey: true })).config.hasKey, false)
+  assert.equal(memory.size, 0)
+  assert.equal('keyRef' in JSON.parse(readFileSync(legacy)), false)
+  assert.equal((await req('status')).status.ready, false)
+  assert.ok(!JSON.stringify(logs).includes(keyHex))
+})
+
+it('runs end-to-end across Node host, real Python Mind resident/worker processes, SQLCipher 4 DB and CLI', async (t) => {
+  const { service, req, keyHex } = await realArchive(t)
   const access = await service.issueScopedAccess('e2e-real', { recordReceipts: true })
   const recent = await cli(access, '--search', '联调验证')
   assert.match(recent.stdout, /近期联调验证方案/)

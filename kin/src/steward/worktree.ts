@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { chmodSync, closeSync, constants, fchmodSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync,
-  readFileSync, readdirSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+  readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, relative, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
@@ -435,6 +435,79 @@ function journal(dataDir: string, j: Journal) {
   saveState(statePath(dataDir, 'commit-journal'), journals.parse([...rows, j]))
 }
 const backupRoot = (data: string, id: string) => join(data, 'swarm-state/commit-backups', internalId.parse(id))
+// Direct commits store one journal per file. Both writers own exactly one directory per commit.
+const directStamp = fingerprint.omit({ size: true })
+export const directJournal = z.object({
+  commitId: internalId, root: absolute, state: journalSchema.shape.state,
+  attempted: z.number().int().nonnegative(),
+  entries: z.array(z.strictObject({ path: rel, before: directStamp, after: directStamp })),
+  receipt: z.object({ receiptId: internalId, workId: internalId }).passthrough(),
+}).refine(j => j.attempted <= j.entries.length)
+
+export function writeCommitBackups(data: string, commitId: string, writeAndRecord: (dir: string) => void) {
+  const dir = backupRoot(data, commitId)
+  requireThat(canonicalPath(dir) === dir)
+  mkdirSync(dirname(dir), { recursive: true, mode: 0o700 })
+  mkdirSync(dir, { mode: 0o700 })
+  try { writeAndRecord(dir) }
+  catch (error) {
+    rmSync(dir, { recursive: true, force: true })
+    throw error
+  }
+}
+
+function backupOwners(data: string) {
+  const owners = new Map<string, Journal | z.infer<typeof directJournal>>()
+  for (const row of readCommitJournalStrict(data)) owners.set(row.commitId, row)
+  const direct = join(data, 'swarm-state/commit-journal')
+  if (stat(direct)) {
+    requireThat(realpathSync(direct) === direct)
+    for (const name of readdirSync(direct)) {
+      if (!name.endsWith('.json')) continue
+      const row = readState(join(direct, name), directJournal, null)
+      requireThat(row && name === row.commitId + '.json' && !owners.has(row.commitId))
+      owners.set(row.commitId, row)
+    }
+  }
+  return owners
+}
+
+/** Run after rollback checks. Never follow a journal path into the target workspace. */
+export function cleanupCommitBackups(data: string, commitId?: string) {
+  const parent = join(data, 'swarm-state/commit-backups')
+  if (!stat(parent)) return
+  requireThat(realpathSync(parent) === parent)
+  const owners = backupOwners(data)
+  const trees = readActiveWorktreesStrict(data)
+  for (const id of commitId ? [commitId] : readdirSync(parent)) {
+    const owner = owners.get(id)
+    if (owner && owner.state !== 'committed' && owner.state !== 'rolled_back') continue
+    // A crash before the first journal write can leave only the private UUID directory.
+    if (!owner && (commitId || !z.uuidv4().safeParse(id).success)) continue
+    const dir = backupRoot(data, id)
+    if (!stat(dir)) continue
+    requireThat(stat(dir)?.isDirectory() && realpathSync(dir) === dir)
+    if (!owner && (lstatSync(dir).mode & 0o777) !== 0o700) continue
+    for (const tree of trees) {
+      if (tree.commitId !== id) continue
+      requireThat(owner && 'common' in owner && tree.runId === owner.receipt.runId && tree.workId === owner.receipt.workId &&
+        tree.generation === owner.receipt.generation && tree.canonicalRepoRoot === owner.root && tree.gitCommonDir === owner.common &&
+        tree.state !== conflict)
+    }
+    const files = readdirSync(dir).map(name => {
+      requireThat(/^(0|[1-9]\d*)$/.test(name))
+      const file = checkedPath(dir, name)
+      if (owner) {
+        const before = owner.entries[Number(name)]?.before
+        requireThat(before && digest(readFileSync(file)) === before.sha256)
+      } else requireThat((lstatSync(file).mode & 0o777) === 0o600)
+      return file
+    })
+    for (const file of files) unlinkSync(file)
+    rmdirSync(dir)
+  }
+}
+
 function rollback(data: string, j: Journal) {
   const problems: unknown[] = []
   for (let i = j.attempted - 1; i >= 0; i--) {
@@ -477,9 +550,12 @@ export class WorktreeManager {
     this.locks = processes.locks
   }
   list() { return readActiveWorktreesStrict(this.data) }
-  preserve(runId: string) {
-    const tree = this.get(runId)
-    if (!tree.preserve) this.save({ ...tree, preserve: true })
+  preserve(...runIds: string[]) {
+    const rows = this.list()
+    const selected = new Set(runIds)
+    for (const tree of rows) if (selected.delete(tree.runId)) tree.preserve = true
+    requireThat(!selected.size)
+    saveState(statePath(this.data, 'active-worktrees'), registry.parse(rows))
   }
   private get(id: string) {
     const item = this.list().find(r => r.runId === id)
@@ -605,10 +681,7 @@ export class WorktreeManager {
         if ((error as Error).message !== 'ambiguous_dual_rename') throw error
         result = patches(s, slots, [], 'ambiguous_dual_rename')
       }
-      if (result.status === 'worktree_merge_conflict') {
-        s.preserve = true
-        this.save(s)
-      }
+      if (result.status === 'worktree_merge_conflict') this.preserve(stageId, ...slotIds)
       return result
     }, signal)
   }
@@ -693,16 +766,16 @@ export class WorktreeManager {
         entries.push({ path: c.path, before: c.oldPath ? null : a ?? null, after: b ?? null })
       }
       const commitId = randomUUID()
-      const backups = backupRoot(this.data, commitId)
-      mkdirSync(backups, { recursive: true, mode: 0o700 })
-      entries.forEach(({ path, before }, i) => {
-        if (!before) return
-        const bytes = readFileSync(checkedPath(root, path))
-        requireThat(digest(bytes) === before.sha256, 'baseline-drift')
-        writeFileSync(join(backups, String(i)), bytes, { flag: 'wx', mode: 0o600, flush: true })
-      })
       const j: Journal = { commitId, root, common: r.gitCommonDir, receipt: frozen, entries, attempted: 0, state: 'committing' }
-      journal(this.data, j)
+      writeCommitBackups(this.data, commitId, backups => {
+        entries.forEach(({ path, before }, i) => {
+          if (!before) return
+          const bytes = readFileSync(checkedPath(root, path))
+          requireThat(digest(bytes) === before.sha256, 'baseline-drift')
+          writeFileSync(join(backups, String(i)), bytes, { flag: 'wx', mode: 0o600, flush: true })
+        })
+        journal(this.data, j)
+      })
       r.commitId = commitId
       r.state = 'committing'
       this.save(r)
@@ -735,7 +808,11 @@ export class WorktreeManager {
         }
         throw cause
       } finally {
-        if (j.state !== 'partial_failure') { r.state = 'active'; this.save(r) }
+        if (j.state === 'committed' || j.state === 'rolled_back') {
+          r.state = 'active'
+          this.save(r)
+          cleanupCommitBackups(this.data, commitId)
+        }
       }
       return commitId
     }, signal)
@@ -768,25 +845,29 @@ export class WorktreeManager {
     try {
       readActiveProcsStrict(this.data)
       const trees = this.list()
-      const rows = readCommitJournalStrict(this.data)
       await this.processes.recover()
+      const rows = [...backupOwners(this.data).values()].filter((row): row is Journal => 'common' in row)
       for (const j of rows) {
         if (!['committing', 'partial_failure'].includes(j.state)) continue
         const r = trees.find(t => t.runId === j.receipt.runId)
-        requireThat(r && r.canonicalRepoRoot === j.root && r.gitCommonDir === j.common &&
+        requireThat(r && r.role === 'staging' && (!r.commitId || r.commitId === j.commitId) && r.canonicalRepoRoot === j.root && r.gitCommonDir === j.common &&
           r.workId === j.receipt.workId && r.generation === j.receipt.generation && r.baseHeadSha === j.receipt.baseHeadSha)
         await this.locked([j.root], j.common, () => rollback(this.data, j))
       }
       for (const r of trees) {
         if (r.state === 'committing') requireThat(rows.some(j => j.commitId === r.commitId && j.receipt.runId === r.runId))
         requireThat(r.state !== conflict)
+        if (r.preserve) await this.locked([r.wtDir], r.gitCommonDir, () => this.verify(r))
+      }
+      cleanupCommitBackups(this.data)
+      for (const r of trees) {
+        if (r.preserve) continue
         await this.locked([r.wtDir], r.gitCommonDir, () => {
           if (r.state === 'creating' && !r.worktreeAdminDir &&
               !stat(r.wtDir) && !stat(join(r.gitCommonDir, 'worktrees', basename(r.wtDir)))) {
             return this.save(r, true)
           }
-          if (r.preserve) this.verify(r)
-          else this.removeLocked(r)
+          this.removeLocked(r)
         })
       }
     } catch (cause) { throw Error(conflict, { cause }) }

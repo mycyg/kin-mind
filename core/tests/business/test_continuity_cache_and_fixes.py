@@ -131,7 +131,7 @@ def test_assessment_trail_preserves_understanding_across_delivery_and_erases_cle
     assert all(entry["reason"] == "[已删除]" for entry in after_erase)
 
 
-def test_private_notes_appraisal_context_unifies_recipients_while_default_read_stays_scoped(tmp_path):
+def test_private_notes_shared_in_scope_with_explicit_recipient_filter(tmp_path):
     engine, mind, _memory, now, _seed = _setup(tmp_path)
     notes = PrivateNotes(mind)
     with recipient.target_scope(mind, recipient.person_a):
@@ -140,9 +140,17 @@ def test_private_notes_appraisal_context_unifies_recipients_while_default_read_s
     with recipient.target_scope(mind, "person:friend_b"):
         notes.save({"id": "n-friend", "group_id": "g-2", "text": "Synthetic friend private note."})
 
-    # Default read() stays recipient-scoped
+    for person in (recipient.person_a, "person:friend_b"):
+        with recipient.target_scope(mind, person):
+            shared = notes.read(limit=5, semantic=False)["notes"]
+            assert [n["id"] for n in shared] == ["n-friend", "n-owner"]
+            assert [n["id"] for n in shared[1]["later_notes"]] == ["n-friend"]
+            assert [n["id"] for n in notes.recent(hours=24)["notes"]] == ["n-friend", "n-owner"]
+            assert [n["id"] for n in notes.appraisal_context()["notes"]] == ["n-friend", "n-owner"]
+    # An explicit filter selects the note's conversation of origin.
     with recipient.target_scope(mind, recipient.person_a):
-        scoped = notes.read(limit=5, semantic=False)
+        scoped = notes.read(limit=5, semantic=False, all_recipients=False)
+        assert scoped["notes"][0]["later_notes"] == []
         assert [n["id"] for n in scoped["notes"]] == ["n-owner"]
         # appraisal_context() sees both recipients within 24h
         app_ctx = notes.appraisal_context()

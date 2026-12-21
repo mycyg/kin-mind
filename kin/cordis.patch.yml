@@ -4,6 +4,21 @@
 #    ordinary coding sessions on other presets are untouched.
 #  - `preset-kin-crew`: the preset of work she hands to a team (kin_delegate with `team`).
 - insert:
+    - id: kin-persistent-terminals
+      name: cordis:group
+      group: true
+      disabled: !!js "ctx.get('profileContext')?.startedBundles?.includes('@deepseek-ai/dsh-experimental-terminal-bundle')"
+      isolate:
+        terminals: true
+      config:
+        - id: kin-terminal-registry
+          name: '@deepseek-ai/dsh-terminal'
+        - id: kin-terminal-panel
+          name: '@deepseek-ai/dsh-terminal-panel'
+          config:
+            preferredShells: !!js "process.platform === 'win32' ? ['pwsh', 'powershell'] : []"
+        - id: kin-tool-terminal
+          name: '@deepseek-ai/dsh-tool-terminal'
     - id: kin
       name: dsh-kin
     - id: preset-kin
@@ -18,17 +33,73 @@
             name: '@deepseek-ai/dsh-persona'
             config:
               prefix: '{{kin_persona}}'
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
           - id: time-context
             name: '@deepseek-ai/dsh-time-context'
           - id: kin-preset
             name: dsh-kin/preset
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+          - id: tool-schedule
+            name: '@deepseek-ai/dsh-tool-schedule'
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+            config:
+              customSkillDirs:
+                - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@deepseek-ai/dsh-agent-preset/package.json')), 'skills')
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - id: command-goal
+            name: '@deepseek-ai/dsh-command-goal'
+          - id: tool-goal
+            name: '@deepseek-ai/dsh-tool-goal'
+          - id: planning
+            name: cordis:group
+            group: true
+            isolate:
+              planMode: true
+            config:
+              - id: plan-mode
+                name: '@deepseek-ai/dsh-plan-mode'
+                config:
+                  section: |
+                    计划模式下只做调查和规划，先核对现有资料和代码。需要小光决定时用 ask_user_question。
+                    用 exit_plan_mode 提交包含实施步骤和验证方法的完整计划，等小光批准或切换模式后再修改文件或执行变更。
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
           - id: tool-web
             name: '@deepseek-ai/dsh-tool-web'
             config:
               fetch: true
               searchTimeoutMs: 60000
-          # Reminders & routines live in Kin's own unified calendar tools (kin_remind, kin_routine, kin_daily_plan).
-          # No shell/job/todo tools: her workers and subagents keep their own in the standard preset.
+          - id: tool-cordis
+            name: '@deepseek-ai/dsh-tool-cordis'
+          - id: present
+            name: '@deepseek-ai/dsh-tool-present'
+          - id: tool-document
+            name: '@deepseek-ai/dsh-tool-document'
+          - id: tool-plugin-manager
+            name: '@deepseek-ai/dsh-plugin-manager/tools'
+            disabled: !!js "!ctx.get('profileContext')"
           - id: compaction
             name: cordis:group
             group: true
@@ -55,42 +126,41 @@
                   thresholdChars: 8192
                   headChars: 4096
                   tailChars: 1024
-          # KIN is the team's chief steward, with two kinds of help. DSH's subagent: a quick helper inside a
-          # conversation, on her task lane and the owner's standard coding preset (not hers), whose answer
-          # comes back into her turn. Her own kin_delegate / kin_work (src/steward/): the owner's real work,
-          # a DSH session in the owner's folder that the owner can open. How far either may go is the owner's
-          # 帮手的权限 on her page (src/steward/permission.ts); a subagent inherits it from her conversation.
           - id: delegation
             name: cordis:group
             group: true
+            isolate:
+              workflowEngine: true
             config:
               - id: tool-subagent-control
                 name: '@deepseek-ai/dsh-tool-subagent-control'
+                config:
+                  interrupt: false
               - id: tool-subagent
                 name: '@deepseek-ai/dsh-tool-subagent'
                 config:
                   provider: spawn
                   toolName: subagent
+                  modelSelection: true
+                  modelDiscovery: true
                   agentPreset: standard
                   agentOptions:
                     provider: kin
                     model: task
-    # Her crew's preset, for work she hands to a team (src/steward/work.ts). The worker session in the owner's
-    # folder is the team's Lead; the teammates it calls are its children, and DSH gives them this preset, the
-    # Lead's model route (her task lane) and its permission. The rows are the standard coding preset's, without
-    # what a worker has no use for (plan mode, goals, reminders, questions to the owner, one-shot subagents,
-    # plugin management), plus DSH's experimental Agent Teams in a realm of its own: the team service this
-    # preset mounts answers only sessions on this preset, and stays apart from the owner's own Agent Teams
-    # bundle should that be switched on (work.ts then leaves teams to it and uses the standard preset).
-    #
-    # Off until it has been tried on a running DSH: the experimental team tools install themselves on every
-    # root session that is live when this row activates (a plugin reload with sessions open), her own
-    # conversations and the owner's coding sessions included, until those sessions close. Remove `disabled` to
-    # turn it on. While it is off, a team is still given when the owner has DSH's own Agent Teams switched on;
-    # otherwise the work goes to one worker and she is told so.
+              - id: tool-subagent-fork
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: fork
+                  toolName: subagent_fork
+              - id: workflow-ptc
+                name: '@deepseek-ai/dsh-workflow-ptc'
+                config:
+                  provider: spawn
+              - id: tool-workflow
+                name: '@deepseek-ai/dsh-tool-workflow'
+    # The team service is isolated from the owner's optional Agent Teams bundle.
     - id: preset-kin-crew
       name: '@deepseek-ai/dsh-agent-preset'
-      disabled: true
       config:
         id: kin-crew
         name: KIN 的帮手队
@@ -115,18 +185,57 @@
             disabled: !!js process.platform !== 'win32'
           - id: tool-fs
             name: '@deepseek-ai/dsh-tool-fs'
-            config:
-              applyPatch: false
           - id: tool-fs-search
             name: '@deepseek-ai/dsh-tool-fs-search'
             config:
               sampleOverCapGlobResults: false
           - id: tool-jobs
             name: '@deepseek-ai/dsh-tool-jobs'
+          - id: tool-schedule
+            name: '@deepseek-ai/dsh-tool-schedule'
           - id: skill-filesystem
             name: '@deepseek-ai/dsh-skill-filesystem'
+            config:
+              customSkillDirs:
+                - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@deepseek-ai/dsh-agent-preset/package.json')), 'skills')
           - id: tool-skill
             name: '@deepseek-ai/dsh-tool-skill'
+          - id: command-goal
+            name: '@deepseek-ai/dsh-command-goal'
+          - id: tool-goal
+            name: '@deepseek-ai/dsh-tool-goal'
+          - id: planning
+            name: cordis:group
+            group: true
+            isolate:
+              planMode: true
+            config:
+              - id: plan-mode
+                name: '@deepseek-ai/dsh-plan-mode'
+                config:
+                  section: |
+                    计划模式下只做调查和规划，先核对现有资料和代码。需要小光决定时用 ask_user_question。
+                    用 exit_plan_mode 提交包含实施步骤和验证方法的完整计划，等小光批准或切换模式后再修改文件或执行变更。
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+          - id: tool-cordis
+            name: '@deepseek-ai/dsh-tool-cordis'
+          - id: present
+            name: '@deepseek-ai/dsh-tool-present'
+          - id: tool-document
+            name: '@deepseek-ai/dsh-tool-document'
+          - id: tool-plugin-manager
+            name: '@deepseek-ai/dsh-plugin-manager/tools'
+            disabled: !!js "!ctx.get('profileContext')"
           - id: compaction
             name: cordis:group
             group: true
@@ -152,33 +261,34 @@
                   thresholdChars: 8192
                   headChars: 4096
                   tailChars: 1024
-          - id: tool-todo
-            name: '@deepseek-ai/dsh-tool-todo'
-            config:
-              allowParallelInProgress: true
-          - id: tool-web
-            name: '@deepseek-ai/dsh-tool-web'
-            config:
-              fetch: true
-              searchTimeoutMs: 60000
-          - id: present
-            name: '@deepseek-ai/dsh-tool-present'
           - id: delegation
             name: cordis:group
             group: true
+            isolate:
+              workflowEngine: true
             config:
               - id: tool-subagent-control
                 name: '@deepseek-ai/dsh-tool-subagent-control'
+                config:
+                  interrupt: false
               - id: tool-subagent
                 name: '@deepseek-ai/dsh-tool-subagent'
                 config:
                   provider: spawn
                   toolName: subagent
+                  modelSelection: true
+                  modelDiscovery: true
               - id: tool-subagent-fork
                 name: '@deepseek-ai/dsh-tool-subagent'
                 config:
                   provider: fork
                   toolName: subagent_fork
+              - id: workflow-ptc
+                name: '@deepseek-ai/dsh-workflow-ptc'
+                config:
+                  provider: spawn
+              - id: tool-workflow
+                name: '@deepseek-ai/dsh-tool-workflow'
           - id: team
             name: cordis:group
             group: true
@@ -203,21 +313,71 @@
             name: '@deepseek-ai/dsh-persona'
             config:
               prefix: You are a coding agent powered by the {{model}} model.
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
           - id: time-context
             name: '@deepseek-ai/dsh-time-context'
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
           - id: tool-fs
             name: '@deepseek-ai/dsh-tool-fs'
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
             config:
-              applyPatch: false
+              sampleOverCapGlobResults: false
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+          - id: tool-schedule
+            name: '@deepseek-ai/dsh-tool-schedule'
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+            config:
+              customSkillDirs:
+                - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@deepseek-ai/dsh-agent-preset/package.json')), 'skills')
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - id: command-goal
+            name: '@deepseek-ai/dsh-command-goal'
+          - id: tool-goal
+            name: '@deepseek-ai/dsh-tool-goal'
+          - id: planning
+            name: cordis:group
+            group: true
+            isolate:
+              planMode: true
+            config:
+              - id: plan-mode
+                name: '@deepseek-ai/dsh-plan-mode'
+                config:
+                  section: |
+                    计划模式下只做调查和规划，先核对现有资料和代码。需要小光决定时用 ask_user_question。
+                    用 exit_plan_mode 提交包含实施步骤和验证方法的完整计划，等小光批准或切换模式后再修改文件或执行变更。
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
           - id: tool-web
             name: '@deepseek-ai/dsh-tool-web'
             config:
               fetch: true
               searchTimeoutMs: 60000
-          - id: tool-todo
-            name: '@deepseek-ai/dsh-tool-todo'
-            config:
-              allowParallelInProgress: true
+          - id: tool-cordis
+            name: '@deepseek-ai/dsh-tool-cordis'
+          - id: present
+            name: '@deepseek-ai/dsh-tool-present'
+          - id: tool-document
+            name: '@deepseek-ai/dsh-tool-document'
+          - id: tool-plugin-manager
+            name: '@deepseek-ai/dsh-plugin-manager/tools'
+            disabled: !!js "!ctx.get('profileContext')"
           - id: compaction
             name: cordis:group
             group: true
@@ -234,6 +394,34 @@
                   summarizationProvider: ''
                   summarizationModel: ''
                   retainTokens: 20000
+          - id: delegation
+            name: cordis:group
+            group: true
+            isolate:
+              workflowEngine: true
+            config:
+              - id: tool-subagent-control
+                name: '@deepseek-ai/dsh-tool-subagent-control'
+                config:
+                  interrupt: false
+              - id: tool-subagent
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: spawn
+                  toolName: subagent
+                  modelSelection: true
+                  modelDiscovery: true
+              - id: tool-subagent-fork
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: fork
+                  toolName: subagent_fork
+              - id: workflow-ptc
+                name: '@deepseek-ai/dsh-workflow-ptc'
+                config:
+                  provider: spawn
+              - id: tool-workflow
+                name: '@deepseek-ai/dsh-tool-workflow'
     - id: preset-kin-swarm-isolated
       name: '@deepseek-ai/dsh-agent-preset'
       config:

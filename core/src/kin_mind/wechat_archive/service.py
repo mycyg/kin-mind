@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
+from functools import wraps
 import re
 import shutil
 import sys
@@ -31,6 +33,23 @@ from .multimodal import MultimodalEnricher
 from .store import WeChatArchiveStore
 
 _PRIVATE = {"platform_key", "media_key", "local_id", "shard", "key_hex", "config"}
+
+
+def _serialized(operation):
+    """One cross-process lock, held from the first read through the final local commit."""
+    @wraps(operation)
+    def locked(data_dir, *args, **kwargs):
+        directory = Path(data_dir)
+        directory.mkdir(parents=True, exist_ok=True)
+        with (directory / "wechat-archive.lock").open("a+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if locked is not purge and (directory / "wechat-archive.sqlite3").is_file():
+                store = _archive(directory)
+                for task in store.pending_purges():
+                    if not task["complete"]:
+                        _resume(store, kwargs.get("engine"), task)
+            return operation(data_dir, *args, **kwargs)
+    return locked
 
 
 def _public(value):
@@ -145,6 +164,7 @@ def status(data_dir, config):
     )
 
 
+@_serialized
 def discover(data_dir, config):
     store = _archive(data_dir)
     adapter = _adapter(data_dir, _options(config))
@@ -152,6 +172,7 @@ def discover(data_dir, config):
     return _public({"conversations": [_conversation(c) for c in found]})
 
 
+@_serialized
 def set_tier(data_dir, conv_id, tier, linked_person_id=None):
     _archive(data_dir).set_tier(conv_id, tier, linked_person_id)
     return _public({"ok": True, "conv_id": conv_id, "tier": tier})
@@ -336,6 +357,7 @@ def _run(
     return _public(report)
 
 
+@_serialized
 def sync(
     data_dir,
     config,
@@ -363,6 +385,7 @@ def sync(
     )
 
 
+@_serialized
 def backfill(
     data_dir,
     config,
@@ -397,6 +420,7 @@ def backfill(
     )
 
 
+@_serialized
 def eventize(
     data_dir,
     config,
@@ -422,6 +446,7 @@ def eventize(
     return _public({**result, "pulse": build_pulse(store)})
 
 
+@_serialized
 def update_event(data_dir, event_id, patch, *, engine=None, config=None):
     store = _archive(data_dir)
     event = update_event_manual(
@@ -430,6 +455,7 @@ def update_event(data_dir, event_id, patch, *, engine=None, config=None):
     return _public({"event": event, "pulse": build_pulse(store)})
 
 
+@_serialized
 def merge_events(data_dir, target_event_id, source_event_ids, *, patch=None, engine=None, config=None):
     store = _archive(data_dir)
     patch = {} if patch is None else patch
@@ -468,7 +494,7 @@ def _lookup(store, data_dir, request, options, start, end, limit):
             raise ValueError("请选择会话")
         local = store.read_thread(cid, around_msg_id=around, **bounds)
     else:
-        local = store.search_messages(query, conv_ids=list(conversations), sender=sender, **bounds)
+        local = store.search_messages(query, conv_ids=conversations.keys(), sender=sender, **bounds)
     found = {(m.conv_id, m.msg_id): m for m in local}
     adapter = None
     for conv in conversations:
@@ -523,6 +549,7 @@ def _lookup(store, data_dir, request, options, start, end, limit):
     return {"hits": messages, "history_scanned": adapter is not None}
 
 
+@_serialized
 def query(data_dir, request, *, engine=None):
     store = _archive(data_dir)
     options = _options(request.get("config"))
@@ -562,10 +589,26 @@ def query(data_dir, request, *, engine=None):
         result = _lookup(store, data_dir, request, options, start, end, limit)
     else:
         raise ValueError("未知微信归档查询")
-    return _public(result)
+    result = _public(result)
+    if request.get("record_observation") is True:
+        receipt = _observe(engine, Scope.model_validate(options["_scope"]), result,
+                           session=request.get("run_id") or "host")
+        return {**result, **receipt}
+    return result
 
 
-def observe(engine, scope, result, *, session="host"):
+def observe(engine, scope, result, *, session="host", data_dir=None):
+    root = engine.db.root
+    directory = data_dir or (root.parent if root.name == "db" else root)
+    return _locked_observe(directory, engine=engine, scope=scope, result=result, session=session)
+
+
+@_serialized
+def _locked_observe(data_dir, *, engine, scope, result, session):
+    return _observe(engine, scope, result, session=session)
+
+
+def _observe(engine, scope, result, *, session):
     """Keep separate observations for independent conversations, including every search hit."""
     from uuid import uuid4
     from eventmem.core.db import dumps
@@ -611,9 +654,7 @@ def observe(engine, scope, result, *, session="host"):
     return {"source_ids": [o["source_id"] for o in observations], "observations": observations}
 
 
-def _erase_observations(engine, scope, targets, all_data):
-    from eventmem.core.maintenance import erase_set
-
+def _observations(engine, scope, targets, all_data):
     scope_key = Scope.model_validate(scope).key()
     with engine.db.connect() as db:
         sources = db.execute(
@@ -636,29 +677,92 @@ def _erase_observations(engine, scope, targets, all_data):
             content += "\n" + (engine.db.blobs / row["blob"]).read_text(errors="replace")
         if targets.intersection(re.findall(r"(?<![A-Za-z0-9_])wx(?:conv|ev)_[A-Za-z0-9_-]+", content)):
             ids.append(row["id"])
-    deleted = set()
-    for source_id in ids:
-        with engine.db.connect() as conn:
-            deleted.update(erase_set(conn, source_id)[1])
-        engine.delete(source_id)
-    return len(ids), sorted(deleted)
+    return ids
 
 
-def purge(data_dir, *, engine=None, scope=None, conv_id=None, event_id=None, all_data=False):
-    all_data = all_data is True
-    if not (conv_id or event_id or all_data is True):
-        raise ValueError("请选择清除范围")
-    store = _archive(data_dir)
-    targets, report = store.erase_archive(conv_id=conv_id, event_id=event_id, all_data=all_data)
-    WeChatVectorIndex(data_dir).purge(targets, all_data=all_data)
-    if conv_id or all_data:
-        # Shadow shards can mix several chats. Discard the derived snapshots, never the source.
-        shadow = Path(data_dir) / "wechat-shadow"
-        if shadow.is_dir() and not shadow.is_symlink():
+def _receipt(task):
+    return {"purged": task["complete"], **{key: value for key, value in task.items()
+                                          if key == "opId" or key.startswith("deleted_")}}
+
+
+def _resume(store, engine, task):
+    from eventmem.core.maintenance import erase_set
+    if task["complete"]:
+        return _receipt(task)
+    if not task.get("vectors_done"):
+        WeChatVectorIndex(store.path.parent).purge(task["event_ids"], all_data=task["all"])
+        task["vectors_done"] = True
+        store.save_purge(task)
+    if not task.get("shadow_done"):
+        shadow = store.path.parent / "wechat-shadow"
+        if (task["conv_id"] or task["all"]) and shadow.is_dir() and not shadow.is_symlink():
             shutil.rmtree(shadow)
-    if conv_id:
-        targets.add(conv_id)
-    observations, deleted = 0, []
-    if engine is not None and scope is not None:
-        observations, deleted = _erase_observations(engine, scope, targets, all_data)
-    return _public({"purged": True, **report, "deleted_observations": observations, "deleted_source_ids": deleted})
+        task["shadow_done"] = True
+        store.save_purge(task)
+    while task["observations"]:
+        if engine is None:
+            raise RuntimeError("WeChat purge needs the memory store")
+        sid = task["observations"][0]
+        with engine.db.connect() as conn:
+            live = conn.execute("SELECT 1 FROM sources WHERE id=?", (sid,)).fetchone()
+            if live:
+                records, sources = erase_set(conn, sid)
+                for table, key, keys in (("records", "deleted_record_ids", records),
+                                         ("sources", "deleted_source_ids", sources)):
+                    task[key] = sorted(set(task[key]) | {i for i in keys if conn.execute(
+                        f"SELECT 1 FROM {table} WHERE id=?", (i,)).fetchone()})
+        if live:
+            # The closure must survive even a crash after delete commits but before it returns.
+            store.save_purge(task)
+            result = engine.delete(sid)
+            for key in ("record_ids", "source_ids"):
+                task["deleted_" + key] = sorted(set(task["deleted_" + key]) | set(result[key]))
+        task["observations"].pop(0)
+        store.save_purge(task)
+    if engine is not None:
+        from ..erasure import tombstoned
+        with engine.db.connect() as conn:
+            for key in ("deleted_record_ids", "deleted_source_ids"):
+                task[key] = sorted(tombstoned(conn, task[key]))
+    task["complete"] = True
+    store.save_purge(task)
+    return _receipt(task)
+
+
+@_serialized
+def purge(data_dir, *, engine=None, scope=None, conv_id=None, event_id=None, all_data=False,
+          op=None, op_id=None):
+    all_data = all_data is True
+    store = _archive(data_dir)
+    scope_key = Scope.model_validate(scope).key() if scope is not None else None
+    tasks = [task for task in store.pending_purges() if task["scope"] == scope_key]
+    if op == "ack":
+        if not op_id:
+            raise ValueError("Missing purge operation ID")
+        task = next((task for task in tasks if task["opId"] == op_id), None)
+        if task is not None:
+            if not task["complete"]:
+                raise ValueError("Purge is not complete")
+            store.ack_purge(op_id)
+        return {"opId": op_id, "acked": True}
+    if op == "pending":
+        return {"pending": [_resume(store, engine, task) for task in tasks]}
+    for task in tasks:
+        if (task["opId"] == op_id if op_id else
+                (task["conv_id"], task["event_id"], task["all"]) == (conv_id, event_id, all_data)):
+            return _resume(store, engine, task)
+    if op_id or not (conv_id or event_id or all_data):
+        raise ValueError("请选择清除范围")
+    for task in tasks:
+        if not task["complete"]:
+            _resume(store, engine, task)
+
+    def freeze(targets, all_data):
+        if engine is None or scope is None:
+            return []
+        return _observations(engine, scope, targets, all_data)
+
+    _, report = store.erase_archive(conv_id=conv_id, event_id=event_id, all_data=all_data,
+                                    freeze=freeze, scope=scope_key)
+    task = next(task for task in store.pending_purges() if task["opId"] == report["opId"])
+    return _resume(store, engine, task)

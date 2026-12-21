@@ -64,13 +64,16 @@ def deletion_preview(engine, object_id):
                    if conn.execute("SELECT 1 FROM sources WHERE id=?", (sid,)).fetchone()}
         if not records and not sources:
             raise Missing(object_id)
+        from kin_mind.workdirs import erased_runs
+        runs = erased_runs(conn, records | sources)
     return {
+        "workdirs": len(runs),
         "id": object_id,
         "record_count": len(records),
         "source_count": len(sources),
         "record_ids": sorted(records)[:100],
         "source_ids": sorted(sources),
-        "effect": "Erase original sources and dependent records, revisions, indexes, caches, the mind's derived text and state history, and attachments. A source written from what is erased -- a reflection, an exploration report, a creation's event -- goes with it, and so does whatever cites that source. A summary or a note is erased without the sources it cites, and Kin's replies stay as the conversation record: deleting a message does not delete the answer to it. Existing external backups and history archives keep their copies; a history restore takes erased words out again.",
+        "effect": "Erase original sources and dependent records, revisions, indexes, caches, the mind's derived text and state history, and attachments. A source written from what is erased -- a reflection, an exploration report, a creation's event -- goes with it, and so does whatever cites that source. A summary or a note is erased without the sources it cites, and Kin's replies stay as the conversation record: deleting a message does not delete the answer to it. Managed history archives are scrubbed and automatic compaction backups retired. User-supplied backups stay untouched. Restoring older history removes erased words again.",
     }
 
 

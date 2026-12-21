@@ -1,7 +1,8 @@
 import { describe, it, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { build } from 'esbuild'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, symlinkSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
@@ -12,8 +13,9 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { createTestSession as makeSession } from './helpers/session.mjs'
 
 const kinRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const tempRoot = mkdtempSync(join(kinRoot, '.test-wave34-'))
+const tempRoot = mkdtempSync(join(realpathSync(tmpdir()), '.test-wave34-'))
 const outDir = join(tempRoot, 'dist')
+symlinkSync(join(kinRoot, 'node_modules'), join(tempRoot, 'node_modules'), 'junction')
 
 let calendarMod
 let calendarToolsMod
@@ -28,9 +30,15 @@ let renderMod
 let replyContextMod
 let stewardWorkMod
 
+let talkMod, talkPresetMod, contactMod, deliveriesMod, SensitiveRefStore
 before(async () => {
   await build({
     entryPoints: [
+      join(kinRoot, 'src/sensitive-refs.ts'),
+      join(kinRoot, 'src/talk/index.ts'),
+      join(kinRoot, 'src/talk/preset.ts'),
+      join(kinRoot, 'src/contact/index.ts'),
+      join(kinRoot, 'src/contact/deliveries.ts'),
       join(kinRoot, 'src/calendar.ts'),
       join(kinRoot, 'src/calendar-tools.ts'),
       join(kinRoot, 'src/compaction.ts'),
@@ -51,6 +59,11 @@ before(async () => {
     splitting: true,
     packages: 'external',
   })
+  ;({ SensitiveRefStore } = await import(pathToFileURL(join(outDir, 'sensitive-refs.js')).href))
+  talkMod = await import(pathToFileURL(join(outDir, 'talk/index.js')).href)
+  talkPresetMod = await import(pathToFileURL(join(outDir, 'talk/preset.js')).href)
+  contactMod = await import(pathToFileURL(join(outDir, 'contact/index.js')).href)
+  deliveriesMod = await import(pathToFileURL(join(outDir, 'contact/deliveries.js')).href)
   calendarMod = await import(pathToFileURL(join(outDir, 'calendar.js')).href)
   calendarToolsMod = await import(pathToFileURL(join(outDir, 'calendar-tools.js')).href)
   compactionMod = await import(pathToFileURL(join(outDir, 'compaction.js')).href)
@@ -187,6 +200,51 @@ createInterface({ input: process.stdin }).on('line', (line) => {
 })
 
 describe('Wave 3B: BPE LRU cache, fast-path skip, turn IPC reduction & compaction framing', () => {
+  it('treats local cancellation before note saving and after partial output as terminal without cooling the route', async () => {
+    const routes = ['primary', 'fallback'].map(model => ({ provider: 'test', model }))
+    for (const lane of ['chat', 'task']) {
+      const calls = [], attempts = []
+      const ctx = {
+        kin: { scopeOf: () => ({}), mind: { call: () => assert.fail('cancelled note must not be saved') } },
+        llm: {
+          async resolveModelInfo(_, route, signal) { if (signal) attempts.push(route); return {} },
+          async *stream(req) {
+            calls.push(req.model)
+            if (lane === 'chat') {
+              model.replyTargets.delete('chat')
+              const value = JSON.stringify({ private_note: 'note', action: 'send', bubbles: [{ text: 'answer' }] })
+              yield { type: 'text-delta', index: 0, text: value }
+              yield { type: 'block-end', index: 0, block: { type: 'text', text: value } }
+            } else {
+              yield { type: 'text-delta', index: 0, text: 'partial' }
+              model.erased.set('src_task', Date.now())
+            }
+            yield { type: 'finish', reason: { kind: 'stop' } }
+          },
+        },
+      }
+      const model = new modelsMod.KinModel(ctx, () => routes)
+      model.replyTargets.set('chat', { sessionId: 'chat', id: 'note:chat:1:1' })
+      const options = { provider: 'kin', model: lane, sessionId: lane, messages: [createUserMessage({
+        content: [{ type: 'text', text: 'request' }], source: { kind: 'kin-context', rests: ['src_task'] },
+      })] }
+      const output = await Array.fromAsync(model.stream(options))
+      assert.equal(output.at(-1).reason.kind, 'aborted')
+      assert.equal(output.at(-1).reason.failure.code, 'ABORTED')
+      assert.deepEqual(attempts, ['primary'])
+      assert.deepEqual(calls, ['primary'])
+      assert.equal(model.last[lane], undefined)
+      ctx.llm.stream = async function* (req) {
+        calls.push(req.model)
+        yield { type: 'text-delta', index: 0, text: 'ok' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+      await Array.fromAsync(model.stream({ provider: 'kin', model: lane, messages: [] }))
+      assert.deepEqual(calls, ['primary', 'primary'])
+      assert.deepEqual(model.last[lane].failed, [])
+    }
+  })
+
   it('skips multi-route BPE on small requests, reuses cached per-message BPE across routes/steps, and catches oversized inputs', async () => {
     modelBudgetMod.resetBpeTokenCache()
     const routes = [
@@ -624,7 +682,7 @@ if (args.includes('worker')) {
       indexMod.apply(fakeCtx, { dataDir, python: fakePy, coreSource: dir, pace: 1 })
 
       const sum = await dispatch('/api/kin/world/summary')
-      assert.equal(sum.status, 200)
+      assert.equal(sum.status, 200, JSON.stringify(sum.json))
       assert.equal(sum.json.diary.count, 4)
       assert.equal(sum.json.dreams.count, 2)
       assert.deepEqual(sum.json.letters, { pending: 1, ready: 1, opened: 1 })
@@ -780,5 +838,506 @@ if (args.includes('worker')) {
       ),
       (err) => err.status === 400,
     )
+  })
+})
+
+describe('Deferred replies and managed media after a deletion', () => {
+  const past = new Date(Date.now() - 60000).toISOString()
+  const held = key => ({
+    inputId: 'input-' + key, sourceId: 'src_' + key, desireId: 'wish-' + key, sessionId: 'test-chat',
+    text: 'same input', reason: 'same reason', at: past, due: past, reasonEvidenceIds: ['mem_' + key],
+  })
+
+  function fixture(dir = mkdtempSync(join(tempRoot, 'withdraw-')), session = makeSession(SessionId('test-chat'))) {
+    const handlers = new Set(), services = new Map(), ticks = new Map(), routes = new Map()
+    const sensitiveRefs = new SensitiveRefStore(dir)
+    const file = name => join(dir, name)
+    const load = (name, fallback) => existsSync(file(name)) ? JSON.parse(readFileSync(file(name), 'utf8')) : fallback
+    const save = (name, value) => writeFileSync(file(name), JSON.stringify(value))
+    const model = { erased: new Map(load('erased.json', [])), replyTargets: new Map(), sensitiveSourceIds: new Map() }
+    sensitiveRefs.markErased(model.erased.keys())
+    const messages = [], calls = []
+    const agent = { session, followup: m => messages.push(m), whenIdle: async () => {}, runMaintenance: fn => fn() }
+    const host = {
+      ctx: {
+        provide: (key, value) => services.set(key, value), get: key => services.get(key),
+        inject() {}, effect: fn => fn(),
+      },
+      ready: Promise.resolve(), sensitiveRefs, model, file, load, save, config: { dataDir: dir },
+      onForgot: fn => { handlers.add(fn); return () => handlers.delete(fn) },
+      async forgot(ids) {
+        for (const id of ids) model.erased.set(id, Date.now())
+        save('erased.json', [...model.erased])
+        sensitiveRefs.markErased(ids)
+        await Promise.all([...handlers].map(fn => fn(ids)))
+        sensitiveRefs.purgeBySources(ids)
+      },
+      heartbeat: { every: (name, fn) => ticks.set(name, fn), nudge() {} },
+      conversations: () => ({ app: { sessionId: session.id, channel: 'app' } }),
+      ms: n => n, log() {}, introduce() {}, route: (path, api) => routes.set(path, api),
+      mind: { async call(action, args) {
+        calls.push({ action, args })
+        if (action === 'read') return { state: { agent_version: 'v', revision: 1,
+          desires: ['a', 'b'].map(k => ({ id: 'wish-' + k, status: 'waiting' })) } }
+        if (action === 'chat-tool') return { isError: false }
+        return { items: [], plans: [], entries: [], activities: [], dreams: [] }
+      } },
+    }
+    services.set('kin', { ...model, sensitiveRefs, mind: host.mind, onForgot: host.onForgot,
+      scopeOf: () => ({ channel: 'app', conversation_key: 'app', recipient_person_id: 'person:person_a' }) })
+    services.set('sessionController', { resolveAgent: async () => ({ agent }) })
+    services.set('sessions', { flush: async () => {} })
+    return { host, services, agent, ticks, routes, calls, messages, dir }
+  }
+
+  it('waits for recovery, rechecks after the due read, and only hands back the independent identical input', async () => {
+    const { host, services, ticks, calls, messages } = fixture()
+    const ready = Promise.withResolvers(), reading = Promise.withResolvers(), proceed = Promise.withResolvers()
+    host.ready = ready.promise
+    host.save('replies.json', [held('a'), held('b')])
+    const call = host.mind.call
+    host.mind.call = async (action, args) => {
+      if (action === 'read') { reading.resolve(); await proceed.promise }
+      return call(action, args)
+    }
+    talkMod.talk(host)
+    const talk = services.get('kinTalk')
+    assert.deepEqual(talk.ownerInputIds(), ['input-a', 'input-b'])
+    assert.ok(talk.trackedSources().includes('mem_a'))
+    const tick = ticks.get('replies')()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(calls.length, 0)
+    ready.resolve()
+    await reading.promise
+    await host.forgot(['mem_a'])
+    talk.hold(held('a'))
+    assert.deepEqual(talk.held(), [held('b')])
+    proceed.resolve()
+    await tick
+    assert.equal(messages.length, 1)
+    const ref = messages[0].content[0].text
+    assert.equal(messages[0].source.sections[0].text, ref)
+    assert.deepEqual(host.sensitiveRefs.get(ref).sourceIds, ['src_b', 'input-b', 'mem_b'])
+    assert.deepEqual(host.sensitiveRefs.get(ref).sensitiveSourceIds, [])
+    assert.deepEqual(calls.filter(x => x.action === 'chat-tool').map(x => x.args.arguments.request.desire_id), ['wish-b'])
+    assert.deepEqual(host.load('replies.json'), [])
+  })
+
+  it('keeps stale disk entries out of the calendar cache and retries a failed rewrite on reopen', async () => {
+    const { host, services, dir, routes } = fixture()
+    const ready = Promise.withResolvers()
+    host.ready = ready.promise
+    host.save('replies.json', [held('a'), held('b')])
+    talkMod.talk(host)
+    calendarMod.calendar(host)
+    const from = new Date(Date.now() - 3600000), to = new Date(Date.now() + 3600000)
+    const request = new Request('http://localhost/api/kin/calendar?ahead&from=' + from.toISOString() + '&to=' + to.toISOString())
+    const calendar = async () => (await routes.get('/api/kin/calendar').GET(request)).items.filter(i => i.kind === 'held').map(i => i.id)
+    const first = calendar()
+    await host.forgot(['input-b'])
+    ready.resolve()
+    assert.deepEqual(await first, ['held:input-a'])
+    const save = host.save
+    host.save = (name, value) => {
+      if (name === 'replies.json') throw new Error('disk unavailable')
+      save(name, value)
+    }
+    await assert.rejects(host.forgot(['src_a']), /disk unavailable/)
+    assert.deepEqual(services.get('kinTalk').held(), [])
+    assert.deepEqual(host.load('replies.json'), [held('a')])
+    assert.deepEqual(await calendar(), [])
+    const reopened = fixture(dir)
+    talkMod.talk(reopened.host)
+    assert.deepEqual(reopened.host.load('replies.json'), [])
+    await reopened.ticks.get('replies')()
+    assert.deepEqual(reopened.messages, [])
+  })
+
+  it('revokes while resolving the agent or flushing, and retains handed across settlement retries', async () => {
+    for (const phase of ['resolve', 'flush', 'retry']) {
+      const { host, services, agent, ticks, messages, calls } = fixture()
+      host.save('replies.json', [held('a')])
+      services.get('sessionController').resolveAgent = async () => {
+        if (phase === 'resolve') await host.forgot(['input-a'])
+        return { agent }
+      }
+      let flushed = false
+      services.get('sessions').flush = async () => {
+        if (phase === 'flush') await host.forgot(['src_a'])
+        if (phase === 'retry' && !flushed) { flushed = true; throw new Error('retry') }
+      }
+      talkMod.talk(host)
+      await ticks.get('replies')()
+      if (phase === 'retry') assert.equal(host.load('replies.json')[0].handed, true)
+      await ticks.get('replies')()
+      assert.equal(messages.length, phase === 'resolve' ? 0 : 1)
+      assert.equal(calls.filter(x => x.action === 'chat-tool').length, phase === 'retry' ? 1 : 0)
+      if (phase === 'flush') assert.equal(host.sensitiveRefs.get(messages[0].content[0].text), null)
+    }
+  })
+
+  it('freezes the step and nested reason evidence across a merge, and reconciles a late defer by its own wish', async () => {
+    const { host, services, agent, calls } = fixture()
+    const { session } = agent
+    const tools = new Map(), listeners = new Map(), heldRows = []
+    const append = id => session.append('user/message', createUserMessage({
+      source: { kind: 'kin-channel', inputs: [id], speaker: 'person:person_a', channel: 'wechat', source: 'src_' + id },
+      content: [{ type: 'text', text: 'same' }],
+    }), { surfaceOp: 'append' })
+    session.append('turn/start', { turn: 1 })
+    append('a')
+    const target = { id: 'note:step', inputId: 'a', sourceIds: ['mem_step'] }
+    host.model.replyTargets.set(session.id, target)
+    const reason = host.sensitiveRefs.put('later', ['mem_reason'], 'test', { sensitiveSourceIds: [] })
+    const call = host.mind.call
+    host.mind.call = async (action, args) => {
+      if (action === 'reply-choice' && args.action === 'defer') {
+        await host.forgot(['mem_step'])
+        return { source_id: 'src_c', desire_id: 'wish-b', at: past, retry_at: past }
+      }
+      return call(action, args)
+    }
+    await talkPresetMod.apply({
+      kin: services.get('kin'), kinTalk: { tools: Promise.resolve([]), hold: row => heldRows.push(row) },
+      tools: { register: def => tools.set(def.name, def) }, logger: () => ({ warn() {} }),
+      get: host.ctx.get, on: (name, fn) => listeners.set(name, fn),
+    })
+    const exec = { agent, callId: 'call-1', concludeTurn() {} }
+    await tools.get('kin_reply').execute({ choice: 'merge', reason }, exec)
+    append('b')
+    await tools.get('kin_note').execute({ text: 'note' }, exec)
+    const note = calls.find(c => c.action === 'private-note-save').args
+    assert.equal(note.input_id, 'a')
+    assert.equal(note.id, 'note:step:tool:call-1')
+    assert.deepEqual(note.source_ids, ['mem_step'])
+    session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    session.append('turn/start', { turn: 2 })
+    append('c')
+    target.sourceIds.push('mem_next')
+    target.inputId = 'c'
+    listeners.get('agent/status')({ agent, status: 'idle' })
+    const merged = calls.find(c => c.action === 'reply-choice').args
+    assert.equal(merged.merged_into, 'c')
+    assert.equal(merged.reason, 'later')
+    assert.deepEqual(merged.reason_evidence_ids, ['a', 'mem_step', 'mem_reason'])
+    await tools.get('kin_reply').execute({ choice: 'later', reason }, exec)
+    assert.deepEqual(heldRows, [])
+    const abandon = calls.find(c => c.action === 'chat-tool').args.arguments.request
+    assert.equal(abandon.action, 'abandon')
+    assert.equal(abandon.desire_id, 'wish-b')
+  })
+
+  function channel(dir, session) {
+    const f = fixture(dir, session)
+    const { host, services, agent } = f
+    const sent = [], receipts = {}, deleted = new Set()
+    let online = false
+    const key = 'wechat:chat'
+    host.ms = () => 0
+    host.timeline = { landed() {} }
+    host.conversations = () => ({ [key]: { sessionId: agent.session.id, channel: 'wechat', address: { chat: 'chat', kind: 'direct' } } })
+    host.ctx.inject = (_, mount) => mount({ effect: host.ctx.effect, kinTransports: {
+      onInbound() {}, get: () => ({
+        status: () => ({ state: online ? 'connected' : 'offline' }),
+        async send(_to, part) { sent.push(part.text); return { state: 'accepted' } },
+      }),
+    } })
+    host.model = new modelsMod.KinModel(host.ctx, () => [], host.sensitiveRefs)
+    host.mind.call = async (action, args) => {
+      if (action !== 'deleted-sources') return {}
+      const keys = args.assistant_output_ids ?? []
+      return { deleted: [...args.source_ids, ...keys].filter(id => deleted.has(id)),
+        assistant_source_ids: Object.fromEntries(keys.filter(k => receipts[k]).map(k => [k, receipts[k]])) }
+    }
+    const index = indexMod.sourceIndex(host, () => ({ sources: contact.trackedSources(), inputs: [] }))
+    Object.assign(host, { forgot: index.forgot, onForgot: index.onForgot })
+    Object.assign(services.get('kin'), index, { verifySources: index.verify })
+    const contact = contactMod.contact(host)
+    const api = services.get('kinContact')
+    const settled = async () => { while (api.sending) await new Promise(resolve => setImmediate(resolve)) }
+    const commit = async (step, live) => {
+      const s = agent.session
+      s.append('step/start', { turn: 1, step })
+      if (live) {
+        api.stream(s, { type: 'start', turn: 1, step, attemptId: 'attempt' })
+        api.stream(s, { type: 'chunk', attemptId: 'attempt', chunk: { type: 'text-delta', index: 0, text: 'first\n\n' } })
+        await settled()
+      }
+      const message = createAssistantMessage({ source: { provider: 'kin', model: 'chat' },
+        content: [{ type: 'text', text: live ? 'first\n\nsecond' : 'ordinary' }] })
+      const event = s.append('assistant/message', { turn: 1, step, message }, { surfaceOp: 'append' })
+      api.event(s, event)
+      await settled()
+      const observation = s.id + ':' + event.seq
+      return { messageId: message.id, observation, id: 'reply:' + (live ? s.id + ':live:' + event.seq : observation) }
+    }
+    const reconnect = async () => { online = true; await f.ticks.get('deliveries')(); await settled() }
+    return { ...f, sent, receipts, deleted, index, commit, reconnect, settled }
+  }
+
+  it('binds live and ordinary replies to committed messages and late Core receipts before reconnect', async () => {
+    const f = channel()
+    const ordinary = await f.commit(1, false)
+    const live = await f.commit(2, true)
+    const queued = () => f.host.load('deliveries.json')
+    for (const { messageId, observation, id } of [ordinary, live]) {
+      assert.deepEqual(new Set(queued()[id].sourceIds), new Set([messageId, observation]))
+      await f.index.observed(messageId, observation, 'src_' + id)
+      assert.ok(queued()[id].sourceIds.includes('src_' + id))
+    }
+    assert.equal(queued()[live.id].parts.length, 2)
+    assert.equal(queued()[live.id].written.known, true)
+    await f.host.forgot(['src_' + ordinary.id, live.observation])
+    await f.reconnect()
+    assert.deepEqual(f.sent, [])
+    assert.ok(Object.values(queued()).every(d => d.erased && d.state === 'cancelled'))
+  })
+
+  it('recovers legacy queued replies past the forwarding cursor before a reconnect and checks each send', async () => {
+    const f = channel()
+    const plain = await f.commit(1, false)
+    const live = await f.commit(2, true)
+    const keep = await f.commit(3, false)
+    const rows = f.host.load('deliveries.json')
+    for (const row of Object.values(rows)) {
+      delete row.sourceIds
+      row.parts = row.parts.map(part => ({ text: f.host.sensitiveRefs.resolveText(part.text).text }))
+    }
+    f.host.save('deliveries.json', rows)
+    f.host.save('message-sources.json', [])
+    const reopened = channel(f.dir, f.agent.session)
+    reopened.receipts[plain.observation] = 'src_plain'
+    reopened.receipts[live.observation] = 'src_live'
+    reopened.deleted.add(live.observation)
+    await reopened.settled()
+    const restored = reopened.host.load('deliveries.json')
+    assert.deepEqual(new Set(restored[plain.id].sourceIds), new Set([plain.messageId, plain.observation, 'src_plain']))
+    assert.ok(restored[live.id].erased)
+    assert.ok(restored[keep.id].sourceIds.includes(keep.messageId))
+    reopened.host.model.erased.set(plain.messageId, Date.now())
+    await reopened.reconnect()
+    assert.deepEqual(reopened.sent, ['ordinary'])
+    assert.equal(reopened.host.load('deliveries.json')[plain.id].state, 'cancelled')
+    assert.equal(reopened.host.load('deliveries.json')[keep.id].state, 'accepted')
+  })
+
+  it('checks withdrawal again before retrying an unconfirmed reply', async () => {
+    const { host } = fixture()
+    let attempts = 0
+    const deliveries = new deliveriesMod.Deliveries(host, () => ({
+      async send() { attempts++; return { state: 'unknown' } },
+      async check() { host.model.erased.set('src_reply', Date.now()); return { state: 'unknown' } },
+    }), async () => {})
+    const d = deliveries.open({ id: 'reply:test:1', kind: 'reply', key: 'chat', recipient: 'test', transport: 'test',
+      to: { chat: 'test', kind: 'direct' }, parts: [{ text: 'test' }], sourceIds: ['src_reply'] })
+    await deliveries.send(d.id)
+    deliveries.retryNow(d.id)
+    await deliveries.tick(() => true)
+    assert.equal(attempts, 1)
+    assert.equal(d.state, 'cancelled')
+  })
+
+  it('rechecks Core on reconnect when no local deletion notification arrived', async () => {
+    const f = channel()
+    const reply = await f.commit(1, true)
+    f.deleted.add(reply.observation)
+    await f.reconnect()
+    assert.deepEqual(f.sent, [])
+    assert.equal(f.host.load('deliveries.json')[reply.id].state, 'cancelled')
+  })
+
+  it('keeps an older live reply queued until its session can be checked after restart', async () => {
+    const f = channel()
+    const reply = await f.commit(1, true)
+    const rows = f.host.load('deliveries.json')
+    delete rows[reply.id].sourceIds
+    f.host.save('deliveries.json', rows)
+    const reopened = channel(f.dir, f.agent.session)
+    const controller = reopened.services.get('sessionController')
+    const resolve = controller.resolveAgent
+    controller.resolveAgent = async () => { throw Error('session unavailable') }
+    await reopened.settled()
+    await reopened.reconnect()
+    assert.deepEqual(reopened.sent, [])
+    controller.resolveAgent = resolve
+    reopened.deleted.add(reply.observation)
+    await reopened.reconnect()
+    assert.deepEqual(reopened.sent, [])
+    assert.equal(reopened.host.load('deliveries.json')[reply.id].state, 'cancelled')
+  })
+
+  it('binds a private desktop voice to the source returned by observe and removes its audio on deletion', async () => {
+    const { host, services, agent } = fixture()
+    agent.session.append('system/message', { message: createSystemMessage('test') }, { surfaceOp: 'append' })
+    mkdirSync(host.file('voice'))
+    const clip = host.file('voice/private.ogg')
+    writeFileSync(clip, 'synthetic audio')
+    host.ctx.inject = (_, mount) => mount({ effect: host.ctx.effect, kinTransports: { onInbound() {}, speak: async () => clip } })
+    host.mind.call = async (action, args) => action === 'observe' && args.include_source_id ? { source_id: 'src_voice' } : {}
+    contactMod.contact(host)
+    const contact = services.get('kinContact')
+    await contact.voice(agent.session.id, 'test', 'synthetic voice')
+    while (contact.sending) await new Promise(resolve => setImmediate(resolve))
+    assert.ok(host.load('delivery-media.json')[0].sourceIds.includes('src_voice'))
+    await host.forgot(['src_voice'])
+    assert.equal(existsSync(clip), false)
+    assert.deepEqual(host.load('delivery-media.json'), [])
+  })
+
+  it('recovers the missing Core source for an older desktop voice with an existing media receipt', async () => {
+    const { host, services, agent } = fixture()
+    const session = agent.session
+    const id = 'voice:test-chat:legacy'
+    const file = 'voice/legacy.ogg'
+    mkdirSync(host.file('voice'))
+    writeFileSync(host.file(file), 'synthetic audio')
+    const message = createUserMessage({ source: { kind: 'kin-said', id, text: 'sample', media: { kind: 'voice', file } },
+      content: [{ type: 'text', text: 'sample' }] })
+    const { seq } = session.append('user/message', message, { surfaceOp: 'append' })
+    host.save('delivery-media.json', [{ id, file, part: 0, fileId: 'clip', sessionId: session.id,
+      sourceIds: [], messageId: message.id, seq: String(seq) }])
+    host.model = new modelsMod.KinModel(host.ctx, () => [], host.sensitiveRefs)
+    host.mind.call = async (_, args) => ({ deleted: [],
+      assistant_source_ids: args.assistant_output_ids?.includes(id) ? { [id]: 'src_legacy' } : {} })
+    const index = indexMod.sourceIndex(host, () => ({ sources: [], inputs: [] }))
+    Object.assign(host, { forgot: index.forgot, onForgot: index.onForgot })
+    Object.assign(services.get('kin'), index, { verifySources: index.verify })
+    contactMod.contact(host)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(host.load('delivery-media.json')[0].sourceIds, ['src_legacy'])
+    await host.forgot(['src_legacy'])
+    assert.equal(existsSync(host.file(file)), false)
+  })
+
+  it('keeps desktop file ownership through history pruning, retries, restart, and deletion of a single message', async () => {
+    const { host, services, agent, dir, calls } = fixture()
+    const session = agent.session
+    session.append('system/message', { message: createSystemMessage('test') }, { surfaceOp: 'append' })
+    const original = join(tempRoot, 'example.pdf')
+    writeFileSync(original, 'synthetic file')
+    const old = new Date(0).toISOString()
+    host.save('deliveries.json', { old: { id: 'old', parts: [], state: 'accepted', remembered: true, at: old } })
+    contactMod.contact(host)
+    const contact = services.get('kinContact')
+    const send = async key => {
+      host.model.replyTargets.set(session.id, { inputId: key, sourceIds: ['src_' + key] })
+      await contact.send(session.id, key, original, true)
+      while (contact.sending) await new Promise(resolve => setImmediate(resolve))
+    }
+    await Promise.all([send('a'), send('a')])
+    await send('b')
+    assert.equal(Number(session.seq), 3)
+    const first = session.eventAt(1).data, second = session.eventAt(2).data
+    const fileA = host.file(first.source.attachment.file), fileB = host.file(second.source.attachment.file)
+    assert.notEqual(fileA, fileB)
+    assert.equal(readFileSync(fileA, 'utf8'), 'synthetic file')
+    assert.equal(calls.find(c => c.action === 'runtime-event').args.message_id, first.id)
+    await host.forgot(['unrelated'])
+    assert.deepEqual(host.load('deliveries.json'), {})
+    const reopened = fixture(dir, session)
+    const owners = contactMod.contact(reopened.host)
+    assert.ok(owners.trackedSources().includes(first.id))
+    await reopened.host.forgot([first.id])
+    assert.equal(existsSync(fileA), false)
+    assert.equal(existsSync(fileB), true)
+    await reopened.host.forgot(['src_b'])
+    assert.equal(existsSync(fileB), false)
+    assert.equal(readFileSync(original, 'utf8'), 'synthetic file')
+  })
+
+  it('recovers legacy media from the original event and leaves independent assets and replacement bytes alone', async () => {
+    const { host, agent } = fixture()
+    const session = agent.session
+    session.append('system/message', { message: createSystemMessage('test') }, { surfaceOp: 'append' })
+    const copies = ['shared/0123456789ab-legacy.png', 'shared/abcdef123456-replaced.png', 'memes/originals/library.png']
+    const ids = []
+    for (const [index, file] of copies.entries()) {
+      mkdirSync(dirname(host.file(file)), { recursive: true })
+      writeFileSync(host.file(file), 'synthetic')
+      const message = createUserMessage({
+        source: { kind: 'kin-said', id: 'file:test:' + index, text: 'copy', media: { kind: 'image', file } },
+        content: [{ type: 'text', text: 'copy' }],
+      })
+      session.append('user/message', message, { surfaceOp: 'append' })
+      ids.push(message.id)
+    }
+    const recovered = contactMod.contact(host)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.ok(recovered.trackedSources().includes(ids[0]))
+    assert.ok(recovered.trackedSources().includes(ids[1]))
+    writeFileSync(host.file(copies[1]), 'independent replacement')
+    await host.forgot(ids)
+    assert.equal(existsSync(host.file(copies[0])), false)
+    assert.equal(readFileSync(host.file(copies[1]), 'utf8'), 'independent replacement')
+    assert.equal(readFileSync(host.file(copies[2]), 'utf8'), 'synthetic')
+  })
+
+  it('cancels a desktop append inside maintenance without waiting for its own idle turn', async () => {
+    const { host, services, agent, calls, routes } = fixture()
+    const session = agent.session
+    session.append('system/message', { message: createSystemMessage('test') }, { surfaceOp: 'append' })
+    const entered = Promise.withResolvers(), proceed = Promise.withResolvers()
+    agent.runMaintenance = async fn => { entered.resolve(); await proceed.promise; return fn() }
+    contactMod.contact(host)
+    const contact = services.get('kinContact')
+    const original = join(tempRoot, 'other.pdf')
+    writeFileSync(original, 'source')
+    host.model.replyTargets.set(session.id, { inputId: 'a', sourceIds: ['src_a'] })
+    await contact.send(session.id, 'wait', original, true)
+    await entered.promise
+    const copy = host.file(host.load('delivery-media.json')[0].file)
+    await host.forgot(['src_a'])
+    assert.equal(existsSync(copy), true)
+    const path = host.load('delivery-media.json')[0].file
+    const response = await routes.get('/api/kin/media').GET(new Request('http://localhost/api/kin/media?file=' + encodeURIComponent(path)))
+    assert.equal(response.status, 404)
+    proceed.resolve()
+    while (contact.sending) await new Promise(resolve => setImmediate(resolve))
+    assert.equal(existsSync(copy), false)
+    assert.equal(existsSync(original), true)
+    assert.equal(Number(session.seq), 1)
+    assert.ok(!calls.some(c => c.action === 'runtime-event'))
+  })
+
+  it('keeps shared generated audio until the last independent reference and transport user exit', async () => {
+    const { host } = fixture()
+    mkdirSync(host.file('voice'))
+    const clip = host.file('voice/test.ogg')
+    writeFileSync(clip, 'synthetic audio')
+    const sent = Promise.withResolvers()
+    const deliveries = new deliveriesMod.Deliveries(host, () => ({ send: () => sent.promise }), async () => {})
+    deliveries.stage('voice:a', 0, 'test-chat', clip, ['src_a'], false, true)
+    deliveries.stage('voice:b', 0, 'test-chat', clip, ['src_b'], false, true)
+    deliveries.open({ id: 'voice:a', kind: 'reply', key: 'chat', recipient: 'test', transport: 'test',
+      to: { chat: 'test', kind: 'direct' }, parts: [{ kind: 'voice', file: clip }], sourceIds: ['src_a'] })
+    const sending = deliveries.send('voice:a')
+    await host.forgot(['src_a'])
+    assert.equal(existsSync(clip), true)
+    await host.forgot(['src_b'])
+    assert.equal(existsSync(clip), true)
+    sent.resolve({ state: 'accepted' })
+    assert.equal((await sending).state, 'cancelled')
+    assert.equal(existsSync(clip), false)
+  })
+
+  it('keeps ordinary dependencies ordinary in mixed notes and nested deliveries, including after reopening', async () => {
+    const { host, dir } = fixture()
+    const refs = host.sensitiveRefs
+    refs.track(['src_sensitive'])
+    const note = replyContextMod.noteText({
+      text: 'note', source_ids: ['src_sensitive'], evidence_ids: ['mem_plain'],
+    }, refs)
+    const deliveries = new deliveriesMod.Deliveries(host, () => undefined, async () => {})
+    const delivery = deliveries.open({ id: 'mixed', kind: 'reply', key: 'app', recipient: 'test', transport: 'app',
+      to: { chat: 'test', kind: 'direct' }, parts: [{ text: 'bubble ' + note }], sourceIds: ['src_plain'] })
+    const reopened = new SensitiveRefStore(dir)
+    assert.equal(reopened.isSensitive(['mem_plain', 'src_plain']), false)
+    assert.deepEqual(reopened.get(note).sensitiveSourceIds, ['src_sensitive'])
+    const mixed = reopened.get(delivery.parts[0].text)
+    assert.deepEqual(mixed.sensitiveSourceIds, ['src_sensitive'])
+    assert.deepEqual(new Set(mixed.sourceIds), new Set(['mem_plain', 'src_plain', 'src_sensitive']))
+    reopened.purgeBySources(['src_plain'])
+    assert.equal(reopened.get(delivery.parts[0].text), null)
+    assert.equal(reopened.get(note).text, 'note')
   })
 })

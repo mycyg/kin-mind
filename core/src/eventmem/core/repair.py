@@ -43,8 +43,7 @@ Steps, in order (the default is all but `reerase` and `quarantine`):
               extraction can no longer finish are marked failed rather than pending (DB1-09).
               Embed jobs that failed only because the embedding service was down, for a record
               still current at that revision, are queued once more (K4-04).
-- `indexes`   The graph and memory node indexes are rebuilt under their nodes' rowids, once
-              (K4-10, DB1-07).
+- `indexes`   Reconcile record, memory, graph and WeChat indexes with live rows and tokens.
 - `spool`     Host receipts that can never be replayed move to host-spool/rejected/ (E1-02,
               E3-17, DB1-06); the rest are replayed as the service would.
 - `evidence`  The evidence-key table is filled up to the head of history and compared with the
@@ -114,11 +113,13 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
-from .db import NAMED, digest, named_in_json
+from kin_mind.erasure import pages
+
+from .db import NAMED, digest, dumps, named_in_json
 from .models import Scope
 from .read_policy import (
     RULE_ORIGIN,
@@ -149,8 +150,9 @@ class ReadOnlyStore:
     metadata and pin the tokenizer cache under the root before the report said a word. The only
     files that may appear are the `-wal` and `-shm` SQLite coordinates its readers with."""
 
-    def __init__(self, path, root=None):
+    def __init__(self, path, root=None, *, immutable_if_idle=False):
         self.path = Path(path).resolve()
+        self.immutable_if_idle = immutable_if_idle
         # A snapshot's store is read from its clone, and the rest of the root where it lies.
         self.root = Path(root).resolve() if root is not None else self.path.parent
         self.blobs = self.root / "blobs"
@@ -159,7 +161,12 @@ class ReadOnlyStore:
     def connect(self, write=False):
         if write:
             raise PermissionError("The dry run writes nothing")
-        conn = sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=30, isolation_level=None)
+        # SQLite can create WAL side files even in mode=ro. A closed database with no WAL
+        # needs no coordination files. Never bypass a live WAL containing committed changes.
+        uri = self.path.as_uri() + "?mode=ro"
+        if self.immutable_if_idle and not self.path.with_name(self.path.name + "-wal").exists():
+            uri += "&immutable=1"
+        conn = sqlite3.connect(uri, uri=True, timeout=30, isolation_level=None)
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA busy_timeout=30000")
@@ -223,30 +230,43 @@ def _clone(source, target):
         shutil.copy2(source, target)
 
 
-def snapshot(store, into, *, wait=SNAPSHOT_WAIT, pause=SNAPSHOT_PAUSE, held=holders, clock=time.monotonic, sleep=time.sleep):
-    """`store` and its side files cloned into `into` from one moment of them, without SQLite, or
+def snapshot(store, into, *, wechat=None, wait=SNAPSHOT_WAIT, pause=SNAPSHOT_PAUSE, held=holders,
+             clock=time.monotonic, sleep=time.sleep):
+    """Both databases and their side files cloned into `into` from one moment of them, without SQLite, or
     anything else of ours, ever opening them: taken only when no process holds any of them open,
     before and after, and they are the same file for file (inode, size, times) and the same set
     after the clone as before. A write meanwhile changes the store or its side files, and the clone
     is taken again. A WAL or a journal it came with is recovered in the clone, never beside the
     store. Refused when the store is not still for `wait` seconds."""
+    def sources():
+        files = [store, *_side_files(store)]
+        if wechat is not None and wechat.is_file():
+            files.extend([wechat, *_side_files(wechat)])
+        return files
+
     deadline, tries, last = clock() + wait, 0, None
     while True:
         tries += 1
-        files = [store, *_side_files(store)]
+        files = sources()
         before, first = _fingerprint(files), held(files)
         if first == "none":
             copies = [into / path.name for path in files]
             for path, copy in zip(files, copies):
                 _clone(path, copy)
-            now = [store, *_side_files(store)]
+            now = sources()
             second = held(now)
             if second == "none" and _fingerprint(now) == before:
-                if len(copies) > 1:
-                    with sqlite3.connect(copies[0]) as conn:
-                        if conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal":
-                            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                return {"how": "still-clone", "tries": tries, "side_files": [path.name[len(store.name):] for path in files[1:]]}
+                report = {"how": "still-clone", "tries": tries}
+                for database, key in ((store, "side_files"), (wechat, "wechat_side_files")):
+                    if database not in files:
+                        continue
+                    copy = into / database.name
+                    report[key] = [path.name[len(copy.name):] for path in _side_files(copy)]
+                    if report[key]:
+                        with closing(sqlite3.connect(copy)) as conn:
+                            if conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal":
+                                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                return report
             for copy in copies:
                 copy.unlink(missing_ok=True)
             last = "held" if second == "some" else "unknown" if second == "unknown" else "changed"
@@ -313,6 +333,7 @@ def plan_maintenance(conn, pending_origins=()):
     sources = set(_unindexed_sources(conn)) | {row["source_id"] for row in pending_origins
                                               if origin_of_rule(row["rule"]) in UNINDEXED_ORIGINS}
     indexed, queued, archive, cited = [], [], [], 0
+    has_search = _table(conn, "search")
     # Everything the current states and the assessments still to run name, read once.
     named = set()
     if _table(conn, "mind_state"):
@@ -325,7 +346,7 @@ def plan_maintenance(conn, pending_origins=()):
         record = conn.execute("SELECT rowid,id,status FROM records WHERE id=?", (_root(sid),)).fetchone()
         if record is None:
             continue
-        if conn.execute("SELECT 1 FROM search WHERE rowid=?", (record["rowid"],)).fetchone():
+        if has_search and conn.execute("SELECT 1 FROM search WHERE rowid=?", (record["rowid"],)).fetchone():
             indexed.append(record["id"])
         if conn.execute("SELECT 1 FROM dirty WHERE record_id=?", (record["id"],)).fetchone():
             queued.append(record["id"])
@@ -444,8 +465,7 @@ def plan_queues(conn):
 
 def apply_queues(engine, plan):
     with engine.db.connect(write=True) as conn:
-        for start in range(0, len(plan["dirty"]), CHUNK):
-            page = plan["dirty"][start:start + CHUNK]
+        for page in pages(conn, plan["dirty"]):
             conn.execute(f"DELETE FROM dirty WHERE record_id IN ({','.join('?' for _ in page)})", page)
         for jid in plan["digest_jobs"]:
             conn.execute("UPDATE jobs SET state='canceled',updated_at=datetime('now') WHERE id=? AND state='failed'", (jid,))
@@ -462,26 +482,86 @@ def apply_queues(engine, plan):
 
 # --- indexes ---------------------------------------------------------------------------------
 
-def plan_indexes(conn):
+def _index_diff(conn, name, unindex=()):
     from kin_mind import graph, memory
+    from .engine import Engine
+    from .db import tokenize
 
+    table, search, flag = {
+        "search": ("records", "search", None),
+        "graph": ("mind_graph_nodes", "mind_graph_search", graph.SEARCH_ALIGNED),
+        "memory": ("mind_memory_nodes", "mind_memory_search", memory.SEARCH_ALIGNED),
+    }[name]
+    if not _table(conn, table):
+        return None
+    present = _table(conn, search)
+    aligned = not flag or (present and conn.execute("SELECT 1 FROM meta WHERE key=?", (flag,)).fetchone())
+    remove, add = set(), []
+    # A missing index has no matches. Preview reads only the business table, even when empty.
+    query = f"SELECT n.rowid AS key,n.* FROM {table} n"
+    if present:
+        query = (f"SELECT n.rowid AS key,n.*,f.rowid AS indexed,f.id AS fid,f.tokens FROM {table} n "
+                 f"LEFT JOIN {search} f ON f.rowid=n.rowid")
+    for row in conn.execute(query):
+        if name == "search" and row["id"] in unindex:
+            # Already accounted for by the preceding maintenance step.
+            continue
+        data = json.loads(row["data"])
+        tokens = None
+        if name == "search":
+            if not row["deleted"] and Engine._indexable(conn, data):
+                tokens = tokenize(data["title"] + " " + data["content"])
+        elif name == "graph":
+            if row["state"] != "deleted":
+                tokens = graph.search_tokens(data)
+        else:
+            tokens = tokenize(memory.search_text(data)) or None
+        if present and row["indexed"] is not None:
+            if tokens is not None and (row["fid"], row["tokens"]) == (row["id"], tokens):
+                continue
+            remove.add(row["key"])
+        if tokens is not None:
+            add.append((row["key"], row["id"], tokens))
+    if present:
+        remove.update(row[0] for row in conn.execute(
+            f"SELECT rowid FROM {search} f WHERE NOT EXISTS (SELECT 1 FROM {table} n WHERE n.rowid=f.rowid)"))
+    if not present or remove or add or not aligned:
+        return search, flag, remove, add
+
+
+def _wx_dir(root):
+    root = Path(root)
+    return root.parent if root.name == "db" else root
+
+
+def plan_indexes(conn, root=None, unindex=()):
+    from kin_mind.wechat_archive.store import repair_indexes
     found = {}
-    for name, table, flag in (("graph", "mind_graph_search", graph.SEARCH_ALIGNED),
-                              ("memory", "mind_memory_search", memory.SEARCH_ALIGNED)):
-        if _table(conn, table) and not conn.execute("SELECT 1 FROM meta WHERE key=?", (flag,)).fetchone():
-            found[name] = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+    for name in ("search", "graph", "memory"):
+        if diff := _index_diff(conn, name, unindex):
+            _, _, remove, add = diff
+            found[name] = len(remove.union(row[0] for row in add))
+    root = root or Path(conn.execute("PRAGMA database_list").fetchone()[2]).parent
+    found.update(repair_indexes(_wx_dir(root)))
     return found
 
 
 def apply_indexes(engine, plan):
-    from kin_mind import graph, memory
-
+    from kin_mind.wechat_archive.store import repair_indexes
     done = {}
     with engine.db.connect(write=True) as conn:
-        if "graph" in plan:
-            done["graph"] = graph.align_search(conn)
-        if "memory" in plan:
-            done["memory"] = memory.align_search(conn)
+        for name in ("search", "graph", "memory"):
+            if name not in plan or not (diff := _index_diff(conn, name)):
+                continue
+            search, flag, remove, add = diff
+            conn.execute(f"CREATE VIRTUAL TABLE IF NOT EXISTS {search} USING fts5(id UNINDEXED,tokens)")
+            conn.executemany(f"DELETE FROM {search} WHERE rowid=?", [(key,) for key in remove])
+            conn.executemany(f"INSERT INTO {search}(rowid,id,tokens) VALUES(?,?,?)", add)
+            if flag:
+                conn.execute("INSERT OR IGNORE INTO meta VALUES(?,1)", (flag,))
+            done[name] = len(remove.union(row[0] for row in add))
+    if any(key.startswith("wx_") for key in plan):
+        done.update(repair_indexes(_wx_dir(engine.db.root), write=True))
     return done
 
 
@@ -530,8 +610,7 @@ def _named(values):
 
 def _tombstoned(conn, keys):
     keys = sorted(set(keys))
-    for start in range(0, len(keys), 500):
-        page = keys[start:start + 500]
+    for page in pages(conn, keys, 500):
         if conn.execute(f"SELECT 1 FROM tombstones WHERE key IN ({','.join('?' for _ in page)}) LIMIT 1", page).fetchone():
             return True
     return False
@@ -573,8 +652,7 @@ def _history(conn, event_ids, cache):
     for name in ("mind_events", "mind_events_v1"):
         if not missing or not _table(conn, name):
             continue
-        for start in range(0, len(missing), 500):
-            page = missing[start:start + 500]
+        for page in pages(conn, missing, 500):
             for event, evidence in conn.execute(
                     f"SELECT id,CASE WHEN json_valid(data) THEN json_extract(data,'$.request.evidence_ids') END FROM {name}"
                     f" WHERE id IN ({','.join('?' for _ in page)})", page):
@@ -745,7 +823,6 @@ def apply_lineage(engine, cache=None):
     """In one write: every derived source given the lineage it lacks -- all of it, or what an
     earlier run could not name -- its dependencies, and the runs and receipts not yet naming what
     they rest on. A rerun finds nothing left."""
-    from .db import dumps
 
     written = {"sources": 0, "dependencies": 0, "runs": 0, "receipts": 0}
     with engine.db.connect(write=True) as conn:
@@ -826,8 +903,8 @@ def _pending(lineage):
 
 def _present(conn, table, ids):
     ids = sorted(ids)
-    return {row[0] for start in range(0, len(ids), 500) for row in conn.execute(
-        f"SELECT id FROM {table} WHERE id IN ({','.join('?' for _ in ids[start:start + 500])})", ids[start:start + 500])}
+    return {row[0] for page in pages(conn, ids, 500) for row in conn.execute(
+        f"SELECT id FROM {table} WHERE id IN ({','.join('?' for _ in page)})", page)}
 
 
 def _closure(conn, doomed, pending=None):
@@ -844,9 +921,9 @@ def _closure(conn, doomed, pending=None):
     records, sources = _present(conn, "records", records), _present(conn, "sources", sources)
     roots = set((pending or {}).get("roots", {}).values())
     others = sorted(sources - set(doomed))
-    derived = {sid for sid in others if sid in roots} | {row[0] for start in range(0, len(others), 500) for row in conn.execute(
+    derived = {sid for sid in others if sid in roots} | {row[0] for page in pages(conn, others, 500) for row in conn.execute(
         f"SELECT id FROM sources WHERE json_extract(data,'$.derived_from') IS NOT NULL AND id IN"
-        f" ({','.join('?' for _ in others[start:start + 500])})", others[start:start + 500])}
+        f" ({','.join('?' for _ in page)})", page)}
     return records, sources, derived
 
 
@@ -862,8 +939,7 @@ KINDS = ("reflections", "reports", "creations", "results", "other")
 def _kinds(conn, sids):
     found = dict.fromkeys(KINDS, 0)
     ids = sorted(sids)
-    for start in range(0, len(ids), 500):
-        page = ids[start:start + 500]
+    for page in pages(conn, ids, 500):
         for namespace, event in conn.execute(
                 "SELECT namespace,CASE WHEN json_valid(data) THEN json_extract(data,'$.metadata.host_event') END"
                 f" FROM sources WHERE id IN ({','.join('?' for _ in page)})", page):
@@ -894,8 +970,7 @@ def _record_kinds(conn, records, sources):
     roots = {_root(sid) for sid in sources}
     own = records & roots
     rest = sorted(records - own)
-    for start in range(0, len(rest), 500):
-        page = rest[start:start + 500]
+    for page in pages(conn, rest, 500):
         own |= {rid for rid, parent in conn.execute(
             f"SELECT id,parent_id FROM records WHERE id IN ({','.join('?' for _ in page)})", page) if parent in roots}
     return {"own": len(own), "notes": len(records) - len(own)}
@@ -923,13 +998,12 @@ def _receipts(conn, ids, *, write=False):
                   if isinstance(text, str) and not ids.isdisjoint(named_in_json(text))]
         count += len(doomed)
         if write:
-            for start in range(0, len(doomed), 500):
-                page = doomed[start:start + 500]
+            for page in pages(conn, doomed, 500):
                 conn.execute(f"DELETE FROM {table} WHERE rowid IN ({','.join('?' for _ in page)})", page)
     return count
 
 
-def plan_reerase(conn, lineage=None, *, after_lineage=False):
+def plan_reerase(conn, lineage=None, *, after_lineage=False, root=None):
     """What a run would change, not what merely names a tombstone: an earlier run leaves
     tombstone references behind on purpose, and a second run finds nothing left (CR-MEM-06).
     The derived sources it would delete count with what their deletion takes: `records` and
@@ -937,7 +1011,7 @@ def plan_reerase(conn, lineage=None, *, after_lineage=False):
     ones that rest on a deletion (CL6-MM-02), each by kind (CL6D-MM-02). With `after_lineage` --
     `lineage` runs first in the same run -- that is counted as it will be once `lineage` has
     registered what it found."""
-    from kin_mind.erasure import erase, erased_ids, history_covered, history_owed, mentions
+    from kin_mind.erasure import erase, erased_ids, history_covered, history_owed, legacy_reply_links, mentions
 
     from .models import now
 
@@ -955,12 +1029,16 @@ def plan_reerase(conn, lineage=None, *, after_lineage=False):
             # Every derived source the store holds, by the same kinds, before anything is deleted: what
             # share of each the deletes take (the CL6F review, 4.1).
             "store_by_kind": {**dict.fromkeys(KINDS, 0), **(lineage.get("totals") or {})}, "receipts": _receipts(conn, ids)}
-    if not ids or not _table(conn, "mind_state"):
-        return {**base, "layers": {}, "derived_rows": 0, "history_ids": 0, "history_rows": 0, "history_passes_owed": 0}
-    layers = erase(conn, *_split(ids), now(), write=False, stopped=True)
-    waiting = ids - history_covered(conn)
+    from kin_mind.history_compaction import archive_pending
+    from kin_mind.workdirs import erased_runs
+    links, review = legacy_reply_links(conn)
+    layers = erase(conn, *_split(ids), now(), write=False, stopped=True) if ids else {}
+    archives = archive_pending(conn, ids, root)
+    runs = erased_runs(conn, ids) if ids else {}
+    waiting = ids - history_covered(conn) if _table(conn, "mind_events") else set()
     rows = len(mentions(conn, "mind_events", waiting, "rowid AS key")) if waiting and _table(conn, "mind_events") else 0
-    return {**base, "layers": layers, "derived_rows": sum(layers.values()),
+    return {**base, "reply_links": len(links), "reply_choices_to_review": review,
+            "archives": len(archives), "workdirs": len(runs), "layers": layers, "derived_rows": sum(layers.values()),
             "history_ids": len(waiting), "history_rows": rows, "history_passes_owed": history_owed(conn)}
 
 
@@ -974,7 +1052,7 @@ def apply_reerase(engine, cache=None, plan=None):
     them, and the history rewrite for what it has not finished and does not owe: a rerun after a
     success writes nothing, and one after a failure takes up only what is left, reusing the
     passes already under way (CR-MEM-06)."""
-    from kin_mind.erasure import erase, erased_ids, history_covered, queue_history
+    from kin_mind.erasure import erase, erased_ids, history_covered, legacy_reply_links, queue_history
 
     from .models import now
 
@@ -1000,6 +1078,10 @@ def apply_reerase(engine, cache=None, plan=None):
         _within(plan, {"records": taken[0], "sources": taken[1]}, "took")
     with engine.db.connect(write=True) as conn:
         ids = erased_ids(conn)
+        links, _ = legacy_reply_links(conn)
+        if links:
+            conn.executemany("UPDATE mind_reply_choices SET data=? WHERE rowid=?",
+                             [(dumps(choice), key) for key, choice in links.items()])
         counts = erase(conn, *_split(ids), now(), again=True, stopped=True)
         receipts = _receipts(conn, ids, write=True)
         if counts:
@@ -1008,8 +1090,14 @@ def apply_reerase(engine, cache=None, plan=None):
             from .jobs import purge_text_indexes
 
             purge_text_indexes(conn)
-        waiting = ids - history_covered(conn)
-        job = queue_history(engine, conn, waiting, reuse=True) if waiting else None
+        from kin_mind.history_compaction import archive_pending
+        from kin_mind.workdirs import erased_runs
+        archives = archive_pending(conn, ids, engine.db.root)
+        runs = erased_runs(conn, ids) if ids else {}
+        waiting = ids - history_covered(conn) if _table(conn, "mind_events") else set()
+        job = queue_history(engine, conn, ids if archives or runs else waiting, reuse=True, workdirs=runs)
+    if job and runs:
+        engine.clean_files(job, immediate=True)
     return {"derived_sources": deleted, "records": taken[0], "sources": taken[1], "receipts": receipts, "layers": counts,
             "history_ids": len(waiting), "history_job": job}
 
@@ -1083,7 +1171,8 @@ def run(root, *, apply=False, steps=DEFAULT_STEPS, still=False, wait=SNAPSHOT_WA
     try:
         if into.is_relative_to(store.parent.resolve()):
             raise Refused(f"The temporary directory {into} is inside the root")
-        taken = snapshot(store, into, wait=wait)
+        wechat = _wx_dir(store.parent.resolve()) / "wechat-archive.sqlite3"
+        taken = snapshot(store, into, wechat=wechat, wait=wait)
         report = _run(root, into / store.name, steps=steps, beside=store.parent)
         return {**report, "snapshot": taken}
     finally:
@@ -1095,7 +1184,8 @@ def _run(root, store, *, apply=False, steps=DEFAULT_STEPS, beside=None):
 
     # Only an apply builds the engine, and with it this release's structure; the dry run reads
     # the store exactly as it is -- or a clone of it, with the rest of the root where it lies.
-    engine = Engine(store.parent) if apply else SimpleNamespace(db=ReadOnlyStore(store, beside))
+    engine = Engine(store.parent) if apply else SimpleNamespace(
+        db=ReadOnlyStore(store, beside, immutable_if_idle=set(steps) == {"indexes"}))
     report = {"command": COMMAND, "root": str(Path(root)), "applied": apply, "steps": {}}
     with engine.db.connect() as conn:
         origins = plan_origins(conn) if "origins" in steps else []
@@ -1103,16 +1193,18 @@ def _run(root, store, *, apply=False, steps=DEFAULT_STEPS, beside=None):
         # applies (CL6-MM-09).
         cache = {}
         lineage = _lineage(conn, cache) if {"lineage", "reerase"} & set(steps) else None
+        maintenance = plan_maintenance(conn, origins) if "maintenance" in steps else None
         plans = {
             "origins": {"sources": len(origins),
                         "by_namespace": _count(origins, "namespace"), "by_origin": _count(origins, "origin")}
             if "origins" in steps else None,
-            "maintenance": plan_maintenance(conn, origins) if "maintenance" in steps else None,
+            "maintenance": maintenance,
             "versions": plan_versions(conn) if "versions" in steps else None,
             "queues": plan_queues(conn) if "queues" in steps else None,
-            "indexes": plan_indexes(conn) if "indexes" in steps else None,
+            "indexes": plan_indexes(conn, engine.db.path.parent, set(maintenance["unindex"]) if maintenance else ())
+            if "indexes" in steps else None,
             "lineage": plan_lineage(conn, lineage) if "lineage" in steps else None,
-            "reerase": plan_reerase(conn, lineage, after_lineage="lineage" in steps) if "reerase" in steps else None,
+            "reerase": plan_reerase(conn, lineage, root=engine.db.root, after_lineage="lineage" in steps) if "reerase" in steps else None,
             "quarantine": plan_quarantine(conn) if "quarantine" in steps else None,
         }
     if "spool" in steps:

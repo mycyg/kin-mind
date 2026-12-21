@@ -1,10 +1,19 @@
+import { BlindRound } from './blind.js'
+import { RunPool, type Running, newChain, maxNeedLoops, type Chain } from './live-runs.js'
+import { SwarmMcpServer, swarmMcpScriptPath } from './mcp-server.js'
+import { createOutputStore, projectOutputPrefix } from './outputs.js'
+import { freezeMaterials, stageRunInputs, removeManagedInputsDir, type StageContext, type ManagedInputsDir } from './host-staging.js'
+import type { AttachResult, DeliveryEvent, OwnerQuestion, PrivateDispatch, SeatState } from './swarm-contracts.js'
+import { approvalMode } from './orchestrator-config.js'
+import { writeCommitBackups, cleanupCommitBackups, directJournal } from './worktree.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join, relative, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import type { Context } from '@deepseek-ai/cordis'
-import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import { admitEncodedImages } from '@deepseek-ai/dsh-attachment'
+import { ReasoningEffortId, type ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
@@ -16,7 +25,7 @@ import { extractKinRefIds, isKinRef, WITHDRAWN } from '../sensitive-refs.js'
 import { applySwarmPermission, autoRetryEligible, BackendSlots, cliDiagnostic, cordisService, HostProcessRunner,
   claudeAliases, discoverClaudeModels, discoverCodexModels, executablePath, listCliCandidates, parseAgyModelsOutput, safeDiagnosticWarning, trackCandidates,
   isExternalExecDisabled, parseCliEvents, preExecuteWorkCommand, readActiveProcsStrict, registerWorkCommandGuard,
-  runSpecialist, withToolsService, workExecCommand, type BackendServices, type Health, type Sandbox, type SpecialistRequest } from './backends.js'
+  runSpecialist, withToolsService, workExecCommand, type BackendServices, type ProcessResult, type Health, type Sandbox, type SpecialistRequest } from './backends.js'
 import { EphemeralSwarmRunner, type EphemeralRequest } from './ephemeral-runner.js'
 import { executionSnapshot, type ExecutionSnapshot, internalId, newMasterRouteSnapshot, OrchestratorConfig, parseOrchestratorConfigForLoad, type ApprovalMode, type KinApprovalPolicy, type Backend, type SpecialistProfile, type MasterRouteSnapshot } from './orchestrator-config.js'
 import { hostFindFiles, hostReadFile, inputsDirFor, isHostSecretPath, stageHostFile, stageNoteFile, type StagedManifestEntry } from './host-staging.js'
@@ -81,6 +90,8 @@ export interface OrchestratorDeps {
   synthetic?: BackendServices['synthetic']
 }
 interface WorkOptions {
+  seatModes?: Record<string, ApprovalMode>
+  seatRevs?: Record<string, number>
   allowedSpecialists?: readonly string[]
   enableWorktrees?: boolean
   scratch?: boolean
@@ -109,6 +120,17 @@ export interface WorkMasterBinding extends WorkOptions {
   readWechatBrokered?: (args: { op: 'search' | 'events' | 'thread' | 'file_context'; query?: string; conv_id?: string;
     around_msg_id?: string; file_name?: string; limit?: number }, signal: AbortSignal) => Promise<string>
   recallMemory?: (query: string, limit?: number) => Promise<string>
+  dependencyIds?: () => string[]
+  workSources?: () => string[]
+  recordSources?: (key: string, ids: string[]) => void
+  sourcesFor?: (key: string) => string[]
+  stageContext?: () => Partial<StageContext>
+  askOwner?: (q: OwnerQuestion) => void
+  board?: () => unknown
+  seatMode?: (id: string, mode: ApprovalMode, expectedSeatRev: number) => SeatState
+  abandon?: (check: boolean) => void
+  approvePrivate?: PrivateInput['approve']
+  canGate?: () => boolean
   sourceIds: () => string[]
   onBoundaryMutated?: (next: ExecutionBoundary) => void
   humanRequests?: Map<string, readonly HumanTarget[]>
@@ -116,7 +138,32 @@ export interface WorkMasterBinding extends WorkOptions {
   onChangedPaths?: (paths: string[]) => void
   onGate?: (gate?: GateRunResult) => void
 }
-const maxNeedLoops = 4
+export interface PrivateInput extends WorkOptions {
+  specialistId: string
+  prompt: string
+  workId: string
+  generation: number
+  signal: AbortSignal
+  isCurrent(): boolean
+  budget: WorkBudget
+  materials: ReturnType<typeof freezeMaterials>
+  approve?: (target: HumanTarget, signal: AbortSignal) => Promise<boolean>
+  onManagedDir?: (dir: ManagedInputsDir) => void
+}
+type Scope = { workId: string; generation: number }
+export const modeRank = (mode: ApprovalMode) => approvalMode.options.indexOf(mode)
+const scopeKey = (b: Scope) => JSON.stringify([b.workId, b.generation])
+const prefix = (s: string) => Array.from(s).slice(0, 4000).join('')
+export function projectResult(r: SpecialistCallResult, resolveRef?: (ref: string) => string) {
+  const body = r.resultRef ?? r.response
+  const p = body && projectOutputPrefix(body, r.runId, resolveRef)
+  const needs = r.needsFromKin && Object.fromEntries(Object.entries(r.needsFromKin).map(([key, list]) => [key, list.map(prefix)]))
+  return { runId: r.runId, specialistId: r.specialistId, backend: r.backend, health: r.health,
+    ...(p && { response: p.summary, truncated: p.truncated, codePoints: p.codePoints }),
+    needsFromKin: needs, continuation: r.continuation, needLoopLimitReached: r.needLoopLimitReached,
+    changedPaths: r.changedPaths, worktreeRunId: r.worktreeRunId, triedTargets: r.triedTargets,
+    reason: r.health !== 'completed' && /^(?:worktree[-_][a-z_-]+|config-changed|specialist-not-allowed|workspace-parked.*)$/.test(r.stderr) ? r.stderr : undefined }
+}
 const requestsList = z.array(z.string().trim().min(1)).max(10).optional()
 const needsSchema = z.strictObject({ files: requestsList, wechat: requestsList, questions: requestsList })
 function parseNeeds(text: string) {
@@ -128,6 +175,7 @@ function parseNeeds(text: string) {
   } catch { return undefined } // Malformed requests remain ordinary specialist text.
 }
 export interface SpecialistCallResult {
+  continuation?: 'resume' | 'redispatch' | 'none'
   needsFromKin?: z.infer<typeof needsSchema>
   needLoopLimitReached?: boolean
   runId: string
@@ -150,6 +198,7 @@ export interface GateRunResult {
   receipt?: GateReceipt
   commitId?: string
   conflict?: MergeConflict
+  auditRunId?: string
   auditReport?: string
   reason?: string
   detail?: 'no-capable-auditor'
@@ -163,12 +212,15 @@ export interface OrchestratorStatus {
   activeWorktrees: number
   specialists: Array<{ id: string; backend: Backend; model: string; enabled: boolean; reasoningEffort?: string; approvalMode: ApprovalMode }>
 }
-interface SpecialistArgs {
+export interface SpecialistArgs {
   auditMode?: AuditMode
   specialistId?: string
   prompt: string
   write?: boolean
   resume?: string
+  waitId?: string
+  continueFrom?: string
+  dependencyIds?: string[]
   ephemeral?: boolean
   purpose?: 'ordinary' | 'polish' | 'gate-audit'
   candidatePaths?: string[]
@@ -195,9 +247,27 @@ export interface GateInput extends WorkOptions {
   buildCommand?: string
   polishSpecialistId?: string
   auditSpecialistId?: string
+  gateOwner?: object
+  afterAudit?: () => Promise<void>
   approvedGateTargets?: readonly GateTarget[]
 }
 export interface Orchestrator {
+  liveRuns: RunPool
+  outputs: ReturnType<typeof createOutputStore>
+  runPrivate(dispatch: PrivateDispatch, input: PrivateInput): Promise<SpecialistCallResult>
+  onActivity(callback: (scope: Scope, failure?: string) => void): () => void
+  onConfig(callback: () => void): () => void
+  seatStates(b: WorkOptions): SeatState[]
+  refreshSeats(): void
+  configVersion(): number
+  ordinaryLive(scope: Scope): number
+  exclusive(scope: Scope): boolean
+  reserveGate(b: Scope, owner: object): () => void
+  drain(scope: Scope, reason: string, sources?: Set<string>): Promise<void>
+  internalChild(id: string): boolean
+  blindStatus(scope: Scope): ReturnType<BlindRound['status']> | undefined
+  readRun(scope: Scope, runId: string, offset?: number): ReturnType<ReturnType<typeof createOutputStore>['readRunOutput']>
+  project(event: DeliveryEvent): unknown
   activeRunsOf(workId: string): ActiveSpecialistRun[]
   recordWrite(workId: string, generation: number, specialistId: string): void
   clearGeneration(workId: string): void
@@ -227,7 +297,7 @@ export interface Orchestrator {
   registerMasterTools(ctx: Context, lookupWork: (sessionId: string) => WorkMasterBinding | undefined): () => void
   registerRoutes(host: Host): void
   clearWork(workId: string): void
-  purgeWork(workId: string): void
+  purgeWork(workId: string, materialRoot?: string): void
 }
 
 const runId = () => 'run_' + randomUUID()
@@ -236,9 +306,6 @@ const sensitive = (b: ExecutionBoundary) => !!(b.tainted || b.requireErasableSto
 const limits = { silenceMs: 120_000, stallMs: 300_000 }
 const master = 'kin-swarm-master'
 const isolated = 'kin-swarm-isolated'
-const tools = ['work_call_specialist', 'work_exec_command', 'work_search_files', 'work_read_wechat_context',
-  'work_host_find', 'work_host_read', 'work_stage_file', 'work_stage_note', 'work_recall_memory',
-  'work_room_post', 'work_room_relay', 'work_room_status', 'work_run_gate']
 function current(b: Pick<WorkMasterBinding, 'signal' | 'isCurrent'>) {
   b.signal.throwIfAborted()
   if (!b.isCurrent()) throw Error('generation-changed')
@@ -304,12 +371,6 @@ function checkAudit(report: string) {
 // separately, since the Git recovery reader requires a live linked worktree and HEAD.
 const stamp = z.strictObject({ sha256: z.string().regex(/^[a-f0-9]{64}$/), mode: z.number().int().min(0).max(0o777) })
 type Stamp = z.infer<typeof stamp>
-const directJournal = z.object({
-  commitId: internalId, root: z.string().startsWith('/'), state: z.enum(['committing', 'committed', 'partial_failure', 'rolled_back']),
-  attempted: z.number().int().nonnegative(),
-  entries: z.array(z.strictObject({ path: z.string().min(1), before: stamp, after: stamp })),
-  receipt: z.object({ receiptId: internalId, workId: internalId }).passthrough(),
-})
 type DirectJournal = z.infer<typeof directJournal>
 const journalDir = (data: string) => join(data, 'swarm-state/commit-journal')
 const backups = (data: string, id: string) => join(data, 'swarm-state/commit-backups', internalId.parse(id))
@@ -435,16 +496,17 @@ async function directGate(input: GateInput, checks: GateChecks, runner: HostProc
         gateRevision: checks.gateRevision, candidateRevision: checks.candidateRevision, workspaceRevision: checks.workspaceRevision,
         baseHeadSha: '', changes: frozen, buildReceipt, auditReceipt, mergedFiles: [] }
       const commitId = randomUUID()
-      const dir = backups(data, commitId)
-      mkdirSync(dir, { recursive: true, mode: 0o700 })
-      const entries = paths.map((path, i) => {
+      const entries: DirectJournal['entries'] = []
+      const j: DirectJournal = { root, commitId, entries, receipt, state: 'committing', attempted: 0 }
+      writeCommitBackups(data, commitId, dir => {
+        paths.forEach((path, i) => {
         const orig = sample(root, path)
         same(orig.mark, baseline.get(path), 'baseline-drift')
         writeFileSync(join(dir, String(i)), orig.bytes, { flag: 'wx', mode: 0o600, flush: true })
-        return { path, before: orig.mark, after: auditView.get(path)! }
+        entries.push({ path, before: orig.mark, after: auditView.get(path)! })
+        })
+        record(data, j)
       })
-      const j: DirectJournal = { root, commitId, entries, receipt, state: 'committing', attempted: 0 }
-      record(data, j)
       try {
         for (const [i, { path, before, after }] of entries.entries()) {
           current(input)
@@ -467,7 +529,7 @@ async function directGate(input: GateInput, checks: GateChecks, runner: HostProc
           throw new AggregateError([cause, failure], 'recovery-conflict')
         }
         throw cause
-      }
+      } finally { cleanupCommitBackups(data, commitId) }
     }, signal)
   } finally { rmSync(stage, { recursive: true, force: true }) }
 }
@@ -480,7 +542,13 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
   let configVersion = typeof storedVersion === 'number' && Number.isSafeInteger(storedVersion) && storedVersion >= 1
     ? storedVersion : 1
   const cleanStored = rawStored && typeof rawStored === 'object' ? { ...rawStored } : rawStored
-  if (cleanStored && typeof cleanStored === 'object') delete cleanStored.configVersion
+  const revisions = z.record(internalId, z.number().int().nonnegative()).default({}).parse(cleanStored?.globalExecRev)
+  let policyRev = z.number().int().nonnegative().default(0).parse(cleanStored?.policyRev)
+  if (cleanStored && typeof cleanStored === 'object') {
+    delete cleanStored.configVersion
+    delete cleanStored.globalExecRev
+    delete cleanStored.policyRev
+  }
   const { config: cfg, conflictingIds } = parseOrchestratorConfigForLoad(cleanStored)
   let snapshot = cfg.masterRoute.length ? newMasterRouteSnapshot(cfg.masterRoute) : undefined
   const runner = deps.runner ?? new HostProcessRunner(data, deps.sandbox ?? ctx.get('sandbox') ?? {
@@ -494,7 +562,35 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
   let recoveryError: string | undefined
   const rooms = new Map<string, { generation: number; room: WorkRoom; erasable: boolean }>()
   const children = new Map<string, SpecialistRequest>()
-  const resumes = new Map<string, { workId: string; specialistId: string; nativeId: string; root: string; needLoops: number; worktreeRunId?: string }>()
+  type Continuation = Scope & { specialistId: string; nativeId?: string; root: string; chain: Chain; worktreeRunId?: string
+    args: SpecialistArgs; response: string; consumed?: boolean; materials: ReturnType<typeof freezeMaterials>['files'][number]['entry'][] }
+  const resumes = new Map<string, Continuation>()
+  const erased = new Set<string>()
+  const outputs = createOutputStore(join(data, 'swarm-state/outputs'), {
+    refs, roomEvents: id => rooms.get(id)?.room.watch(),
+    assertCurrent: (_, ids) => { if (ids.some(id => erased.has(id) || host.model?.erased?.has(id))) throw Error('output-unavailable') },
+    protectSummary: (text, ids) => protect(text, ids, 'summary'),
+  })
+  function protect(text: string, ids: readonly string[], kind: string) {
+    return refs.put(text, ids, kind, { sensitiveSourceIds: ids.filter(id => refs.isSensitive([id])) })
+  }
+  function hydrate(ref: string) {
+    const record = refs.get(ref)
+    if (!record) throw Error('output-reference-unavailable')
+    return record.text
+  }
+  function project(event: DeliveryEvent) {
+    if (event.kind === 'completed') return projectResult(event.result, hydrate)
+    if (event.kind === 'parked') return { ...event, waits: event.waits.map(w =>
+      w.kind === 'needs' ? { ...w, questions: w.questions.map(prefix), files: w.files.map(prefix), wechat: w.wechat.map(prefix) }
+        : w.kind === 'peer' ? { ...w, question: prefix(w.question) } : w) }
+    if (event.kind === 'owner-reply') return { kind: event.kind, askId: event.reply.askId, text: event.reply.text }
+    return event
+  }
+  function readRun({ workId, generation }: Scope, runId: string, offset?: number) {
+    if (rooms.get(workId)?.generation !== generation) throw Error('generation-changed')
+    return outputs.readRunOutput({ scope: { workId, generation }, runId, offset })
+  }
   const activeRuns = new Map<string, Map<string, ActiveSpecialistRun>>()
   const writtenSpecialists = new Map<string, { generation: number; ids: Set<string> }>()
   const writtenFor = ({ workId, generation }: Pick<GateInput, 'workId' | 'generation'>) => {
@@ -510,8 +606,15 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
     writtenSpecialists.delete(workId)
     activeRuns.delete(workId)
   }
-  function eligibleSpecialists({ allowedSpecialists }: WorkOptions) {
-    return cfg.specialists.filter(p => p.enabled && !conflictingIds.has(p.id) && (allowedSpecialists === undefined || allowedSpecialists.includes(p.id)))
+  function seatRev(b: WorkOptions, id: string) {
+    return (Object.hasOwn(revisions, id) ? revisions[id] : 0) + (b.seatRevs?.[id] ?? 0)
+  }
+  function effectiveProfile(b: WorkOptions, p: SpecialistProfile): SpecialistProfile {
+    return { ...p, approvalMode: b.seatModes && Object.hasOwn(b.seatModes, p.id) ? b.seatModes[p.id] : p.approvalMode }
+  }
+  function eligibleSpecialists(b: WorkOptions) {
+    const { allowedSpecialists } = b
+    return cfg.specialists.filter(p => p.enabled && !conflictingIds.has(p.id) && (allowedSpecialists === undefined || allowedSpecialists.includes(p.id))).map(p => effectiveProfile(b, p))
   }
   function assertSpecialistAllowed(binding: WorkOptions, id: string) {
     const profile = eligibleSpecialists(binding).find(p => p.id === id)
@@ -521,7 +624,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
   const effectiveWorktrees = (b: WorkOptions & { boundary: ExecutionBoundary }) =>
     cfg.enableGitWorktrees && b.enableWorktrees !== false && !b.scratch && !sensitive(b.boundary) &&
     !inside(canonicalPath(b.boundary.workspaceRoot), canonicalPath(data))
-  const inGate = new Set<string>()
+  const inGate = new Map<string, object>()
   function requireWorktrees(b: WorkOptions & { boundary: ExecutionBoundary }) {
     if (!effectiveWorktrees(b)) throw Error('worktree-unavailable')
   }
@@ -572,6 +675,134 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
     }),
   }
 
+  const listeners = new Set<(s: Scope, failure?: string) => void>()
+  const wake = (s: Scope, failure?: string) => { for (const f of listeners) f(s, failure) }
+  const ordinary = new Map<string, Set<object | symbol>>()
+  const rounds = new Map<string, BlindRound>()
+  const exits = new Map<Promise<unknown>, { b: Scope; abort: AbortController; ids: string[] }>()
+  const tickets = new Map<string, { valid(): boolean; refresh(): void }>()
+  const held = new Map<string, Backend>()
+  const liveRuns = new RunPool((b, args, relay, run) => dispatch(b, args, relay, run), wake,
+    (r, other) => held.size >= cfg.maxGlobalSlots || (r.backend === other.backend &&
+      [...held.values()].filter(x => x === r.backend).length >= cfg.backendSlots[r.backend as Backend]), wake)
+  const ordinaryLive = (b: Scope) => (ordinary.get(scopeKey(b))?.size ?? 0) + liveRuns.ordinaryLive(b.workId, b.generation)
+  function reserve(b: Scope, token: object | symbol, exclusive = false) {
+    const key = scopeKey(b)
+    if (inGate.has(key) || (exclusive && (ordinaryLive(b) || (b as WorkMasterBinding).canGate?.() === false)))
+      throw Error('gate-active')
+    if (exclusive) inGate.set(key, token as object)
+    else {
+      if (!ordinary.has(key)) ordinary.set(key, new Set())
+      ordinary.get(key)!.add(token)
+    }
+    return () => {
+      if (exclusive ? inGate.get(key) !== token : !ordinary.get(key)?.delete(token)) return
+      if (exclusive) inGate.delete(key)
+      else if (!ordinary.get(key)?.size) ordinary.delete(key)
+      wake(b)
+    }
+  }
+  function track<T>(b: Scope & { signal: AbortSignal }, ids: string[], action: (signal: AbortSignal) => Promise<T>) {
+    const abort = new AbortController()
+    let complete!: () => void
+    const done = new Promise<void>(r => { complete = r })
+    exits.set(done, { b, abort, ids })
+    return (async () => {
+      try { return await action(AbortSignal.any([b.signal, abort.signal])) }
+      finally { exits.delete(done); complete() }
+    })()
+  }
+  async function drain(b: Scope, reason: string, sources?: Set<string>) {
+    const hit = (ids: string[]) => !sources || ids.some(id => sources.has(id))
+    // Capture ownership before Work retracts rows and their dependency records.
+    const affected = liveRuns.of(b.workId, b.generation).filter(r =>
+      [...r.aliases].some(id => hit(r.binding.sourcesFor?.(id) ?? [])))
+    for (const r of affected) r.cancel(Error(reason))
+    if (!sources) void rounds.get(scopeKey(b))?.abortRound()
+    for (;;) {
+      const pending = [...exits].filter(([, x]) => scopeKey(x.b) === scopeKey(b) && hit(x.ids))
+      if (!pending.length) break
+      for (const [, x] of pending) x.abort.abort(Error(reason))
+      await Promise.all(pending.map(([p]) => p))
+    }
+    for (const [id, prior] of resumes) if (scopeKey(prior) === scopeKey(b) && hit(prior.args.dependencyIds ?? [])) resumes.delete(id)
+    for (const r of affected) {
+      await r.completion
+      liveRuns.invalidate(b.workId, b.generation, e => e.kind === 'completed' ? r.aliases.has(e.result.runId)
+        : e.kind !== 'owner-reply' && r.aliases.has(e.runId))
+    }
+    if (!sources) liveRuns.clear(b.workId, b.generation)
+  }
+  function ticket(b: WorkOptions, p: SpecialistProfile, rid: string, abort: AbortController, writer = false) {
+    const rev = seatRev(b, p.id)
+    const valid = () => cfg.swarmEnabled && rev === seatRev(b, p.id) && !abort.signal.aborted
+    let running = false
+    tickets.set(rid, { valid, refresh() {
+      const latest = eligibleSpecialists(b).find(x => x.id === p.id)
+      if (!valid() && (!running || !latest || !cfg.swarmEnabled ||
+        (writer && modeRank(latest.approvalMode) > modeRank(p.approvalMode)))) abort.abort(Error('config-changed'))
+    } })
+    return { valid, started() { running = true } }
+  }
+  function refreshSeats() {
+    for (const t of tickets.values()) t.refresh()
+    slots.refreshCapacity(cfg, id => tickets.get(id)?.valid() ?? false)
+  }
+  const collaborations = new Map<string, { run: Running; active(): boolean; revoke(peer?: boolean): void; local: Map<string, () => void> }>()
+  const collab = (id: string) => {
+    const entry = collaborations.get(id)
+    if (!entry?.active()) throw Error('expired')
+    return entry
+  }
+  let mcp: SwarmMcpServer | undefined
+  function collaboration(b: WorkMasterBinding, run: Running, rid: string, id: string, signal: AbortSignal) {
+    const local = new Map<string, () => void>()
+    const peer = cfg.specialistPeerAsk
+    let revoked = false, peerOff = false
+    const active = () => !revoked && cfg.specialistMcp && cfg.swarmEnabled && b.isCurrent() && !signal.aborted
+    const revoke = (peerOnly = false) => {
+      if (!peerOnly) {
+        revoked = true
+        mcp?.revokeWhere(s => s.runId === rid)
+        collaborations.delete(rid)
+      }
+      peerOff = true
+      run.revoke(peerOnly)
+      for (const [name, dispose] of local) if (!peerOnly || name === 'peer_ask') { dispose(); local.delete(name) }
+    }
+    collaborations.set(rid, { run, active, revoke, local })
+    const prepare: NonNullable<SpecialistRequest['prepareLaunch']> = async ({ argv, backend }) => {
+      // Only backends supporting session-scoped MCP injection use kin_swarm; others keep text [NEED_FROM_KIN].
+      if (!active() || (backend !== 'codex-cli' && backend !== 'claude-cli')) return
+      mcp ??= new SwarmMcpServer({
+        onAsk: (c, payload) => collab(c.runId).run.ask(payload, c.signal, c.deadline, true),
+        onStep: (c, payload) => collab(c.runId).run.report(prefix(payload.text)),
+        onReadOutput: (c, payload) => readRun(collab(c.runId).run.key, payload.runId, payload.offset),
+      })
+      const grant = await mcp.issueGrant({ workId: b.workId, generation: b.generation, specialistId: id, runId: rid,
+        attemptId: rid, signal, peerAsk: peer, stepApproval: false, expiresAt: b.room.budget.deadline, isCurrent: active,
+        neutral: backend === 'claude-cli',
+        peerAvailable: to => !peerOff && cfg.specialistPeerAsk === 'via-kin' && eligibleSpecialists(b).some(p => p.id === to),
+        claimQuestion() { if (run.chain.loops >= maxNeedLoops) return false; run.chain.loops++; return true } })
+      if (!grant || !active()) { grant?.revoke(); return }
+      const server = { command: process.execPath, args: [swarmMcpScriptPath()] }
+      if (backend === 'codex-cli') argv.splice(2, 0, '-c', 'mcp_servers.kin_swarm={command=' +
+        JSON.stringify(server.command) + ',args=' + JSON.stringify(server.args) + ',env_vars=' +
+        JSON.stringify(Object.keys(grant.env)) + ',tool_timeout_sec=660,required=true}')
+      else {
+        argv.push(backend === 'claude-cli' ? '--mcp-config' : '--settings', JSON.stringify({ mcpServers: { kin_swarm: server } }))
+        if (backend === 'claude-cli') {
+          const tools = argv.indexOf('--tools')
+          if (tools >= 0) argv[tools + 1] += ',mcp__kin_swarm__*'
+          argv.push('--allowedTools', 'mcp__kin_swarm__*')
+        }
+      }
+      return { get argv() { return grant.isActive() ? argv : undefined },
+        get env() { return grant.isActive() ? grant.env : undefined }, revoke: grant.revoke }
+    }
+    return prepare
+  }
+
   const invalidReview = { allow: false, reason: 'kin-approval-invalid-response' }
   const reviewSchema = z.union([
     z.strictObject({ allow: z.boolean(), reason: z.string().trim().min(1) }),
@@ -618,13 +849,15 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
     const policy = cfg.kinApprovalPolicy
     if (policy === 'off') return { decision: 'escalate' as const, reason: '' }
     const { workId, generation } = b
-    const version = configVersion
+    const version = policyRev
+    const revs = targets.map(t => seatRev(b, t.id))
     const workspaceRoot = b.expectedWorkspace ?? canonicalPath(b.boundary.workspaceRoot)
     const verify = () => {
       current(b)
       signal.throwIfAborted()
       if (canonicalPath(b.boundary.workspaceRoot) !== workspaceRoot) throw Error('workspace-changed')
-      if (configVersion !== version || sensitive(b.boundary) || targets.some(t => {
+      if (policyRev !== version || sensitive(b.boundary) || targets.some((t, i) => {
+        if (revs[i] !== seatRev(b, t.id)) return true
         const live = eligibleSpecialists(b).find(p => p.id === t.id)
         return !live || !isDeepStrictEqual(t.snapshot, executionSnapshot(live))
       })) throw Error('config-changed')
@@ -653,18 +886,164 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
     }
     return { decision: 'allow' as const, reason: '' }
   }
-  const call = async (b: WorkMasterBinding, args: SpecialistArgs, relay?: { runId: string; reservation: string }): Promise<SpecialistCallResult> => {
+  const runPrivate: Orchestrator['runPrivate'] = (dispatch, input) => track(input, input.materials.sourceIds, async base => {
+    const { workId, generation, specialistId, budget, materials } = input
+    const rid = runId()
+    const abort = new AbortController()
+    const signal = budget.signal(AbortSignal.any([base, abort.signal]))
+    let result: SpecialistCallResult = { runId: rid, specialistId, backend: 'dsh-route', health: 'failed',
+      triedTargets: [specialistId], stdout: '', stderr: '' }
+    let release: (() => void) | undefined, owner: ManagedInputsDir | undefined
+    try {
+      const profile = assertSpecialistAllowed(input, specialistId)
+      const { backend, approvalMode: mode } = profile
+      result.backend = backend
+      const t = ticket(input, profile, rid, abort, mode === 'yolo')
+      const beforeStart = () => {
+        current(input)
+        signal.throwIfAborted()
+        if (!t.valid()) throw Error('config-changed')
+        if (materials.sourceIds.some(id => erased.has(id))) throw Error('source-erased')
+      }
+      beforeStart()
+      const resolved = refs.resolveText(input.prompt)
+      const ids = [...new Set([...materials.sourceIds, ...resolved.hydratedSourceIds])]
+      if (resolved.hadErased || (refs.isSensitive(ids) && backend !== 'kin-ephemeral')) throw Error('managed-output-required')
+      const prompt = (backend === 'claude-cli'
+        ? 'Independent read-only review. Lead with your conclusion, key evidence, and open decisions. Do not edit files or consult other specialists.\n'
+        : '独立只读评阅，先写结论、关键依据和待决定事项。不修改文件，不转问。\n') + resolved.text
+      const workspaceRoot = inputsDirFor(cfg.externalWorkRoot, rid)
+      if (mode === 'kin-approve' || (mode === 'human-approve' && cfg.kinApprovalPolicy !== 'off')) {
+        const req: ApprovalReviewRequest = { workId, generation, specialistId, backend, model: profile.model,
+          approvalMode: mode, purpose: 'ordinary', write: false, prompt, workspaceRoot, policy: cfg.kinApprovalPolicy }
+        const review = cfg.kinApprovalPolicy === 'safe-auto' && isHighRiskApproval(req, data)
+          ? 'escalate' : (await reviewApproval(req, signal)).decision
+        if (!review || review === 'deny') throw Error('permission-denied')
+        if (review === 'escalate' && !await input.approve?.({ id: specialistId, role: '只读评阅', snapshot: executionSnapshot(profile) }, signal))
+          throw Error('permission-denied')
+      } else if (mode === 'human-approve' && !await input.approve?.({ id: specialistId, role: '只读评阅', snapshot: executionSnapshot(profile) }, signal))
+        throw Error('permission-denied')
+      beforeStart()
+      release = await slots.acquire(backend, workId, signal, rid)
+      held.set(rid, backend)
+      beforeStart()
+      budget.reserve()
+      let response = ''
+      if (backend === 'dsh-route' || backend === 'kin-ephemeral') {
+        const [route, ...parts] = profile.model.split('/')
+        const provider = parts.length ? route : 'kin'
+        const model = parts.length ? parts.join('/') : route
+        const content: ContentBlock[] = [{ type: 'text', text: prompt }]
+        for (const { entry, bytes } of materials.files) {
+          const mediaType = ({ png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif' } as const)
+          const ext = entry.name.split('.').pop()!.toLowerCase() as keyof typeof mediaType
+          try {
+            content.push({ type: 'text', text: '\n材料 ' + entry.name + '\n' })
+            if (Object.hasOwn(mediaType, ext)) {
+              const [attachment] = await admitEncodedImages(ctx.attachments, [{ mediaType: mediaType[ext], data: bytes.toString('base64') }])
+              content.push({ type: 'image', attachment })
+            } else {
+              if (bytes.includes(0)) throw Error('binary')
+              content.push({ type: 'text', text: new TextDecoder('utf8', { fatal: true }).decode(bytes) })
+            }
+          } catch { throw Error('未读材料 ' + entry.name) }
+        }
+        beforeStart()
+        t.started()
+        let stop = false
+        const options = { provider, model, signal, tools: [], messages: [{ role: 'user' as const, content }] }
+        for await (const chunk of (provider === 'kin' ? host.model.stream(options) : ctx.llm.stream(options))) {
+          signal.throwIfAborted()
+          if (chunk.type === 'block-end' && chunk.block.type === 'text') response += chunk.block.text
+          if (chunk.type === 'finish') stop = chunk.reason.kind === 'stop'
+        }
+        if (!stop) throw Error('incomplete-response')
+      } else {
+        const copy = stageRunInputs(materials, rid, cfg.externalWorkRoot, data, d => { owner = d; input.onManagedDir?.(d) })
+        const r = await runSpecialist(services, { ...limits, workId, generation, runId: rid, signal, profile, beforeStart,
+          onHealth: h => { if (h === 'running') t.started() }, approvedMode: mode, purpose: dispatch.kind,
+          prompt: prompt + (backend === 'claude-cli' ? '\nMaterials: ' : '\n材料清单 ') + JSON.stringify(copy.files), write: false, ephemeral: true,
+          boundary: { workspaceRoot: copy.workspaceRoot, readableRoots: copy.readableRoots, writableRoots: [],
+            dataDir: data, network: true, allowShell: false, allowExternalEffects: true, writeScope: 'workspace-sandbox', strictIsolation: false } })
+        if (r.code !== 0 || r.health !== 'completed') throw Error(r.health === 'completed' ? 'failed' : r.health)
+        response = r.response ?? answer(r.stdout) ?? ''
+        if (backend === 'agy-cli' && r.nativeId && !deps.synthetic) await cleanAgy(workId, profile, r.nativeId)
+      }
+      signal.throwIfAborted()
+      current(input)
+      if (!response.trim()) throw Error('empty-response')
+      return { ...result, health: 'completed', ...(isKinRef(response) ? { resultRef: response }
+        : refs.isSensitive(ids) ? { resultRef: protect(response, ids, 'review') } : { response }) }
+    } catch (error) { return { ...result, health: healthOf(error, signal), stderr: prefix(message(error)) } }
+    finally {
+      tickets.delete(rid)
+      held.delete(rid)
+      release?.()
+      if (owner) removeManagedInputsDir(owner)
+    }
+  })
+  async function cleanAgy(workId: string, profile: SpecialistProfile, id: string) {
+    try {
+      const result = await withDiagBoundary(data, boundary => cliDiagnostic(runner, { workId, profile, runId: runId(),
+        boundary, ...limits, signal: new AbortController().signal, write: false, prompt: '' }, 'clean', id))
+      if (result.health !== 'completed' && !/conversation\s+"[^"]+"\s+not found/i.test(result.stderr)) throw Error('cleanup-failed')
+    } catch (error) { host.log('AGY cleanup pending ' + id + ' ' + message(error)) }
+  }
+
+  type Relay = Parameters<RunPool['start']>[2]
+  function dispatch(b: WorkMasterBinding, args: SpecialistArgs, relay?: Relay, run?: Running) {
+    const prior = resumes.get(args.continueFrom ?? args.resume ?? '')
+    const ids = [...new Set([...(b.dependencyIds?.() ?? b.sourceIds()), ...args.dependencyIds ?? [], ...args.sourceIds ?? [],
+      ...prior?.args.dependencyIds ?? [], ...refs?.sourceIdsIn(args.prompt) ?? []])]
+    return track(b, ids, async signal => {
+      const specialistId = args.specialistId ?? prior?.specialistId ?? eligibleSpecialists(b)[0]?.id ?? 'task'
+      const fail = (stderr: string, limit = false): SpecialistCallResult => ({ runId: run?.handle ?? runId(), specialistId,
+        backend: 'dsh-route', triedTargets: [], health: 'unsupported', stderr, stdout: '',
+        ...(limit && { needLoopLimitReached: true, continuation: 'none' }) })
+      if (args.waitId || (args.continueFrom && (!prior || args.resume))) return fail('unknown-run')
+      const chain = prior?.chain ?? newChain()
+      if (chain.busy) return fail('in-flight')
+      chain.busy = {}
+      try {
+        if (prior) {
+          if (scopeKey(prior) !== scopeKey(b) || prior.specialistId !== specialistId || prior.consumed) return fail('expired')
+          if (prior.worktreeRunId && !worktrees.list().some(t => t.runId === prior.worktreeRunId && t.workId === b.workId &&
+              t.generation === b.generation && t.role === 'slot' && t.state === 'active')) return fail('worktree-unavailable')
+          if (chain.loops >= maxNeedLoops) return fail('needLoopLimitReached', true)
+          if (args.continueFrom) {
+            if (prior.nativeId || liveRuns.find(b.workId, b.generation, args.continueFrom)) return fail('expired')
+            const files = materialsFor(b).files
+            if (prior.materials.some(entry => !files.some(f => isDeepStrictEqual(f.entry, entry)))) return fail('material-changed')
+            args = { ...args, write: prior.args.write, candidatePaths: prior.args.candidatePaths, ephemeral: false,
+              prompt: '原任务\n' + prior.args.prompt + '\n已有进展与问题\n' + prior.response + '\n只执行以下补充指令\n' + args.prompt }
+          } else if (!prior.nativeId) return fail('unknown-run')
+        }
+        const hydrated = refs?.resolveText(args.prompt)
+        if (hydrated?.hadErased || ids.some(id => erased.has(id))) return fail('source-erased')
+        const result = await call({ ...b, signal }, { ...args, dependencyIds: ids }, chain, relay, run, prior)
+        if (result.resultRef && result.health === 'completed') outputs.writeRunOutput({ scope: b, runId: result.runId,
+          resultRef: result.resultRef, sourceIds: ids })
+        return result
+      } finally { delete chain.busy }
+    })
+  }
+  function materialsFor(b: WorkMasterBinding) {
+    const sourceIds = b.dependencyIds?.() ?? []
+    return b.boundary.inputsDir ? freezeMaterials({ inputsDir: b.boundary.inputsDir, workId: b.workId, sourceIds,
+      ...b.stageContext?.() }) : { revision: 0, files: [], sourceIds }
+  }
+  const call = async (b: WorkMasterBinding, args: SpecialistArgs, chain: Chain, relay?: Relay, run?: Running, prior?: Continuation): Promise<SpecialistCallResult> => {
     const { workId, generation, room } = b
     const budget = room.budget
-    const signal = budget.signal(b.signal)
+    const budgetSignal = budget.signal(b.signal)
     const audit = args.purpose === 'gate-audit'
-    const erasable = sensitive(b.boundary) || !!extractKinRefIds(args.prompt).length || (args.sourceIds?.length ?? 0) > 0 ||
+    const erasable = sensitive(b.boundary) || refs?.isSensitive(refs.sourceIdsIn(args.prompt)) || refs?.isSensitive(args.sourceIds ?? []) ||
       (cfg.wechatBrokerMode === 'strict' && b.sourceIds().length > 0)
     const allowed = eligibleSpecialists(b)
     const first = args.specialistId ?? allowed[0]?.id
     const fallbackIds = args.fallbackIds?.filter(id => allowed.some(p => p.id === id)) ?? []
     const tried = new Set<string>()
-    let result: SpecialistCallResult = { runId: relay?.runId ?? runId(), specialistId: first ?? 'task',
+    let result: SpecialistCallResult = { runId: run?.handle ?? relay?.runId ?? runId(), specialistId: first ?? 'task',
       backend: erasable ? 'kin-ephemeral' : 'dsh-route', stdout: '', stderr: '', health: 'unsupported', triedTargets: [] }
     const requested = allowed.find(p => p.id === first)
     if (args.approvedConfig && (!requested || !isDeepStrictEqual(executionSnapshot(requested), args.approvedConfig)))
@@ -678,6 +1057,9 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
       if (!id || tried.has(id)) continue
       const profile = eligibleSpecialists(b).find(p => p.id === id)
       if (!profile) continue
+      const abort = new AbortController()
+      const signal = AbortSignal.any([budgetSignal, abort.signal])
+      const revision = seatRev(b, id)
       const expected = executionSnapshot(profile)
       const expectedWorkspace = b.expectedWorkspace ?? canonicalPath(b.boundary.workspaceRoot)
       const approvedSnapshot = id === first ? args.approvedConfig : undefined
@@ -688,19 +1070,19 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
         if (canonicalPath(b.boundary.workspaceRoot) !== expectedWorkspace) throw Error('workspace-changed')
         b.verifyWorkspace?.()
         const latest = eligibleSpecialists(b).find(p => p.id === id)
-        if ((!cfg.swarmEnabled && !erasable) || !latest || !isDeepStrictEqual(executionSnapshot(latest), expected) ||
+        if (revision !== seatRev(b, id) || (!cfg.swarmEnabled && !erasable) || !latest || !isDeepStrictEqual(executionSnapshot(latest), expected) ||
             (approvedSnapshot && !isDeepStrictEqual(executionSnapshot(latest), approvedSnapshot))) throw Error('config-changed')
       }
       const backend = erasable ? 'kin-ephemeral' : profile.backend
       if (args.useWorktree && backend === 'kin-ephemeral') return { ...result, stderr: 'worktree-unavailable' }
       const rid = tried.size ? runId() : result.runId
+      run?.attempt(rid, id, backend, chain)
+      const ids = args.dependencyIds ?? []
+      b.recordSources?.(rid, ids)
       tried.add(id)
       result = { runId: rid, specialistId: id, backend, stdout: '', stderr: '', health: 'unsupported', triedTargets: [...tried] }
       const write = args.write === true
       const resume = id === first ? args.resume : undefined
-      const prior = resume ? resumes.get(resume) : undefined
-      if (prior && (prior.workId !== workId || prior.specialistId !== id)) return result
-      if (prior && prior.needLoops >= maxNeedLoops) return { ...result, needLoopLimitReached: true }
       if ((!cfg.swarmEnabled && !erasable) || (audit && (write || resume)) ||
         (resume && (erasable || args.ephemeral || (args.useWorktree && !prior?.worktreeRunId))) || (args.needsApproval && backend === 'dsh-route')) return result
       if (recoveryState === 'conflict') return { ...result, health: 'recovery-conflict' }
@@ -744,7 +1126,12 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
         return { ...result, health, stderr: errMsg === 'workspace-changed' ? errMsg : erasable ? health : errMsg }
       }
       try {
-        const release = await slots.acquire(backend, workId, signal)
+        beforeStart()
+        const t = ticket(b, profile, rid, abort, write || profile.approvalMode === 'yolo')
+        run?.queued()
+        const release = await slots.acquire(backend, workId, signal, rid)
+        held.set(rid, backend)
+        run?.starting()
         try {
           beforeStart()
           if (args.useWorktree) requireWorktrees(b)
@@ -760,10 +1147,12 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
               if (canonicalPath(b.boundary.workspaceRoot) !== expectedWorkspace) throw Error('workspace-changed')
               b.verifyWorkspace?.()
             }
-            const sourceIds = [...new Set([...b.sourceIds(), ...(args.sourceIds ?? []), ...(refs?.sourceIdsIn(args.prompt) ?? [])])]
+            const sourceIds = [...new Set([...(b.workSources?.() ?? b.sourceIds()), ...ids])]
+            run?.running()
+            t.started()
             const r = await ephemeral.run({ runId: rid, workId, signal, boundary: { ...b.boundary, requireErasableStorage: true },
               verifyWorkspace: verifyEphemeralWorkspace,
-              prompt: args.prompt, sourceIds, readWechat: args.readWechat ?? b.readWechat, creation: args.creation,
+              prompt: args.prompt, sourceIds, sensitiveSourceIds: sourceIds.filter(id => refs.isSensitive([id])), readWechat: args.readWechat ?? b.readWechat, creation: args.creation,
               model: profile.backend === backend ? profile.model.replace(/^kin\//, '') : undefined })
             current(b)
             signal.throwIfAborted()
@@ -788,50 +1177,91 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
           current(b)
           if (prior && prior.root !== boundary.workspaceRoot) throw Error('unsupported')
           if (!prior && resume?.startsWith('run_')) throw Error('unsupported')
-          const protocol = !audit && args.purpose !== 'polish' && !erasable && !args.ephemeral && boundary.inputsDir
-          const prompt = protocol ? args.prompt + '\n\n只读材料目录 ' + protocol + '，先查 MANIFEST.json，禁止写入该目录。' +
-            '需要本机文件、微信上下文或小光确认时不要猜测，在回复中按需填写 [NEED_FROM_KIN]{"files":[],"wechat":[],"questions":[]}[/NEED_FROM_KIN]' : args.prompt
-          const req = { ...limits, workId, runId: rid, boundary: write ? boundary : { ...boundary, writableRoots: [] },
+          const ordinary = !audit && args.purpose !== 'polish' && !erasable && !args.ephemeral
+          const protocol = ordinary && boundary.inputsDir
+          const claudeNeutral = backend === 'claude-cli'
+          const useMcp = !!(ordinary && run && cfg.specialistMcp && (backend === 'codex-cli' || backend === 'claude-cli' || backend === 'dsh-route'))
+          const task = (refs?.resolveText(args.prompt).text ?? args.prompt) + (audit || args.purpose === 'polish' ? '' :
+            claudeNeutral ? '\nLead with your conclusion, key evidence, and open decisions before details.'
+              : '\n先写结论、关键依据和待决定事项，再给过程。')
+          const askHint = !ordinary ? ''
+            : claudeNeutral
+              ? [
+                  protocol && 'Read-only materials directory: ' + protocol + '. Check MANIFEST.json first and do not write there.',
+                  (useMcp || protocol) && ('If any file, context, or confirmation is missing, do not guess—proactively ask Kin '
+                    + (useMcp ? 'via kin_swarm ask_kin (list needed files in files)' : '')
+                    + (useMcp && protocol ? ' or ' : '')
+                    + (protocol ? 'using [NEED_FROM_KIN]{"files":[],"questions":[]}[/NEED_FROM_KIN]' : '')
+                    + '; Kin will decide whether and how to provide them.'),
+                ].filter(Boolean).join(' ')
+              : [
+                  protocol && '只读材料目录 ' + protocol + '，先查 MANIFEST.json，禁止写入该目录。',
+                  (useMcp || protocol) && ('缺少文件、微信上下文或需要确认时不要猜测，'
+                    + (useMcp ? '可主动调用 kin_swarm 的 ask_kin（在 files 里写明缺少的文件）' : '')
+                    + (useMcp && protocol ? '，或' : '')
+                    + (protocol ? '在回复中按需填写 [NEED_FROM_KIN]{"files":[],"wechat":[],"questions":[]}[/NEED_FROM_KIN]' : '')
+                    + '找 Kin 要，由 Kin 判断给不给、怎么给。'),
+                ].filter(Boolean).join('')
+          const prompt = askHint ? task + '\n\n' + askHint : task
+          const started = () => {
+            if (run && run.key.runId !== rid) return
+            if (args.continueFrom && prior) prior.consumed = true
+            t.started()
+            run?.running()
+          }
+          const req: SpecialistRequest = { ...limits, workId, generation, runId: rid,
+            approvedMode: profile.approvalMode, onHealth: h => { if (h === 'running') started() },
+            onLockControl: run && (lock => { if (run.key.runId === rid) run.onLockControl(lock) }),
+            onParkControl: run && (clock => { if (run.key.runId === rid) run.onParkControl(clock) }),
+            ...(run && cfg.specialistMcp && { prepareLaunch: collaboration(b, run, rid, id, signal) }), boundary: write ? boundary : { ...boundary, writableRoots: [] },
             profile, prompt, signal, write, beforeStart, resume: prior ? prior.nativeId : resume,
             ephemeral: audit || !!args.ephemeral, purpose: args.purpose, needsApproval: args.needsApproval, candidatePaths: args.candidatePaths }
-          const execute = async () => {
+          const execute = async (): Promise<ProcessResult> => {
             current(b)
             if (sensitive(b.boundary)) throw Error('generation-changed')
             const changes = write && (deps.synthetic || backend === 'dsh-route') ? trackCandidates(boundary, args.candidatePaths) : undefined
             if (write || args.purpose === 'polish') recordWrite(workId, generation, id)
+            beforeStart()
+            if (deps.synthetic) started()
             const response = await runSpecialist(services, req)
             return changes ? { ...response, changedPaths: changes() } : response
           }
           const r = write && (deps.synthetic || backend === 'dsh-route')
-            ? await runner.locks.withLock(boundary.lockRoot ?? boundary.workspaceRoot, execute, signal) : await execute()
+            ? await runner.locks.withLock(boundary.lockRoot ?? boundary.workspaceRoot, execute, signal, req) : await execute()
           if (r.health === 'capacity') budget.activationRejected(ticket, 'ACTIVATION_LIMIT_REACHED')
           current(b)
           signal.throwIfAborted()
-          if (write && !result.worktreeRunId && r.changedPaths?.length) {
+          if ((write || profile.approvalMode === 'yolo') && !result.worktreeRunId && r.changedPaths?.length) {
             for (const path of r.changedPaths) changed.add(path)
             b.onChangedPaths?.(r.changedPaths)
           }
           if (r.nativeId && req.ephemeral && backend === 'agy-cli' && !deps.synthetic) {
-            const clean = await cliDiagnostic(runner, { ...req, runId: runId(), boundary }, 'clean', r.nativeId)
-            if (clean.health !== 'completed' && !/conversation\s+"[^"]+"\s+not found/i.test(clean.stderr)) throw Error('cleanup-failed')
+            await cleanAgy(workId, profile, r.nativeId)
           }
           const health = r.health === 'completed' && r.code !== 0 ? 'failed' : r.health
           result = { ...result, health, stdout: r.stdout, stderr: r.stderr, nativeId: r.nativeId, response: r.response ?? answer(r.stdout) }
-          let needLoops = prior?.needLoops ?? 0
+          if (result.response) outputs.writeRunOutput({ scope: b, runId: rid, text: result.response, sourceIds: ids })
+          const nativeId = r.nativeId ?? prior?.nativeId
           if (!audit && args.purpose !== 'polish' && result.health === 'completed' && result.response) {
             const actor = { runId: rid, generation, specialistId: id, purpose: 'ordinary' as const }
-            room.speak(actor, result.response)
+            const summary = projectOutputPrefix(result.response, rid, hydrate).summary
+            room.speak(actor, ids.length ? protect(summary, [...ids, rid], 'speech') : summary)
             const needs = !req.ephemeral && parseNeeds(result.response)
             if (needs) {
               result.needsFromKin = needs
-              if (++needLoops >= maxNeedLoops) result.needLoopLimitReached = true
+              if (chain.loops < maxNeedLoops) chain.loops++
+              if (chain.loops >= maxNeedLoops) result.needLoopLimitReached = true
+              result.continuation = result.needLoopLimitReached ? 'none' : nativeId ? 'resume' : 'redispatch'
               room.speak(actor, id + (result.needLoopLimitReached ? ' 已达到补充材料次数上限，请总指挥收尾或询问小光' : ' 需要总指挥 Kin 补充材料或确认问题'), [], 'status')
             }
           }
-          const nativeId = r.nativeId ?? prior?.nativeId
-          if (nativeId && !req.ephemeral) resumes.set(rid, { workId, specialistId: id, nativeId, root: boundary.workspaceRoot,
-            worktreeRunId: result.worktreeRunId, needLoops })
+          if (!req.ephemeral && result.health === 'completed' && (nativeId || result.needsFromKin)) resumes.set(rid, {
+            workId, generation, specialistId: id, nativeId, root: boundary.workspaceRoot, worktreeRunId: result.worktreeRunId,
+            chain, args, response: result.response ?? '', materials: !nativeId ? materialsFor(b).files.map(f => f.entry) : [] })
         } finally {
+          collaborations.get(rid)?.revoke()
+          run?.ending()
+          held.delete(rid)
           const runs = activeRuns.get(workId)
           if (runs?.delete(rid) && !runs.size) activeRuns.delete(workId)
           release()
@@ -840,18 +1270,18 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
         result.health = healthOf(error, signal)
         const errMsg = message(error)
         result.stderr = errMsg === 'workspace-changed' ? errMsg : erasable ? result.health : errMsg
-      }
+      } finally { tickets.delete(rid) }
       if (result.worktreeRunId && !prior?.worktreeRunId && result.health !== 'completed' && result.health !== 'recovery-conflict' &&
           !worktrees.list().some(t => t.runId === result.worktreeRunId && t.preserve)) {
         await worktrees.remove(result.worktreeRunId)
         delete result.worktreeRunId
       }
-      if (erasable || relay || prior?.worktreeRunId || !autoRetryEligible(result.health, signal)) break
+      if (erasable || relay || prior || changed.size || (write && !deps.synthetic) || result.stderr === 'worktree-unavailable' || !autoRetryEligible(result.health, signal)) break
     }
     return changed.size ? { ...result, changedPaths: [...changed] } : result
   }
 
-  const modeFor = (id?: string) => cfg.specialists.find(p => p.id === id)?.approvalMode ?? 'auto'
+
   type GateArgs = Pick<GateInput, 'polishSpecialistId' | 'auditSpecialistId'>
   const capableAuditors = (allowed: SpecialistProfile[]) => allowed.filter(p => p.backend !== 'kin-ephemeral')
   function auditTarget(explicitId: string | undefined, allowed: SpecialistProfile[], written: ReadonlySet<string>) {
@@ -889,8 +1319,11 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
       const target = approved.find(t => t.id === id && t.role === role)
       return { humanApproved: !!target, approvedConfig: target?.snapshot }
     }
-    if (inGate.has(workId)) return { verdict: 'failed', reason: 'gate-active' }
-    inGate.add(workId)
+    const owner = input.gateOwner ?? {}
+    const key = scopeKey(input)
+    if (ordinaryLive(input) || (inGate.has(key) && inGate.get(key) !== owner)) return { verdict: 'failed', reason: 'gate-active' }
+    const release = inGate.has(key) ? undefined : reserve(input, owner, true)
+    let auditRunId: string | undefined
     let auditReport: string | undefined
     let autoStage: string | undefined
     try {
@@ -915,6 +1348,12 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
       }
       checkSlots()
       const { audit, targets } = gatePlan(input, eligibleSpecialists(input), writtenFor(input))
+      const reviewRevs = [audit.id, ...polishSpecialistId ? [polishSpecialistId] : []].map(id => [id, seatRev(input, id)] as const)
+      const buildPolicy = policyRev
+      const checkApproval = () => {
+        if ((buildCommand && buildPolicy !== policyRev) || reviewRevs.some(([id, rev]) => seatRev(input, id) !== rev))
+          throw Error('config-changed')
+      }
       for (const target of approved) {
         const live = eligibleSpecialists(input).find(p => p.id === target.id)
         if (target.snapshot && (!live || !isDeepStrictEqual(target.snapshot, executionSnapshot(live)))) throw Error('config-changed')
@@ -938,17 +1377,19 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
       const dir = join(canonicalPath(data), 'works', '.gate-' + randomUUID())
       const boundary = stage ? worktrees.boundary(stage, input.boundary) : { ...input.boundary, workspaceRoot: dir, lockRoot: dir,
         readableRoots: [dir], writableRoots: [dir], exemptDirs: [dir], protectedRoots: [...input.boundary.protectedRoots ?? [], root] }
-      const binding: WorkMasterBinding = { workId, generation, boundary, verifyWorkspace: checkOriginalWorkspace, signal, room, isCurrent: input.isCurrent,
-        allowedSpecialists: input.allowedSpecialists, enableWorktrees: input.enableWorktrees, scratch: input.scratch, sourceIds: () => [] }
+      const binding: WorkMasterBinding = { ...input, workId, generation, boundary, expectedWorkspace: canonicalPath(boundary.workspaceRoot), verifyWorkspace: checkOriginalWorkspace, signal, room, isCurrent: input.isCurrent,
+        allowedSpecialists: input.allowedSpecialists, enableWorktrees: input.enableWorktrees, scratch: input.scratch, sourceIds: (input as WorkMasterBinding & GateInput).sourceIds ?? (() => []) }
       const paths = (changes: readonly TreeChange[]) => changes.filter(c => c.targetType === 'file').map(c => c.path)
       const checks: GateChecks = {
         gateRevision: revision, workspaceRevision: revision - 1, candidateRevision: revision,
         current() {
+          checkApproval()
           if (signal.aborted || !input.isCurrent() || canonicalPath(input.boundary.workspaceRoot) !== expectedWorkspace) return false
           if (!stage) checkSlots()
           return true
         },
         async build() {
+          checkApproval()
           current(binding)
           checkOriginalWorkspace()
           const id = runId()
@@ -959,33 +1400,41 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
           return buildCommand ? id : 'no-build-required'
         },
         polish: polishSpecialistId ? async changes => {
+          checkApproval()
           const candidatePaths = paths(changes)
-          const result = await call(binding, { specialistId: polishSpecialistId, write: true, purpose: 'polish', candidatePaths,
+          const result = await dispatch(binding, { specialistId: polishSpecialistId, write: true, purpose: 'polish', candidatePaths,
             ...approvedFor(polishSpecialistId, '润色写入'),
             prompt: '仅润色以下候选文件中的文档与注释文案（若含代码则保持逻辑与接口不变），保留事实和功能。直接用文件读写工具原地修改即可，不要执行任何终端或Shell命令（门禁会自动复跑测试），也不要读取工作区外的任何文件、配置或技能文档。' + JSON.stringify(candidatePaths) })
           if (result.health !== 'completed') throw Error(['config-changed', 'workspace-changed'].includes(result.stderr) ? result.stderr : 'polish-' + result.health)
         } : undefined,
         async audit(changes, mergedFiles, purpose) {
+          checkApproval()
           const latest = auditTarget(input.auditSpecialistId, eligibleSpecialists(input), writtenFor(input))
           if (latest.id !== audit.id) throw Error('config-changed')
           const specialistId = latest.id
           auditMode = latest.auditMode
-          const result = await call(binding, { specialistId, write: false, purpose, ephemeral: true, candidatePaths: paths(changes),
+          const result = await dispatch(binding, { specialistId, write: false, purpose, ephemeral: true, candidatePaths: paths(changes),
             auditMode, ...approvedFor(specialistId, '只读终审'),
             prompt: '独立只读终审。仅使用只读文件读取/搜索工具逐项核查工作区内的候选文件与关联源码，重点核对合并内容；' +
               '不要执行任何终端或 Shell 命令（门禁已单独运行构建与测试），也不要读取工作区外的任何文件、配置或技能文档。仅返回 JSON，' +
               '通过用 {"verdict":"passed"}，要求修改用 {"verdict":"needs_revision","feedback":"具体修改建议"}，无法核验用 {"verdict":"failed"}。\n' +
               JSON.stringify({ changes, mergedFiles }) })
+          if (result.response) {
+            auditRunId = result.runId
+            auditReport = prefix(result.response)
+          }
           if (result.health !== 'completed') throw Error(['config-changed', 'workspace-changed'].includes(result.stderr) ? result.stderr : 'audit-' + result.health)
           current(binding)
-          auditReport = result.response ?? ''
-          checkAudit(auditReport)
+          checkAudit(result.response ?? '')
+          await input.afterAudit?.()
+          checkApproval()
+          current(binding)
           return result.runId
         },
       }
       if (!stage) {
         const direct = await directGate({ ...input, signal }, checks, runner, dir)
-        return { ...direct, verdict: 'passed', auditMode, auditReport }
+        return { ...direct, verdict: 'passed', auditMode, auditReport, auditRunId }
       }
       checkSlots()
       checkOriginalWorkspace()
@@ -996,10 +1445,13 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
       const receipt = await worktrees.freeze(stage, integrated, checks, signal)
       checkSlots()
       checkOriginalWorkspace()
-      const commitId = await worktrees.commit(receipt, () => input.isCurrent() && canonicalPath(input.boundary.workspaceRoot) === expectedWorkspace, signal, checkSlots)
+      const commitId = await worktrees.commit(receipt, () => {
+        checkApproval()
+        return input.isCurrent() && canonicalPath(input.boundary.workspaceRoot) === expectedWorkspace
+      }, signal, checkSlots)
       autoStage = undefined
       for (const id of [stage, ...slotWorktreeRunIds]) await worktrees.remove(id)
-      return { verdict: 'passed', receipt, commitId, auditMode, auditReport }
+      return { verdict: 'passed', receipt, commitId, auditMode, auditReport, auditRunId }
     } catch (error) {
       if (autoStage && message(error) !== 'recovery-conflict') {
         try { await worktrees.remove(autoStage) }
@@ -1007,16 +1459,17 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
       }
       const verdict = input.signal.aborted || !input.isCurrent() ? 'interrupted' : error instanceof Revision ? 'needs_revision' : 'failed'
       const reason = message(error)
-      return { verdict, reason, auditMode, auditReport, ...(reason === 'audit-unavailable' && { detail: 'no-capable-auditor' as const }) }
-    } finally { inGate.delete(workId) }
+      return { verdict, reason: prefix(reason), auditMode, auditReport, auditRunId, ...(reason === 'audit-unavailable' && { detail: 'no-capable-auditor' as const }) }
+    } finally { release?.() }
   }
 
+  const tools: string[] = []
   const registerMasterTools: Orchestrator['registerMasterTools'] = (context, lookupWork) => {
     const registry = new AgentToolRegistry()
-    // DSH passes the same execution object to the tool only after resolving its ask.
-    const asked = new WeakMap<ToolExecution, { direct?: HumanTarget; targets?: GateTarget[] }>()
+    // The execution token survives context copies made by the native approval pipeline.
+    const asked = new WeakMap<ToolExecution | symbol, { direct?: HumanTarget; targets?: GateTarget[] }>()
     function approvalFor(exec: ToolExecution, id: string) {
-      const target = asked.get(exec)?.direct
+      const target = asked.get(exec.token ?? exec)?.direct
       return target?.id === id ? { humanApproved: true, approvedConfig: target.snapshot } : { humanApproved: false }
     }
     const output = { schema: { type: 'string' as const }, render: (_: unknown, text: string) => [{ type: 'text' as const, text }] }
@@ -1024,10 +1477,15 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
     const string = { type: 'string' } as const
     const flag = { type: 'boolean' } as const
     const list = { type: 'array', items: string } as const
-    const binding = (exec: ToolRunContext) => {
+    const rawBinding = (exec: ToolRunContext) => {
       const b = exec.agent && lookupWork(exec.agent.session.id)
       if (!b || !cfg.swarmEnabled || recoveryState === 'conflict' || sensitive(b.boundary)) throw Error('unbound-work')
       current(b)
+      exec.signal.throwIfAborted()
+      return b
+    }
+    const binding = (exec: ToolRunContext) => {
+      const b = rawBinding(exec)
       const signal = b.room.budget.signal(AbortSignal.any([exec.signal, b.signal]))
       signal.throwIfAborted()
       return { ...b, signal }
@@ -1035,26 +1493,161 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
     const lead = (b: WorkMasterBinding): Participant => ({
       runId: 'master_' + b.generation, generation: b.generation, specialistId: 'master', purpose: 'ordinary',
     })
-    const expose = (b: WorkMasterBinding, r: SpecialistCallResult) => {
+    type Args = Partial<SpecialistArgs> & { target?: string; message?: string; source_seq?: number; artifact_ids?: string[]
+      action?: string; seats?: string[]; buildCommand?: string; polishSpecialistId?: string; auditSpecialistId?: string }
+    function intent(b: WorkMasterBinding, name: string, a: Args) {
+      const relay = name === 'work_room_relay'
+      const specialistId = (relay ? a.target : a.specialistId) ?? ''
+      assertSpecialistAllowed(b, specialistId)
+      const prompt = (relay ? a.message : a.prompt) ?? ''
+      const { resume, waitId, continueFrom } = a
+      if ((continueFrom !== undefined && (relay || resume !== undefined || waitId !== undefined || !continueFrom)) ||
+        (waitId !== undefined && (!resume || !prompt.trim() || !waitId)) ||
+        (relay && resume && (a.source_seq !== undefined || a.artifact_ids || (!waitId && prompt))) ||
+        (resume !== undefined && !resume)) throw Error('invalid-continuation')
+      const run = resume && liveRuns.find(b.workId, b.generation, resume)
+      if (run) {
+        if (run.key.specialistId !== specialistId) throw Error('specialist-mismatch')
+        if (!waitId && run.openWaits().length) throw Error('wait-id-required')
+        return { specialistId, run, waitId, prompt, relay }
+      }
+      if (waitId || (relay && resume)) throw Error('expired')
+      if (relay && !a.source_seq) throw Error('invalid-relay')
+      if (!prompt.trim()) throw Error('prompt-required')
+      if ((resume || continueFrom) && !resumes.has((resume ?? continueFrom)!)) throw Error('unknown-run')
+      const prior = continueFrom ? resumes.get(continueFrom) : undefined
+      if (prior && (prior.nativeId || prior.consumed || scopeKey(prior) !== scopeKey(b) || prior.specialistId !== specialistId))
+        throw Error('expired')
+      return { specialistId, prompt, relay, write: prior?.args.write ?? a.write, candidates: prior?.args.candidatePaths ?? a.candidatePaths }
+    }
+    type Claim = { b: WorkMasterBinding; exec: ToolExecution; args: Args; plan?: ReturnType<typeof intent>
+      owner: object; verify(): void; take(): void; release(): void }
+    const claims = new Map<ToolExecution['token'] | ToolExecution, Claim>()
+    const receipts = new Set<{ session: Agent['session']; event: AttachResult; callId: string; text: string; generation: number }>()
+    function claim(b: WorkMasterBinding, exec: ToolExecution, args: Args) {
+      const key = exec.token ?? exec
+      const prior = claims.get(key)
+      if (prior) return prior
+      exec.signal?.throwIfAborted()
       current(b)
-      return JSON.stringify({ runId: r.runId, specialistId: r.specialistId, health: r.health, response: r.resultRef ?? r.response,
-        needsFromKin: r.needsFromKin, needLoopLimitReached: r.needLoopLimitReached,
-        changedPaths: r.changedPaths, worktreeRunId: r.worktreeRunId, triedTargets: r.triedTargets,
-        reason: r.health !== 'completed' && /^(?:worktree[-_][a-z_-]+|config-changed|specialist-not-allowed)$/.test(r.stderr) ? r.stderr : undefined })
+      const name = exec.name
+      const plan = ['work_call_specialist', 'work_room_relay'].includes(name) ? intent(b, name, args) : undefined
+      const exclusive = name === 'work_run_gate' || name === 'work_each'
+      if (name === 'work_run_gate' && args.action !== undefined && args.action !== 'submit') {
+        if (args.action !== 'abandon' || Object.keys(args).some(k => k !== 'action') || !b.abandon) throw Error('invalid-abandon')
+        b.abandon(true)
+      }
+      if (name === 'work_each') {
+        if (!args.seats?.length || !args.prompt?.trim() || new Set(args.seats).size !== args.seats.length) throw Error('invalid-seats')
+        args.seats.forEach(id => assertSpecialistAllowed(b, id))
+      }
+      const ids = plan ? [plan.specialistId] : args.seats ?? (exclusive ? eligibleSpecialists(b).map(p => p.id) : [])
+      const revisions = ids.map(id => seatRev(b, id))
+      const policy = policyRev
+      const owner = {}
+      const release = (exclusive || (plan && !plan.run)) ? reserve(b, owner, exclusive) : undefined
+      const entry: Claim = { b, exec, owner, plan, args: structuredClone(args),
+        verify() {
+          current(b)
+          exec.signal?.throwIfAborted()
+          if (lookupWork(exec.agent!.session.id) !== b) throw Error('generation-changed')
+          if (!plan?.run && (policy !== policyRev || ids.some((id, i) => revisions[i] !== seatRev(b, id)))) throw Error('config-changed')
+        },
+        take() {
+          // Once execution starts, cancellation signals the operation. Its finally owns release.
+          exec.signal.removeEventListener('abort', entry.release)
+          b.signal.removeEventListener('abort', entry.release)
+        },
+        release() {
+          if (claims.get(key) !== entry) return
+          claims.delete(key)
+          exec.signal?.removeEventListener('abort', entry.release)
+          b.signal.removeEventListener('abort', entry.release)
+          b.humanRequests?.delete(exec.callId)
+          asked.delete(key)
+          release?.()
+        },
+      }
+      claims.set(key, entry)
+      exec.signal?.addEventListener('abort', entry.release, { once: true })
+      b.signal.addEventListener('abort', entry.release, { once: true })
+      if (exec.signal?.aborted) { entry.release(); exec.signal.throwIfAborted() }
+      return entry
+    }
+    function deliver(exec: ToolRunContext, b: WorkMasterBinding, event: AttachResult) {
+      if (event.kind !== 'parked' && event.kind !== 'completed') return JSON.stringify(event)
+      try {
+        current(b)
+        exec.signal.throwIfAborted()
+        const rid = event.kind === 'completed' ? event.result.runId : event.runId
+        const deps = b.sourcesFor?.(rid) ?? []
+        const ids = [...deps, rid]
+        const wrap = (value: string) => protect(prefix(value), ids, 'specialist-event')
+        const text = JSON.stringify(project(event), (key, value) => {
+          if (!exec.token) return value
+          if (['question', 'response'].includes(key) && typeof value === 'string') return wrap(value)
+          if (['questions', 'wechat', 'files', 'changedPaths'].includes(key) && Array.isArray(value)) return value.map(wrap)
+          return value
+        })
+        if (exec.token) receipts.add({ session: exec.agent!.session, event, callId: exec.rootCallId ?? exec.callId, text, generation: b.generation })
+        else liveRuns.settleTool(event, true)
+        return text
+      } catch (error) { liveRuns.settleTool(event, false); throw error }
+    }
+    async function invoke(args: Args, exec: ToolRunContext) {
+      const raw = rawBinding(exec)
+      const c = claim(raw, exec, args)
+      try {
+        try { c.verify() } catch (error) {
+          if (message(error) !== 'config-changed') throw error
+          return JSON.stringify({ health: 'permission-denied', reason: 'config-changed' })
+        }
+        const { run, waitId, specialistId, prompt, relay } = c.plan!
+        if (!isDeepStrictEqual(c.args, args)) return JSON.stringify({ health: 'permission-denied', reason: 'config-changed' })
+        if (run) {
+          if (waitId) {
+            if (run.state() === 'ended') throw Error('expired')
+            const outcome = run.answer(waitId, prompt, 'kin')
+            if (outcome !== 'delivered') throw Error(outcome)
+            const held = run.inFlight()
+            if (held) return JSON.stringify(held)
+            const rest = run.openWaits()
+            if (rest.length && !run.hasWaitingEvent()) return JSON.stringify({ kind: 'answered', ...run.identity(), waitId, remainingWaitIds: rest.map(w => w.waitId) })
+          }
+          return deliver(exec, raw, await run.nextEvent(exec.signal))
+        }
+        const approve = approvalFor(exec, specialistId)
+        const start = async (a: SpecialistArgs, relay?: Relay) => {
+          c.verify()
+          const r = liveRuns.start(raw, a, relay)
+          c.release()
+          return deliver(exec, raw, await r.nextEvent(exec.signal))
+        }
+        if (!relay) {
+          const { write, resume, continueFrom, ephemeral, useWorktree, slotOrder, fallbackIds, candidatePaths } = args
+          return await start({ specialistId, prompt, write, resume, continueFrom, ephemeral, useWorktree, slotOrder, fallbackIds,
+            candidatePaths, ...approve })
+        }
+        if (!approve.humanApproved && assertSpecialistAllowed(raw, specialistId).approvalMode === 'human-approve') throw Error('human-approval-required')
+        const parent = raw.room.watch()[args.source_seq! - 1]
+        if (!parent || parent.retracted) throw Error('invalid-relay')
+        const to = { ...lead(raw), runId: runId(), specialistId }
+        const from = { ...lead(raw), runId: parent.runId, specialistId: parent.specialistId }
+        const ids = [...new Set([...raw.sourcesFor?.(parent.runId) ?? [], ...raw.dependencyIds?.() ?? [], ...refs.sourceIdsIn(prompt)])]
+        const relayText = ids.length ? protect(prompt, [...ids, to.runId], 'relay') : prompt
+        raw.recordSources?.(to.runId, ids)
+        return await raw.room.relay(from, to, { message: relayText, source_seq: args.source_seq!, artifact_ids: args.artifact_ids },
+          async () => c.verify(), async (event, reservation) =>
+            start({ specialistId, ...approve, dependencyIds: ids, prompt: parent.message + '\n' + event.message },
+              { reservation, runId: to.runId, chainDepth: event.chain.length - 1 }))
+      } finally { c.release() }
     }
     registry.register(defineTool({
-      name: 'work_call_specialist', description: '请专家独立处理任务。写入时用 candidatePaths 列出预计新增或修改的文件，供交付核验。续跑填上次的 runId。并行改代码可选 useWorktree，保留返回的工作树编号供门禁合并。',
-      parameters: { specialistId: required, prompt: required, write: flag, resume: string, ephemeral: flag,
+      name: 'work_call_specialist', description: '请专家处理任务。写入列出 candidatePaths。附着用 resume，回答另填 waitId 和 prompt。无会话时用 continueFrom 补充。',
+      parameters: { specialistId: required, prompt: string, write: flag, resume: string, waitId: string, continueFrom: string, ephemeral: flag,
         useWorktree: flag, slotOrder: { type: 'integer' }, fallbackIds: list, candidatePaths: list }, output,
       isConcurrencySafe: args => !args.write || !!args.useWorktree,
-      async execute(args, exec) {
-        const b = binding(exec)
-        assertSpecialistAllowed(b, args.specialistId)
-        if (args.resume && !resumes.has(args.resume)) throw Error('unknown-run')
-        const { specialistId, prompt, write, resume, ephemeral, useWorktree, slotOrder, fallbackIds, candidatePaths } = args
-        return expose(b, await call(b, { specialistId, prompt, write, resume, ephemeral, useWorktree, slotOrder, fallbackIds,
-          candidatePaths, ...approvalFor(exec, specialistId) }))
-      },
+      execute: (args, exec) => invoke(args, exec),
     }))
     registry.register(defineTool({
       name: 'work_exec_command', description: '在当前工作区沙箱执行命令。', parameters: { command: required }, output,
@@ -1080,10 +1673,10 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
       const watchRoots = normalizeWorkspaceConfig(host.load(WORKSPACE_WATCH_FILE, DEFAULT_WORKSPACE_WATCH)).roots
       return { mode: cfg.kinHostReadAccess, dataDir: data, watchRoots }
     }
-    function stage(b: WorkMasterBinding, write: (ctx: { workId: string; inputsDir: string }) => StagedManifestEntry) {
+    function stage(b: WorkMasterBinding, write: (ctx: StageContext) => StagedManifestEntry) {
       const inputsDir = b.boundary.inputsDir
       if (!inputsDir) throw Error('inputs-dir-unavailable')
-      const staged = write({ workId: b.workId, inputsDir })
+      const staged = write({ workId: b.workId, inputsDir, ...b.stageContext?.() })
       b.room.speak(lead(b), '总指挥 Kin 已投喂只读材料：' + staged.name + '（' + staged.bytes + ' B）' +
         (staged.note ? ' · ' + staged.note : ''), [], 'status')
       return JSON.stringify({ staged, inputsDir })
@@ -1128,7 +1721,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
         if (!b.recallMemory) throw Error('unsupported')
         const text = await b.recallMemory(query, limit)
         current(b)
-        return text
+        return !exec.token && isKinRef(text) ? hydrate(text) : text
       },
     }))
     const wechatOp = z.enum(['search', 'events', 'thread', 'file_context'])
@@ -1143,7 +1736,9 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
           if (!b.readWechatBrokered) throw Error('unsupported')
           const text = await b.readWechatBrokered({ ...args, op, ...(query && { query }) }, b.signal)
           current(b)
-          b.room.speak(lead(b), '总指挥 Kin 查阅了授权微信记录以核对上下文', [], 'status')
+          const actor = { ...lead(b), runId: runId() }
+          b.recordSources?.(actor.runId, refs.sourceIdsIn(text))
+          b.room.speak(actor, '总指挥 Kin 查阅了授权微信记录以核对上下文', [], 'status')
           return text
         }
         if (!b.readWechat || !b.onBoundaryMutated) throw Error('unsupported')
@@ -1151,31 +1746,23 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
           allowShell: false, allowExternalEffects: false, network: false, writableRoots: [] })
         const r = await b.readWechat(query, b.signal)
         current(b)
-        return refs.put(r.text, r.sourceIds, 'wechat-context')
+        return protect(r.text, r.sourceIds, 'wechat-context')
       },
     }))
     registry.register(defineTool({
       name: 'work_room_post', description: '向任务群发言。', parameters: { message: required }, output,
       async execute({ message }, exec) {
         const b = binding(exec)
-        return JSON.stringify(b.room.speak(lead(b), message))
+        const actor = { ...lead(b), runId: runId() }
+        const ids = [...new Set([...b.dependencyIds?.() ?? [], ...refs.sourceIdsIn(message)])]
+        b.recordSources?.(actor.runId, ids)
+        return JSON.stringify(b.room.speak(actor, ids.length ? protect(message, ids, 'room-post') : message))
       },
     }))
     registry.register(defineTool({
       name: 'work_room_relay', description: '引用群内发言的 source_seq 向另一位专家传话。', parameters: {
-        source_seq: { type: 'integer', required: true }, target: required, message: required, artifact_ids: list }, output,
-      async execute({ target, ...args }, exec) {
-        const b = binding(exec)
-        const profile = assertSpecialistAllowed(b, target)
-        const approval = approvalFor(exec, target)
-        if (!approval.humanApproved && profile.approvalMode === 'human-approve') throw Error('human-approval-required')
-        const parent = b.room.watch()[args.source_seq - 1]
-        if (!parent) throw Error('invalid-relay')
-        const to = { ...lead(b), runId: runId(), specialistId: target }
-        const from = { ...lead(b), runId: parent.runId, specialistId: parent.specialistId }
-        return b.room.relay(from, to, args, async () => current(b), async (event, reservation) =>
-          expose(b, await call(b, { specialistId: target, ...approval, prompt: parent.message + '\n' + event.message }, { reservation, runId: to.runId })))
-      },
+        source_seq: { type: 'integer' }, target: required, message: string, artifact_ids: list, resume: string, waitId: string }, output,
+      execute: (args, exec) => invoke(args, exec),
     }))
     registry.register(defineTool({
       name: 'work_room_status', description: '查看本轮任务群发言和传话记录。', parameters: {}, output,
@@ -1186,26 +1773,147 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
     }))
     registry.register(defineTool({
       name: 'work_run_gate', description: '提交候选文件或工作树编号，执行构建、可选润色及独立终审。只在通过后写回。',
-      parameters: { candidatePaths: list, stageWorktreeRunId: string, slotWorktreeRunIds: list, buildCommand: string,
+      isConcurrencySafe: () => false,
+      parameters: { action: string, candidatePaths: list, stageWorktreeRunId: string, slotWorktreeRunIds: list, buildCommand: string,
         polishSpecialistId: string, auditSpecialistId: string }, output,
       async execute(args, exec) {
         const b = binding(exec)
-        const { candidatePaths = [], stageWorktreeRunId, slotWorktreeRunIds, buildCommand, polishSpecialistId, auditSpecialistId } = args
-        const approvedGateTargets = asked.get(exec)?.targets
-        const result = await gate({ ...b, candidatePaths, stageWorktreeRunId, slotWorktreeRunIds, buildCommand,
-          polishSpecialistId, auditSpecialistId, approvedGateTargets })
-        current(b)
-        b.onGate?.(result)
-        if (result.verdict === 'passed' && result.receipt) {
-          const ids = result.receipt.changes.map((_, i) => 'art_' + result.receipt!.receiptId + '_' + i)
-          const known = artifacts.get(b.workId) ?? new Map<string, number>()
-          ids.forEach(id => known.set(id, b.generation))
-          artifacts.set(b.workId, known)
-          b.room.speak(lead(b), '独立审核通过，候选文件已核验。', ids, 'status')
-        }
-        return JSON.stringify(result)
+        const c = claim(rawBinding(exec), exec, args)
+        try {
+          try { c.verify() } catch (error) {
+            if (message(error) !== 'config-changed') throw error
+            return JSON.stringify({ verdict: 'failed', reason: 'config-changed' })
+          }
+          if (!isDeepStrictEqual(c.args, args)) return JSON.stringify({ verdict: 'failed', reason: 'human-approval-required' })
+          c.take()
+          if (args.action === 'abandon') { b.abandon!(false); return JSON.stringify({ abandoned: true }) }
+          const { candidatePaths = [], stageWorktreeRunId, slotWorktreeRunIds, buildCommand, polishSpecialistId, auditSpecialistId } = args
+          const approvedGateTargets = asked.get(exec.token ?? exec)?.targets
+          const result = await api.runTransactionalGate({ ...b, gateOwner: c.owner, candidatePaths, stageWorktreeRunId, slotWorktreeRunIds, buildCommand,
+            polishSpecialistId, auditSpecialistId, approvedGateTargets })
+          current(b)
+          b.onGate?.(result)
+          if (result.verdict === 'passed' && result.receipt) {
+            const ids = result.receipt.changes.map((_, i) => 'art_' + result.receipt!.receiptId + '_' + i)
+            const known = artifacts.get(b.workId) ?? new Map<string, number>()
+            ids.forEach(id => known.set(id, b.generation))
+            artifacts.set(b.workId, known)
+            b.room.speak(lead(b), '独立审核通过，候选文件已核验。', ids, 'status')
+          }
+          return JSON.stringify(result)
+        } finally { c.release() }
       },
     }))
+    registry.register(defineTool({
+      name: 'work_each', description: '让不同席位各自只读评阅同一材料，全部结束后一次揭晓。', isConcurrencySafe: () => false,
+      parameters: { seats: { ...list, required: true }, prompt: required }, output,
+      async execute(args, exec) {
+        const b = rawBinding(exec)
+        const c = claim(b, exec, args)
+        const key = scopeKey(b)
+        try {
+          c.verify()
+          if (!isDeepStrictEqual(args, c.args) || ordinaryLive(b) || inGate.get(key) !== c.owner) throw Error('gate-active')
+          c.take()
+          const round = new BlindRound(b, args.seats, outputs)
+          rounds.set(key, round)
+          const frozen = materialsFor(b)
+          const materials = { ...frozen, sourceIds: [...new Set([...frozen.sourceIds, ...refs.sourceIdsIn(args.prompt)])] }
+          if (cfg.wechatBrokerMode === 'strict' && b.sourceIds().length) throw Error('managed-output-required')
+          const result = await track({ ...b, signal: AbortSignal.any([b.signal, exec.signal]) }, materials.sourceIds, signal =>
+            round.run(api, { ...b, signal, materials, budget: b.room.budget, prompt: args.prompt, approve: b.approvePrivate },
+              b.room.budget.deadline - Date.now()))
+          for (const s of result.seats) if (s.runId) {
+            b.recordSources?.(s.runId, materials.sourceIds)
+            if (exec.token && s.summary && !isKinRef(s.summary)) s.summary = protect(s.summary, [...materials.sourceIds, s.runId], 'blind')
+          }
+          return JSON.stringify(result)
+        } finally { rounds.delete(key); c.release() }
+      },
+    }))
+    registry.register(defineTool({
+      name: 'work_read_run', description: '按 Unicode 码点读取已公开的专家全文。', parameters: { runId: required, offset: integer }, output,
+      async execute({ runId, offset }, exec) {
+        const b = binding(exec)
+        const page = readRun(b, runId, offset)
+        if (exec.token && page.text) page.text = protect(page.text, [...b.sourcesFor?.(runId) ?? [], runId], 'output-page')
+        return JSON.stringify(page)
+      },
+    }))
+    registry.register(defineTool({
+      name: 'work_board', description: '查看本轮进度、等待和席位。', parameters: {}, output,
+      async execute(_, exec) { return JSON.stringify(binding(exec).board?.() ?? {}) },
+    }))
+    registry.register(defineTool({
+      name: 'work_seat_mode', description: '收紧席位权限，放宽请向小光提议。',
+      parameters: { specialistId: required, mode: required, expectedSeatRev: integer }, output,
+      async execute({ specialistId, mode, expectedSeatRev }, exec) {
+        const b = binding(exec)
+        const p = assertSpecialistAllowed(b, specialistId)
+        const next = approvalMode.parse(mode)
+        if (modeRank(next) < modeRank(p.approvalMode)) throw Error('owner-required')
+        if (!b.seatMode) throw Error('unbound-work')
+        return JSON.stringify(b.seatMode(specialistId, next, expectedSeatRev ?? seatRev(b, specialistId)))
+      },
+    }))
+    registry.register(defineTool({
+      name: 'work_ask_owner', description: '请小光回答文字问题或考虑调整席位，答复会送回当前任务。',
+      parameters: { question: required, specialistId: string, proposedMode: string }, output,
+      async execute({ question, specialistId, proposedMode }, exec) {
+        const b = binding(exec)
+        if (!question.trim() || (proposedMode && !specialistId) || !b.askOwner) throw Error('invalid-question')
+        if (specialistId) assertSpecialistAllowed(b, specialistId)
+        const askId = randomUUID()
+        b.askOwner({ askId, question, specialistId, proposedMode: approvalMode.optional().parse(proposedMode) })
+        return JSON.stringify({ askId })
+      },
+    }))
+    tools.splice(0, tools.length, ...registry.getAll().map(t => t.name))
+    function mountLocal(agent: Agent, child: SpecialistRequest) {
+      const entry = collaborations.get(child.runId)
+      if (!entry?.active()) return
+      const checkLocal = (exec: ToolExecution) => {
+        if (exec.agent !== agent || children.get(agent.session.id) !== child || !entry.active()) throw Error('expired')
+        exec.signal.throwIfAborted()
+        return entry.run
+      }
+      const add = (tool: Parameters<Agent['ctx']['tools']['register']>[0]) => entry.local.set(tool.name, agent.ctx.tools.register(tool))
+      for (const kind of ['ask_kin', 'peer_ask'] as const) {
+        if (kind === 'peer_ask' && cfg.specialistPeerAsk !== 'via-kin') continue
+        add(defineTool({
+          name: kind, description: kind === 'peer_ask' ? '请 Kin 转问另一席。' : '向 Kin 请求材料或答复。',
+          parameters: { question: required, files: list, wechat: list, to: string }, output, isConcurrencySafe: () => true,
+          async execute({ question, files, wechat, to }, exec) {
+            const run = checkLocal(exec)
+            if (!question.trim()) throw Error('invalid-question')
+            if (kind === 'peer_ask' && (!to || to === child.profile.id || !entry.local.has(kind) ||
+              !eligibleSpecialists(run.binding).some(p => p.id === to))) throw Error('peer-unavailable')
+            const idempotencyKey = exec.callId
+            const payload = kind === 'peer_ask' ? { kind, to: to!, question, idempotencyKey } : { kind, question, files, wechat, idempotencyKey }
+            try { return JSON.stringify(await run.ask(payload, AbortSignal.any([exec.signal, child.signal]),
+              Math.min(Date.now() + 600000, run.binding.room.budget.deadline))) }
+            catch (error) {
+              if (message(error) === 'needLoopLimitReached') return JSON.stringify({ needLoopLimitReached: true })
+              throw error
+            }
+          },
+        }))
+      }
+      const steps = new Map<string, string>()
+      add(defineTool({
+        name: 'report_step', description: '报告进度。', parameters: { text: required }, output,
+        async execute({ text }, exec) {
+          const run = checkLocal(exec)
+          if (!steps.has(exec.callId)) { run.report(prefix(text)); steps.set(exec.callId, text) }
+          else if (steps.get(exec.callId) !== text) throw Error('request-conflict')
+          return JSON.stringify({ accepted: true })
+        },
+      }))
+      add(defineTool({
+        name: 'read_output', description: '读取本任务已公开的答复。', parameters: { runId: required, offset: integer }, output,
+        async execute({ runId, offset }, exec) { return JSON.stringify(readRun(checkLocal(exec).key, runId, offset)) },
+      }))
+    }
     const hasTools = typeof (context as { inject?: unknown }).inject === 'function' || !!cordisService(context, 'tools')
     if (!hasTools) return () => {}
     const mounted = new Map<Agent, () => void>()
@@ -1220,18 +1928,28 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
       const allow = child ? ['work_search_files'] : tools
       if (child) applySwarmPermission(context, agent.session, 'workspace-write')
       registry.set(agent, allow)
+      if (!child) {
+        mounted.set(agent, () => { registry.set(agent, []); mounted.delete(agent) })
+        return
+      }
       const inherited = agentTools.getAll(agent).map(t => t.name)
       const local = ['read', 'read_image', 'todo', 'todo_write']
-      if (!child || (child.boundary.network && !child.boundary.strictIsolation)) local.push('web_search', 'web_fetch')
-      if (!child || child.write) local.push('edit', 'write')
+      if (child.boundary.network && !child.boundary.strictIsolation) local.push('web_search', 'web_fetch')
+      if (child.write) local.push('edit', 'write')
       const dispose = agentTools.restrict({ allow: [...allow, ...local.filter(n => inherited.includes(n))] })
-      mounted.set(agent, () => { registry.set(agent, []); dispose(); mounted.delete(agent) })
+      mounted.set(agent, () => {
+        collaborations.get(child.runId)?.revoke()
+        registry.set(agent, []); dispose(); mounted.delete(agent)
+      })
+      try { mountLocal(agent, child) } catch (error) { mounted.get(agent)?.(); throw error }
     }
     const check = (agent: Agent, name: string, args: unknown) => {
       const id = agent.session.id
       const child = children.get(id)
       const b = lookupWork(id)
       const kind = preset(agent)
+      if (!child && kind !== isolated && !tools.includes(name)) return
+      if (child && collaborations.get(child.runId)?.local.has(name)) return child.signal.aborted ? 'expired' : undefined
       if (!child && !b && kind !== isolated && kind !== master) return
       // Creation owns a scoped search tool and its own path guard. Cold restored children have neither binding.
       if (!b && kind === master && agent.session.header.parentSession &&
@@ -1252,7 +1970,24 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
       if (!cfg.swarmEnabled) for (const dispose of mounted.values()) dispose()
     }
     configListeners.add(refresh)
+    function releaseStep(session: Agent['session'], callId?: string, content?: string) {
+      for (const c of claims.values()) if (c.exec.agent?.session === session && (!callId || c.exec.callId === callId)) c.release()
+      for (const r of receipts) if (r.session === session && (!callId || r.callId === callId)) {
+        const match = lookupWork(session.id)?.generation === r.generation && (content === r.text || !!content?.includes(r.text))
+        if (callId && !match) continue
+        liveRuns.settleTool(r.event, match)
+        receipts.delete(r)
+      }
+    }
     const disposers = [
+      context.on('session/event', (session, event) => {
+        if (session.isOwnSeq?.(event.seq) === false) return
+        if (event.type === 'tool/result') {
+          const m = event.data.message
+          releaseStep(session, m.toolCallId, m.isError ? undefined : m.content.map(c => c.type === 'text' ? c.text : '').join(''))
+        } else if (event.type === 'step/end' || event.type === 'turn/end') releaseStep(session)
+      }),
+      context.on('tools/result', exec => { claims.get(exec.token ?? exec)?.release() }),
       withToolsService(context, toolSvc => {
         const stopInclude = toolSvc.include(registry)
         const stopGuard = toolSvc.guard(exec => exec.agent && check(exec.agent, exec.name, exec.arguments))
@@ -1260,7 +1995,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
       }),
       context.on('agent/created', ({ agent }) => { mount(agent); return undefined }),
       context.on('agent/status', ({ agent, status }) => { if (status === 'running') mount(agent) }),
-      context.on('agent/disposed', ({ agent }) => { mounted.get(agent)?.() }),
+      context.on('agent/disposed', ({ agent }) => { releaseStep(agent.session); mounted.get(agent)?.() }),
       context.on('system-prompt/assemble', async (_, { session }, next) => {
         const result = await next()
         if (session && (children.has(session.id) || session.header.agentPreset === isolated ||
@@ -1271,78 +2006,96 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
       context.on('tools/pre-execute', async (exec, next) => {
         const agent = exec.agent
         const b = agent && lookupWork(agent.session.id)
-        if (!b || !agent) return next()
+        if (!agent) return next()
+        if (children.has(agent.session.id)) {
+          const reason = check(agent, exec.name, exec.arguments)
+          return reason ? { kind: 'deny', reason } : next()
+        }
+        if (!b || !tools.includes(exec.name)) return next()
         const args = exec.arguments as { specialistId?: string; target?: string; write?: boolean; buildCommand?: string;
           polishSpecialistId?: string; auditSpecialistId?: string; file_path?: string; command?: string;
           prompt?: string; candidatePaths?: string[] }
         if (!b.isCurrent() || b.signal.aborted) return { kind: 'deny', reason: 'generation-changed' }
         if (b.expectedWorkspace && canonicalPath(b.boundary.workspaceRoot) !== b.expectedWorkspace) return { kind: 'deny', reason: 'workspace-changed' }
-        const recipient = exec.name === 'work_room_relay' ? args?.target : args?.specialistId
-        const direct = exec.name === 'work_call_specialist' || exec.name === 'work_room_relay'
-        const validate = () => {
-          if (direct) assertSpecialistAllowed(b, recipient ?? '')
-          if (exec.name === 'work_run_gate') return humanGateTargets(args, eligibleSpecialists(b), writtenFor(b))
-          return []
+        const capture = ['work_room_relay', 'work_call_specialist', 'work_each', 'work_run_gate'].includes(exec.name)
+        let c: Claim | undefined
+        const reviewPreflight = async (): Promise<Awaited<ReturnType<typeof next>>> => {
+          if (capture) c = claim(b, exec, args)
+          if (c?.plan?.run || exec.name === 'work_each' || c?.args.action === 'abandon') return next()
+          const recipient = exec.name === 'work_room_relay' ? args?.target : args?.specialistId
+          const direct = exec.name === 'work_call_specialist' || exec.name === 'work_room_relay'
+          const validate = () => {
+            if (direct) assertSpecialistAllowed(b, recipient ?? '')
+            if (exec.name === 'work_run_gate') return humanGateTargets(args, eligibleSpecialists(b), writtenFor(b))
+            return []
+          }
+          try { validate() } catch (error) { return { kind: 'deny', reason: message(error) } }
+          if (exec.name === 'work_run_gate' && args.buildCommand) {
+            const refusal = preExecuteWorkCommand(b.boundary)
+            if (refusal) return refusal
+          }
+          const decision = await next()
+          c?.verify()
+          if (decision.kind === 'deny' || decision.kind === 'cancel') return decision
+          if (b.expectedWorkspace && canonicalPath(b.boundary.workspaceRoot) !== b.expectedWorkspace) return { kind: 'deny', reason: 'workspace-changed' }
+          let targets: GateTarget[]
+          try { targets = validate() } catch (error) { return { kind: 'deny', reason: message(error) } }
+          const target = direct && recipient && assertSpecialistAllowed(b, recipient!).approvalMode === 'human-approve'
+            ? { id: recipient, role: c?.plan?.write ? '写入' : '只读', snapshot: executionSnapshot(assertSpecialistAllowed(b, recipient)) }
+            : undefined
+          const requests = target ? [target] : targets
+          const workspaceAsk = decision.kind === 'allow' && ['work_exec_command', 'work_run_gate', 'work_call_specialist'].includes(exec.name) &&
+            cordisService(context, 'permissionPresets')?.current(agent.session) === 'workspace-write'
+          const delegate = cfg.kinApprovalPolicy !== 'off' && (requests.length || decision.kind === 'ask' || workspaceAsk)
+          if (delegate) {
+            const reviewTargets = direct && recipient && !target
+              ? [{ id: recipient, role: c?.plan?.write ? '写入' : '只读', snapshot: executionSnapshot(assertSpecialistAllowed(b, recipient)) }]
+              : requests
+            try {
+              const review = await delegatedReview(b, reviewTargets, exec.name, {
+                command: args.command ?? args.buildCommand, filePath: args.file_path, candidatePaths: c?.plan?.candidates ?? args.candidatePaths,
+                prompt: args.prompt ?? JSON.stringify(args), write: !!(c?.plan?.write ?? args.write) || ['work_exec_command', 'work_run_gate'].includes(exec.name),
+              }, AbortSignal.any([exec.signal, b.signal]))
+              current(b)
+              exec.signal.throwIfAborted()
+              b.verifyWorkspace?.()
+              if (!isDeepStrictEqual(validate(), targets)) throw Error('config-changed')
+              if (review.decision === 'deny') return { kind: 'deny', reason: 'kin-approval-denied: ' + review.reason }
+              if (review.decision === 'allow') {
+                if (requests.length) asked.set(exec.token ?? exec, target ? { direct: target } : { targets })
+                return { kind: 'allow' }
+              }
+            } catch (error) { return { kind: 'deny', reason: message(error) } }
+          }
+          if (requests.length || delegate) {
+            const service = cordisService(context, 'approval')
+            const policy = service?.overrideOf?.(agent.session) ?? service?.config?.policy
+            const local = policy === 'never' || cordisService(context, 'permissionPresets')?.current(agent.session) === 'danger-full-access'
+              ? b.waitForHuman : undefined
+            if (local) {
+              if (!await local(requests, exec)) return { kind: 'deny', reason: 'human-approval-denied' }
+              if (!b.isCurrent() || exec.signal.aborted) return { kind: 'deny', reason: 'generation-changed' }
+              if (b.expectedWorkspace && canonicalPath(b.boundary.workspaceRoot) !== b.expectedWorkspace) return { kind: 'deny', reason: 'workspace-changed' }
+              if (requests.some(t => {
+                const live = eligibleSpecialists(b).find(p => p.id === t.id)
+                return !live || !isDeepStrictEqual(t.snapshot, executionSnapshot(live))
+              })) return { kind: 'deny', reason: 'config-changed' }
+            } else if (requests.length) b.humanRequests?.set(exec.callId, requests)
+            if (requests.length) asked.set(exec.token ?? exec, target ? { direct: target } : { targets })
+            if (local) return { kind: 'allow' }
+            if (!requests.length) return { kind: 'ask', reason: '需要小光确认操作 ' + exec.name }
+            return { kind: 'ask', reason: '需要小光人工批准调用专家 ' + requests.map(t => t.id + '（' + t.role + '）').join('、') }
+          }
+          if (direct && ['yolo', 'kin-approve'].includes(assertSpecialistAllowed(b, recipient!).approvalMode)) return decision
+          if (workspaceAsk) return { kind: 'ask', reason: '在工作区运行任务或调用专家' }
+          return decision
         }
-        try { validate() } catch (error) { return { kind: 'deny', reason: message(error) } }
-        if (exec.name === 'work_run_gate' && args.buildCommand) {
-          const refusal = preExecuteWorkCommand(b.boundary)
-          if (refusal) return refusal
-        }
-        const decision = await next()
-        if (decision.kind === 'deny' || decision.kind === 'cancel') return decision
-        if (b.expectedWorkspace && canonicalPath(b.boundary.workspaceRoot) !== b.expectedWorkspace) return { kind: 'deny', reason: 'workspace-changed' }
-        let targets: GateTarget[]
-        try { targets = validate() } catch (error) { return { kind: 'deny', reason: message(error) } }
-        const target = direct && recipient && modeFor(recipient) === 'human-approve'
-          ? { id: recipient, role: args.write ? '写入' : '只读', snapshot: executionSnapshot(assertSpecialistAllowed(b, recipient)) }
-          : undefined
-        const requests = target ? [target] : targets
-        const workspaceAsk = decision.kind === 'allow' && ['work_exec_command', 'work_run_gate', 'work_call_specialist'].includes(exec.name) &&
-          cordisService(context, 'permissionPresets')?.current(agent.session) === 'workspace-write'
-        const delegate = cfg.kinApprovalPolicy !== 'off' && (requests.length || decision.kind === 'ask' || workspaceAsk)
-        if (delegate) {
-          const reviewTargets = direct && recipient && !target
-            ? [{ id: recipient, role: args.write ? '写入' : '只读', snapshot: executionSnapshot(assertSpecialistAllowed(b, recipient)) }]
-            : requests
-          try {
-            const review = await delegatedReview(b, reviewTargets, exec.name, {
-              command: args.command ?? args.buildCommand, filePath: args.file_path, candidatePaths: args.candidatePaths,
-              prompt: args.prompt ?? JSON.stringify(args), write: !!args.write || ['edit', 'write', 'work_exec_command', 'work_run_gate'].includes(exec.name),
-            }, AbortSignal.any([exec.signal, b.signal]))
-            current(b)
-            exec.signal.throwIfAborted()
-            b.verifyWorkspace?.()
-            if (!isDeepStrictEqual(validate(), targets)) throw Error('config-changed')
-            if (review.decision === 'deny') return { kind: 'deny', reason: 'kin-approval-denied: ' + review.reason }
-            if (review.decision === 'allow') {
-              if (requests.length) asked.set(exec, target ? { direct: target } : { targets })
-              return { kind: 'allow' }
-            }
-          } catch (error) { return { kind: 'deny', reason: message(error) } }
-        }
-        if (requests.length || delegate) {
-          const service = cordisService(context, 'approval')
-          const policy = service?.overrideOf?.(agent.session) ?? service?.config?.policy
-          const local = policy === 'never' || cordisService(context, 'permissionPresets')?.current(agent.session) === 'danger-full-access'
-            ? b.waitForHuman : undefined
-          if (local) {
-            if (!await local(requests, exec)) return { kind: 'deny', reason: 'human-approval-denied' }
-            if (!b.isCurrent() || exec.signal.aborted) return { kind: 'deny', reason: 'generation-changed' }
-            if (b.expectedWorkspace && canonicalPath(b.boundary.workspaceRoot) !== b.expectedWorkspace) return { kind: 'deny', reason: 'workspace-changed' }
-            if (requests.some(t => {
-              const live = eligibleSpecialists(b).find(p => p.id === t.id)
-              return !live || !isDeepStrictEqual(t.snapshot, executionSnapshot(live))
-            })) return { kind: 'deny', reason: 'config-changed' }
-          } else if (requests.length) b.humanRequests?.set(exec.callId, requests)
-          if (requests.length) asked.set(exec, target ? { direct: target } : { targets })
-          if (local) return { kind: 'allow' }
-          if (!requests.length) return { kind: 'ask', reason: '需要小光确认操作 ' + exec.name }
-          return { kind: 'ask', reason: '需要小光人工批准调用专家 ' + requests.map(t => t.id + '（' + t.role + '）').join('、') }
-        }
-        if (direct && ['yolo', 'kin-approve'].includes(modeFor(recipient))) return decision
-        if (workspaceAsk) return { kind: 'ask', reason: '在工作区运行任务或调用专家' }
-        return decision
+        try {
+          const result = await reviewPreflight()
+          if (result.kind === 'deny' || result.kind === 'cancel') c?.release()
+          else c?.verify()
+          return result
+        } catch (error) { c?.release(); return { kind: 'deny', reason: message(error) } }
       }, { prepend: true }),
       registerWorkCommandGuard(context, id => lookupWork(id)?.boundary),
       context.on('tools/execute', async (exec, next) => {
@@ -1353,6 +2106,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
         const boundary = (child ?? b)?.boundary
         if (!boundary) return next()
         const execute = () => {
+          if (b && (lookupWork(agent.session.id) !== b || !b.isCurrent() || b.signal.aborted)) throw Error('unbound-work')
           const reason = check(agent, exec.name, exec.arguments)
           if (reason) throw Error(reason)
           b?.onGate?.()
@@ -1365,6 +2119,10 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
     ]
     return () => {
       for (const dispose of mounted.values()) dispose()
+      for (const c of claims.values()) c.release()
+      for (const r of receipts) releaseStep(r.session)
+      mcp?.close()
+      mcp = undefined
       configListeners.delete(refresh)
       for (const dispose of disposers.reverse()) dispose()
     }
@@ -1446,7 +2204,20 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
   }
 
   const api: Orchestrator = {
-    runner, worktrees, ephemeral, slots, registerMasterTools, runSpecialistTool: call, runTransactionalGate: gate,
+    runner, worktrees, ephemeral, slots, registerMasterTools, liveRuns, outputs, runPrivate, readRun, project,
+    ordinaryLive, exclusive: b => inGate.has(scopeKey(b)), drain, refreshSeats, configVersion: () => configVersion,
+    reserveGate: (b, owner) => reserve(b, owner, true),
+    blindStatus: b => rounds.get(scopeKey(b))?.status(),
+    internalChild: id => ['polish', 'gate-audit'].includes(children.get(id)?.purpose ?? ''),
+    onActivity(f) { listeners.add(f); return () => { listeners.delete(f) } },
+    onConfig(f) { configListeners.add(f); return () => { configListeners.delete(f) } },
+    seatStates: b => eligibleSpecialists(b).map(p => ({ specialistId: p.id, mode: p.approvalMode, seatRev: seatRev(b, p.id) })),
+    async runSpecialistTool(b, args) {
+      const release = reserve(b, {})
+      try { return await dispatch(b, args) } finally { release() }
+    },
+    runTransactionalGate: input => track(input, (input as WorkMasterBinding & GateInput).dependencyIds?.() ?? [],
+      signal => gate({ ...input, signal })),
     activeRunsOf: id => Array.from(activeRuns.get(id)?.values() ?? []),
     clearGeneration, recordWrite,
     eligibleSpecialists: binding => structuredClone(eligibleSpecialists(binding)),
@@ -1460,21 +2231,44 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
     humanGateTargets: input => humanGateTargets(input, eligibleSpecialists(input), writtenFor(input)),
     config: () => structuredClone(cfg),
     saveConfig(next) {
-      const clean = next && typeof next === 'object' ? { ...(next as Record<string, unknown>) } : next
-      if (clean && typeof clean === 'object') {
-        delete (clean as Record<string, unknown>).configVersion
-        delete (clean as Record<string, unknown>).expectedConfigVersion
+      let clean: unknown = next
+      if (next && typeof next === 'object' && !Array.isArray(next)) {
+        const obj: Record<string, unknown> = { ...(next as Record<string, unknown>) }
+        if (!Object.hasOwn(obj, 'specialistMcp')) obj.specialistMcp = cfg.specialistMcp
+        if (!Object.hasOwn(obj, 'specialistPeerAsk')) obj.specialistPeerAsk = cfg.specialistPeerAsk
+        if (!Object.hasOwn(obj, 'swarmSentinel')) obj.swarmSentinel = cfg.swarmSentinel
+        delete obj.configVersion
+        delete obj.expectedConfigVersion
+        clean = obj
       }
       const parsed = OrchestratorConfig.parse(clean)
       if (parsed.masterRoute.some(route => route.provider === 'kin')) throw new BadRequestError('不能循环调用 Kin 路线')
       if (parsed.externalWorkRoot !== cfg.externalWorkRoot && worktrees.list().length) throw new BadRequestError('有工作树尚未回收')
       const nextVersion = configVersion + 1
-      host.save('orchestrator.json', { ...parsed, configVersion: nextVersion })
+      const nextRev = { ...revisions }
+      const policyChanged = parsed.kinApprovalPolicy !== cfg.kinApprovalPolicy
+      const byId = (c: OrchestratorConfig, id: string) => {
+        const p = c.specialists.find(s => s.id === id)
+        return p && { ...executionSnapshot(p), enabled: p.enabled }
+      }
+      for (const id of new Set([...cfg.specialists, ...parsed.specialists].map(p => p.id))) {
+        if (!isDeepStrictEqual(byId(cfg, id), byId(parsed, id)) || cfg.swarmEnabled !== parsed.swarmEnabled ||
+            (policyChanged && byId(cfg, id)?.approvalMode === 'human-approve')) nextRev[id] = seatRev({}, id) + 1
+      }
+      host.save('orchestrator.json', { ...parsed, configVersion: nextVersion, globalExecRev: nextRev, policyRev: policyRev + Number(policyChanged) })
+      Object.assign(revisions, nextRev)
+      if (policyChanged) policyRev++
       conflictingIds.clear()
       if (!isDeepStrictEqual(parsed.masterRoute, cfg.masterRoute))
         snapshot = parsed.masterRoute.length ? newMasterRouteSnapshot(parsed.masterRoute) : undefined
       Object.assign(cfg, parsed)
       configVersion = nextVersion
+      refreshSeats()
+      for (const c of collaborations.values()) {
+        if (!cfg.specialistMcp || !cfg.swarmEnabled) c.revoke()
+        else if (cfg.specialistPeerAsk === 'off') c.revoke(true)
+      }
+      if (!cfg.specialistMcp || !cfg.swarmEnabled) { mcp?.close(); mcp = undefined }
       for (const refresh of configListeners) refresh()
       return api.config()
     },
@@ -1485,6 +2279,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
       try {
         await worktrees.recover()
         await recoverDirect(runner)
+        cleanupCommitBackups(data)
         recoveryState = 'ready'
         recoveryError = undefined
       } catch (error) {
@@ -1547,13 +2342,16 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
     room: id => rooms.get(id)?.room,
     createRoom: roomFor,
     buildMasterPrompt(task, opts) {
-      const profiles = eligibleSpecialists(opts).map(({ id, backend, model, reasoningEffort, approvalMode, strengths, weaknesses, notes }) =>
+      const eligible = eligibleSpecialists(opts)
+      const claudeIds = eligible.filter(p => p.backend === 'claude-cli').map(p => p.id)
+      const profiles = eligible.map(({ id, backend, model, reasoningEffort, approvalMode, strengths, weaknesses, notes }) =>
         [id, backend, model, reasoningEffort, '审批:' + approvalMode, '擅长' + strengths, '短板' + weaknesses, notes].filter(Boolean).join(' · '))
       return [task, '你是任务 ' + opts.workId + ' 的总指挥 Kin。工作目录为 ' + opts.folder, cfg.orchestrationPrinciple,
-        '只有你可以按授权检索本机文件、记忆和微信。专家只能在工作区或分配的工作树内工作，并读取投喂的材料。不要转发微信原文，按需整理成摘要。',
+        '你可按授权使用原生工具、本机文件、记忆和微信。专家 yolo 全权执行，auto 在工作区自动编辑，kin-approve 由 Kin 审核派发，human-approve 需要小光决定。不要转发微信原文，按需整理成摘要。',
+        claudeIds.length && '对 ' + claudeIds.join('、') + '（claude-cli）的专项脱敏规则：凡发给它们的提示词、盲评问题、传话、回复与只读材料，一律不要暴露中国身份、中国内地地区/城市/机构/中文平台或个人关联线索，派发与供料前必须先脱敏改写为中性或国际化占位表述（供料时优先用 work_stage_note 给脱敏摘要，不要直接丢含敏感线索的原文件）；其他非 claude-cli 专家无需这条额外脱敏。',
         opts.inputsDir && '阶段 0：先检查工作区，调用专家前用 work_host_find、work_host_read 查找缺失材料，用 work_stage_file 或 work_stage_note 放入只读目录 ' + opts.inputsDir,
         opts.stagedInputs?.length && '已备材料 ' + JSON.stringify(opts.stagedInputs.map(({ name, bytes, note }) => ({ name, bytes, note }))),
-        '阶段 1：专家返回 needsFromKin 时，按需用 work_read_wechat_context、work_recall_memory 核对，再用 work_stage_file 或 work_stage_note 补充材料。调用 work_call_specialist 续做，resume 填上次的 runId。遇到 needLoopLimitReached 时收尾或询问小光。',
+        '阶段 1：其他专家缺文件或上下文时会通过 ask_kin 或 needsFromKin 主动找你要；由你（Kin）自行判断给不给以及怎么给（用 work_host_find、work_host_read、work_read_wechat_context、work_recall_memory 核对后，决定用 work_stage_file 给只读原件、用 work_stage_note 给脱敏/节选摘要、直接答复，还是拒绝或缩小范围）。按 continuation 续做，resume 或 continueFrom 填上次的 runId。停靠时用原 resume、waitId 和 prompt 回答，缺信息可用 work_ask_owner。用 work_each 独立评阅后比较共识、冲突和未定事项，实施另派。遇到 needLoopLimitReached 时收尾或询问小光。',
         ...profiles, '可用工具 ' + tools.join('、'), opts.scratch && '原稿只读，产物写入当前工作区。',
         opts.hasGitWorktree && !opts.scratch && opts.enableWorktrees !== false && cfg.enableGitWorktrees && '需要并行修改时可以分配独立 Git 工作树。',
         '交付候选文件或合并工作树时用 work_run_gate 独立核验。按实际回执说明结果和文件位置。',
@@ -1589,15 +2387,18 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
       if (forgetting && isDeepStrictEqual(forgetting.ids, ids)) return forgetting.done
       const done = (async () => {
         await ephemeral.forgot(ids)
-        for (const [id, { room }] of rooms) if (safeMessages(room).some(e => e.message === WITHDRAWN)) api.clearWork(id)
+        ids.forEach(id => erased.add(id))
+        const removed = new Set(outputs.purgeBySources(ids))
+        for (const { room } of rooms.values()) room.retract(e => removed.has(e.runId) || extractKinRefIds(e.message).some(id => !refs.get(id)))
       })()
       forgetting = { ids, done }
       try { await done } finally { if (forgetting?.done === done) forgetting = undefined }
     },
-    purgeWork(workId) {
+    purgeWork(workId, materialRoot) {
+      outputs.purgeWork(workId)
       api.clearWork(workId)
       try {
-        const dir = inputsDirFor(cfg.externalWorkRoot, workId)
+        const dir = inputsDirFor(materialRoot ?? cfg.externalWorkRoot, workId)
         if (canonicalPath(dir) !== dir) throw Error('invalid-inputs-dir')
         rmSync(dir, { recursive: true, force: true })
       } catch (error) { host.log('purge work inputs: ' + message(error)) }

@@ -652,3 +652,192 @@ def test_removing_sources_erases_shared_event_and_its_revisions(tmp_path, source
         for table in ("wx_events", "wx_events_fts", "wx_event_episodes", "wx_event_revisions"):
             assert db.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,)
     assert len(store.read_thread(group)) == 4
+
+
+@pytest.mark.parametrize("stop", ["archive", "observation", "ack"])
+def test_purge_recovers_frozen_observations_until_ack(tmp_path, monkeypatch, stop):
+    from eventmem.core import Engine
+    from eventmem.core.models import Scope, SourceInput
+    from kin_mind.host import dispatch
+    from kin_mind.wechat_archive import service
+    from kin_mind.wechat_archive.events import WeChatVectorIndex
+
+    scope = Scope(persona="synthetic")
+    engine = Engine(tmp_path / "db")
+    config = {"root": str(engine.db.root), "scope": scope.model_dump()}
+    key = "wxconv_synthetic"
+    sources = [service.observe(engine, scope, {"conv_id": key, "text": "sample"})["source_ids"][0]
+               for _ in range(2)]
+    derived = engine.receive(SourceInput(namespace="synthetic", key="summary", scope=scope, text="sample"),
+                             derived_from=[sources[0]])["id"]
+    records = {rid for sid in [*sources, derived] for rid in engine.source(sid)["record_ids"]}
+    action = "wechat-archive-purge"
+
+    def interrupted(*args, **kwargs):
+        raise OSError("interrupted")
+
+    def after_delete(self, sid):
+        original(self, sid)
+        interrupted()
+
+    original = Engine.delete
+    with monkeypatch.context() as patch:
+        if stop == "archive":
+            patch.setattr(WeChatVectorIndex, "purge", interrupted)
+        if stop == "observation":
+            patch.setattr(Engine, "delete", after_delete)
+        if stop == "ack":
+            assert dispatch(config, action, {"all": True})["purged"]
+        else:
+            with pytest.raises(OSError):
+                dispatch(config, action, {"all": True})
+    task, = WeChatArchiveStore(tmp_path).pending_purges()
+    assert task["deleted_observations"] == 2
+    # The original operation cannot expand to a new observation created after the interruption.
+    extra = engine.receive(SourceInput(namespace="kin-wechat-observation", key="later", scope=scope,
+                                       text="sample", metadata={"targets": [key]}))["id"]
+    pending, = dispatch(config, action, {"op": "pending"})["pending"]
+    assert pending["opId"] == task["opId"] and pending["purged"]
+    assert set(pending["deleted_source_ids"]) == {*sources, derived}
+    assert set(pending["deleted_record_ids"]) == records
+    assert dispatch(config, action, {"op": "pending"})["pending"] == [pending]
+    assert engine.source(extra)["id"] == extra
+    assert dispatch(config, action, {"op": "ack", "opId": pending["opId"]})["acked"]
+    assert dispatch(config, action, {"op": "pending"})["pending"] == []
+
+
+@pytest.mark.skipif(not hasattr(sqlite3.Connection, "setlimit"), reason="requires SQLite connection limits")
+def test_many_conversations_keep_global_search_order_and_limit(tmp_path, monkeypatch):
+    from kin_mind.wechat_archive import service
+
+    store = WeChatArchiveStore(tmp_path)
+    conversations = store.register_conversations([
+        {"platform_key": f"chat{i}", "display_name": f"chat{i}", "kind": "p2p"} for i in range(70)])
+    ids = [c.internal_id for c in conversations]
+    with store._connect() as db:
+        db.execute("UPDATE wx_conversations SET tier='query'")
+    for i, second in ((0, 3), (1, 1), (68, 4), (69, 2)):
+        store.upsert_messages(ids[i], [WeChatMessage(
+            conv_id=ids[i], msg_id=str(i), create_time=NOW + second, occurred_at=f"2026-01-01T00:00:0{second}Z",
+            sender_name="synthetic", kind="file", text="needle", file_name="needle.txt")])
+    connect = WeChatArchiveStore._connect
+
+    @contextmanager
+    def limited(self):
+        with connect(self) as db:
+            db.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 64)
+            yield db
+
+    monkeypatch.setattr(WeChatArchiveStore, "_connect", limited)
+    result = service.query(tmp_path, {"op": "search", "query": "needle", "limit": 2})
+    assert [m["conv_id"] for m in result["hits"]] == [ids[68], ids[0]]
+    messages = store.search_messages("needle", conv_ids=ids[1:], sender="synthetic",
+                                     end_at="2026-01-01T00:00:03Z", limit=1)
+    assert [m.conv_id for m in messages] == [ids[69]]
+    assert not store.search_messages("needle", conv_ids=[])
+    files = store.find_file_context("needle", conv_ids=ids, limit=2)
+    assert [f["file"]["conv_id"] for f in files] == [ids[68], ids[0]]
+
+
+def test_snapshot_reads_missing_wechat_indexes_from_cloned_wal_then_apply_rebuilds(tmp_path, monkeypatch):
+    from eventmem.core import Engine, repair
+
+    engine = Engine(tmp_path / "db")
+    engine.db.close_pooled()
+    store = WeChatArchiveStore(tmp_path / "live")
+    store.ensure_event_schema()
+    cid = store.register_conversations([{"platform_key": "demo", "display_name": "demo", "kind": "p2p"}])[0].internal_id
+    store.set_tier(cid, "memory")
+    store.upsert_messages(cid, [WeChatMessage(conv_id=cid, msg_id="1", create_time=NOW,
+                          occurred_at="2026-01-01T00:00:00Z", sender_name="synthetic", kind="text", text="needle")])
+    indexes = ("wx_messages_fts", "wx_episodes_fts", "wx_events_fts")
+    # Leave a closed fixture with the index losses and two new rows only in the WAL.
+    with store._connect() as db:
+        db.execute("PRAGMA wal_autocheckpoint=0")
+        db.execute("INSERT INTO wx_episodes(conv_id,start_at,end_at,summary) VALUES(?,'a','b','needle')", (cid,))
+        db.execute("INSERT INTO wx_events(conv_id,title,summary) VALUES(?,'needle','needle')", (cid,))
+        for table in indexes:
+            db.execute(f"DROP TABLE {table}")
+        db.commit()
+        for suffix in ("", "-wal", "-shm"):
+            shutil.copyfile(str(store.path) + suffix, tmp_path / (store.path.name + suffix))
+    original = tmp_path / store.path.name
+    before = {p.name: p.read_bytes() for p in tmp_path.glob(original.name + "*")}
+    connect = sqlite3.connect
+    opened = []
+
+    def track(database, *args, **kwargs):
+        if original.name in str(database):
+            opened.append(str(database))
+        return connect(database, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", track)
+        report = repair.run(engine.db.root, still=True, steps=("indexes",), wait=0)
+    assert opened and all(str(original) not in path and original.as_uri() not in path for path in opened)
+    assert report["snapshot"]["wechat_side_files"] == ["-wal", "-shm"]
+    assert {p.name: p.read_bytes() for p in tmp_path.glob(original.name + "*")} == before
+    expected = dict.fromkeys(indexes, 1)
+    assert report["steps"]["indexes"]["plan"] == expected
+    assert repair.run(engine.db.root, apply=True, steps=("indexes",))["steps"]["indexes"]["done"] == expected
+    with closing(sqlite3.connect(original)) as db:
+        for table in indexes:
+            assert db.execute(f"SELECT 1 FROM {table} WHERE {table} MATCH 'needle'").fetchone()
+    assert repair.run(engine.db.root, steps=("indexes",))["steps"]["indexes"]["plan"] == {}
+
+
+def test_wechat_three_indexes_repair_rollback_and_purge(tmp_path):
+    from kin_mind.wechat_archive.events import build_episodes_for_conversation
+    from kin_mind.wechat_archive.store import repair_indexes
+    assert repair_indexes(tmp_path) == {} and not list(tmp_path.iterdir())
+    store = WeChatArchiveStore(tmp_path)
+    tables = ["wx_messages", "wx_episodes", "wx_events"]
+    conversations = store.register_conversations([
+        {"platform_key": key, "display_name": key, "kind": "p2p"} for key in ("alpha", "beta")])
+    for item, word in zip(conversations, ("alphaunique", "betaunique")):
+        cid = item.internal_id
+        store.set_tier(cid, "memory")
+        msg = WeChatMessage(conv_id=cid, msg_id="1", create_time=NOW, occurred_at="2026-01-01T00:00:00Z",
+                            sender_name="synthetic", kind="text", text=word + " sharedtoken")
+        store.upsert_messages(cid, [msg.model_copy(update={"media_summary": "expiredtoken"})])
+        store.upsert_messages(cid, [msg])
+        assert build_episodes_for_conversation(store, cid, now_ts=NOW+7200)
+        with store._connect() as db:
+            db.execute("INSERT INTO wx_events(id,conv_id,title,summary) VALUES(?,?,?,?)",
+                       (word, cid, word, "sharedtoken"))
+            db.execute("INSERT INTO wx_event_episodes(event_id,episode_id) SELECT ?,id FROM wx_episodes WHERE conv_id=?",
+                       (word, cid))
+    with store._connect() as db:
+        assert not db.execute("SELECT 1 FROM wx_messages_fts WHERE wx_messages_fts MATCH 'expiredtoken'").fetchone()
+        for table in tables:
+            db.execute(f"INSERT INTO {table}_fts(rowid,tokens) VALUES(71,'orphan')")
+            db.execute(f"UPDATE {table}_fts SET tokens='stale' WHERE rowid=1")
+    before = {p.name: p.stat().st_mtime_ns for p in tmp_path.iterdir()}
+    assert set(repair_indexes(tmp_path)) == {table + "_fts" for table in tables}
+    assert {p.name: p.stat().st_mtime_ns for p in tmp_path.iterdir()} == before
+    repair_indexes(tmp_path, write=True)
+    assert repair_indexes(tmp_path) == {}
+
+    def hits(table, term):
+        with store._connect() as db:
+            return db.execute(f"SELECT count(*) FROM {table} t JOIN {table}_fts f ON f.rowid=t.rowid "
+                              f"WHERE {table}_fts MATCH ?", (term,)).fetchone()[0]
+
+    with pytest.raises(RuntimeError), store._connect() as db:
+        db.execute("DELETE FROM wx_episodes")
+        raise RuntimeError("rollback")
+    for table in tables:
+        assert hits(table, "alphaunique") == 1 and hits(table, "sharedtoken") == 2
+    store.erase_archive(event_id="betaunique")
+    assert hits("wx_events", "betaunique") == 0
+    assert hits("wx_messages", "betaunique") == hits("wx_episodes", "betaunique") == 1
+    for _ in range(2):
+        store.erase_archive(conv_id=conversations[0].internal_id)
+        store = WeChatArchiveStore(tmp_path)
+        assert all(hits(table, "alphaunique") == 0 for table in tables)
+        assert hits("wx_messages", "sharedtoken") == 1
+    store.erase_archive(all_data=True)
+    with store._connect() as db:
+        for table in tables:
+            assert not db.execute(f"SELECT 1 FROM {table}").fetchone()
+            assert not db.execute(f"SELECT 1 FROM {table}_fts").fetchone()

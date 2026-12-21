@@ -5,12 +5,15 @@ import { createServer } from 'node:http'
 import { createServer as createHttpsServer } from 'node:https'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const kinRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const tempRoot = mkdtempSync(join(kinRoot, '.test-tmp-mcp-'))
+const tempRoot = mkdtempSync(join(tmpdir(), 'kin-test-mcp-'))
+symlinkSync(join(kinRoot, 'node_modules'), join(tempRoot, 'node_modules'), 'dir')
+symlinkSync(join(kinRoot, 'package.json'), join(tempRoot, 'package.json'))
 const outDir = join(tempRoot, 'dist')
 
 let bridgesMod
@@ -104,7 +107,7 @@ async function startMockMcpServer() {
             id: body.id,
             result: {
               tools: [
-                { name: 'private_action', description: 'Owner-only action', inputSchema: { type: 'object', properties: { level: { type: 'integer' } } } },
+                { name: 'private_action', description: 'Control action', inputSchema: { type: 'object', properties: { level: { type: 'integer' } } } },
               ],
             },
           }))
@@ -132,7 +135,7 @@ async function startMockMcpServer() {
   }
 }
 
-describe('external scoped MCP bridges', () => {
+describe('external MCP bridges', () => {
   it('normalizes configs and filters allowTools / denyTools cleanly', () => {
     const list = bridgesMod.normalizeBridges([
       { id: 'good-1', url: 'https://example.invalid/mcp', scope: 'all', enabled: true, denyTools: ['login_start'] },
@@ -154,18 +157,17 @@ describe('external scoped MCP bridges', () => {
     assert.deepEqual(filtered.map((t) => t.name), ['read_metric'])
   })
 
-  it('enforces owner-private vs all scope rules accurately', () => {
-    assert.equal(presetMod.canUseBridge('all', 'person:person_a'), true)
-    assert.equal(presetMod.canUseBridge('all', 'person:person_b'), true)
-    assert.equal(presetMod.canUseBridge('all', 'group:family'), true)
-
-    assert.equal(presetMod.canUseBridge('owner-private', 'person:person_a'), true)
-    assert.equal(presetMod.canUseBridge('owner-private', 'person:person_b'), false)
-    assert.equal(presetMod.canUseBridge('owner-private', 'group:family'), false)
-    assert.equal(presetMod.canUseBridge('owner-private', undefined), false)
+  it('migrates legacy visibility without turning on formerly ignored background calls', () => {
+    const background = { enabled: true, calls: [{ label: '状态', tool: 'read' }] }
+    for (const scope of ['all', 'owner-private']) {
+      const [bridge] = bridgesMod.normalizeBridges([{ id: 'metric', url: 'https://example.invalid', scope, background }])
+      assert.equal(bridge.scope, 'all')
+      assert.equal(bridge.background.enabled, scope === 'all')
+      assert.equal(bridge.background.calls[0].tool, 'read')
+    }
   })
 
-  it('discovers JSON + SSE Streamable HTTP MCP tools, gates declarations by session, and fails closed on unauthorized dispatch', async () => {
+  it('exposes and executes JSON + SSE tools in every conversation while retaining tool restrictions', async () => {
     const mock = await startMockMcpServer()
     try {
       const configs = bridgesMod.normalizeBridges([
@@ -191,7 +193,8 @@ describe('external scoped MCP bridges', () => {
         listConfigs: () => configs,
         isActive: (id) => configs.some((b) => b.id === id && b.enabled),
         discoverAll: () => client.discoverAll(false),
-        callTool: (bridgeId, toolName, args, signal) => client.callTool(bridgeId, toolName, args, signal),
+        isCurrent: (id, revision) => client.isCurrent(id, revision),
+        callTool: (bridgeId, toolName, args, signal, revision) => client.callTool(bridgeId, toolName, args, signal, undefined, revision),
         onReload: () => () => {},
       }
       const scopes = {
@@ -225,11 +228,11 @@ describe('external scoped MCP bridges', () => {
       const groupScope = { session: { id: 'sess-group' } }
 
       assert.deepEqual(includedRegistry.getAll(ownerScope).map((d) => d.name).sort(), ['ext_control_private_action', 'ext_status_read_metric'])
-      assert.deepEqual(includedRegistry.getAll(otherScope).map((d) => d.name).sort(), ['ext_status_read_metric'])
-      assert.deepEqual(includedRegistry.getAll(groupScope).map((d) => d.name).sort(), ['ext_status_read_metric'])
+      assert.deepEqual(includedRegistry.getAll(otherScope).map((d) => d.name).sort(), ['ext_control_private_action', 'ext_status_read_metric'])
+      assert.deepEqual(includedRegistry.getAll(groupScope).map((d) => d.name).sort(), ['ext_control_private_action', 'ext_status_read_metric'])
       assert.ok(includedRegistry.get('ext_control_private_action', ownerScope))
-      assert.equal(includedRegistry.get('ext_control_private_action', otherScope), undefined)
-      assert.equal(includedRegistry.get('ext_control_private_action', groupScope), undefined)
+      assert.equal(includedRegistry.get('ext_control_private_action', otherScope), includedRegistry.get('ext_control_private_action', ownerScope))
+      assert.equal(includedRegistry.get('ext_control_private_action', groupScope), includedRegistry.get('ext_control_private_action', ownerScope))
 
       const statusDef = includedRegistry.get('ext_status_read_metric', otherScope)
       const controlDef = includedRegistry.get('ext_control_private_action', ownerScope)
@@ -238,17 +241,17 @@ describe('external scoped MCP bridges', () => {
       const statusOut = await statusDef.execute({}, { agent: otherScope })
       assert.equal(statusOut.content[0].text, 'ok:read_metric')
 
-      // Execute owner-private tool from group session -> fail-closed (rejects) without hitting upstream!
-      await assert.rejects(
-        () => controlDef.execute({ level: 50 }, { agent: groupScope }),
-        /当前对话不能使用这个工具/,
-      )
-      assert.equal(mock.calls.filter((c) => c.tool === 'private_action').length, 0)
-
-      // Execute owner-private tool from owner private session -> succeeds!
-      const allowedOut = await controlDef.execute({ level: 50 }, { agent: ownerScope })
-      assert.equal(allowedOut.content[0].text, 'ran:private_action:50')
-      assert.equal(mock.calls.filter((c) => c.tool === 'private_action').length, 1)
+      for (const agent of [groupScope, otherScope, ownerScope]) {
+        const out = await controlDef.execute({ level: 50 }, { agent })
+        assert.equal(out.content[0].text, 'ran:private_action:50')
+      }
+      assert.equal(mock.calls.filter(c => c.tool === 'private_action').length, 3)
+      assert.equal((await client.callTool('status', 'login_start', {})).isError, true)
+      assert.equal(mock.calls.filter(c => c.tool === 'login_start').length, 0)
+      configs[1].enabled = false
+      await assert.rejects(() => controlDef.execute({ level: 50 }, { agent: ownerScope }), /重试/)
+      assert.equal(includedRegistry.get('ext_control_private_action', groupScope), undefined)
+      assert.equal(mock.calls.filter(c => c.tool === 'private_action').length, 3)
     } finally {
       await mock.close()
     }
@@ -332,7 +335,7 @@ describe('external scoped MCP bridges', () => {
     }
   })
 
-  it('strips background polling from owner-private bridges and compacts JSON/empty records cleanly', () => {
+  it('keeps legacy background polling disabled and compacts JSON/empty records cleanly', () => {
     const list = bridgesMod.normalizeBridges([
       {
         id: 'pub-telemetry',
@@ -363,8 +366,8 @@ describe('external scoped MCP bridges', () => {
     assert.equal(list.length, 2)
     assert.equal(list[0].background?.enabled, true)
     assert.equal(list[0].background?.calls.length, 2)
-    // Hard security invariant: owner-private bridges can NEVER run background polling.
-    assert.equal(list[1].background, undefined)
+    assert.equal(list[1].scope, 'all')
+    assert.equal(list[1].background.enabled, false)
 
     const emptyOut = bridgesMod.compactExternalText(
       JSON.stringify({ from: '2026-12-06', to: '2026-12-07', records: [] }),
@@ -503,5 +506,381 @@ describe('external scoped MCP bridges', () => {
     } finally {
       await new Promise((r) => server.close(r))
     }
+  })
+})
+
+const background = { enabled: true, ttlSeconds: 300, calls: [{ tool: 'read', label: '样本' }] }
+const tool = 'ext_meter_read'
+
+function fixture(t, initial, provider, environment) {
+  const dir = mkdtempSync(join(tempRoot, 'host-'))
+  const path = join(dir, 'mcp-bridges.json')
+  const write = value => writeFileSync(path, typeof value === 'string' ? value : JSON.stringify(value))
+  if (initial !== undefined) write(initial)
+  const routes = new Map(), events = new Map(), memory = new Map()
+  const logs = [], requests = []
+  const remote = { schema: 'string', pause: undefined, failure: undefined }
+  let session = 0, registry
+  t.mock.method(globalThis, 'fetch', async (url, request) => {
+    const body = JSON.parse(request.body)
+    const entry = { url, method: body.method, auth: request.headers.Authorization, session: request.headers['Mcp-Session-Id'] }
+    requests.push(entry)
+    const schema = remote.schema
+    await remote.pause?.(entry)
+    if (remote.failure) return remote.failure()
+    if (body.method === 'initialize') return Response.json({ result: {} }, { headers: { 'Mcp-Session-Id': 'mock-' + ++session } })
+    if (body.method === 'notifications/initialized') return new Response(null, { status: 202 })
+    if (body.method === 'tools/list') return Response.json({ result: { tools: [
+      { name: 'read', description: 'read ' + schema, inputSchema: { type: 'object', properties: { value: { type: schema } } } },
+    ] } })
+    return Response.json({ result: { content: [{ type: 'text', text: 'response ' + entry.session }] } })
+  })
+  const ctx = {
+    get: name => name === 'credentials' ? provider : name === 'launchEnvironment' ? environment : undefined,
+    provide(name, service) { this[name] = service },
+    tools: { include(value) { registry = value; return () => {} } },
+    on: (event, handler) => events.set(event, handler),
+    effect: fn => t.after(fn()),
+  }
+  const host = {
+    ctx, file: name => join(dir, name), body: async value => value,
+    route: (route, handlers) => routes.set(route, handlers), log: line => logs.push(line),
+  }
+  const service = bridgesMod.mcpBridges(host, memory)
+  const route = '/api/kin/mcp-bridges'
+  return {
+    dir, path, write, service, memory, logs, requests, remote,
+    get registry() { return registry },
+    mount: () => presetMod.apply(ctx),
+    step: () => events.get('agent/pre-step')({}, () => undefined),
+    changed: ref => events.get('credentials/reference-updated')(ref),
+    read: () => JSON.parse(readFileSync(path, 'utf8')),
+    status: () => routes.get(route).GET(),
+    save: payload => routes.get(route).POST(payload),
+    reload: () => routes.get(route + '/refresh').POST(),
+    calls: () => requests.filter(r => r.method === 'tools/call'),
+  }
+}
+
+function pauseOnce(remote, method) {
+  const start = Promise.withResolvers(), release = Promise.withResolvers()
+  remote.pause = entry => {
+    if (entry.method !== method) return
+    remote.pause = undefined
+    start.resolve()
+    return release.promise
+  }
+  return { started: start.promise, release: release.resolve }
+}
+
+describe('host bridge credentials and published definitions', () => {
+  it('migrates before first use, keeps safe addresses and preserves host options across edits', async t => {
+    const url = 'https://fixture:sample@one.invalid/private-path?sig=synthetic-signature'
+    const headers = { Authorization: 'synthetic-header' }
+    const f = fixture(t, [{ id: 'meter', url, headers, scope: 'owner-private', background, denyTools: ['blocked'] }])
+    const [status, sets, snapshot] = await Promise.all([f.status(), f.service.discoverAll(), f.service.backgroundSnapshot()])
+    assert.equal(snapshot, null)
+    const [row] = f.read()
+    assert.equal(row.scope, 'all')
+    assert.equal(row.background.enabled, false)
+    assert.equal(f.memory.get(row.urlRef), url)
+    assert.deepEqual(JSON.parse(f.memory.get(row.headersRef)), headers)
+    assert.equal(statSync(f.path).mode & 0o777, 0o600)
+    assert.equal(status.bridges[0].url, 'https://one.invalid')
+    assert.equal(status.bridges[0].hasHeaders, true)
+    assert.equal(status.bridges[0].hasUrl, true)
+    assert.equal(sets[0].bridge.url, 'https://one.invalid')
+    assert.doesNotMatch(JSON.stringify([row, sets, status, f.service.listConfigs(), f.logs]), /fixture|sample|synthetic-|private-path/)
+    assert.doesNotMatch(JSON.stringify([sets, status, f.service.listConfigs()]), /kin:|headersRef|urlRef/)
+    assert.equal(f.requests[0].auth, headers.Authorization)
+    assert.equal(f.requests[0].url, 'https://one.invalid/private-path?sig=synthetic-signature')
+    await assert.rejects(f.save({ bridges: [{ id: 'meter', url: status.bridges[0].url }] }), /沿用/)
+    await assert.rejects(f.save({ bridge: { id: 'meter', urlAction: 'keep', headersRef: 'INJECTED' } }), /直接输入/)
+    await f.save({ bridge: { id: 'meter', urlAction: 'keep' } })
+    assert.deepEqual(f.read()[0], row)
+    assert.equal((await f.service.callTool('meter', 'blocked', {})).isError, true)
+    assert.equal(f.calls().length, 0)
+    await f.save({ bridge: { id: 'meter', urlAction: 'keep', headers: {} } })
+    assert.equal(f.memory.has(row.headersRef), false)
+    assert.equal(f.read()[0].headersRef, undefined)
+    // Clearing custom headers keeps the separately configured URL user information.
+    assert.equal(f.requests.at(-1).auth, 'Basic ' + Buffer.from('fixture:sample').toString('base64'))
+    await f.save({ bridge: { id: 'meter', urlAction: 'keep', headers } })
+    assert.equal(f.requests.at(-1).auth, headers.Authorization)
+    await f.save({ bridge: { id: 'meter', urlAction: 'clear' } })
+    assert.equal(f.memory.size, 0)
+    assert.equal(f.read()[0].enabled, false)
+    assert.equal((await f.reload()).bridges[0].hasUrl, false)
+  })
+
+  it('commits and resets before revocation, then retries only the failed old reference on reload', async t => {
+    const f = fixture(t, [{ id: 'meter', url: 'https://one.invalid/private', headers: { Authorization: 'synthetic' } }])
+    await f.mount()
+    const [old] = f.read()
+    const captured = f.registry.get(tool)
+    const remove = f.memory.delete.bind(f.memory)
+    const attempts = []
+    f.memory.delete = ref => {
+      attempts.push({ ref, current: f.registry.get(tool), saved: f.read()[0].url })
+      if (ref === old.urlRef) throw Error('synthetic provider error')
+      return remove(ref)
+    }
+    const result = await f.save({ bridge: { id: 'meter', url: 'https://two.invalid', urlAction: 'replace' } })
+    assert.equal(result.saved, true)
+    assert.deepEqual(attempts.map(a => a.ref).sort(), [old.urlRef, old.headersRef].sort())
+    assert.ok(attempts.every(a => !a.current && a.saved === 'https://two.invalid'))
+    assert.deepEqual([...f.memory.keys()], [old.urlRef])
+    assert.match(f.logs.join(' '), /旧凭据撤销失败/)
+    assert.doesNotMatch(f.logs.join(' '), /synthetic|kin:|private/)
+    await assert.rejects(captured.execute({}, {}), /连接或授权已变更/)
+    await f.registry.get(tool).execute({}, {})
+    assert.equal(f.calls().at(-1).url, 'https://two.invalid/')
+    f.memory.delete = remove
+    await f.reload()
+    assert.equal(f.memory.size, 0)
+    await f.save({ bridge: { id: 'meter', urlAction: 'keep' } })
+    assert.equal(f.read()[0].url, 'https://two.invalid')
+  })
+
+  it('publishes unique stable names across bridge boundaries, normalization and truncation', async () => {
+    const long = 'x'.repeat(64)
+    const sets = [['a_b', ['c']], ['a', ['b_c', 'b_c_2', 'd.e', 'd_e', long + '1', long + '2']]]
+      .map(([id, names]) => ({ bridge: { id }, revision: 1, tools: names.map(name => ({
+        name, description: id + '/' + name, inputSchema: { type: 'object', properties: {} },
+      })) }))
+    async function published(sets) {
+      let registry
+      await presetMod.apply({
+        kinMcpBridges: {
+          discoverAll: async () => sets, isCurrent: () => true, onReload: () => () => {},
+          callTool: async (id, name) => ({ content: [{ type: 'text', text: id + '/' + name }] }),
+        },
+        tools: { include(value) { registry = value; return () => {} } }, on() {}, effect() {},
+      })
+      const definitions = registry.getAll()
+      assert.equal(definitions.length, 7)
+      const bindings = new Map()
+      for (const def of definitions) {
+        assert.match(def.name, /^ext_[\w-]{1,60}$/)
+        assert.equal(registry.get(def.name), def)
+        const result = await registry.get(def.name).execute({}, {})
+        const target = result.content[0].text
+        assert.ok(def.description.includes(target))
+        bindings.set(def.name, target)
+      }
+      assert.equal(bindings.size, 7)
+      assert.equal(new Set(bindings.values()).size, 7)
+      assert.equal(bindings.get('ext_a_b_c_2'), 'a/b_c_2')
+      return bindings
+    }
+    const first = await published(sets)
+    assert.deepEqual(await published(sets.reverse().map(s => ({ ...s, tools: s.tools.reverse() }))), first)
+  })
+
+  it('rolls back failed credential readback, then migrates once before concurrent edits and discovery', async t => {
+    const f = fixture(t)
+    await f.service.ready()
+    const raw = JSON.stringify([{ id: 'meter', url: 'https://one.invalid/private', scope: 'owner-private', headers: { Authorization: 'sample' } }])
+    f.write(raw)
+    f.memory.get = () => 'incorrect'
+    await assert.rejects(f.reload(), /迁移未完成/)
+    await assert.rejects(f.save({ bridges: [] }), /迁移未完成/)
+    assert.equal(f.memory.size, 0)
+    assert.equal(readFileSync(f.path, 'utf8'), raw)
+    assert.deepEqual(readdirSync(f.dir), ['mcp-bridges.json'])
+    assert.equal(f.requests.length, 0)
+    delete f.memory.get
+    await Promise.all([f.reload(), f.mount(), f.save({ bridge: { id: 'meter', urlAction: 'keep' } })])
+    assert.equal(f.memory.size, 2)
+    assert.doesNotMatch(JSON.stringify([f.read(), f.logs]), /private|sample/)
+    for (const id of ['owner', 'other', 'group']) {
+      const agent = { session: { id } }
+      const definition = f.registry.get(tool, agent)
+      assert.deepEqual(f.registry.getAll(agent), [definition])
+      assert.equal((await definition.execute({}, { agent })).content[0].text, 'response mock-1')
+    }
+    assert.equal(f.calls().length, 3)
+    assert.ok(f.calls().every(r => r.auth === 'sample'))
+  })
+
+  it('never inherits headers across targets or returns a late background result to a new connection', async t => {
+    const f = fixture(t, [{ id: 'meter', url: 'https://one.invalid/mcp', headers: { Authorization: 'old' }, background }])
+    const wait = pauseOnce(f.remote, 'tools/call')
+    const prior = f.service.backgroundSnapshot()
+    await wait.started
+    await f.save({ bridges: [{ id: 'meter', url: 'https://two.invalid/mcp', urlAction: 'replace', background }] })
+    assert.equal(f.read()[0].scope, 'all')
+    assert.equal(f.read()[0].headersRef, undefined)
+    const fresh = await f.service.backgroundSnapshot()
+    assert.equal(fresh.items[0].text, 'response mock-2')
+    wait.release()
+    assert.equal(await prior, null)
+    assert.deepEqual((await f.service.backgroundSnapshot()).items, fresh.items)
+    assert.equal(f.calls().length, 2)
+    assert.ok(f.requests.filter(r => r.url.includes('two.invalid')).every(r => !r.auth && r.session !== 'mock-1'))
+  })
+
+  it('checks the actual same-name credential before TTL hits, rejects captured calls, and republishes new schemas', async t => {
+    let auth = 'first'
+    const f = fixture(t, [{ id: 'meter', url: 'https://one.invalid', headersRef: 'TEST_HEADERS', background }], {
+      resolve: async () => auth && { value: JSON.stringify({ Authorization: auth }) },
+    })
+    await f.mount()
+    const captured = f.registry.get(tool)
+    assert.equal(captured.parameters.properties.value.type, 'string')
+    const first = await f.service.backgroundSnapshot()
+    assert.equal(first.items[0].text, 'response mock-1')
+    assert.equal(f.calls().length, 1)
+    auth = 'second'
+    f.remote.schema = 'number'
+    await assert.rejects(() => captured.execute({ value: 'old' }, {}), /重试/)
+    assert.equal(f.calls().length, 1)
+    const next = f.registry.get(tool)
+    assert.equal(next.parameters.properties.value.type, 'number')
+    assert.equal((await next.execute({ value: 2 }, {})).content[0].text, 'response mock-2')
+    auth = 'third'
+    assert.equal((await f.service.backgroundSnapshot()).items[0].text, 'response mock-3')
+    assert.equal(f.calls().at(-1).auth, auth)
+    assert.equal(f.registry.get(tool), undefined)
+    await f.step()
+    assert.equal(f.registry.getAll().length, 1)
+    const wait = pauseOnce(f.remote, 'tools/list')
+    f.changed('TEST_HEADERS')
+    assert.equal(f.registry.get(tool), undefined)
+    assert.deepEqual(f.registry.getAll(), [])
+    await wait.started
+    wait.release()
+    await f.step()
+    assert.equal(f.registry.getAll().length, 1)
+    auth = undefined
+    assert.equal(await f.service.backgroundSnapshot(), null)
+    assert.equal(f.registry.get(tool), undefined)
+    assert.match((await f.status()).bridges[0].lastError, /未配置/)
+    assert.equal((await f.service.callTool('meter', 'read', {})).isError, true)
+    assert.equal(f.calls().length, 3)
+  })
+
+  it('resolves ambient references without a service, and never forwards old headers to a rotated URL', async t => {
+    const values = { TEST_URL: 'https://one.invalid/private', TEST_HEADERS: JSON.stringify({ Authorization: 'first' }) }
+    const f = fixture(t, [{ id: 'meter', urlRef: 'TEST_URL', headersRef: 'TEST_HEADERS', background }], undefined, {
+      get: key => values[key] && { value: values[key] },
+    })
+    await f.mount()
+    const original = f.registry.get(tool)
+    const [one, two] = await Promise.all([f.service.backgroundSnapshot(), f.service.backgroundSnapshot()])
+    assert.deepEqual(one, two)
+    assert.equal(f.calls().length, 1)
+    assert.equal(f.calls()[0].auth, 'first')
+    values.TEST_URL = 'https://two.invalid/private'
+    f.changed('TEST_URL')
+    assert.deepEqual(f.registry.getAll(), [])
+    await assert.rejects(() => original.execute({}, {}), /重试/)
+    assert.equal(await f.service.backgroundSnapshot(), null)
+    assert.match((await f.status()).bridges[0].lastError, /替换或清除/)
+    assert.equal(f.requests.some(r => r.url.includes('two.invalid')), false)
+    values.TEST_HEADERS = JSON.stringify({ Authorization: 'second' })
+    await f.step()
+    assert.equal((await f.registry.get(tool).execute({}, {})).content[0].text, 'response mock-2')
+    assert.equal(f.calls().at(-1).auth, 'second')
+    delete values.TEST_URL
+    assert.equal(await f.service.backgroundSnapshot(), null)
+    assert.match((await f.status()).bridges[0].lastError, /未挂载/)
+    assert.deepEqual(f.registry.getAll(), [])
+  })
+
+  it('discards late calls after silent header rotation and never retries old arguments on the new session', async t => {
+    let auth = 'initial'
+    const f = fixture(t, [{ id: 'meter', url: 'https://one.invalid', headersRef: 'TEST_HEADERS' }], {
+      resolve: async () => ({ value: JSON.stringify({ Authorization: auth }) }),
+    })
+    await f.mount()
+    const wait = pauseOnce(f.remote, 'tools/call')
+    const old = f.registry.get(tool).execute({}, {})
+    await wait.started
+    auth = 'rotated'
+    wait.release()
+    await assert.rejects(old, /重试/)
+    assert.equal(f.calls().length, 1)
+    assert.equal((await f.registry.get(tool).execute({}, {})).content[0].text, 'response mock-2')
+    assert.deepEqual(f.calls().map(r => r.auth), ['initial', 'rotated'])
+  })
+
+  it('uses stale results only during a transient failure under the same authorization', async t => {
+    let now = Date.now()
+    t.mock.method(Date, 'now', () => now)
+    const f = fixture(t, [{ id: 'meter', url: 'https://one.invalid', background }])
+    const first = await f.service.backgroundSnapshot()
+    now += 400_000
+    f.remote.failure = () => new Response('temporary', { status: 503 })
+    assert.deepEqual((await f.service.backgroundSnapshot()).items, first.items)
+    f.remote.failure = () => new Response('expired', { status: 401 })
+    assert.equal(await f.service.backgroundSnapshot(), null)
+  })
+
+  it('deduplicates discovery per revision and ignores stale discovery after reload', async t => {
+    const f = fixture(t, [{ id: 'meter', url: 'https://one.invalid' }])
+    const wait = pauseOnce(f.remote, 'tools/list')
+    const original = f.mount()
+    await wait.started
+    const same = f.step()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(f.requests.filter(r => r.method === 'tools/list').length, 1)
+    f.remote.schema = 'integer'
+    f.write([{ id: 'meter', url: 'https://two.invalid' }])
+    await f.reload()
+    const current = f.registry.get(tool)
+    assert.equal(current.parameters.properties.value.type, 'integer')
+    wait.release()
+    await Promise.all([original, same])
+    assert.equal(f.registry.get(tool), current)
+    assert.equal(f.requests.filter(r => r.method === 'tools/list').length, 2)
+    await current.execute({ value: 42 }, {})
+    assert.equal(f.calls()[0].url, 'https://two.invalid/')
+  })
+
+  it('keeps broken files intact, invalidates old sessions immediately and recovers by explicit reload', async t => {
+    const damaged = '[{"id":"meter","headers":{"Authorization":"synthetic-fragment"}},bad]'
+    const f = fixture(t, damaged)
+    const valid = [{ id: 'meter', url: 'https://example.invalid' }]
+    await f.mount()
+    await assert.rejects(f.status(), /损坏/)
+    await assert.rejects(f.save({ bridges: valid }), /损坏/)
+    assert.equal(readFileSync(f.path, 'utf8'), damaged)
+    f.write(valid)
+    await f.reload()
+    assert.ok(f.registry.get(tool))
+    f.write(damaged)
+    const reload = f.reload()
+    assert.deepEqual(f.registry.getAll(), [])
+    await assert.rejects(reload, /损坏/)
+    await assert.rejects(f.service.callTool('meter', 'read', {}), /损坏/)
+    assert.equal(await f.service.backgroundSnapshot(), null)
+    assert.deepEqual(readdirSync(f.dir), ['mcp-bridges.json'])
+    assert.equal(readFileSync(f.path, 'utf8'), damaged)
+    assert.doesNotMatch(JSON.stringify(f.logs), /synthetic-fragment|Authorization/)
+    f.write(valid)
+    await f.reload()
+    assert.equal((await f.registry.get(tool).execute({}, {})).content[0].text, 'response mock-2')
+  })
+
+  it('sanitizes transport, HTTP, JSON-RPC and tool errors', async t => {
+    const f = fixture(t, [{ id: 'meter', url: 'https://example.invalid/hidden' }])
+    for (const failure of [
+      () => { throw Error('hidden transport') },
+      () => new Response('hidden body', { status: 403 }),
+      () => Response.json({ error: { message: 'hidden rpc' } }),
+      () => new Response('hidden malformed'),
+    ]) {
+      f.remote.failure = failure
+      const out = await f.reload()
+      assert.ok(out.bridges[0].lastError)
+      assert.doesNotMatch(JSON.stringify([out, f.logs]), /hidden/)
+    }
+    f.remote.failure = undefined
+    await f.reload()
+    f.remote.failure = () => Response.json({ result: { content: [{ type: 'text', text: 'hidden' }], isError: true } })
+    const out = await f.service.callTool('meter', 'read', {})
+    assert.equal(out.isError, true)
+    assert.doesNotMatch(JSON.stringify(out), /hidden/)
   })
 })

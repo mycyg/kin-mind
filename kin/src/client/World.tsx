@@ -678,7 +678,67 @@ function WindowNotesView({ openSettings }: { openSettings: () => void }) {
 }
 
 /** One memory: what, who said it to whom, when; owner can correct, quiet, mark memorable, or permanently erase it. */
-function Remembered({ memory, onCorrected }: { memory: Memory; onCorrected: () => void }) {
+interface CleanupReceipt {
+  ok?: boolean
+  deleted?: boolean
+  cleanup?: 'pending' | 'complete'
+  cleanup_error?: string
+  job_ids?: string[]
+  jobIds?: string[]
+  record_ids?: string[]
+  source_ids?: string[]
+}
+
+// The list outlives a deleted row. Reconcile the whole queue on entry and after the last known job.
+function useCleanupProgress() {
+  const [progress, setProgress] = useState<CleanupReceipt>()
+  const [error, setError] = useState<string>()
+  const latest = useRef(0)
+  async function check(jobs?: string[]) {
+    const seq = ++latest.current
+    try {
+      const result = await api<CleanupReceipt>('api/kin/memories/action', { action: 'cleanup-status',
+        ...(jobs?.length && { job_ids: jobs }) })
+      if (seq !== latest.current) return
+      if (jobs?.length && result.cleanup === 'complete') return void check()
+      setProgress(result.cleanup === 'pending' || result.cleanup_error ? result : undefined)
+      setError(undefined)
+    } catch (e) {
+      if (seq === latest.current) setError((e as Error).message)
+    }
+  }
+  useEffect(() => {
+    const refresh = () => void check()
+    refresh()
+    window.addEventListener('focus', refresh)
+    return () => { latest.current++; window.removeEventListener('focus', refresh) }
+  }, [])
+  useEffect(() => {
+    if (!progress && !error) return
+    const timer = setInterval(() => void check(progress?.job_ids ?? progress?.jobIds), 5000)
+    return () => clearInterval(timer)
+  }, [progress, error])
+  const track = (receipt: CleanupReceipt) => {
+    if (receipt.cleanup !== 'pending' && !receipt.cleanup_error) return
+    latest.current++
+    setProgress(previous => previous ? {
+      cleanup: 'pending', cleanup_error: receipt.cleanup_error || previous.cleanup_error,
+      job_ids: [...new Set([...(previous.job_ids ?? previous.jobIds ?? []), ...(receipt.job_ids ?? receipt.jobIds ?? [])])],
+    } : receipt)
+    setError(undefined)
+  }
+  const notice = progress || error ? <div className="kin-card" role="status">
+    {progress?.cleanup_error ? <span className="kin-error">关联内容清理失败，{progress.cleanup_error}</span>
+      : progress ? '正在清理关联内容' : null}
+    {error && <span className="kin-error"> 暂时无法核对清理进度，{error}</span>}
+    {' '}<button type="button" className="kin-link" onClick={() => void check()}>刷新进度</button>
+  </div> : null
+  return { track, notice }
+}
+
+function Remembered({ memory, onCorrected, onDeleted }: {
+  memory: Memory; onCorrected: () => void; onDeleted: (id: string, receipt: CleanupReceipt) => void
+}) {
   const [text, setText] = useState<string>()
   const [error, setError] = useState<string>()
   const [statusNote, setStatusNote] = useState<string>()
@@ -703,15 +763,16 @@ function Remembered({ memory, onCorrected }: { memory: Memory; onCorrected: () =
     setSending(true)
     setError(undefined)
     setStatusNote(undefined)
-    void api('api/kin/memories/action', { action, id: memory.id, ...(memory.kind ? { kind: memory.kind } : {}) })
-      .then(() => {
+    const id = memory.id
+    void api<CleanupReceipt>('api/kin/memories/action', { action, id, ...(memory.kind ? { kind: memory.kind } : {}) })
+      .then(receipt => {
         if (action === 'quiet') { setQuiet(true); setStatusNote('已记下不再主动提起') }
         else if (action === 'unquiet') { setQuiet(false); setStatusNote('已恢复可主动提起') }
         else if (action === 'memorable') { setMemorable(true); setStatusNote('已记在心上') }
         else if (action === 'delete') {
           setConfirmDelete(false)
-          invalidateApi('api/kin/memories/topics')
-          onCorrected()
+          onDeleted(id, receipt)
+          if (receipt.ok === false || receipt.deleted === false) setError('这条记忆未能完全删除，请重试。')
         }
       })
       .catch((reason: Error) => setError(reason.message))
@@ -740,7 +801,7 @@ function Remembered({ memory, onCorrected }: { memory: Memory; onCorrected: () =
       </div>
       {confirmDelete ? (
         <div className="kin-memory-confirm" role="alert">
-          <span>彻底删除会同步抹除这条记忆及所有衍生摘要、图谱与向量副本，无法恢复。</span>
+          <span>确认后会同步抹除这条记忆，无法恢复。关联的归档和向量副本可能还需在后台清理。</span>
           <span className="kin-memory-acts">
             <button type="button" className="kin-link kin-channel-danger" disabled={sending} onClick={() => runAction('delete')}>{sending ? '删除中…' : '确认彻底删除'}</button>
             <button type="button" className="kin-link" disabled={sending} onClick={() => setConfirmDelete(false)}>取消</button>
@@ -769,7 +830,19 @@ function Recall() {
   const [found, setFound] = useState<{ query: string; memories: Memory[] }>()
   const [error, setError] = useState<string>()
   const [busy, setBusy] = useState(false)
-  const topics = useApi<{ topics: MemoryTopic[] }>('api/kin/memories/topics', 60_000).data?.topics ?? []
+  const cleanup = useCleanupProgress()
+  const topicList = useApi<{ topics: MemoryTopic[] }>('api/kin/memories/topics', 60_000)
+  const topics = topicList.data?.topics ?? []
+  const deleted = useRef(new Set<string>())
+  const retained = (memory: Memory) => !memory.id || !deleted.current.has(memory.id)
+  function onDeleted(id: string, receipt: CleanupReceipt) {
+    cleanup.track(receipt)
+    if (receipt.ok !== false && receipt.deleted !== false) deleted.current.add(id)
+    for (const key of [...receipt.record_ids ?? [], ...receipt.source_ids ?? []]) deleted.current.add(key)
+    setFound(last => last && { ...last, memories: last.memories.filter(retained) })
+    invalidateApi('api/kin/memories/topics')
+    void topicList.reload()
+  }
   const reqSeq = useRef(0)
   const ask = (value = query) => {
     const trimmed = value.trim()
@@ -779,7 +852,7 @@ function Recall() {
     setError(undefined)
     setBusy(true)
     void api<{ memories: Memory[] }>('api/kin/recall', { query: trimmed })
-      .then(({ memories }) => { if (seq === reqSeq.current) setFound({ query: trimmed, memories }) })
+      .then(({ memories }) => { if (seq === reqSeq.current) setFound({ query: trimmed, memories: memories.filter(retained) }) })
       .catch((reason: Error) => {
         if (seq !== reqSeq.current) return
         setError(reason.message || '回忆读不出来')
@@ -793,10 +866,11 @@ function Recall() {
       <button type="button" aria-pressed={showEvents} onClick={() => setShowEvents(true)}>事件脉络</button>
     </div>
   )
-  if (showEvents) return <>{modes}<MemoryEvents /></>
+  if (showEvents) return <>{modes}{cleanup.notice}<MemoryEvents /></>
   return (
     <>
       {modes}
+      {cleanup.notice}
       <div className="kin-search kin-glass">
         <Search size={16} />
         <input value={query} placeholder="问问她记不记得…" aria-label="回忆"
@@ -818,7 +892,7 @@ function Recall() {
       {!busy && !error && found ? (
         found.memories.length ? (
           <ul className="kin-memories">
-            {found.memories.map((memory, i) => <Remembered key={memory.id ?? i} memory={memory} onCorrected={() => ask(found.query)} />)}
+            {found.memories.map((memory, i) => <Remembered key={memory.id ?? i} memory={memory} onDeleted={onDeleted} onCorrected={() => ask(found.query)} />)}
           </ul>
         ) : <Quiet>关于「{found.query}」，她没想起什么。</Quiet>
       ) : null}

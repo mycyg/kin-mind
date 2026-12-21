@@ -33,7 +33,7 @@ export type { CycleTracker } from './cycle.js'
 // Her page reads this file's words and order too (client/Calendar.tsx): nothing here may need Node to load.
 import { stamp } from './render.js'
 import type { Work } from './steward/work.js'
-import type { Held } from './talk/index.js'
+import type {} from './talk/index.js'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -1454,8 +1454,17 @@ export function calendar(host: Host) {
     }
   }
 
+  // Only cache the slower calendar reads. A reply can be withdrawn or handed back at any time.
+  function heldItems(from: number, to: number): Item[] {
+    return (host.ctx.get('kinTalk')?.held() ?? [])
+      .filter(reply => Date.parse(reply.due) >= from && Date.parse(reply.due) < to)
+      .map(reply => ({ id: 'held:' + reply.inputId, kind: 'held', at: reply.due, title: `「${line(reply.text)}」`, note: reply.reason }))
+  }
+
   /** Everything between `from` and `to`, and what is open now; `ahead` leaves out what is behind. One source failing leaves the rest. */
   async function gather(from: number, to: number, ahead = false) {
+    await host.ready
+    await host.swarmRecoveryReady?.()
     let partial = false
     const now = Date.now()
     const today = dayKey(new Date(now))
@@ -1566,8 +1575,6 @@ export function calendar(host: Host) {
           by: entry.by,
         }
       }),
-      read('held replies', () => host.load<Held[]>('replies.json', []).map((reply) => (
-        { id: 'held:' + reply.inputId, kind: 'held', at: reply.due, title: `「${line(reply.text)}」`, note: reply.reason }))),
       // What waits for quiet hours to end, and what she sent on her own.
       read('deliveries', () => Object.values(host.load<Record<string, Delivery>>('deliveries.json', {})).flatMap((delivery): Item[] =>
         delivery.state === 'pending' && delivery.notBefore
@@ -1724,8 +1731,8 @@ export function calendar(host: Host) {
     }
 
     const gathered = await gather(nowMs, horizonMs, true)
-      .catch((error: Error) => (host.log('calendar: reviewContext gather skipped: ' + error.message), { items: [] as Item[], partial: true }))
-    const otherUpcoming = gathered.items.filter((item) => (
+      .catch((error: Error) => host.log('calendar: reviewContext gather skipped: ' + error.message))
+    const otherUpcoming = (gathered ? [...gathered.items, ...heldItems(nowMs, horizonMs)] : []).filter((item) => (
       item.at && !item.done && item.kind !== 'review' && item.kind !== 'daily' && item.kind !== 'period'
       && item.kind !== 'routine' && !item.reminderId
       && (item.at.length === 10 || timeOf(item) >= nowMs)
@@ -1742,7 +1749,9 @@ export function calendar(host: Host) {
   }
 
   host.ctx.provide('kinCalendar', {
-    items: async (from, to, ahead) => (await gather(from.getTime(), to.getTime(), ahead)).items,
+    items: async (from, to, ahead) => [
+      ...(await gather(from.getTime(), to.getTime(), ahead)).items, ...heldItems(from.getTime(), to.getTime()),
+    ],
     // Model-facing: 你 is Kin. What the owner marked is named as the owner's words.
     current() {
       const today = dayKey(new Date())
@@ -1810,7 +1819,8 @@ export function calendar(host: Host) {
             gatheredCache.set(key, { at: nowMs, value: pending })
             return pending
           })()
-      return { ...result, recipients: recipientOptions(), routines: await listRoutines(), cycles: book.cycles }
+      const routines = await listRoutines()
+      return { ...result, items: [...result.items, ...heldItems(from, to)], recipients: recipientOptions(), routines, cycles: book.cycles }
     },
     // The owner creates/toggles/edits/removes daily plans, reminders, routines, cycles, and stretches of days.
     POST: async (request) => {

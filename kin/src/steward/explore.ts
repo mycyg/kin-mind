@@ -99,9 +99,10 @@ export function exploring(host: Host, run: Helpers, skillsDir?: string): Outing 
       }
       const watchCfg = readWatchConfig()
       const workspaceActivity = scanWorkspaceActivity(watchCfg, { blockedDirs: [canonicalPath(host.config.dataDir)] })
-      const wechat = host.ctx.get?.('kinWechatArchive')?.pulseSnapshot()
+      const archive = host.ctx.get?.('kinWechatArchive')
+      const wechat = await archive?.pulseSnapshot()
       const result = await host.mind.run('explore', {
-        ...(wechat ? { wechat_events_pulse: wechat } : {}),
+        ...(wechat && archive === host.ctx.get?.('kinWechatArchive') && archive?.isEnabled() ? { wechat_events_pulse: wechat } : {}),
         brief: context.brief, desire_id: context.desire.id, budget_seconds: budgetSeconds,
         ...(workspaceActivity?.roots.length ? {
           workspace_roots: workspaceActivity.roots,

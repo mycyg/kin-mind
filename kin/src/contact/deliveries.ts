@@ -11,7 +11,10 @@
  *   writing, each finished paragraph its next part (`extend`), and the finished message finds it by that step.
  */
 import type { Address, Part, Sent, Transport } from '../channels/transport.js'
-import { isKinRef, KIN_REF_PREFIX, WITHDRAWN } from '../sensitive-refs.js'
+import { randomUUID } from 'node:crypto'
+import { chmodSync, constants, copyFileSync, existsSync, mkdirSync, realpathSync, unlinkSync } from 'node:fs'
+import { basename, join, relative, sep } from 'node:path'
+import { creationRevision, isKinRef, KIN_REF_PREFIX, WITHDRAWN } from '../sensitive-refs.js'
 import type { Host } from '../index.js'
 
 export type State = 'pending' | 'accepted' | 'unknown' | 'cancelled' | 'needs-review'
@@ -27,7 +30,9 @@ export interface Delivery {
   transport: string
   to: Address
   parts: Part[]
+  sourceIds?: string[]
   sensitiveSourceIds?: string[]
+  erased?: true
   /** What became of each part tried so far, in order. */
   sent: Sent[]
   state: State
@@ -76,11 +81,32 @@ const TRANSIENT_FAILURE = /ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNR
 const KEEP_MS = 7 * 24 * 60 * MINUTE
 const KEEP_REVIEW_MS = 30 * 24 * 60 * MINUTE
 const FILE = 'deliveries.json'
+const MEDIA = 'delivery-media.json'
+
+// These receipts outlive delivery history. Only copies made by Kin have an entry.
+export interface ManagedMedia {
+  id: string
+  part: number
+  fileId: string
+  file: string
+  sessionId: string
+  sourceIds: string[]
+  revision?: string
+  seq?: string
+  messageId?: string
+  withdrawn?: true
+}
+
+const mediaIds = (item: ManagedMedia) => [item.id, item.id + ':' + item.part, ...item.sourceIds,
+  ...(item.messageId ? [item.messageId] : []), ...(item.seq ? [item.sessionId + ':' + item.seq] : [])]
+const ownedPath = (file: string) => /^(?:voice|shared)\/[^/\\]+$/.test(file) && !['.', '..'].includes(basename(file))
 
 export const partId = (delivery: Delivery, index: number) => `${delivery.id}:${index}`
 
 export class Deliveries {
   private readonly all: Record<string, Delivery>
+  private readonly media: ManagedMedia[]
+  private readonly users = new Map<string, number>()
   private readonly busy = new Map<string, Promise<Delivery>>()
   private readonly remembering = new Map<string, Promise<void>>()
   /** Opened, with something to settle before it may go (Core's record of the attempt): the minute leaves these alone. */
@@ -93,40 +119,232 @@ export class Deliveries {
     private readonly settled: (delivery: Delivery) => Promise<void>,
   ) {
     this.all = host.load<Record<string, Delivery>>(FILE, {})
-    host.onForgot?.(async ids => {
-      const erased = new Set(ids)
-      const cancelled: Promise<unknown>[] = []
-      for (const delivery of this.list()) {
-        const deps = delivery.sensitiveSourceIds ?? host.sensitiveRefs.sourceIdsIn(delivery.parts)
-        if (!deps.some(id => erased.has(id))) continue
-        delivery.parts = delivery.parts.map(part => 'text' in part ? { text: WITHDRAWN } : part)
-        delivery.excerpt = WITHDRAWN
-        delete delivery.sensitiveSourceIds
-        delete delivery.settlementError
-        delete delivery.reason
-        if (delivery.state === 'pending' || delivery.state === 'unknown') {
-          cancelled.push(this.cancel(delivery.id, WITHDRAWN))
-        }
+    this.media = host.load<ManagedMedia[]>(MEDIA, [])
+    // Recover older channel copies while the delivery still identifies its exact part.
+    for (const delivery of Object.values(this.all)) this.indexParts(delivery, 0)
+    host.onForgot?.(ids => this.eraseDeleted(ids))
+  }
+
+  trackedSources() {
+    return [...new Set([...this.media.flatMap(mediaIds), ...this.list().flatMap(d => this.dependencies(d))])]
+  }
+
+  private dependencies(delivery: Delivery) {
+    return [delivery.id, ...delivery.sourceIds ?? delivery.sensitiveSourceIds ?? [],
+      ...this.host.sensitiveRefs?.sourceIdsIn(delivery.parts) ?? []]
+  }
+
+  erased(ids: string[]) {
+    return ids.some(id => this.host.model?.erased?.has(id)) || this.host.sensitiveRefs?.isErased(ids)
+  }
+
+  mediaFor(id: string, part = 0) {
+    return this.media.find(item => item.id === id && item.part === part)
+  }
+
+  private indexParts(delivery: Delivery, start: number) {
+    for (let index = start; index < delivery.parts.length; index++) {
+      const part = delivery.parts[index]!
+      if (!('file' in part) || part.stickerId || this.mediaFor(delivery.id, index) || !existsSync(part.file)) continue
+      const file = relative(realpathSync(this.host.config.dataDir), realpathSync(part.file)).split(sep).join('/')
+      const session = this.host.conversations?.()[delivery.key]?.sessionId ?? delivery.fromSession ?? delivery.written?.session
+      if (session) this.restore(delivery.id, index, session, file, this.dependencies(delivery))
+    }
+  }
+
+  /** Reserve the destination durably before making the desktop copy. A retry uses that reservation. */
+  stage(id: string, part: number, sessionId: string, file: string, sources: string[], copy: boolean, generated = false) {
+    const root = realpathSync(this.host.config.dataDir)
+    const rel = relative(root, realpathSync(file)).split(sep).join('/')
+    let item = this.mediaFor(id, part)
+    if (!item) {
+      const existing = this.media.find(row => row.file === rel && row.revision === creationRevision(file))
+      const managed = Boolean(existing) || (generated && ownedPath(rel))
+      if (!managed && !copy) return
+      const fileId = existing?.fileId ?? randomUUID()
+      const name = basename(file).replace(/[\x00-\x1f<>:"/\\|?*]/g, '_').replace(/^\.+/, '_').slice(-96)
+      item = { id, part, fileId, file: managed ? rel : 'shared/' + fileId + '-' + name, sessionId,
+        sourceIds: [...new Set(sources)], revision: managed ? creationRevision(file) : undefined }
+      this.host.save(MEDIA, [...this.media, item])
+      this.media.push(item)
+    }
+    this.assertLive(item)
+    const path = join(root, item.file)
+    if (!item.revision) {
+      if (!existsSync(path) && copy) {
+        const dir = join(root, 'shared')
+        mkdirSync(dir, { recursive: true, mode: 0o700 })
+        if (realpathSync(dir) !== dir) throw new Error('附件目录已变更')
+        copyFileSync(file, path, constants.COPYFILE_EXCL)
+        chmodSync(path, 0o600)
       }
-      this.save()
-      await Promise.all(cancelled)
-    })
+      item.revision = creationRevision(path)
+      this.host.save(MEDIA, this.media)
+    }
+    if (!item.revision || item.revision !== creationRevision(path)) throw new Error('托管附件已变更')
+    return item
+  }
+
+  rememberMedia(id: string, sources: string[], observedSource?: string) {
+    const items = this.media.filter(item => item.id === id && !item.withdrawn)
+    if (!items.length) return
+    for (const item of items) item.sourceIds = [...new Set([...item.sourceIds, ...sources.filter(Boolean)])]
+    this.host.save(MEDIA, this.media)
+    for (const item of items) {
+      this.assertLive(item)
+      if (item.messageId) this.host.ctx.get('kin')?.linkMessage?.(item.messageId, {
+        rests: [id, ...item.sourceIds], ...(observedSource && { observation: id, sourceId: observedSource }),
+      })
+    }
+  }
+
+  /** The session's original event, including replays of a successful append whose flush failed. */
+  attach(item: ManagedMedia, seq: string, messageId: string) {
+    item.seq = seq
+    item.messageId = messageId
+    this.host.save(MEDIA, this.media)
+    this.assertLive(item)
+  }
+
+  restore(id: string, part: number, sessionId: string, file: string, sources: string[], receipt?: { seq: string; messageId: string }) {
+    if (!ownedPath(file)) return
+    const path = this.host.file(file)
+    if (!existsSync(path) || realpathSync(path) !== join(realpathSync(this.host.config.dataDir), file)) return
+    const known = this.mediaFor(id, part)
+    if (known?.messageId || (known && known.file !== file)) return
+    const revision = creationRevision(path)
+    if (!revision || (known?.revision && known.revision !== revision)) return
+    const existing = this.media.find(row => row.file === file && row.revision === revision)
+    // Only the old staging names and generated voice events establish ownership without a receipt.
+    if (!existing && !known && !/^shared\/(?:[a-f0-9]{12}-|heic-[a-f0-9]{20}\.jpg$)/.test(file)
+        && !(id.startsWith('voice:') && file.startsWith('voice/'))) return
+    const item = known ?? { id, part, fileId: existing?.fileId ?? randomUUID(), file, sessionId, sourceIds: [] }
+    Object.assign(item, receipt, { revision, sourceIds: [...new Set([...item.sourceIds, ...sources])] })
+    if (!known) this.media.push(item)
+    this.host.save(MEDIA, this.media)
+    return item
+  }
+
+  withdrawn(file: string) {
+    const matches = this.media.filter(item => item.file === file)
+    return matches.length > 0 && matches.every(item => item.withdrawn || this.erased(mediaIds(item)))
+  }
+
+  assertLive(item: ManagedMedia) {
+    if (item.withdrawn || this.erased(mediaIds(item))) {
+      item.withdrawn = true
+      this.cleanup()
+      throw new Error(WITHDRAWN)
+    }
+  }
+
+  async using<T>(item: ManagedMedia | undefined, work: () => Promise<T>): Promise<T> {
+    if (!item) return work()
+    this.assertLive(item)
+    this.users.set(item.file, (this.users.get(item.file) ?? 0) + 1)
+    try {
+      return await work()
+    } finally {
+      const remaining = this.users.get(item.file)! - 1
+      if (remaining) this.users.set(item.file, remaining)
+      else {
+        this.users.delete(item.file)
+        this.cleanup()
+      }
+    }
+  }
+
+  private cleanup() {
+    const removed = new Set<ManagedMedia>()
+    for (const item of this.media) {
+      if (!item.withdrawn || this.users.has(item.file)) continue
+      const path = this.host.file(item.file)
+      if (!this.media.some(other => !other.withdrawn && other.file === item.file)
+          && ownedPath(item.file) && existsSync(path)
+          && realpathSync(path) === join(realpathSync(this.host.config.dataDir), item.file)
+          && (!item.revision || item.revision === creationRevision(path))) unlinkSync(path)
+      removed.add(item)
+    }
+    if (removed.size) {
+      const kept = this.media.filter(item => !removed.has(item))
+      this.host.save(MEDIA, kept)
+      this.media.splice(0, this.media.length, ...kept)
+    }
+  }
+
+  async eraseDeleted(ids: readonly string[]) {
+    const gone = new Set(ids)
+    const affected = new Set<string>()
+    const hit = (deps: string[]) => deps.some(id => gone.has(id)) || this.erased(deps)
+    for (const item of this.media) {
+      if (!hit(mediaIds(item))) continue
+      item.withdrawn = true
+      affected.add(item.id)
+    }
+    const cancelled: Promise<unknown>[] = []
+    for (const delivery of this.list()) {
+      if (delivery.erased || (!affected.has(delivery.id) && !hit(this.dependencies(delivery)))) continue
+      delivery.erased = true
+      delivery.parts = delivery.parts.map(() => ({ text: WITHDRAWN }))
+      delivery.excerpt = WITHDRAWN
+      delete delivery.sourceIds
+      delete delivery.sensitiveSourceIds
+      delete delivery.settlementError
+      delete delivery.reason
+      if (delivery.state === 'pending' || delivery.state === 'unknown') {
+        // An app append may be waiting for the very turn that is deleting it.
+        if (this.busy.has(delivery.id)) {
+          delivery.withdrawn = true
+          delivery.reason = WITHDRAWN
+        } else cancelled.push(this.cancel(delivery.id, WITHDRAWN))
+      }
+    }
+    this.save()
+    if (this.media.some(item => item.withdrawn)) this.host.save(MEDIA, this.media)
+    this.cleanup()
+    await Promise.all(cancelled)
   }
 
   private protect(parts: Part[], session?: string, dependencies: string[] = []) {
     const store = this.host.sensitiveRefs
     const active = session ? this.host.model?.sensitiveSourceIds?.get(session) : undefined
-    const sources = [...new Set([...dependencies, ...(active ?? []), ...(store?.sourceIdsIn(parts) ?? [])])]
-    if (!sources.length) return { parts }
+    const sourceIds = [...new Set([...dependencies, ...(active ?? []), ...(store?.sourceIdsIn(parts) ?? [])])]
+    if (!sourceIds.length) return { parts }
+    const sensitiveSourceIds = sourceIds.filter(id => active?.has(id) || store?.isSensitive([id]))
+    if (!sensitiveSourceIds.length) return { parts, sourceIds }
     const protectedParts = parts.map(part => {
       if (!('text' in part) || isKinRef(part.text)) return part
-      const value = store.resolveText(part.text)
-      return { text: value.hadErased ? WITHDRAWN : store.put(value.text, sources, 'delivery') }
+      return { text: store.put(part.text, sourceIds, 'delivery', { sensitiveSourceIds }) }
     })
-    return { parts: protectedParts, sensitiveSourceIds: sources }
+    return { parts: protectedParts, sourceIds, sensitiveSourceIds }
   }
 
-  private outbound(part: Part): Part | undefined {
+  /** Core may acknowledge the observation after the final paragraph has joined a live delivery. */
+  observed(messageId: string, observation: string, sourceId: string) {
+    for (const delivery of Object.values(this.all)) {
+      if (delivery.erased || !delivery.id.startsWith('reply:')) continue
+      if (delivery.id !== 'reply:' + observation && !delivery.sourceIds?.includes(messageId)) continue
+      this.linkReply(delivery, [messageId, observation, sourceId])
+    }
+  }
+
+  linkReply(delivery: Delivery, sources: string[]) {
+    if (delivery.erased) return
+    const ids = new Set(delivery.sourceIds ?? delivery.sensitiveSourceIds)
+    for (const id of sources) ids.add(id)
+    if (ids.size === delivery.sourceIds?.length && (!delivery.written || delivery.written.known)) return
+    delivery.sourceIds = [...ids]
+    if (delivery.written) delivery.written.known = true
+    this.save()
+  }
+
+  private async verifyReply(delivery: Delivery) {
+    if (delivery.sourceIds?.length) await this.host.ctx.get('kin')?.verifySources?.(delivery.sourceIds)
+  }
+
+  private outbound(delivery: Delivery, index: number): Part | undefined {
+    if (delivery.erased || this.erased([delivery.id, ...delivery.sourceIds ?? delivery.sensitiveSourceIds ?? []])) return
+    const part = delivery.parts[index]!
     if (!('text' in part) || !part.text.includes(KIN_REF_PREFIX)) return part
     const resolved = this.host.sensitiveRefs.resolveText(part.text)
     if (resolved.hadErased || resolved.text.includes(KIN_REF_PREFIX)) return
@@ -146,10 +364,11 @@ export class Deliveries {
   }
 
   /** A delivery under its own id: made once, and the same one when asked again. Its words change only while none has gone out. */
-  open(given: Pick<Delivery, 'id' | 'kind' | 'key' | 'recipient' | 'transport' | 'to' | 'parts'> & Pick<Delivery, 'fromSession' | 'notBefore' | 'written' | 'selfRelay' | 'sensitiveSourceIds'>): Delivery {
+  open(given: Pick<Delivery, 'id' | 'kind' | 'key' | 'recipient' | 'transport' | 'to' | 'parts'> & Pick<Delivery, 'fromSession' | 'notBefore' | 'written' | 'selfRelay' | 'sourceIds' | 'sensitiveSourceIds'>): Delivery {
     const known = this.all[given.id]
     if (known && (known.sent.length || known.state !== 'pending')) return known
-    const safe = this.protect(given.parts, given.fromSession ?? given.written?.session, given.sensitiveSourceIds)
+    const safe = this.protect(given.parts, given.fromSession ?? given.written?.session,
+      [...given.sourceIds ?? [], ...given.sensitiveSourceIds ?? []])
     const firstRef = safe.parts.find(part => 'text' in part && isKinRef(part.text))
     const excerpt = firstRef && 'text' in firstRef ? firstRef.text : safe.parts.map((part) => (
       'text' in part ? part.text
@@ -157,6 +376,7 @@ export class Deliveries {
         : `[${PART_WORDS[part.kind]}]`
     )).join(' ').slice(0, 80)
     this.all[given.id] = { ...given, ...safe, sent: [], state: 'pending', at: known?.at ?? new Date().toISOString(), excerpt }
+    this.indexParts(this.all[given.id]!, 0)
     this.save()
     return this.all[given.id]!
   }
@@ -191,14 +411,16 @@ export class Deliveries {
    */
   extend(id: string, parts: Part[]): Delivery {
     const delivery = this.all[id]!
-    if (!parts.length || delivery.withdrawn) return delivery
-    const safe = this.protect(parts, delivery.fromSession ?? delivery.written?.session, delivery.sensitiveSourceIds)
+    if (!parts.length || delivery.withdrawn || delivery.erased) return delivery
+    const safe = this.protect(parts, delivery.fromSession ?? delivery.written?.session, delivery.sourceIds ?? delivery.sensitiveSourceIds)
     delivery.parts.push(...safe.parts)
     if (safe.sensitiveSourceIds) {
+      delivery.sourceIds = safe.sourceIds
       delivery.sensitiveSourceIds = safe.sensitiveSourceIds
       const ref = safe.parts.find(part => 'text' in part && isKinRef(part.text))
       if (ref && 'text' in ref && !isKinRef(delivery.excerpt)) delivery.excerpt = ref.text
     }
+    this.indexParts(delivery, delivery.parts.length - parts.length)
     if (delivery.state === 'accepted') delivery.state = 'pending'
     this.save()
     return delivery
@@ -358,6 +580,9 @@ export class Deliveries {
       }
       return delivery
     }
+    // A withdrawal may have happened in Core while this channel was offline.
+    if (delivery.id.startsWith('reply:')) await this.verifyReply(delivery)
+    if (delivery.withdrawn) return this.close(delivery)
     const startIndex = delivery.sent.length
     const naturalPacing = delivery.transport !== 'app' && process.env.KIN_FAST_PACING !== '1' && this.host.ms(1000) >= 1000
     for (let index = startIndex; index < delivery.parts.length; index++) {
@@ -373,14 +598,15 @@ export class Deliveries {
         if (delivery.withdrawn) return this.close(delivery)
         if (!may()) return delivery
       }
-      const part = this.outbound(delivery.parts[index]!)
+      const part = this.outbound(delivery, index)
       if (!part) {
         delivery.withdrawn = true
         delivery.reason = WITHDRAWN
         return this.close(delivery)
       }
-      const sent: Sent = await transport.send(delivery.to, part, partId(delivery, index))
+      const sent: Sent = await this.using(this.mediaFor(delivery.id, index), () => transport.send(delivery.to, part, partId(delivery, index)))
         .catch((error: Error) => ({ state: 'unknown', reason: error.message }))
+      if (delivery.erased) return this.finish(delivery, 'cancelled')
       if (sent.state === 'failed') {
         if (delivery.withdrawn) return this.close(delivery)
         const isPermanent = Boolean(sent.reason && PERMANENT_FAILURE.test(sent.reason))
@@ -449,11 +675,13 @@ export class Deliveries {
       return this.save()
     }
     if (answer.state === 'unknown' && transport && may() && (delivery.retries ?? 0) < TRIES) {
+      if (delivery.id.startsWith('reply:')) await this.verifyReply(delivery)
+      if (delivery.state !== 'unknown' || delivery.withdrawn) return
       delivery.retries = (delivery.retries ?? 0) + 1
       this.save()
-      const part = this.outbound(delivery.parts[index]!)
+      const part = this.outbound(delivery, index)
       if (!part) return void await this.cancel(delivery.id, WITHDRAWN)
-      const retried = await transport.send(delivery.to, part, partId(delivery, index), true)
+      const retried = await this.using(this.mediaFor(delivery.id, index), () => transport.send(delivery.to, part, partId(delivery, index), true))
         .catch((error: Error): Sent => ({ state: 'unknown', reason: error.message }))
       if (delivery.state !== 'unknown') return
       if (retried.state === 'unknown' && retried.expired) {

@@ -1,30 +1,12 @@
-/**
- * Preset half of external Streamable HTTP MCP bridges (mounted inside KIN's agent preset).
- *
- * Contributes upstream tools via a scoped `ctx.tools.include()` registry so that
- * `owner-private` bridges are excluded from both tool declarations and dispatch outside
- * private conversations with the owner.
- */
+/** One synchronous tool catalog for every Kin conversation. */
 import type { Context } from '@deepseek-ai/cordis'
 import { createMcpToolDefinition } from '@deepseek-ai/dsh-mcp-client'
-import type { ScopeKey } from '@deepseek-ai/dsh-scope'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
-import { isGroup, OWNER } from '../contact/people.js'
-import type {} from '../index.js'
+import type { BridgeToolSet } from './index.js'
 import { checkedTool } from '../tool-arguments.js'
-import type { BridgeScope } from './index.js'
 
 export const name = 'kin-mcp-bridges'
 export const inject = ['kin', 'kinMcpBridges', 'tools']
-
-export function isOwnerPrivateRecipient(recipientPersonId: string | undefined): boolean {
-  return recipientPersonId === OWNER && !isGroup(recipientPersonId)
-}
-
-export function canUseBridge(scope: BridgeScope, recipientPersonId: string | undefined): boolean {
-  if (scope === 'all') return true
-  return isOwnerPrivateRecipient(recipientPersonId)
-}
 
 export function qualifiedBridgeToolName(bridgeId: string, rawToolName: string): string {
   const safeBridge = bridgeId.replace(/[^A-Za-z0-9_-]/g, '_')
@@ -33,90 +15,86 @@ export function qualifiedBridgeToolName(bridgeId: string, rawToolName: string): 
 }
 
 export async function apply(ctx: Context) {
-  const { kin, kinMcpBridges } = ctx
-  const entries = new Map<string, { bridgeId: string; scope: BridgeScope; definition: ToolDefinition }>()
-  const loadedBridges = new Set<string>()
-  let syncing: Promise<void> | undefined
-
-  const canSee = (entry: { bridgeId: string; scope: BridgeScope }, scope?: ScopeKey): boolean => {
-    if (!kinMcpBridges.isActive(entry.bridgeId)) return false
-    if (!scope) return true
-    const sessionId = (scope as { session?: { id?: string } }).session?.id
-    if (!sessionId) return true
-    return canUseBridge(entry.scope, kin.scopeOf(sessionId).recipient_person_id)
-  }
-
+  const bridges = ctx.kinMcpBridges
+  const published = new Map<string, BridgeToolSet>()
+  let catalog = new Map<string, { id: string; revision: number; definition: ToolDefinition }>()
+  let disposed = false
   const disposeInclude = ctx.tools.include({
-    get(name, scope) {
-      const entry = entries.get(name)
-      return entry && canSee(entry, scope) ? entry.definition : undefined
+    get(name) {
+      const entry = catalog.get(name)
+      if (entry && bridges.isCurrent(entry.id, entry.revision)) return entry.definition
     },
-    getAll(scope) {
-      const visible: ToolDefinition[] = []
-      for (const entry of entries.values()) {
-        if (canSee(entry, scope)) visible.push(entry.definition)
-      }
-      return visible
+    getAll() {
+      const tools: ToolDefinition[] = []
+      for (const { id, revision, definition } of catalog.values())
+        if (bridges.isCurrent(id, revision)) tools.push(definition)
+      return tools
     },
   })
 
-  const clearAll = () => {
-    entries.clear()
-    loadedBridges.clear()
+  async function sync() {
+    const sets = await bridges.discoverAll()
+    if (disposed) return
+    let changed = false
+    for (const [id, set] of published) {
+      if (bridges.isCurrent(id, set.revision)) continue
+      published.delete(id)
+      changed = true
+    }
+    for (const set of sets) {
+      const id = set.bridge.id
+      if (!bridges.isCurrent(id, set.revision) || published.get(id)?.revision === set.revision) continue
+      published.set(id, set)
+      changed = true
+    }
+    if (!changed) return
+    // Reserve natural names first so suffixes cannot displace an unrelated tool.
+    const entries = [...published.values()].flatMap(({ bridge: { id }, revision, tools }) =>
+      tools.map(tool => ({ id, revision, tool, base: qualifiedBridgeToolName(id, tool.name) })))
+    const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0
+    entries.sort((a, b) => compare(a.id, b.id) || compare(a.tool.name, b.tool.name))
+    const reserved = new Set(entries.map(entry => entry.base))
+    const next: typeof catalog = new Map()
+    for (const { id, revision, tool, base } of entries) {
+      let name = base
+      if (next.has(base)) {
+        let serial = 2
+        do {
+          const suffix = '_' + serial++
+          name = base.slice(0, 64 - suffix.length) + suffix
+        } while (reserved.has(name) || next.has(name))
+        ctx.logger?.('kin')?.warn('外部工具 %s/%s 与 %s 重名，已发布为 %s', id, tool.name, base, name)
+      }
+      const definition = checkedTool(createMcpToolDefinition(ctx, {
+        name, rawName: tool.name, description: tool.description, inputSchema: tool.inputSchema,
+        call: async (args, execution) => {
+          const result = await bridges.callTool(id, tool.name, args, execution.signal, revision)
+          if (!bridges.isCurrent(id, revision)) await refresh()
+          return result
+        },
+      }))
+      next.set(name, { id, revision, definition })
+    }
+    catalog = next
   }
 
-  const sync = async () => {
-    if (syncing) return syncing
-    syncing = (async () => {
-      const sets = await kinMcpBridges.discoverAll()
-      const activeNames = new Set<string>()
-      loadedBridges.clear()
-      for (const { bridge, tools } of sets) {
-        loadedBridges.add(bridge.id)
-        for (const tool of tools) {
-          const publicName = qualifiedBridgeToolName(bridge.id, tool.name)
-          activeNames.add(publicName)
-          if (entries.has(publicName)) continue
-          const validated = checkedTool(createMcpToolDefinition(ctx, {
-            name: publicName,
-            rawName: tool.name,
-            description: tool.description,
-            inputSchema: tool.inputSchema,
-            call: async (args, execution) => {
-              const sessionId = execution.agent?.session.id ?? ''
-              const recipient = kin.scopeOf(sessionId).recipient_person_id
-              if (!canUseBridge(bridge.scope, recipient)) {
-                return { content: [{ type: 'text', text: '当前对话不能使用这个工具。' }], isError: true }
-              }
-              return kinMcpBridges.callTool(bridge.id, tool.name, args, execution.signal)
-            },
-          }))
-          entries.set(publicName, { bridgeId: bridge.id, scope: bridge.scope, definition: validated })
-        }
-      }
-      for (const registeredName of entries.keys()) {
-        if (!activeNames.has(registeredName)) entries.delete(registeredName)
-      }
-    })().finally(() => { syncing = undefined })
-    return syncing
+  // Discovery is optional for Kin. A damaged config is reported by the host and
+  // must leave both the preset and the settings reload route usable.
+  async function refresh() {
+    try { await sync() }
+    catch { ctx.logger?.('kin')?.warn('外部工具刷新失败，请检查桥接配置。') }
   }
-
-  await sync()
-
-  const unsubReload = kinMcpBridges.onReload(() => {
-    clearAll()
-    void sync()
-  })
-
+  const unsubscribe = bridges.onReload(refresh)
   ctx.on('agent/pre-step', async (_payload, next) => {
-    const enabled = kinMcpBridges.listConfigs().filter((b) => b.enabled)
-    if (enabled.some((b) => !loadedBridges.has(b.id))) await sync()
+    await refresh()
     return next()
   }, { prepend: true })
-
   ctx.effect(() => () => {
-    unsubReload()
+    disposed = true
+    unsubscribe()
     disposeInclude()
-    clearAll()
+    published.clear()
+    catalog.clear()
   }, 'kin mcp-bridges cleanup')
+  await refresh()
 }

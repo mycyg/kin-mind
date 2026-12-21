@@ -1,15 +1,9 @@
-/**
- * External Streamable HTTP MCP bridges configured in `<dataDir>/mcp-bridges.json`.
- *
- * Each entry binds one remote or loopback MCP endpoint with a visibility scope:
- * - `all`: visible in every KIN conversation (read-only status, personal reference tools, etc.).
- * - `owner-private`: visible and callable only in private conversations with the owner (`OWNER`).
- *
- * Optional `allowTools` / `denyTools` lists filter which upstream tools are exposed.
- * Optional `tlsPinSha256` enables strict certificate-fingerprint pinning for bare-IP self-signed HTTPS endpoints.
- * Optional `background` (only admitted for `scope: "all"`) caches compact read-only snapshots for idle-review
- * and proactive outreach drafting without slowing down or failing background lanes.
- */
+/** Streamable HTTP MCP bridges. Connection credentials stay inside the host. */
+import { isDeepStrictEqual } from 'node:util'
+import {
+  CredentialStore, credentialGate, protectBridgeCredentials, readCredentialConfig, resolveBridgeCredentials,
+  safeBridgeAddress, savedCredentialRef, type BridgeCredentials,
+} from '../credential-store.js'
 import { createHash, timingSafeEqual } from 'node:crypto'
 import { request as httpsRequest } from 'node:https'
 import type { TLSSocket } from 'node:tls'
@@ -21,7 +15,7 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 
-export type BridgeScope = 'all' | 'owner-private'
+export type BridgeScope = 'all'
 
 export interface BackgroundDateWindow {
   startKey: string
@@ -55,9 +49,12 @@ export interface McpBridgeConfig {
   timeoutMs?: number
   /** Optional SHA-256 fingerprint of the leaf X.509 cert (hex or `sha256/<base64>`) for self-signed bare-IP HTTPS. */
   tlsPinSha256?: string
-  /** Optional cached read-only background polling spec (strictly ignored when `scope === 'owner-private'`). */
+  /** Optional cached read-only background polling spec. */
   background?: BridgeBackgroundConfig
 }
+
+type SavedBridge = Omit<McpBridgeConfig, 'url' | 'headers'> & BridgeCredentials
+type PublicBridge = Omit<McpBridgeConfig, 'headers'> & { hasUrl: boolean; hasHeaders: boolean }
 
 export interface RemoteMcpTool {
   name: string
@@ -72,7 +69,8 @@ export interface RawMcpCallResult {
 }
 
 export interface BridgeToolSet {
-  bridge: McpBridgeConfig
+  bridge: PublicBridge
+  revision: number
   tools: RemoteMcpTool[]
 }
 
@@ -97,20 +95,23 @@ export interface BridgeRuntimeStatus {
   toolCount: number
   toolNames: string[]
   lastError?: string
+  hasUrl: boolean
   hasHeaders: boolean
   pinnedTls: boolean
   backgroundEnabled: boolean
 }
 
 export interface McpBridges {
-  listConfigs(): readonly McpBridgeConfig[]
+  listConfigs(): readonly PublicBridge[]
+  ready(): Promise<void>
+  isCurrent(id: string, revision: number): boolean
   isActive(id: string): boolean
   discoverAll(): Promise<BridgeToolSet[]>
-  callTool(bridgeId: string, toolName: string, args: unknown, signal?: AbortSignal): Promise<RawMcpCallResult>
+  callTool(bridgeId: string, toolName: string, args: unknown, signal?: AbortSignal, revision?: number): Promise<RawMcpCallResult>
   backgroundSnapshot(): Promise<ExternalContextSnapshot | null>
   backgroundSummary(): Promise<string>
   statuses(): BridgeRuntimeStatus[]
-  onReload(listener: () => void): () => void
+  onReload(listener: () => void | Promise<void>): () => void
 }
 
 const BRIDGE_ID_RE = /^[A-Za-z0-9_-]{1,32}$/
@@ -182,21 +183,10 @@ function normalizeBackgroundConfig(raw: unknown): BridgeBackgroundConfig | undef
   return { enabled, ttlSeconds, calls }
 }
 
-export function normalizeBridgeConfig(raw: unknown): McpBridgeConfig | null {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
-  const r = raw as Record<string, unknown>
+function bridgeOptions(r: Record<string, unknown>) {
   const id = typeof r.id === 'string' ? r.id.trim() : ''
-  const url = typeof r.url === 'string' ? r.url.trim() : ''
-  if (!BRIDGE_ID_RE.test(id)) return null
-  if (!/^https?:\/\/\S+$/i.test(url)) return null
-  const scope: BridgeScope = r.scope === 'owner-private' ? 'owner-private' : 'all'
+  if (!BRIDGE_ID_RE.test(id)) throw Error('外部工具编号无效。')
   const enabled = r.enabled !== false
-  const headers: Record<string, string> = {}
-  if (r.headers && typeof r.headers === 'object' && !Array.isArray(r.headers)) {
-    for (const [k, v] of Object.entries(r.headers as Record<string, unknown>)) {
-      if (typeof v === 'string' && k.trim()) headers[k.trim()] = v
-    }
-  }
   const toStringList = (value: unknown) =>
     Array.isArray(value) ? [...new Set(value.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => x.trim()))] : undefined
   const allowTools = toStringList(r.allowTools)
@@ -207,13 +197,12 @@ export function normalizeBridgeConfig(raw: unknown): McpBridgeConfig | null {
   const tlsPinSha256 = typeof r.tlsPinSha256 === 'string' && parseSha256Pin(r.tlsPinSha256)
     ? r.tlsPinSha256.trim()
     : undefined
-  // Owner-private interactive bridges are strictly forbidden from background polling.
-  const background = scope === 'all' ? normalizeBackgroundConfig(r.background) : undefined
+  const background = normalizeBackgroundConfig(r.background)
+  // The old host ignored this switch entirely for private bridges.
+  if (background && r.scope === 'owner-private') background.enabled = false
   return {
     id,
-    url,
-    ...(Object.keys(headers).length ? { headers } : {}),
-    scope,
+    scope: 'all' as const,
     enabled,
     ...(allowTools?.length ? { allowTools } : {}),
     ...(denyTools?.length ? { denyTools } : {}),
@@ -221,6 +210,30 @@ export function normalizeBridgeConfig(raw: unknown): McpBridgeConfig | null {
     ...(tlsPinSha256 ? { tlsPinSha256 } : {}),
     ...(background ? { background } : {}),
   }
+}
+
+function parseHeaders(value: unknown) {
+  if (value === undefined) return
+  if (!value || typeof value !== 'object' || Array.isArray(value) ||
+      Object.entries(value).some(([key, v]) => !key.trim() || typeof v !== 'string')) {
+    throw Error('外部工具请求头应为 JSON 对象，各项值须为字符串。')
+  }
+  return value as Record<string, string>
+}
+
+function bridgeUrl(value: unknown) {
+  if (typeof value !== 'string' || !/^https?:\/\/\S+$/i.test(value.trim())) throw Error('外部工具地址无效。')
+  safeBridgeAddress(value.trim())
+  return value.trim()
+}
+
+export function normalizeBridgeConfig(raw: unknown): McpBridgeConfig | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const r = raw as Record<string, unknown>
+  try {
+    const headers = parseHeaders(r.headers)
+    return { ...bridgeOptions(r), url: bridgeUrl(r.url), ...(headers ? { headers } : {}) }
+  } catch { return null }
 }
 
 export function normalizeBridges(raw: unknown): McpBridgeConfig[] {
@@ -462,115 +475,194 @@ export function postWithPinnedTls(
 }
 
 interface BridgeClientState {
+  revision: number
+  connection?: McpBridgeConfig
   sessionId?: string
+  initializing?: Promise<string | undefined>
   tools?: RemoteMcpTool[]
+  discovering?: Promise<RemoteMcpTool[]>
   lastError?: string
   retryAfter: number
   bgCache?: { fetchedAt: number; items: BackgroundContextItem[] }
+  polling?: Promise<BackgroundContextItem[]>
+}
+
+class RpcError extends Error {}
+const retryMessage = '外部工具连接或授权已变更，请重新查看工具参数后重试。'
+function failed(text: string): RawMcpCallResult {
+  return { isError: true, content: [{ type: 'text', text }] }
 }
 
 export class StreamableMcpClient {
   private readonly states = new Map<string, BridgeClientState>()
+  // A URL reference may move independently of the header reference between two calls.
+  private readonly headerTargets = new Map<string, {
+    ref: string; url: string; pin?: string; headers: Record<string, string>
+  }>()
   private reqCounter = 0
+  private revision = 0
 
   constructor(
-    private readonly getConfigs: () => readonly McpBridgeConfig[],
+    private readonly getConfigs: () => readonly (SavedBridge | McpBridgeConfig)[],
     private readonly log: (message: string) => void,
     private readonly fetchImpl: typeof fetch = fetch,
     private readonly now: () => number = () => Date.now(),
+    private readonly store?: CredentialStore,
   ) {}
 
-  reset(): void {
-    this.states.clear()
+  reset(id?: string) {
+    if (id === undefined) this.states.clear()
+    else this.states.delete(id)
+    for (const [key, target] of this.headerTargets) {
+      if (!this.getConfigs().some(b => b.id === key && 'headersRef' in b && b.headersRef === target.ref)) {
+        this.headerTargets.delete(key)
+      }
+    }
   }
 
-  private stateOf(id: string): BridgeClientState {
-    let st = this.states.get(id)
-    if (!st) {
-      st = { retryAfter: 0 }
-      this.states.set(id, st)
+  isCurrent(id: string, revision: number) {
+    return this.states.get(id)?.revision === revision
+  }
+
+  private newState(id: string): BridgeClientState {
+    const state = { revision: ++this.revision, retryAfter: 0 }
+    this.states.set(id, state)
+    return state
+  }
+
+  // A state belongs to one actual connection. Old async continuations can only mutate
+  // their own detached state, even if the bridge and both reference names are reused.
+  private async authorize(id: string) {
+    const saved = this.getConfigs().find(b => b.id === id && b.enabled)
+    if (!saved) {
+      this.reset(id)
+      return
     }
-    return st
+    let state = this.states.get(id) ?? this.newState(id)
+    let connection: McpBridgeConfig
+    try {
+      const { urlRef, headersRef, ...options } = saved as SavedBridge
+      const { url, headers } = this.store
+        ? await resolveBridgeCredentials(this.store, saved)
+        : saved as McpBridgeConfig
+      if (this.states.get(id) !== state) return
+      if (headersRef && headers) {
+        const prior = this.headerTargets.get(id)
+        if (prior?.ref === headersRef && (prior.url !== url || prior.pin !== options.tlsPinSha256) &&
+            isDeepStrictEqual(prior.headers, headers)) {
+          throw Error('连接地址或证书已更改，请替换或清除认证请求头。')
+        }
+        this.headerTargets.set(id, { ref: headersRef, url, pin: options.tlsPinSha256, headers })
+      }
+      connection = { ...options, url, headers }
+    } catch (error) {
+      if (this.states.get(id) === state) {
+        const reason = (error as Error).message
+        if (state.connection) state = this.newState(id)
+        state.lastError = reason
+      }
+      return
+    }
+    if (state.connection && !isDeepStrictEqual(state.connection, connection)) state = this.newState(id)
+    if (!state.connection) {
+      state.connection = connection
+      state.lastError = undefined
+    }
+    return state
+  }
+
+  private async check(state: BridgeClientState) {
+    const id = state.connection!.id
+    if (this.states.get(id) !== state || await this.authorize(id) !== state) throw new RpcError(retryMessage)
   }
 
   private async rpc(
-    bridge: McpBridgeConfig,
+    state: BridgeClientState,
     method: string,
     params: Record<string, unknown> | undefined,
     options: { notification?: boolean; signal?: AbortSignal; sessionId?: string; timeoutMs?: number } = {},
   ): Promise<{ result?: Record<string, unknown>; sessionId?: string }> {
-    const controller = new AbortController()
-    const budget = options.timeoutMs ?? bridge.timeoutMs ?? DEFAULT_TIMEOUT_MS
-    const timeout = setTimeout(() => controller.abort(new Error('MCP request timed out')), budget)
-    const onAbort = () => controller.abort(options.signal?.reason)
-    options.signal?.addEventListener('abort', onAbort, { once: true })
+    const bridge = state.connection!
+    await this.check(state)
+    if (this.states.get(bridge.id) !== state) throw new RpcError(retryMessage)
+    const timeout = AbortSignal.timeout(options.timeoutMs ?? bridge.timeoutMs ?? DEFAULT_TIMEOUT_MS)
+    const signal = options.signal ? AbortSignal.any([timeout, options.signal]) : timeout
     try {
+      signal.throwIfAborted()
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
         Accept: 'application/json, text/event-stream',
-        ...(bridge.headers ?? {}),
+        ...bridge.headers,
+      }
+      const url = new URL(bridge.url)
+      if (url.username || url.password) {
+        if (!Object.keys(headers).some(key => key.toLowerCase() === 'authorization')) {
+          const auth = decodeURIComponent(url.username) + ':' + decodeURIComponent(url.password)
+          headers.Authorization = 'Basic ' + Buffer.from(auth).toString('base64')
+        }
+        url.username = url.password = ''
       }
       if (options.sessionId) headers['Mcp-Session-Id'] = options.sessionId
-      const payload = options.notification
-        ? { jsonrpc: '2.0', method, ...(params ? { params } : {}) }
-        : { jsonrpc: '2.0', id: ++this.reqCounter, method, ...(params ? { params } : {}) }
-      const bodyStr = JSON.stringify(payload)
-
+      const body = JSON.stringify({
+        jsonrpc: '2.0', ...(!options.notification ? { id: ++this.reqCounter } : {}), method, params,
+      })
       const response: HttpPostResult = bridge.tlsPinSha256
-        ? await postWithPinnedTls(bridge.url, headers, bodyStr, bridge.tlsPinSha256, controller.signal)
-        : await this.fetchImpl(bridge.url, {
-          method: 'POST',
-          headers,
-          body: bodyStr,
-          signal: controller.signal,
-        })
-
-      const returnedSession = response.headers.get('mcp-session-id') ?? options.sessionId
-      if (options.notification && (response.status === 200 || response.status === 202 || response.status === 204)) {
-        return { sessionId: returnedSession }
-      }
+        ? await postWithPinnedTls(url.href, headers, body, bridge.tlsPinSha256, signal)
+        : await this.fetchImpl(url.href, { method: 'POST', headers, body, signal, redirect: 'error' })
       if (!response.ok) {
-        const text = await response.text().catch(() => '')
-        throw new Error(`HTTP ${response.status}${text ? ': ' + text.slice(0, 160) : ''}`)
+        if (response instanceof Response) await response.body?.cancel()
+        const reason = method + ' HTTP ' + response.status
+        if ((response.status === 401 || response.status === 403) && this.states.get(bridge.id) === state) {
+          const rejected = this.newState(bridge.id)
+          rejected.connection = bridge
+          rejected.lastError = reason
+        }
+        throw new RpcError(reason)
       }
-      const json = await parseStreamableMcpBody(response)
-      if (json.error && typeof json.error === 'object') {
-        const errObj = json.error as { message?: string; code?: number }
-        throw new Error(errObj.message || `MCP error ${errObj.code ?? 'unknown'}`)
-      }
+      const sessionId = response.headers.get('mcp-session-id') ?? options.sessionId
+      const json = options.notification ? {} : await parseStreamableMcpBody(response)
+      if (json.error) throw new RpcError(method + ' 远端请求失败。')
       const result = (json.result && typeof json.result === 'object' ? json.result : {}) as Record<string, unknown>
-      return { result, sessionId: returnedSession }
+      return { result, sessionId }
+    } catch (error) {
+      if (error instanceof RpcError) throw error
+      throw new RpcError(method + (signal.aborted ? ' 请求超时或已取消。' : ' 连接失败或响应格式无效，请检查地址与证书。'))
     } finally {
-      clearTimeout(timeout)
-      options.signal?.removeEventListener('abort', onAbort)
+      if (this.states.get(bridge.id) === state) await this.check(state)
     }
   }
 
-  private async ensureInitialized(bridge: McpBridgeConfig, signal?: AbortSignal, timeoutMs?: number): Promise<string | undefined> {
-    const st = this.stateOf(bridge.id)
-    if (st.sessionId) return st.sessionId
-    const { sessionId } = await this.rpc(
-      bridge,
-      'initialize',
-      {
-        protocolVersion: MCP_PROTOCOL_VERSION,
-        capabilities: {},
-        clientInfo: { name: 'dsh-kin-mcp-bridge', version: '0.1.0' },
-      },
-      { signal, timeoutMs },
-    )
-    st.sessionId = sessionId
-    await this.rpc(bridge, 'notifications/initialized', undefined, { notification: true, signal, sessionId, timeoutMs }).catch(() => {})
-    return st.sessionId
+  private async ensureInitialized(state: BridgeClientState, signal?: AbortSignal, timeoutMs?: number) {
+    if (state.sessionId) return state.sessionId
+    if (state.initializing) return state.initializing
+    const task = this.rpc(state, 'initialize', {
+      protocolVersion: MCP_PROTOCOL_VERSION, capabilities: {},
+      clientInfo: { name: 'dsh-kin-mcp-bridge', version: '0.1.0' },
+    }, { signal, timeoutMs }).then(async ({ sessionId }) => {
+      await this.rpc(state, 'notifications/initialized', undefined, { notification: true, signal, sessionId, timeoutMs })
+      state.sessionId = sessionId
+      return sessionId
+    }).finally(() => { if (state.initializing === task) state.initializing = undefined })
+    state.initializing = task
+    return task
   }
 
-  async discoverBridge(bridge: McpBridgeConfig, force = false): Promise<RemoteMcpTool[]> {
-    const st = this.stateOf(bridge.id)
-    if (!force && st.tools) return st.tools
-    if (!force && st.retryAfter && this.now() < st.retryAfter) return []
+  private async discover(state: BridgeClientState, force: boolean): Promise<RemoteMcpTool[]> {
+    if (state.discovering) return state.discovering
+    if (!force && state.tools) return state.tools
+    if (!force && this.now() < state.retryAfter) return []
+    const task = this.listTools(state).finally(() => {
+      if (state.discovering === task) state.discovering = undefined
+    })
+    state.discovering = task
+    return task
+  }
+
+  private async listTools(st: BridgeClientState): Promise<RemoteMcpTool[]> {
+    const bridge = st.connection!
     try {
-      const sessionId = await this.ensureInitialized(bridge)
-      const { result } = await this.rpc(bridge, 'tools/list', {}, { sessionId })
+      const sessionId = await this.ensureInitialized(st)
+      const { result } = await this.rpc(st, 'tools/list', {}, { sessionId })
       const rawTools = Array.isArray(result?.tools) ? result.tools : []
       const parsed: RemoteMcpTool[] = []
       for (const item of rawTools) {
@@ -587,6 +679,7 @@ export class StreamableMcpClient {
         })
       }
       const filtered = filterBridgeTools(parsed, bridge)
+      if (st.tools && !isDeepStrictEqual(st.tools, filtered)) st.revision = ++this.revision
       st.tools = filtered
       st.lastError = undefined
       st.retryAfter = 0
@@ -600,186 +693,307 @@ export class StreamableMcpClient {
     }
   }
 
-  async discoverAll(force = false): Promise<BridgeToolSet[]> {
-    const active = this.getConfigs().filter((b) => b.enabled)
-    const results = await Promise.all(
-      active.map(async (bridge) => ({
-        bridge,
-        tools: await this.discoverBridge(bridge, force),
-      })),
-    )
-    return results.filter((entry) => entry.tools.length > 0)
+  async discoverBridge(bridge: McpBridgeConfig, force = false) {
+    const state = await this.authorize(bridge.id)
+    if (!state) return []
+    const tools = await this.discover(state, force)
+    return await this.authorize(bridge.id) === state ? tools : []
   }
 
-  async callTool(bridgeId: string, toolName: string, args: unknown, signal?: AbortSignal, timeoutMs?: number): Promise<RawMcpCallResult> {
-    const bridge = this.getConfigs().find((b) => b.id === bridgeId && b.enabled)
-    if (!bridge) {
-      return { content: [{ type: 'text', text: `外部工具服务 ${bridgeId} 未启用或不存在。` }], isError: true }
+  async discoverAll(force = false): Promise<BridgeToolSet[]> {
+    const active = this.getConfigs().filter(b => b.enabled)
+    const results = await Promise.all(active.map(async ({ id }) => {
+      const state = await this.authorize(id)
+      if (!state) return
+      const tools = await this.discover(state, force)
+      return { id, state, tools }
+    }))
+    const sets = await Promise.all(results.map(async result => {
+      if (!result?.tools.length || await this.authorize(result.id) !== result.state) return
+      return { bridge: this.publicConfig(result.state.connection!), revision: result.state.revision, tools: result.tools }
+    }))
+    return sets.filter((set): set is BridgeToolSet => !!set && this.isCurrent(set.bridge.id, set.revision))
+  }
+
+  async callTool(bridgeId: string, toolName: string, args: unknown, signal?: AbortSignal, timeoutMs?: number, revision?: number): Promise<RawMcpCallResult> {
+    const state = await this.authorize(bridgeId)
+    if (revision !== undefined && state?.revision !== revision) return failed(retryMessage)
+    if (!state) return failed(this.states.get(bridgeId)?.lastError ?? '外部工具服务未启用或不存在。')
+    const bridge = state.connection!
+    if ((bridge.allowTools?.length && !bridge.allowTools.includes(toolName)) || bridge.denyTools?.includes(toolName)) {
+      return failed('此工具未获授权。')
     }
-    const invoke = async (): Promise<RawMcpCallResult> => {
-      const sessionId = await this.ensureInitialized(bridge, signal, timeoutMs)
-      const { result } = await this.rpc(
-        bridge,
-        'tools/call',
-        { name: toolName, arguments: args && typeof args === 'object' ? args : {} },
-        { signal, sessionId, timeoutMs },
-      )
-      const blocks = Array.isArray(result?.content)
-        ? (result.content as RawMcpCallResult['content'])
-        : []
-      const st = this.stateOf(bridge.id)
-      st.lastError = undefined
-      return {
-        content: blocks.length ? blocks : [{ type: 'text', text: '调用完成，无返回内容。' }],
-        ...(result?.isError === true ? { isError: true } : {}),
-      }
-    }
-    try {
-      return await invoke()
-    } catch (firstError) {
-      const st = this.stateOf(bridge.id)
-      st.sessionId = undefined
-      if (signal?.aborted) {
-        return { content: [{ type: 'text', text: `外部工具调用已取消：${(firstError as Error).message}` }], isError: true }
-      }
+    for (let attempt = 0; ; attempt++) {
       try {
-        return await invoke()
-      } catch (secondError) {
-        st.lastError = (secondError as Error).message
-        return {
-          content: [{ type: 'text', text: `外部工具服务 ${bridge.id} 暂时不可达：${st.lastError}` }],
-          isError: true,
+        const sessionId = await this.ensureInitialized(state, signal, timeoutMs)
+        const { result } = await this.rpc(state, 'tools/call', {
+          name: toolName, arguments: args && typeof args === 'object' ? args : {},
+        }, { signal, sessionId, timeoutMs })
+        if (!this.isCurrent(bridgeId, state.revision)) return failed(retryMessage)
+        if (result?.isError === true) return failed('外部工具执行失败，请检查参数与授权。')
+        state.lastError = undefined
+        const content = Array.isArray(result?.content) ? result.content as RawMcpCallResult['content'] : []
+        return { content: content.length ? content : [{ type: 'text', text: '调用完成，无返回内容。' }] }
+      } catch (error) {
+        if (!this.isCurrent(bridgeId, state.revision)) {
+          return failed(this.states.get(bridgeId)?.lastError ?? retryMessage)
+        }
+        state.sessionId = undefined
+        if (signal?.aborted) return failed('外部工具调用已取消。')
+        if (attempt) {
+          state.lastError = (error as Error).message
+          return failed('外部工具服务暂时不可达。' + state.lastError)
         }
       }
     }
   }
 
-  /** Fetch & cache compact read-only background context across eligible `scope: "all"` bridges. */
+  private async poll(state: BridgeClientState, nowMs: number, softTimeoutMs: number) {
+    const bridge = state.connection!
+    const bg = bridge.background!
+    const fetchedIso = new Date(nowMs).toISOString()
+    const perCallTimeout = Math.min(softTimeoutMs, bridge.timeoutMs ?? DEFAULT_TIMEOUT_MS)
+    const results = await Promise.all(bg.calls.map(async spec => {
+      const callArgs = { ...spec.args }
+      if (spec.dateWindow) {
+        const lookback = spec.dateWindow.lookbackDays ?? 1
+        callArgs[spec.dateWindow.startKey] = formatLocalDate(nowMs - lookback * 86_400_000)
+        callArgs[spec.dateWindow.endKey] = formatLocalDate(nowMs)
+      }
+      const res = await this.callTool(bridge.id, spec.tool, callArgs, undefined, perCallTimeout, state.revision)
+      if (res.isError) return
+      const rawText = res.content.flatMap(b => b?.type === 'text' && typeof b.text === 'string' ? [b.text] : []).join('\n')
+      const text = compactExternalText(rawText, spec)
+      if (text) return { bridge: bridge.id, label: spec.label, text, fetched_at: fetchedIso }
+    }))
+    if (await this.authorize(bridge.id) !== state) return []
+    const fresh = results.filter((item): item is BackgroundContextItem => !!item)
+    if (fresh.length) {
+      state.bgCache = { fetchedAt: nowMs, items: fresh }
+      return fresh
+    }
+    return state.bgCache && nowMs - state.bgCache.fetchedAt <= BG_STALE_MAX_MS ? state.bgCache.items : []
+  }
+
   async backgroundSnapshot(softTimeoutMs = BG_SOFT_TIMEOUT_MS): Promise<ExternalContextSnapshot | null> {
     const nowMs = this.now()
-    const eligible = this.getConfigs().filter(
-      (b) => b.enabled && b.scope === 'all' && b.background?.enabled && b.background.calls.length > 0,
-    )
-    if (!eligible.length) return null
+    const eligible = this.getConfigs().filter(b => b.enabled && b.background?.enabled && b.background.calls.length)
+    const results = await Promise.all(eligible.map(async ({ id }) => {
+      const state = await this.authorize(id)
+      const bg = state?.connection?.background
+      if (!state || !bg?.enabled) return
+      const ttlMs = (bg.ttlSeconds ?? DEFAULT_BG_TTL_SEC) * 1000
+      if (state.bgCache && nowMs - state.bgCache.fetchedAt < ttlMs) return { id, state, items: state.bgCache.items }
+      if (!state.polling) {
+        const task = this.poll(state, nowMs, softTimeoutMs).finally(() => {
+          if (state.polling === task) state.polling = undefined
+        })
+        state.polling = task
+      }
+      return { id, state, items: await state.polling }
+    }))
+    const current = await Promise.all(results.map(async result =>
+      result && await this.authorize(result.id) === result.state ? result : undefined))
+    const items = current.flatMap(r => r && this.isCurrent(r.id, r.state.revision) ? r.items : []).slice(0, 8)
+    return items.length ? { captured_at: new Date(nowMs).toISOString(), items } : null
+  }
 
-    const allItems = await Promise.all(
-      eligible.map(async (bridge): Promise<BackgroundContextItem[]> => {
-        const bg = bridge.background!
-        const ttlMs = (bg.ttlSeconds ?? DEFAULT_BG_TTL_SEC) * 1_000
-        const st = this.stateOf(bridge.id)
-        if (st.bgCache && nowMs - st.bgCache.fetchedAt < ttlMs) {
-          return st.bgCache.items
-        }
-        const fetchedIso = new Date(nowMs).toISOString()
-        const perCallTimeout = Math.min(softTimeoutMs, bridge.timeoutMs ?? DEFAULT_TIMEOUT_MS)
-        const results = await Promise.all(
-          bg.calls.map(async (spec): Promise<BackgroundContextItem | null> => {
-            const callArgs: Record<string, unknown> = { ...(spec.args ?? {}) }
-            if (spec.dateWindow) {
-              const lookback = spec.dateWindow.lookbackDays ?? 1
-              callArgs[spec.dateWindow.startKey] = formatLocalDate(nowMs - lookback * 86_400_000)
-              callArgs[spec.dateWindow.endKey] = formatLocalDate(nowMs)
-            }
-            const res = await this.callTool(bridge.id, spec.tool, callArgs, undefined, perCallTimeout)
-            if (res.isError) return null
-            const rawText = res.content.map((b) => (b.type === 'text' && typeof b.text === 'string' ? b.text : '')).filter(Boolean).join('\n')
-            const compact = compactExternalText(rawText, { compactJson: spec.compactJson, maxChars: spec.maxChars })
-            if (!compact) return null
-            return { bridge: bridge.id, label: spec.label, text: compact, fetched_at: fetchedIso }
-          }),
-        )
-        const fresh = results.filter((x): x is BackgroundContextItem => x !== null)
-        if (fresh.length > 0) {
-          st.bgCache = { fetchedAt: nowMs, items: fresh }
-          return fresh
-        }
-        if (st.bgCache && nowMs - st.bgCache.fetchedAt <= BG_STALE_MAX_MS) {
-          return st.bgCache.items
-        }
-        return []
-      }),
-    )
+  private publicConfig(saved: SavedBridge | McpBridgeConfig): PublicBridge {
+    const { urlRef, headersRef, headers, url, ...rest } = saved as SavedBridge & McpBridgeConfig
+    const connection = this.states.get(saved.id)?.connection
+    const target = connection?.url ?? url
+    return {
+      ...rest, url: target ? safeBridgeAddress(target) : '', hasUrl: !!(url || urlRef),
+      hasHeaders: !!headersRef || !!(headers && Object.keys(headers).length),
+    }
+  }
 
-    const items = allItems.flat().slice(0, 8)
-    if (!items.length) return null
-    return { captured_at: new Date(nowMs).toISOString(), items }
+  listConfigs() { return this.getConfigs().map(b => this.publicConfig(b)) }
+
+  async refreshStatus() {
+    await Promise.all(this.getConfigs().filter(b => b.enabled).map(b => this.authorize(b.id)))
+    return this.statuses()
   }
 
   statuses(): BridgeRuntimeStatus[] {
-    return this.getConfigs().map((bridge) => {
+    return this.listConfigs().map(bridge => {
       const st = this.states.get(bridge.id)
-      const toolNames = (st?.tools ?? []).map((t) => t.name)
+      const toolNames = (st?.tools ?? []).map(t => t.name)
       return {
-        id: bridge.id,
-        url: bridge.url,
-        scope: bridge.scope,
-        enabled: bridge.enabled,
+        id: bridge.id, url: bridge.url, scope: bridge.scope, enabled: bridge.enabled,
         connected: Boolean(st?.tools && !st?.lastError),
-        toolCount: toolNames.length,
-        toolNames,
+        toolCount: toolNames.length, toolNames,
         ...(st?.lastError ? { lastError: st.lastError } : {}),
-        hasHeaders: Boolean(bridge.headers && Object.keys(bridge.headers).length > 0),
+        hasUrl: bridge.hasUrl, hasHeaders: bridge.hasHeaders,
         pinnedTls: Boolean(bridge.tlsPinSha256),
-        backgroundEnabled: Boolean(bridge.scope === 'all' && bridge.background?.enabled),
+        backgroundEnabled: Boolean(bridge.enabled && bridge.background?.enabled),
       }
     })
   }
 }
 
-export function mcpBridges(host: Host) {
-  let configs = normalizeBridges(host.load<unknown>('mcp-bridges.json', []))
-  const listeners = new Set<() => void>()
-  const client = new StreamableMcpClient(() => configs, host.log)
-
-  const notifyReload = () => {
-    for (const listener of listeners) {
-      try { listener() } catch (error) { host.log('mcp-bridge reload listener failed: ' + (error as Error).message) }
+type BridgeInput = Record<string, unknown>
+function bridgeRows(raw: unknown): BridgeInput[] {
+  if (!Array.isArray(raw)) throw Error('外部工具配置应为列表。')
+  const seen = new Set<string>()
+  return raw.map(row => {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) throw Error('外部工具配置无效。')
+    const { id } = bridgeOptions(row)
+    if (seen.has(id)) throw Error('外部工具编号重复。')
+    seen.add(id)
+    if (('background' in row && (!row.background || typeof row.background !== 'object' ||
+          Array.isArray(row.background) || ('enabled' in row.background && typeof row.background.enabled !== 'boolean') ||
+          ('calls' in row.background && !Array.isArray(row.background.calls)))) ||
+        ('scope' in row && !['all', 'owner-private'].includes(row.scope)) ||
+        ('enabled' in row && typeof row.enabled !== 'boolean') ||
+        ('tlsPinSha256' in row && (typeof row.tlsPinSha256 !== 'string' || !parseSha256Pin(row.tlsPinSha256))) ||
+        ['allowTools', 'denyTools'].some(key => key in row && (!Array.isArray(row[key]) ||
+          row[key].some((name: unknown) => typeof name !== 'string' || !name.trim())))) {
+      throw Error('外部工具开关、证书或工具名单无效。')
     }
+    parseHeaders(row.headers)
+    return row
+  })
+}
+
+function readBridges(path: string) {
+  return readCredentialConfig(path, { rows: [] as (SavedBridge & { headers?: Record<string, string> })[], migrate: false }, raw => {
+    let migrate = false
+    const rows = bridgeRows(raw).map(row => {
+      const options = bridgeOptions(row)
+      const url = 'url' in row ? bridgeUrl(row.url) : undefined
+      const urlRef = 'urlRef' in row ? savedCredentialRef(row.urlRef) : undefined
+      const headersRef = 'headersRef' in row ? savedCredentialRef(row.headersRef) : undefined
+      const headers = parseHeaders(row.headers)
+      if ((url && urlRef) || (headers && headersRef) || (!url && !urlRef && (options.enabled || headers || headersRef))) throw Error()
+      const origin = url && safeBridgeAddress(url)
+      if (row.scope === 'owner-private' || headers || (url && url !== origin && url !== origin + '/')) {
+        migrate = true
+      }
+      return { ...options, url, urlRef, headers, headersRef }
+    })
+    return { rows, migrate }
+  })
+}
+
+export function mcpBridges(host: Host, memory?: Map<string, string>) {
+  const path = host.file('mcp-bridges.json')
+  const store = new CredentialStore(host.ctx, memory, host.log)
+  let configs: SavedBridge[] = []
+  const listeners = new Set<() => void | Promise<void>>()
+  const client = new StreamableMcpClient(() => configs, host.log, fetch, Date.now, store)
+  const commit = (next: SavedBridge[], id?: string) => {
+    configs = next
+    client.reset(id)
   }
+  const gate = credentialGate(async () => {
+    configs = []
+    const { rows, migrate } = readBridges(path)
+    if (!migrate) {
+      commit(rows)
+      await store.cleanupBridges(path, rows)
+      return
+    }
+    try {
+      await store.saveBridges(path, rows, async put => {
+        const next: SavedBridge[] = []
+        for (const { headers, ...row } of rows) {
+          if (row.url) {
+            const protectedRow = await protectBridgeCredentials(store, put, { ...row, headers }, row)
+            delete row.url
+            next.push({ ...row, ...protectedRow })
+          } else {
+            if (headers && Object.keys(headers).length) row.headersRef = await put(JSON.stringify(headers))
+            next.push(row)
+          }
+        }
+        return next
+      }, commit)
+    } catch { throw Error('外部工具凭据迁移未完成，请检查系统凭据库后重载。') }
+  })
+  void gate.ready().catch(error => host.log('mcp-bridge: ' + error.message))
 
   const service: McpBridges = {
-    listConfigs: () => configs,
-    isActive: (id) => configs.some((b) => b.id === id && b.enabled),
-    discoverAll: () => client.discoverAll(false),
-    callTool: (bridgeId, toolName, args, signal) => client.callTool(bridgeId, toolName, args, signal),
-    backgroundSnapshot: () => client.backgroundSnapshot(),
-    backgroundSummary: async () => renderExternalContextSummary(await client.backgroundSnapshot()),
+    ready: gate.ready,
+    listConfigs: () => client.listConfigs(),
+    isActive: id => configs.some(b => b.id === id && b.enabled),
+    isCurrent: (id, revision) => client.isCurrent(id, revision),
+    async discoverAll() { await gate.ready(); return client.discoverAll() },
+    async callTool(id, name, args, signal, revision) {
+      await gate.ready()
+      return client.callTool(id, name, args, signal, undefined, revision)
+    },
+    async backgroundSnapshot() {
+      try { await gate.ready() } catch { return null } // Loading already reports the configuration error.
+      return client.backgroundSnapshot()
+    },
+    backgroundSummary: async () => renderExternalContextSummary(await service.backgroundSnapshot()),
     statuses: () => client.statuses(),
     onReload(listener) {
       listeners.add(listener)
       return () => { listeners.delete(listener) }
     },
   }
-
   host.ctx.provide('kinMcpBridges', service)
+  const refresh = async () => {
+    if (!listeners.size) await service.discoverAll()
+    else await Promise.all([...listeners].map(listener => listener()))
+  }
+  host.ctx.on('credentials/reference-updated', ref => {
+    const changed = configs.filter(row => ref === row.urlRef || ref === row.headersRef)
+    for (const row of changed) client.reset(row.id)
+    if (changed.length) void refresh().catch(() => host.log('外部工具凭据更新后刷新失败。'))
+  })
+
+  async function edit(input: BridgeInput, previous: SavedBridge | undefined, put: (value: string) => Promise<string>) {
+    if ('urlRef' in input || 'headersRef' in input) throw Error('请直接输入地址和请求头。')
+    const options = bridgeOptions(input)
+    const action = input.urlAction
+    if (action !== undefined && action !== 'keep' && action !== 'replace' && action !== 'clear') throw Error('请选择地址操作。')
+    if (action === 'clear') return { ...options, enabled: false }
+    const credentials = await protectBridgeCredentials(store, put, {
+      id: options.id, tlsPinSha256: options.tlsPinSha256, urlAction: action,
+      url: action === 'keep' ? undefined : bridgeUrl(input.url),
+      headers: parseHeaders(input.headers), clearHeaders: input.clearHeaders === true,
+    }, previous)
+    return { ...options, ...credentials }
+  }
 
   host.route('/api/kin/mcp-bridges', {
-    GET: async () => ({ bridges: client.statuses() }),
-    POST: async (request) => {
-      const payload = await host.body<{ bridges?: unknown }>(request)
-      const incoming = normalizeBridges(payload.bridges)
-      const prevById = new Map(configs.map((b) => [b.id, b]))
-      configs = incoming.map((entry) => {
-        if (!entry.headers && prevById.get(entry.id)?.headers) {
-          return { ...entry, headers: prevById.get(entry.id)!.headers }
-        }
-        return entry
+    GET: async () => {
+      await gate.ready()
+      return { bridges: await client.refreshStatus() }
+    },
+    POST: async request => {
+      const payload = await host.body<{ bridges: unknown; bridge: unknown }>(request)
+      await gate.edit(async () => {
+        const single = payload.bridge !== undefined
+        const incoming = bridgeRows(single ? [payload.bridge] : payload.bridges)
+        const prev = new Map(configs.map(row => [row.id, row]))
+        const id = single ? bridgeOptions(incoming[0]).id : undefined
+        if (id && !prev.has(id)) throw Error('外部工具已移除，请刷新。')
+        await store.saveBridges(path, configs, async put => {
+          const result: SavedBridge[] = []
+          for (const row of incoming) {
+            const old = prev.get(bridgeOptions(row).id)
+            // The settings editor changes only the connection, preserving host-only options.
+            const input = single ? { ...bridgeOptions({ ...old }), ...row } : row
+            result.push(await edit(input, old, put))
+          }
+          return single ? configs.map(b => b.id === id ? result[0] : b) : result
+        }, next => commit(next, id))
       })
-      host.save('mcp-bridges.json', configs)
-      client.reset()
-      await client.discoverAll(true)
-      notifyReload()
+      await refresh()
       return { saved: true, bridges: client.statuses() }
     },
   })
-
   host.route('/api/kin/mcp-bridges/refresh', {
     POST: async () => {
-      configs = normalizeBridges(host.load<unknown>('mcp-bridges.json', []))
       client.reset()
-      await client.discoverAll(true)
-      notifyReload()
+      await gate.reload()
+      await refresh()
       return { refreshed: true, bridges: client.statuses() }
     },
   })
+  return service
 }

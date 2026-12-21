@@ -8,9 +8,10 @@ import sqlite3
 import tarfile
 import tempfile
 import uuid
+from contextlib import closing
 from pathlib import Path, PurePosixPath
 
-from .db import Conflict, dumps
+from .db import Conflict, _borrow_path, drain_path, dumps
 from .engine import Engine
 from .persona import approve_canon
 
@@ -86,16 +87,13 @@ def backup(engine, output: Path, *, include_archive: bool = False):
         snapshot = Path(temp)
         # SQLite's online backup in one step reads one consistent snapshot of the store.
         # Nothing takes the write lock: every other writer carries on meanwhile (S1-13).
-        source = sqlite3.connect(engine.db.path, timeout=30)
-        target = sqlite3.connect(snapshot / "memory.sqlite3")
-        try:
+        with (
+            _borrow_path(engine.db.path),
+            closing(sqlite3.connect(engine.db.path, timeout=30)) as source,
+            closing(sqlite3.connect(snapshot / "memory.sqlite3")) as target,
+        ):
             source.backup(target)
-        finally:
-            source.close()
-        try:
             blobs = _referenced_blobs(target)
-        finally:
-            target.close()
         (snapshot / "blobs").mkdir()
         for key in blobs:
             blob = engine.db.blobs / key
@@ -142,6 +140,7 @@ def restore(archive_path: Path, target: Path, *, persona_approval=None):
         raise Conflict("Restore requires an empty isolated target")
     target.parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix=".memorypalace-restore-", dir=target.parent))
+    stage_db = stage / "memory.sqlite3"
     try:
         with tarfile.open(archive_path) as archive:
             for member in archive.getmembers():
@@ -204,7 +203,7 @@ def restore(archive_path: Path, target: Path, *, persona_approval=None):
             except ValueError:
                 raise ValueError("Persona contract needs host review") from None
             persona = approve_canon(canon, persona_approval)["version"]
-        with sqlite3.connect((stage / "memory.sqlite3").as_uri() + "?mode=ro", uri=True) as conn:
+        with closing(sqlite3.connect(stage_db.as_uri() + "?mode=ro", uri=True)) as conn:
             if conn.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                 raise ValueError("Backup database is corrupt")
             tables = {
@@ -232,6 +231,10 @@ def restore(archive_path: Path, target: Path, *, persona_approval=None):
         # previous restore's jobs as complete, and they would not run again under their keys.
         stamp = uuid.uuid4().hex
         with engine.db.connect(write=True) as conn:
+            if (stage / "archive").is_dir():
+                from kin_mind.history_compaction import relocate_backups
+
+                relocate_backups(conn, target, manifest["files"])
             conn.execute(
                 "UPDATE jobs SET state='pending',owner=NULL,lease_until=NULL WHERE state='running'"
             )
@@ -241,14 +244,16 @@ def restore(archive_path: Path, target: Path, *, persona_approval=None):
             )
             embeddings = requeue_embeddings(engine, conn, stamp)
         engine.enqueue("rebuild", {}, f"restore-rebuild:{stamp}")
-        if target.exists():
-            if not target.is_dir() or any(target.iterdir()):
-                raise Conflict("Restore target became nonempty")
-            target.rmdir()
-        stage.rename(target)
+        with drain_path(stage_db), drain_path(target / "memory.sqlite3"):
+            if target.exists():
+                if target.is_symlink() or not target.is_dir() or any(target.iterdir()):
+                    raise Conflict("Restore target became nonempty")
+                target.rmdir()
+            stage.rename(target)
     finally:
         if stage.exists():
-            shutil.rmtree(stage)
+            with drain_path(stage_db):
+                shutil.rmtree(stage)
     return {
         "path": str(target),
         "status": "restored",

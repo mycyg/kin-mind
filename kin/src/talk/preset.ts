@@ -79,12 +79,15 @@ export function fillCurrentSource(toolName: string, args: unknown, currentSource
 
 // Each later note, delivery or nested result can have different evidence from its parent.
 function protectResult(text: string, store: SensitiveRefStore, fallback: string[]): string {
+  const protect = (value: string, ids: string[]) => store.put(value, ids, 'chat-tool', {
+    sensitiveSourceIds: ids.filter(id => store.isSensitive([id])),
+  })
   const provenance = new Set(['source_ids', 'rests_on', 'evidence_ids', 'input_source_ids', 'source_id'])
   function walk(value: unknown, inherited: string[]): unknown {
     if (Array.isArray(value)) return value.map(item => walk(item, inherited))
     if (!value || typeof value !== 'object') {
       return typeof value === 'string' && value && store.isSensitive(inherited)
-        ? store.put(value, inherited, 'chat-tool') : value
+        ? protect(value, inherited) : value
     }
     const entries = Object.entries(value)
     const own = entries.flatMap(([key, data]) => provenance.has(key)
@@ -96,7 +99,7 @@ function protectResult(text: string, store: SensitiveRefStore, fallback: string[
   }
   let result: unknown
   try { result = JSON.parse(text) } catch {
-    return store.isSensitive(fallback) ? store.put(text, fallback, 'chat-tool') : text
+    return store.isSensitive(fallback) ? protect(text, fallback) : text
   }
   return JSON.stringify(walk(result, fallback))
 }
@@ -151,7 +154,32 @@ export async function apply(ctx: Context) {
 
   // Messages she chose to answer together with whatever is said next, with why, by conversation: this preset
   // serves all of her sessions, and what waits in one is not another's to take.
-  const merging = new Map<string, { id: string; reason: string }[]>()
+  const merging = new Map<string, { id: string; reason: string; reason_evidence_ids: string[] }[]>()
+  const revoked = (ids: string[]) => ids.some(id => kin.erased?.has(id)) || kin.sensitiveRefs?.isErased(ids)
+  const unsubscribe = kin.onForgot?.(ids => {
+    const gone = new Set(ids)
+    for (const [session, rows] of merging) {
+      const kept = rows.filter(row => !row.reason_evidence_ids.some(id => gone.has(id)))
+      if (kept.length) merging.set(session, kept)
+      else merging.delete(session)
+    }
+  })
+  if (unsubscribe) ctx.effect?.(() => unsubscribe, 'pending reply merges')
+  function decision(session: string, heardInputs: ReturnType<typeof heard>, reason: string) {
+    const target = kin.replyTargets.get(session)
+    // A new message can arrive while the model is thinking. It belongs to the next step.
+    const inputs = target?.inputId ? heardInputs.slice(0, heardInputs.findIndex(i => i.id === target.inputId) + 1) : heardInputs
+    const resolved = kin.sensitiveRefs?.resolveText(reason)
+    const ids = [...new Set([...inputs.map(i => i.id), ...target?.sourceIds ?? [],
+      ...kin.sensitiveSourceIds?.get(session) ?? [], ...resolved?.hydratedSourceIds ?? []])]
+    if (resolved?.hadErased || revoked(ids)) return
+    return { inputs, reason: resolved?.text ?? reason, reason_evidence_ids: ids }
+  }
+  const merge = async (id: string, into: string, reason: string, ids: string[], view: ReturnType<typeof viewOf>) => {
+    if (revoked([...ids, into])) return
+    await kin.mind.call('reply-choice', { input_id: id, action: 'merged', merged_into: into, reason, reason_evidence_ids: ids, ...view })
+      .catch(warn('merged input reply-choice skipped'))
+  }
 
   // Whether, and when, to answer what was just said is hers: Core keeps the choice (habits.py) and says
   // whether the owner has left it to her. A reply held back ends her turn without words.
@@ -165,36 +193,53 @@ export async function apply(ctx: Context) {
       minutes: { type: 'integer', description: 'later：多少分钟后再回' },
     },
     output: text,
-    async execute({ choice, reason, minutes }, exec) {
+    async execute({ choice, reason: explanation, minutes }, exec) {
       const session = exec.agent!.session
-      const inputs = heard(exec.agent!)
-      const input = inputs.at(-1)
-      if (!input) {
+      const choiceStep = decision(session.id, heard(exec.agent!, ctx.get?.('attachments')), explanation)
+      const input = choiceStep?.inputs.at(-1)
+      if (!choiceStep || !input) {
         exec.concludeTurn()
         return '好。'
       }
+      const { inputs, reason, reason_evidence_ids } = choiceStep
       if (choice === 'merge') {
-        merging.set(session.id, [...(merging.get(session.id) ?? []), ...inputs.map(({ id }) => ({ id, reason }))])
+        merging.set(session.id, [...(merging.get(session.id) ?? []), ...inputs.map(({ id }) => ({ id, reason, reason_evidence_ids }))])
         exec.concludeTurn()
         return '好，等下一句。'
       }
       const action = choice === 'later' ? 'defer' : 'silent'
       const view = viewOf(session.id)
       const answer = await kin.mind.call('reply-choice', {
-        input_id: input.id, action, reason, ...(choice === 'later' && minutes ? { retry_after_seconds: minutes * 60 } : {}), ...view,
+        input_id: input.id, action, reason, reason_evidence_ids, ...(choice === 'later' && minutes ? { retry_after_seconds: minutes * 60 } : {}), ...view,
       }).catch((error: Error) => ({ refused: error.message }))
+      // Replay keeps Core's original evidence even if this step has since seen other sources.
+      const evidence: string[] = answer.reason_evidence_ids ?? reason_evidence_ids
+      if (revoked([input.id, answer.source_id, ...evidence])) {
+        exec.concludeTurn()
+        if (answer.desire_id) {
+          const { state } = await kin.mind.call('read', { projection: 'page', ...view })
+          if (state.desires.some((wish: { id: string; status: string }) =>
+            wish.id === answer.desire_id && ['wanted', 'waiting'].includes(wish.status))) {
+            const done = await kin.mind.call('chat-tool', { name: 'manage_desire', arguments: { request: {
+              command_id: 'reply-withdrawn:' + answer.desire_id, agent_version: state.agent_version, expected_revision: state.revision,
+              action: 'abandon', desire_id: answer.desire_id, subjective: true, reason: '这条延迟回复的来源已撤回',
+            } }, ...view })
+            if (done.isError) throw new Error(done.content[0].text)
+          }
+        }
+        return '来源已撤回。'
+      }
       if ('refused' in answer) return `没能这样做（${answer.refused}），这条还是回吧。`
       // Persist the held reply BEFORE merging earlier inputs so a partial merge failure never orphans Core's defer desire.
       if (action === 'defer') {
         kinTalk.hold({
           inputId: input.id, sessionId: session.id, text: input.text, sourceId: answer.source_id, desireId: answer.desire_id,
-          reason, at: answer.at, due: answer.retry_at,
+          reason, reasonEvidenceIds: evidence, at: answer.at, due: answer.retry_at,
         })
       }
       // Several messages in this turn: best-effort merge earlier ones with the last.
       for (const { id } of inputs.slice(0, -1)) {
-        await kin.mind.call('reply-choice', { input_id: id, action: 'merged', merged_into: input.id, reason, ...view })
-          .catch(warn('merged input reply-choice skipped'))
+        await merge(id, input.id, reason, evidence, view)
       }
       exec.concludeTurn()
       return action === 'defer' ? '好，晚点再回。' : '好，这次不回。'
@@ -209,14 +254,16 @@ export async function apply(ctx: Context) {
     output: text,
     async execute(args, exec) {
       const sessionId = exec.agent?.session.id ?? ''
-      const input = exec.agent ? heard(exec.agent).at(-1) : undefined
-      const stepId = kin.replyTargets.get(sessionId)?.id ?? `note:${sessionId || 'unknown'}`
+      const target = kin.replyTargets.get(sessionId)
+      const inputId = target ? target.inputId : exec.agent ? heard(exec.agent).at(-1)?.id : undefined
+      const stepId = target?.id ?? `note:${sessionId || 'unknown'}`
       const note = kin.sensitiveRefs?.resolveText(args.text)
       if (note?.hadErased) throw new Error('札记来源已撤回')
-      const sources = new Set([...(kin.replyTargets.get(sessionId)?.sourceIds ?? []),
+      const sources = new Set([...(target?.sourceIds ?? []),
         ...(kin.sensitiveSourceIds?.get(sessionId) ?? []), ...(note?.hydratedSourceIds ?? [])])
+      if (revoked([...sources, ...inputId ? [inputId] : []])) throw new Error('札记来源已撤回')
       await kin.mind.call('private-note-save', {
-        id: toolNoteId(stepId, exec.callId), group_id: input?.id ?? exec.callId, ...(input ? { input_id: input.id } : {}),
+        id: toolNoteId(stepId, exec.callId), group_id: inputId ?? exec.callId, ...(inputId ? { input_id: inputId } : {}),
         text: note?.text ?? args.text, ...(sources.size ? { source_ids: [...sources] } : {}), session: sessionId, ...viewOf(sessionId),
       })
       return '记下了。'
@@ -268,27 +315,26 @@ export async function apply(ctx: Context) {
       )
       const silentNote = kin.lastSilentNote?.get(agent.session.id)
       kin.lastSilentNote?.delete(agent.session.id)
-      const inputs = heard(agent, ctx.get('attachments'))
-      const lastInput = inputs.at(-1)
-      if (completed && !alreadyHandled && lastInput) {
-        const reason = silentNote || '这次先安静不回'
+      const step = completed && !alreadyHandled && decision(agent.session.id, heard(agent, ctx.get('attachments')), silentNote || '这次先安静不回')
+      if (step && step.inputs.length) {
+        const { inputs, reason, reason_evidence_ids } = step
+        const lastInput = inputs.at(-1)!
         const view = viewOf(agent.session.id)
-        void kin.mind.call('reply-choice', { input_id: lastInput.id, action: 'silent', reason, ...view })
+        void kin.mind.call('reply-choice', { input_id: lastInput.id, action: 'silent', reason, reason_evidence_ids, ...view })
           .then(async () => {
             for (const { id } of inputs.slice(0, -1)) {
-              await kin.mind.call('reply-choice', { input_id: id, action: 'merged', merged_into: lastInput.id, reason, ...view })
-                .catch(() => {})
+              await merge(id, lastInput.id, reason, reason_evidence_ids, view)
             }
           })
-          .catch(() => {})
+          .catch(warn('silent reply-choice skipped'))
       }
     }
     const next = heard(agent).at(-1)
     const waiting = merging.get(agent.session.id)
     if (!waiting?.length || !next || waiting.some(({ id }) => id === next.id)) return
     merging.delete(agent.session.id)
-    for (const { id, reason } of waiting) {
-      kin.mind.call('reply-choice', { input_id: id, action: 'merged', merged_into: next.id, reason, ...viewOf(agent.session.id) }).catch(warn('merge not kept'))
+    for (const { id, reason, reason_evidence_ids } of waiting) {
+      void merge(id, next.id, reason, reason_evidence_ids, viewOf(agent.session.id))
     }
-  })
+  }, { prepend: true })
 }

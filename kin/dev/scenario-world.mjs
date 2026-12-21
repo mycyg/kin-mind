@@ -126,8 +126,11 @@ export function apply(ctx, config) {
     const events = []
     for (let seq = 0; seq < Number(agent.session.seq); seq++) {
       const event = agent.session.eventAt(SessionSeq(seq))
-      if (event) events.push({ type: event.type, source: event.data?.source?.kind, text: event.type === 'user/message' ? textOf(event.data)
-        : event.type === 'assistant/message' ? textOf(event.data.message) : '', json: JSON.stringify(event.data, (_key, value) => (typeof value === 'bigint' ? String(value) : value)) })
+      if (event) {
+        const data = ctx.kin.sensitiveRefs ? ctx.kin.sensitiveRefs.resolveAllRefsInObject(event.data) : event.data
+        events.push({ type: event.type, source: data?.source?.kind, text: event.type === 'user/message' ? textOf(data)
+          : event.type === 'assistant/message' ? textOf(data.message) : '', json: JSON.stringify(data, (_key, value) => (typeof value === 'bigint' ? String(value) : value)) })
+      }
     }
     return events
   })

@@ -21,7 +21,6 @@ PROMPT = ('这是我（Kin）留给自己的私密心情札记，装着当时的
           '平时顺着这份心情自然往下聊就好；小光要是好奇我当时怎么想，可以用 read_private_notes 翻出来跟她讲。')
 MAX_NOTES = 20000
 MAX_TEXT = 4000
-MAX_SOURCES = 2000
 
 
 def _sources(data):
@@ -46,15 +45,30 @@ class PrivateNotes:
         input_id = request.get('input_id')
         # What the note was written from, besides its input: kept on the row (`rests_on`, never shown) so a
         # delete of any of it takes the note.
-        named = request.get('source_ids') or []
-        if not isinstance(named, list) or len(named) > MAX_SOURCES or not all(isinstance(i, str) and i for i in named):
+        named = request.get('source_ids', [])
+        if not isinstance(named, list) or not all(isinstance(i, str) and i.strip() for i in named):
             raise ValueError('private-note-sources-invalid')
         data = {k: request[k] for k in ('turn_id', 'model', 'provider', 'session', 'reply_text', 'corrects', 'person_id', 'conversation_key') if k in request}
         if isinstance(data.get('reply_text'), str):
             data['reply_text'] = data['reply_text'][:2000]
-        # Written in someone's conversation, read back only there (recipient.predicate).
         data.update(text=text.strip(), basis='role_note', visibility='kin_only', evidence_ids=[], recipient_person_id=recipient.current())
         with self.engine.db.connect(write=True) as conn:
+            from .erasure import pages, tombstoned
+            from .sealed import source_id
+            if input_id:
+                rows = conn.execute('SELECT id,deleted FROM sources WHERE scope=? AND source_key=?', (self.scope, input_id)).fetchall()
+                if any(r['deleted'] for r in rows) or tombstoned(
+                        conn, [source_id('kin-owner-input', input_id, self.mind.scope)]):
+                    raise Conflict('Private note input was erased', code='private-note-input-erased')
+                data['evidence_ids'] = [r['id'] for r in rows]
+            if named:
+                unique_named = list(dict.fromkeys(named))
+                for page in pages(conn, unique_named, 400, reserved=1):
+                    marks = ','.join('?' * len(page))
+                    if (conn.execute(f"SELECT 1 FROM sources WHERE scope=? AND deleted AND id IN ({marks}) LIMIT 1", (self.scope, *page)).fetchone()
+                            or conn.execute(f"SELECT 1 FROM tombstones WHERE key IN ({marks}) LIMIT 1", page).fetchone()):
+                        raise Conflict('Private note input was erased', code='private-note-input-erased')
+                data['rests_on'] = unique_named
             old = conn.execute('SELECT data FROM mind_private_notes WHERE scope=? AND id=?', (self.scope, identifier)).fetchone()
             if old:
                 if json.loads(old['data']).get('text') != data['text']:
@@ -63,20 +77,6 @@ class PrivateNotes:
                         return {'state': 'saved', 'id': identifier, 'kept': 'existing'}
                     raise Conflict('Private note identity already used', code='private-note-conflict')
                 return {'state': 'saved', 'id': identifier}
-            if input_id:
-                rows = conn.execute('SELECT id,deleted FROM sources WHERE scope=? AND source_key=?', (self.scope, input_id)).fetchall()
-                if any(r['deleted'] for r in rows):
-                    raise Conflict('Private note input was erased', code='private-note-input-erased')
-                data['evidence_ids'] = [r['id'] for r in rows]
-            if named:
-                unique_named = list(dict.fromkeys(named))
-                for start in range(0, len(unique_named), 400):
-                    page = unique_named[start:start + 400]
-                    marks = ','.join('?' * len(page))
-                    if (conn.execute(f"SELECT 1 FROM sources WHERE scope=? AND deleted AND id IN ({marks}) LIMIT 1", (self.scope, *page)).fetchone()
-                            or conn.execute(f"SELECT 1 FROM tombstones WHERE key IN ({marks}) LIMIT 1", page).fetchone()):
-                        raise Conflict('Private note input was erased', code='private-note-input-erased')
-                data['rests_on'] = unique_named
             conn.execute('INSERT INTO mind_private_notes VALUES(?,?,?,?,?,?)', (self.scope, identifier, at, input_id, group, dumps(data)))
             # Bound disk use as well as prompt use. No automatic model summaries or fact promotion.
             conn.execute('DELETE FROM mind_private_notes WHERE scope=? AND id IN '
@@ -84,7 +84,7 @@ class PrivateNotes:
                          (self.scope, self.scope, MAX_NOTES))
         return {'state': 'saved', 'id': identifier}
 
-    def read(self, *, query='', identifier=None, input_id=None, group_id=None, since=None, until=None, cursor=0, limit=5, semantic=True, all_recipients=False):
+    def read(self, *, query='', identifier=None, input_id=None, group_id=None, since=None, until=None, cursor=0, limit=5, semantic=True, all_recipients=True):
         if not 1 <= limit <= 20 or cursor < 0:
             raise ValueError('private-note-page-invalid')
         where, args = ['scope=?'], [self.scope]
@@ -165,7 +165,7 @@ class PrivateNotes:
         return {'notes': selected, 'cursor': cursor+limit if len(entries)>cursor+limit else None,
                 'recall': state, 'notice': PROMPT, 'retention': {'max_notes': MAX_NOTES}}
 
-    def recent(self, *, hours=6, limit=2, all_recipients=False):
+    def recent(self, *, hours=6, limit=2, all_recipients=True):
         return self.read(
             since=(timestamp(self.mind.clock()) - timedelta(hours=hours)).isoformat(),
             limit=limit, semantic=False, all_recipients=all_recipients,

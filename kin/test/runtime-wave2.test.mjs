@@ -1,7 +1,8 @@
 import { describe, it, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { build } from 'esbuild'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, symlinkSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
@@ -11,8 +12,9 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { createTestSession as makeSession } from './helpers/session.mjs'
 
 const kinRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const tempRoot = mkdtempSync(join(kinRoot, '.test-wave2-'))
+const tempRoot = mkdtempSync(join(realpathSync(tmpdir()), '.test-wave2-'))
 const outDir = join(tempRoot, 'dist')
+symlinkSync(join(kinRoot, 'node_modules'), join(tempRoot, 'node_modules'), 'junction')
 
 let bridgeMod
 let calendarMod
@@ -34,9 +36,11 @@ let talkIndexMod
 let talkPresetMod
 let toolArgsMod
 
+let SensitiveRefStore
 before(async () => {
   await build({
     entryPoints: [
+      join(kinRoot, 'src/sensitive-refs.ts'),
       join(kinRoot, 'src/bridge.ts'),
       join(kinRoot, 'src/calendar.ts'),
       join(kinRoot, 'src/steward/create.ts'),
@@ -63,6 +67,7 @@ before(async () => {
     bundle: true,
     packages: 'external',
   })
+  ;({ SensitiveRefStore } = await import(pathToFileURL(join(outDir, 'sensitive-refs.js')).href))
   bridgeMod = await import(pathToFileURL(join(outDir, 'bridge.js')).href)
   calendarMod = await import(pathToFileURL(join(outDir, 'calendar.js')).href)
   createMod = await import(pathToFileURL(join(outDir, 'steward/create.js')).href)
@@ -387,8 +392,9 @@ describe('Wave 2.3: calendar freeze/thaw, RRULE, range validation, cache & pruni
     const futureIso = new Date(Date.now() + 3600_000).toISOString()
 
     // Seed an expired paused reminder, a future missing-from-catalog reminder, and a 120-day-old completed daily plan.
-    const oldDay = new Date(Date.now() - 120 * 24 * 3600_000).toISOString().slice(0, 10)
-    const today = new Date().toISOString().slice(0, 10)
+    const localDay = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+    const oldDay = localDay(new Date(Date.now() - 120 * 24 * 3600_000))
+    const today = localDay(new Date(Date.now() + 120_000))
     schedules.set('sched-expired', {
       id: 'sched-expired', kind: 'at', status: 'paused', title: 'expired reminder',
       scheduledAt: pastIso, involvedSessionIds: ['s-own'], target: { kind: 'session', sessionId: 's-own' },
@@ -747,8 +753,13 @@ describe('Wave 2.4: steward work, preset, explore, helpers, create, permission &
     let revision = 10
     const readArgs = []
     const expectedRevs = []
+    const handlers = new Set()
     let repliesRound
     const host = {
+      ready: Promise.resolve(),
+      onForgot: fn => { handlers.add(fn); return () => handlers.delete(fn) },
+      model: { erased: new Map() },
+      sensitiveRefs: new SensitiveRefStore(dir),
       ctx: {
         provide: () => {},
         get: (k) => {
@@ -1039,7 +1050,7 @@ if (args.includes('worker')) {
 
       // Malformed JSON and non-object JSON -> HTTP 400 (never 500)
       const badJson = await dispatch('/api/kin/persona', 'POST', '{bad-json')
-      assert.equal(badJson.status, 400)
+      assert.equal(badJson.status, 400, JSON.stringify(badJson.json))
       const arrayJson = await dispatch('/api/kin/persona', 'POST', '[]')
       assert.equal(arrayJson.status, 400)
 

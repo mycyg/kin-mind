@@ -99,7 +99,7 @@ export class Heartbeat {
     private readonly workspaceSnapshot?: () => Record<string, unknown> | null,
     /** Optional cached read-only external bridge snapshot for idle-review awareness. */
     private readonly externalSnapshot?: () => Promise<Record<string, unknown> | null>,
-    private readonly wechatPulseSnapshot?: () => Record<string, unknown> | null,
+    private readonly wechatPulseSnapshot?: () => Record<string, unknown> | null | Promise<Record<string, unknown> | null>,
     private readonly beforeRecover?: () => Promise<void>,
   ) {}
 
@@ -288,9 +288,10 @@ export class Heartbeat {
         const workspace = this.workspaceSnapshot?.()
         const external = await this.externalSnapshot?.()
           .catch((error: Error) => (this.log(`heartbeat external_context: ${error.message}`), null)) ?? null
-        const wechat = this.wechatPulseSnapshot?.()
+        const targets = await this.reviewTargets()
+        const wechat = await this.wechatPulseSnapshot?.()
         const answer = await this.mind.run<Answer>('review', {
-          unified_targets: await this.reviewTargets(),
+          unified_targets: targets,
           ...(workspace ? { workspace_activity: workspace } : {}),
           ...(external ? { external_context: external } : {}),
           ...(wechat ? { wechat_events_pulse: wechat } : {}),

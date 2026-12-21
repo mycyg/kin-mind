@@ -26,7 +26,7 @@ import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'nod
 import type { Address, Inbound, Part, Transport } from '../channels/transport.js'
 import type { Conversation, Host } from '../index.js'
 import { isKinRef, KIN_REF_PREFIX } from '../sensitive-refs.js'
-import { PART_WORDS, type Deliveries, type Delivery } from './deliveries.js'
+import { PART_WORDS, type Deliveries, type Delivery, type ManagedMedia } from './deliveries.js'
 import { isGroup, nameOf, OWNER, placeOf, type People } from './people.js'
 import { assertReceiptSurfaceReady, ReceiptSurfaceNotReadyError } from './session-head.js'
 
@@ -99,6 +99,7 @@ export class Conversations {
   /** Arrivals still being taken in, by chat. */
   private readonly arrivals = new Map<string, Promise<void>>()
   private readonly sending = new Map<string, Promise<unknown>>()
+  private readonly recovering = new Map<string, Delivery[]>()
   /** What she is writing right now, by session. */
   private readonly writing = new Map<string, Writing>()
   /** Deliveries whose stray words are being told to her. */
@@ -125,14 +126,23 @@ export class Conversations {
     for (const list of ['bursts', 'backlogs'] as const) this.inbox[list] ??= {}
     for (const list of ['seen', 'strangers'] as const) this.inbox[list] ??= []
     this.forwarded = host.load<Record<string, number>>('forwarded.json', {})
+    host.onForgot?.(ids => this.eraseDeleted(ids))
     // Once her mind is up: what was waiting for its quiet when she last stopped goes, what had arrived and was
     // not taken in is, and words that went out as she wrote and are in no message of hers are told to her.
-    void host.ready.then(async () => {
+    const ready = host.ready.then(async () => {
       await host.swarmRecoveryReady?.()
       for (const key of Object.keys(this.inbox.bursts)) this.schedule(key, MENTION_MS)
       for (const message of [...this.inbox.arriving]) this.receive(message)
-      return this.recover()
-    }).catch((error: Error) => host.log(`contact: catching up after a restart: ${error.message}`))
+    })
+    // Queue recovery ahead of a reconnect, even when forwarded.json already advanced past the reply.
+    for (const delivery of deliveries().list?.() ?? []) {
+      if (!delivery.id.startsWith('reply:') || delivery.erased || delivery.withdrawn) continue
+      if (delivery.state !== 'pending' && delivery.state !== 'unknown' && (!delivery.written || delivery.written.known)) continue
+      if (!this.recovering.has(delivery.key)) this.recovering.set(delivery.key, [])
+      this.recovering.get(delivery.key)!.push(delivery)
+    }
+    for (const key of this.recovering.keys()) void this.queue(key, async () => {})
+    void ready.then(() => this.recover()).catch((error: Error) => host.log(`contact: catching up after a restart: ${error.message}`))
   }
 
   get pending() {
@@ -334,6 +344,8 @@ export class Conversations {
       const backlogBudget = Math.max(0, MAX_IMAGES - selectedBurst.length)
       const selectedBacklog = backlogBudget > 0 ? backlogImages.slice(-backlogBudget) : []
       const images = await this.picturesOf([...selectedBacklog, ...selectedBurst])
+      if (burst.some(row => !this.inbox.bursts[key]?.includes(row)) || backlog.some(row => !this.backlog(key).includes(row)))
+        return Boolean(this.inbox.bursts[key]?.length)
       this.host.timeline.begin(conversation.sessionId, key, burst[0]!.arrived)
       // Idle, this starts her turn; in the middle of one, she reads it at her next step.
       agent.steer(createUserMessage({
@@ -408,14 +420,30 @@ export class Conversations {
   }
 
   /** What is kept here of a message whose source was deleted from her mind goes too (duo-host.mjs `eraseDeleted`). */
+  trackedSources() {
+    return [...Object.values(this.inbox.bursts), ...Object.values(this.inbox.backlogs)].flatMap(list =>
+      list.flatMap(heard => [heard.source, heard.id]))
+  }
+
   async sweep() {
-    const held = [...Object.values(this.inbox.bursts), ...Object.values(this.inbox.backlogs)].flat()
-    const sources = held.map((heard) => heard.source)
+    const sources = [...this.trackedSources(), ...this.deliveries().trackedSources?.() ?? []]
     if (!sources.length) return
     const { deleted } = await this.host.mind.call<{ deleted: string[] }>('deleted-sources', { source_ids: sources })
     if (!deleted.length) return
+    if (this.host.forgot) await this.host.forgot(deleted)
+    else this.eraseDeleted(deleted)
+  }
+
+  eraseDeleted(ids: readonly string[]) {
+    const deleted = new Set(ids)
+    const keep = (heard: Heard) => !deleted.has(heard.source) && !deleted.has(heard.id)
     for (const list of [this.inbox.bursts, this.inbox.backlogs]) {
-      for (const key of Object.keys(list)) list[key] = list[key]!.filter((heard) => !deleted.includes(heard.source))
+      for (const key of Object.keys(list)) list[key] = list[key]!.filter(keep)
+    }
+    for (const [key, held] of this.handed) {
+      held.burst = held.burst.filter(keep)
+      held.backlog = held.backlog.filter(keep)
+      if (!held.burst.length) this.handed.delete(key)
     }
     this.save()
   }
@@ -474,16 +502,90 @@ export class Conversations {
     if (live && found && !live.written?.known) this.stray(sessionId, found[0], live)
   }
 
-  /** After a restart: what went out as she wrote and is known to no message of hers is settled as it would have been. */
+  private replySources(messageId: string, observation: string) {
+    const link = this.host.model?.messageLinks?.get(messageId)
+    if (!link?.observation) this.host.ctx.get('kin')?.linkMessage?.(messageId, { observation })
+    return [messageId, observation, ...(link?.sourceId ? [link.sourceId] : [])]
+  }
+
+  private async recoverReplies(key: string, replies: Delivery[]) {
+    await this.host.ready
+    await this.host.swarmRecoveryReady?.()
+    const sessionId = this.host.conversations()[key]?.sessionId
+    if (!sessionId) return
+    const { session } = await this.agentOf(sessionId)
+    const deliveries = this.deliveries()
+    const sources = new Set<string>()
+    for (const delivery of replies) {
+      if (delivery.erased || delivery.withdrawn) continue
+      const written = delivery.written
+      if (written && !written.known) {
+        this.forward(session)
+        if (!written.known) this.stray(session.id, key, delivery)
+        else for (const id of delivery.sourceIds ?? []) sources.add(id)
+        continue
+      }
+      // Legacy live IDs point to the start of the step, not to the committed message.
+      if (!delivery.id.startsWith('reply:' + session.id + ':')) continue
+      const start = Number(delivery.id.slice(delivery.id.lastIndexOf(':') + 1))
+      const end = written ? Number(session.seq) : start + 1
+      for (let seq = start; seq < end; seq++) {
+        const event = session.eventAt(SessionSeq(seq))
+        if (event?.type !== 'assistant/message') continue
+        if (written && (event.data.turn !== written.turn || event.data.step !== written.step)) continue
+        const ids = this.replySources(event.data.message.id, `${session.id}:${seq}`)
+        deliveries.linkReply(delivery, ids)
+        for (const id of ids) sources.add(id)
+        break
+      }
+    }
+    if (sources.size) {
+      await this.host.ctx.get('kin')?.verifySources?.([...sources])
+      await deliveries.eraseDeleted([])
+    }
+  }
+
   private async recover() {
-    for (const live of this.deliveries().list()) {
-      const found = live.written && !live.written.known ? this.channelConversation(live.written.session) : undefined
-      // One she is writing right now is not left over from before.
-      if (!found || [...this.writing.values()].some((writing) => writing.id === live.id)) continue
-      const agent = await this.agentOf(live.written!.session)
-      // A message that did form takes it up; otherwise its words are told to her.
-      this.forward(agent.session)
-      if (!live.written!.known) this.stray(agent.session.id, found[0], live)
+    const desktop = this.host.conversations().app
+    if (desktop && (existsSync(this.host.file('shared')) || existsSync(this.host.file('voice')))) {
+      const { session } = await this.agentOf(desktop.sessionId)
+      const deliveries = this.deliveries()
+      const restored = new Set<string>()
+      const voices: ManagedMedia[] = []
+      for (let seq = 0; seq < Number(session.seq); seq++) {
+        const event = session.eventAt(SessionSeq(seq))
+        if (event?.type !== 'user/message' || event.data.source.kind !== 'kin-said') continue
+        const { id, media, attachment } = event.data.source
+        const file = media?.file ?? attachment?.file
+        if (!file) continue
+        const split = id.lastIndexOf(':')
+        const parent = deliveries.get(id.slice(0, split))
+        const index = parent?.transport === 'app' ? Number(id.slice(split + 1)) : 0
+        const key = parent?.transport === 'app' ? parent.id : id
+        let item = deliveries.mediaFor(key, index)
+        if (!item?.messageId) {
+          const sources = this.host.model?.messageSources?.(event.data) ?? this.host.sensitiveRefs?.sourceIdsIn(event.data) ?? []
+          item = deliveries.restore(key, index, session.id, file, sources, { seq: String(seq), messageId: event.data.id })
+          if (item) for (const source of [key, event.data.id, ...sources]) restored.add(source)
+        }
+        // Older private observations returned only the job receipt. Resolve their original keys in one batch.
+        if (item && key.startsWith('voice:') && item.messageId === event.data.id) {
+          const link = this.host.model?.messageLinks?.get(event.data.id)
+          if (link?.sourceId && item.sourceIds.includes(link.sourceId)) continue
+          if (!link?.observation) this.host.ctx.get('kin')?.linkMessage?.(event.data.id, { observation: key })
+          restored.add(event.data.id)
+          voices.push(item)
+        }
+      }
+      // Register every surviving use before releasing a file shared by older messages.
+      if (restored.size) {
+        await this.host.ctx.get('kin')?.verifySources?.([...restored])
+        await deliveries.eraseDeleted([])
+        for (const item of voices) {
+          const source = this.host.model?.messageLinks?.get(item.messageId!)?.sourceId
+          if (source && !item.withdrawn && !item.sourceIds.includes(source)) deliveries.rememberMedia(item.id, [source])
+        }
+      }
     }
   }
 
@@ -502,21 +604,30 @@ export class Conversations {
       const text = event?.type === 'assistant/message' ? textOf(event.data.message.content) : ''
       if (event?.type !== 'assistant/message' || !text) continue
       const { turn, step } = event.data
+      const sourceIds = this.replySources(event.data.message.id, `${session.id}:${seq}`)
+      const live = this.deliveries().written(session.id, turn, step)
+      if (this.deliveries().erased(sourceIds)) {
+        if (live) {
+          this.deliveries().linkReply(live, sourceIds)
+          void this.deliveries().eraseDeleted([]).catch(error => this.host.log(`contact: ${error.message}`))
+        }
+        continue
+      }
       const parts = partsOf(text).flatMap(part => {
         if (!('text' in part) || !isKinRef(part.text)) return [part]
         const store = this.host.sensitiveRefs
-        const resolved = store.resolveText(part.text)
+        const sensitive = new Set<string>()
+        const resolved = store.resolveText(part.text, (_, ids) => ids.forEach(id => sensitive.add(id)))
         if (resolved.hadErased) return []
         const bubbles = partsOf(resolved.text)
         if (bubbles.length <= 1) return [part]
-        return bubbles.map(bubble => ({ text: store.put(wordsIn(bubble), resolved.hydratedSourceIds, 'reply') }))
+        return bubbles.map(bubble => ({ text: store.put(wordsIn(bubble), resolved.hydratedSourceIds, 'reply', { sensitiveSourceIds: [...sensitive] }) }))
       })
-      const live = this.deliveries().written(session.id, turn, step)
       let same = 0
       while (live && same < live.parts.length && same < parts.length && wordsIn(live.parts[same]!) === wordsIn(parts[same]!)) same++
       // What went out as she wrote is how the message begins: the rest follows in the same delivery.
       if (live && same === live.parts.length && !live.withdrawn) {
-        this.deliveries().mark(live.id, { written: { ...live.written!, known: true } })
+        this.deliveries().linkReply(live, sourceIds)
         if (parts.length > same) this.go(session, key, this.deliveries().extend(live.id, parts.slice(same)))
         continue
       }
@@ -530,7 +641,7 @@ export class Conversations {
       const { kind, notBefore } = this.replyKind(key, startedBy(session, seq))
       this.go(session, key, this.deliveries().open({
         id: `reply:${session.id}:${seq}`, kind, key, recipient: conversation.recipient ?? OWNER,
-        transport: conversation.channel, to: conversation.address!, parts: parts.slice(same),
+        transport: conversation.channel, to: conversation.address!, parts: parts.slice(same), sourceIds,
         ...(this.host.model?.sensitiveSourceIds?.has(session.id)
           ? { sensitiveSourceIds: [...this.host.model.sensitiveSourceIds.get(session.id)!] } : {}), ...(notBefore ? { notBefore } : {}),
       }))
@@ -556,14 +667,15 @@ export class Conversations {
     this.telling.add(live.id)
     this.deliveries().withdraw(live.id)
     void this.queue(key, async () => {}).then(async () => {
+      if (live.erased) return
       const went = live.parts.slice(from, live.sent.length)
       // Her memory keeps as said only what a platform took; the conversation is told of one still unsure, as unsure.
       const sure = went.filter((_part, index) => live.sent[from + index]?.state === 'accepted')
       if (went.length) {
         const unsure = sure.length < went.length ? '；最后一句还没确认对方收到' : ''
-        await this.say(sessionId, 'told:' + live.id, went.map(wordsIn).join('\n\n'), '这几句在你写到一半时已经发给对方了，那一次没有写完' + unsure)
+        await this.say(sessionId, 'told:' + live.id, went.map(wordsIn).join('\n\n'), '这几句在你写到一半时已经发给对方了，那一次没有写完' + unsure, undefined, undefined, { delivery: live })
       }
-      if (sure.length) {
+      if (sure.length && !live.erased) {
         await this.host.mind.call('observe', { id: live.id, text: sure.map(wordsIn).join('\n\n'), at: live.at, ...this.host.ctx.get('kin')!.scopeOf(sessionId) })
       }
       this.deliveries().mark(live.id, { written: { ...live.written!, known: true } })
@@ -581,6 +693,12 @@ export class Conversations {
     let didFail = false
     const step = prev.then(async () => {
       try {
+        // A failed session read must be retried before the next reconnect can release the old queue.
+        const replies = this.recovering.get(key)
+        if (replies) {
+          await this.recoverReplies(key, replies)
+          this.recovering.delete(key)
+        }
         value = await work()
       } catch (error) {
         didFail = true
@@ -609,37 +727,62 @@ export class Conversations {
     note: string,
     media?: { kind: 'image' | 'voice'; file: string },
     attachment?: { kind: 'file' | 'video'; file: string; name: string },
+    origin?: { item?: ManagedMedia; delivery?: Delivery; sources?: string[] },
   ): Promise<string> {
-    const agent = await this.agentOf(sessionId)
-    const session = agent.session
-    for (let seq = Number(session.seq) - 1; seq >= 0; seq--) {
-      const event = session.eventAt(SessionSeq(seq))
-      if (event?.type === 'user/message' && event.data.source.kind === 'kin-said' && event.data.source.id === id) {
-        await this.host.ctx.get('sessions')?.flush(session)
-        return String(seq)
-      }
+    const { item, delivery } = origin ?? {}
+    const sources = item?.sourceIds ?? origin?.sources ?? delivery?.sourceIds ?? []
+    const check = () => {
+      if (item) this.deliveries().assertLive(item)
+      if (delivery?.erased || this.deliveries().erased?.([id, ...sources])) throw new Error('来源已撤回')
     }
+    check()
+    const agent = await this.agentOf(sessionId)
+    check()
+    const session = agent.session
+    const receipt = async (seq: number) => {
+      const event = session.eventAt(SessionSeq(seq))
+      if (event?.type !== 'user/message' || event.data.source.kind !== 'kin-said' || event.data.source.id !== id)
+        throw new Error('找不到这次发送的原消息')
+      if (item) this.deliveries().attach(item, String(seq), event.data.id)
+      this.host.ctx.get('kin')?.linkMessage?.(event.data.id, { rests: [id, ...sources] })
+      await this.host.ctx.get('sessions')?.flush(session)
+      check()
+      return String(seq)
+    }
+    let scanned = 0
+    const previous = () => {
+      const end = Number(session.seq)
+      for (let seq = end - 1; seq >= scanned; seq--) {
+        const event = session.eventAt(SessionSeq(seq))
+        if (event?.type === 'user/message' && event.data.source.kind === 'kin-said' && event.data.source.id === id) return event
+      }
+      scanned = end
+    }
+    const prior = previous()
+    if (prior) return receipt(Number(prior.seq))
     const message = createUserMessage({
       content: [{ type: 'text', text: `（${note}）\n${text}` }],
       source: { kind: 'kin-said', id, text, ...(media ? { media } : {}), ...(attachment ? { attachment } : {}) },
     })
     for (let tries = 0; ; tries++) {
       await agent.whenIdle()
-      let seq: string
+      check()
+      let seq: number
       try {
         const event = await agent.runMaintenance(async () => {
           assertReceiptSurfaceReady(session)
-          return session.append('user/message', message, { surfaceOp: 'append' })
+          check()
+          return previous() ?? session.append('user/message', message, { surfaceOp: 'append' })
         })
-        seq = String(event.seq)
+        seq = Number(event.seq)
       } catch (error) {
+        check()
         // A turn began between the idle and the append: tell it after that turn.
         if (error instanceof ReceiptSurfaceNotReadyError || tries >= 3) throw error
         continue
       }
       // Once appended, a failed disk flush must retry persistence, never append the same notice again.
-      await this.host.ctx.get('sessions')?.flush(session)
-      return seq
+      return receipt(seq)
     }
   }
 
@@ -651,13 +794,16 @@ export class Conversations {
     status: () => ({ state: 'connected' }),
     send: async (_to: Address, part: Part, id: string) => {
       const { sessionId } = await this.host.conversation('app', { channel: 'app', title: '和 KIN 的聊天' })
+      const split = id.lastIndexOf(':')
+      const index = Number(id.slice(split + 1))
+      const delivery = this.deliveries().get?.(id.slice(0, split))
+      const item = this.deliveries().mediaFor?.(id.slice(0, split), index)
       let text: string
       let note = '你主动发给小光的消息'
       let media: { kind: 'image' | 'voice'; file: string } | undefined
       if ('text' in part) {
         // The desktop transport appends a durable kin-said message. Keep its original handle.
-        const split = id.lastIndexOf(':')
-        const saved = this.deliveries().get(id.slice(0, split))?.parts[Number(id.slice(split + 1))]
+        const saved = delivery?.parts[index]
         text = saved && 'text' in saved ? saved.text : part.text
       } else {
         const mediaKind = part.kind === 'image' || part.kind === 'voice' ? part.kind : undefined
@@ -677,7 +823,7 @@ export class Conversations {
         else if (part.kind === 'voice') note = '你主动发给小光的语音'
       }
       try {
-        return { state: 'accepted', platformId: await this.say(sessionId, id, text, note, media) }
+        return { state: 'accepted', platformId: await this.say(sessionId, id, text, note, media, undefined, { item, delivery }) }
       } catch (error) {
         if (error instanceof ReceiptSurfaceNotReadyError) return { state: 'failed', reason: error.message }
         throw error

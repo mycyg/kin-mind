@@ -5,7 +5,7 @@
  * own composer sends them: a picture as its bytes in the prompt, any other file staged on the host first.
  * What is said into the microphone is written out on her host and lands in the box, to be looked over before sending.
  */
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent } from 'react'
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ISession, ISessions, PendingSubmission, SessionBinding, SessionEventLikeEntry } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { PromptContentPart } from '@deepseek-ai/dsh-api-session-controller/types'
@@ -16,6 +16,8 @@ import { extractClientKinRefs, replaceSensitiveRefs, useApi, useSensitiveRefs, t
 import { ArrowDown, Check, ChevronDown, Close, Copy, Expand, Headphones, Heart, Helper, Pause, Play, Stop } from './icons.js'
 import { Orb } from './Orb.js'
 import { copyText, RichText } from './RichText.js'
+import { SecondOpinion } from './SecondOpinion.js'
+import type { OpinionSelection } from '../steward/swarm-contracts.js'
 import { clock, day } from './time.js'
 
 declare module '@deepseek-ai/dsh-api-session-controller/client' {
@@ -34,7 +36,7 @@ interface Seed { text: string; id: number }
 type Item =
   | { kind: 'day'; key: string; label: string }
   | { kind: 'me'; key: string; text: string; at: number; pictures: Shot[]; files: { name: string; bytes: number }[]; pending?: boolean; via?: string }
-  | { kind: 'kin'; key: string; seq: number; text: string; at: number; live?: boolean; sensitive?: boolean; resolving?: boolean; media?: { kind: 'image' | 'voice'; file: string } }
+  | { kind: 'kin'; key: string; seq: number; text: string; at: number; selection?: OpinionSelection; live?: boolean; sensitive?: boolean; resolving?: boolean; media?: { kind: 'image' | 'voice'; file: string } }
   | { kind: 'act'; key: string; name: string; arguments: string; at: number }
 
 type DisplayRow =
@@ -42,7 +44,7 @@ type DisplayRow =
   | { kind: 'act'; key: string; text: string; at: number }
   | { kind: 'act-group'; key: string; acts: { key: string; text: string; at: number }[] }
   | { kind: 'me'; key: string; text: string; at: number; pictures: Shot[]; files: { name: string; bytes: number }[]; pending?: boolean; via?: string; first: boolean }
-  | { kind: 'kin'; key: string; text: string; at: number; live?: boolean; media?: { kind: 'image' | 'voice'; file: string }; first: boolean }
+  | (Extract<Item, { kind: 'kin' }> & { first: boolean })
 
 function groupRows(items: Item[], resolved: Readonly<Record<string, string>>): DisplayRow[] {
   const rows: DisplayRow[] = []
@@ -152,7 +154,9 @@ export function createChat(ctx: Context) {
     const binding = useBinding(sessionId)
     const events = useObservable(binding?.eventSource as Observable<EventWindow> | undefined)
     const session = useObservable(binding?.session as Observable<SessionView> | undefined)
-    const rawItems = useMemo(() => assemble(events?.entries ?? [], session?.pendingSubmissions ?? []), [events, session?.pendingSubmissions])
+    const rawItems = useMemo(() => assemble(events?.entries ?? [], session?.pendingSubmissions ?? [], binding?.sessionId),
+      [events, session?.pendingSubmissions, binding?.sessionId])
+    const [reviewing, setReviewing] = useState<string>()
     const elsewhere = useApi<{ turns: ElsewhereTurn[] }>('api/kin/elsewhere', 30_000)
     const { resolved, resolve } = useSensitiveRefs([
       ...rawItems.map(item => item.kind === 'act' ? item.arguments : item.kind === 'day' ? undefined : item.text),
@@ -539,21 +543,32 @@ export function createChat(ctx: Context) {
                 }
                 const attached = row.kind === 'me' && row.pictures.length + row.files.length > 0
                 const canCopy = Boolean(row.text.trim()) && !(row.kind === 'kin' && row.live)
+                const selection = row.kind === 'kin' && !row.live && !row.media && !row.resolving && canCopy
+                  && row.selection?.sessionId === sessionId ? row.selection : undefined
+                const reviewKey = selection && JSON.stringify(selection)
+                const choosing = !!reviewKey && reviewing === reviewKey
                 return (
-                  <div key={row.key} className="kin-msg" data-from={row.kind} data-first={row.first ? '' : undefined}
-                    data-pending={row.kind === 'me' && row.pending ? '' : undefined}>
-                    {row.kind === 'kin' ? (row.first ? <Orb size={28} warmth={warmth} /> : <span className="kin-msg-gap" />) : null}
-                    <div className="kin-bubble" title={clock(row.at)} data-attached={attached ? '' : undefined}>
-                      {row.kind === 'me' && row.via ? <span className="kin-via">{row.via}</span> : null}
-                      {row.kind === 'me' && attached ? <Attached pictures={row.pictures} files={row.files} text={row.text} session={binding?.session} onView={setViewing} />
-                        : row.kind === 'kin' && row.media ? <Media {...row.media} words={row.text} onView={setViewing} /> : <RichText text={row.text} />}
+                  <Fragment key={row.key}>
+                    <div className="kin-msg" data-from={row.kind} data-first={row.first ? '' : undefined}
+                      data-pending={row.kind === 'me' && row.pending ? '' : undefined}>
+                      {row.kind === 'kin' ? (row.first ? <Orb size={28} warmth={warmth} /> : <span className="kin-msg-gap" />) : null}
+                      <div className="kin-bubble" title={clock(row.at)} data-attached={attached ? '' : undefined}>
+                        {row.kind === 'me' && row.via ? <span className="kin-via">{row.via}</span> : null}
+                        {row.kind === 'me' && attached ? <Attached pictures={row.pictures} files={row.files} text={row.text} session={binding?.session} onView={setViewing} />
+                          : row.kind === 'kin' && row.media ? <Media {...row.media} words={row.text} onView={setViewing} /> : <RichText text={row.text} />}
+                      </div>
+                      <span className="kin-msg-meta">
+                        {row.kind === 'me' && row.pending ? <span role="status">发送中…</span> : null}
+                        {canCopy ? <CopyMsgBtn text={row.text} /> : null}
+                        {selection && <button type="button" className="kin-msg-copy" aria-label="叫别的 Agent 看看"
+                          title="叫别的 Agent 看看" aria-expanded={choosing}
+                          onClick={() => setReviewing(choosing ? undefined : reviewKey)}><Helper size={14} /></button>}
+                        <time className="kin-msg-time">{clock(row.at)}</time>
+                      </span>
                     </div>
-                    <span className="kin-msg-meta">
-                      {row.kind === 'me' && row.pending ? <span role="status">发送中…</span> : null}
-                      {canCopy ? <CopyMsgBtn text={row.text} /> : null}
-                      <time className="kin-msg-time">{clock(row.at)}</time>
-                    </span>
-                  </div>
+                    {visible && selection && <SecondOpinion key={reviewKey} selection={selection} choosing={choosing}
+                      close={() => setReviewing(current => current === reviewKey ? undefined : current)} />}
+                  </Fragment>
                 )
               })}
               {typing ? (
@@ -946,7 +961,7 @@ function sizeOf(bytes: number): string {
 }
 
 /** The event window as bubbles: what a person said, what she said, and what she did in between. */
-function assemble(entries: readonly SessionEventLikeEntry[], pending: readonly PendingSubmission[]): Item[] {
+function assemble(entries: readonly SessionEventLikeEntry[], pending: readonly PendingSubmission[], sessionId?: string): Item[] {
   const items: Item[] = []
   const streaming = new Map<string, Extract<Item, { kind: 'kin' }>>()
   const settled = new Set<string>()
@@ -981,7 +996,11 @@ function assemble(entries: readonly SessionEventLikeEntry[], pending: readonly P
     if (event.type === 'user/message') {
       const source = event.data.source as { kind: string; rpcId?: string; channel?: string; text?: string; media?: { kind: 'image' | 'voice'; file: string } }
       // What she sent on her own, told to this conversation, and her stickers and voice messages here: hers.
-      if (source.kind === 'kin-said' && source.text) add({ kind: 'kin', seq: event.seq, key: 'e' + event.seq, text: source.text, at, media: source.media })
+      if (source.kind === 'kin-said' && source.text) add({
+        kind: 'kin', seq: event.seq, key: 'e' + event.seq, text: source.text, at, media: source.media,
+        selection: sessionId && event.data.id && !source.media
+          ? { sessionId, seq: event.seq, messageId: event.data.id, kind: 'kin-said' } : undefined,
+      })
       if (source.kind !== 'user' && source.kind !== 'kin-channel') continue
       const content = event.data.content
       const text = textOf(content)
@@ -997,7 +1016,11 @@ function assemble(entries: readonly SessionEventLikeEntry[], pending: readonly P
     } else if (event.type === 'assistant/message') {
       event.data.message.content.forEach((block, index) => {
         const key = `e${event.seq}:${index}`
-        if (block.type === 'text' && answerText(block.text).trim()) add({ kind: 'kin', seq: event.seq, key, text: answerText(block.text).trim(), at })
+        if (block.type === 'text' && answerText(block.text).trim()) add({
+          kind: 'kin', seq: event.seq, key, text: answerText(block.text).trim(), at,
+          selection: sessionId && event.data.message.id && !event.data.interrupted
+            ? { sessionId, seq: event.seq, messageId: event.data.message.id, kind: 'assistant', blockIndex: index } : undefined,
+        })
         else if (block.type === 'tool-call') add({ kind: 'act', key, name: block.name, arguments: block.arguments, at })
       })
     }

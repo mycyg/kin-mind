@@ -10,9 +10,8 @@
  */
 import type { AssistantStreamFrame } from '@deepseek-ai/dsh-agent'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
-import { createHash } from 'node:crypto'
-import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs'
-import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { closeSync, existsSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs'
+import { basename, extname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { convertHeicToJpg, isHeic } from '../channels/store.js'
 import type { Part, Transport, Transports } from '../channels/transport.js'
 import { keepVoiceFile } from '../channels/voice.js'
@@ -43,6 +42,7 @@ export interface ContactService {
   event(session: Session, event: SessionEvent): void
   /** She is writing in one of her sessions: on a platform, each finished paragraph goes out. */
   stream(session: Session, frame: AssistantStreamFrame): void
+  observed(messageId: string, observation: string, sourceId: string): void
   /** Her words for someone else, through their conversation (`via`: which of them, when there are several); answers how it went, in words for her. */
   tell(sessionId: string, callId: string, to: string, text: string, via?: string): Promise<string>
   /** When and where someone last spoke to her: a turn nobody started (a reminder, word of her helpers) may find them elsewhere. */
@@ -329,6 +329,10 @@ export function contact(host: Host) {
 
   /** A delivery that is no longer pending: Core settles its attempt, her memory and the conversation hear what she sent. */
   async function settled(delivery: Delivery) {
+    if (delivery.erased && delivery.kind !== 'contact') {
+      deliveries.mark(delivery.id, { remembered: true })
+      return
+    }
     const accepted = delivery.sent.filter((sent) => sent.state === 'accepted')
     const ids = accepted.map((sent, index) => sent.platformId ?? `${delivery.id}:${index}`)
     const formatParts = (parts: Delivery['parts'], receipts?: Delivery['sent']) => parts.map((part, index) => {
@@ -360,11 +364,12 @@ export function contact(host: Host) {
         const at = delivery.acceptedAt ?? delivery.at
         if (at > (activity(delivery.recipient).answered ?? '')) note(delivery.recipient, { answered: at })
         if (delivery.kind === 'reply' && delivery.parts.some(part => 'file' in part)) {
-          await host.mind.call('runtime-event', {
+          const receipt = await host.mind.call('runtime-event', {
             id: delivery.id, kind: 'delivery', at: delivery.at, text: words, state: 'accepted', message_id: ids[0], message_ids: ids,
             channel: delivery.transport, delivery_id: delivery.id, origin: 'reply', expected_bubbles: delivery.parts.length,
             ...(filePath ? { artifact: { path: filePath } } : {}), ...scope,
           })
+          if (receipt) deliveries.rememberMedia(delivery.id, [receipt.source_id, receipt.record_id])
         }
       }
       else {
@@ -373,19 +378,20 @@ export function contact(host: Host) {
           if (change) note(delivery.recipient, change)
         }
         // Her words are hers in memory, and the conversation they went to knows she said them.
-        await host.mind.call('runtime-event', {
+        const receipt = await host.mind.call('runtime-event', {
           id: delivery.id, kind: 'delivery', at: delivery.at, text: words, state: 'accepted', message_id: ids[0], message_ids: ids,
           channel: delivery.transport, delivery_id: delivery.id, origin: delivery.kind, expected_bubbles: delivery.parts.length,
           ...(filePath ? { artifact: { path: filePath } } : {}), ...scope,
         })
+        if (receipt) deliveries.rememberMedia(delivery.id, [receipt.source_id, receipt.record_id])
         // A conversation not opened in this home yet (a delivery carried over from an old one) has no session to tell.
         const session = host.conversations()[delivery.key]?.sessionId
         if (delivery.transport !== 'app' && session) {
           const note = delivery.kind === 'relay' ? '你转告给对方的话，已送达' : delivery.kind === 'chime' ? '你在群里说的话，已送达' : '你主动发给对方的消息，已送达'
           if (delivery.kind === 'relay') {
-            deferSay(() => conversations.say(session, 'told:' + delivery.id, words, note), `contact: relay notice not told for ${delivery.id}`)
+            deferSay(() => conversations.say(session, 'told:' + delivery.id, words, note, undefined, undefined, { delivery }), `contact: relay notice not told for ${delivery.id}`)
           } else {
-            await conversations.say(session, 'told:' + delivery.id, words, note)
+            await conversations.say(session, 'told:' + delivery.id, words, note, undefined, undefined, { delivery })
           }
         }
         // After a send her review looks again.
@@ -407,6 +413,7 @@ export function contact(host: Host) {
           'failed:' + delivery.id,
           failedText,
           `你转给${nameOf(find(delivery.recipient))}（${whereOf(delivery.transport)}）的内容多次重试后未能送达（${delivery.reason ?? '平台拒收'}），如需补发可换对方其他可用渠道或稍后再试`,
+          undefined, undefined, { delivery },
         ), 'contact: relay failure not told')
       }
     }
@@ -473,37 +480,50 @@ export function contact(host: Host) {
     void conversations.queue(about.key, () => deliveries.send(delivery.id)).catch(() => {})
   }
 
+  function mediaSources(session: string, value: string) {
+    const kin = host.ctx.get('kin')
+    const target = kin?.replyTargets?.get(session) ?? host.model?.replyTargets?.get(session)
+    const input = target?.inputId
+    return [...new Set([...target?.sourceIds ?? [], ...input ? [input] : [],
+      ...host.model?.sensitiveSourceIds?.get(session) ?? kin?.sensitiveSourceIds?.get(session) ?? [],
+      ...host.sensitiveRefs?.sourceIdsIn(value) ?? []])]
+  }
+
   /**
    * One part of hers into the conversation she is in, answered in words for her. On a platform it goes as a reply;
    * a sticker or voice message in her desktop chat is shown there once her turn is over. What a sticker or voice
    * message said joins her memory as her words.
    */
-  async function here(sessionId: string, id: string, part: Part, said?: { words: string; media: 'image' | 'voice' }, target?: Place & { recipient: string }) {
+  async function here(sessionId: string, id: string, part: Part, sources: string[], generated: boolean,
+    said?: { words: string; media: 'image' | 'voice' }, target?: Place & { recipient: string }) {
     const scope = host.ctx.get('kin')!.scopeOf(sessionId)
     const key = target?.key ?? scope.conversation_key
     const conversation = host.conversations()[key]
-    const remember = () => said && host.mind.call('observe', { id, text: said.words, at: new Date().toISOString(), ...scope })
-      .catch((error: Error) => host.log(`contact: ${id} not remembered: ${error.message}`))
+    const targetSessionId = conversation?.sessionId ?? sessionId
+    const item = 'file' in part && !part.stickerId
+      ? deliveries.stage(id, 0, targetSessionId, part.file, sources, !conversation?.address, generated) : undefined
+    if (deliveries.erased([id, ...sources])) throw new Error('来源已撤回')
+    const remember = async () => {
+      if (!said || item?.withdrawn || deliveries.erased([id, ...sources])) return
+      const receipt = await host.mind.call('observe', { id, text: said.words, at: new Date().toISOString(), ...scope, include_source_id: true })
+        .catch((error: Error) => host.log(`contact: ${id} not remembered: ${error.message}`))
+      if (receipt?.source_id) deliveries.rememberMedia(id, [receipt.source_id], receipt.source_id)
+    }
     const relay = key !== scope.conversation_key
     const recipientId = target?.recipient ?? scope.recipient_person_id
     if (!conversation?.address) {
       if (!('file' in part)) throw new Error('这段对话没有附件渠道，请指定对方的微信或飞书。')
-      const targetSessionId = conversation?.sessionId ?? sessionId
       const dispatchDesktop = (deliver: () => Promise<void>) => {
-        if (targetSessionId !== sessionId) return deliver()
-        // Same-session desktop say() waits for agent.whenIdle() after this tool turn ends; track it without deadlocking.
-        let pending!: Promise<void>
-        pending = deliver().catch((error: Error) => {
-          host.log(`contact: ${id} not shown: ${error.message}`)
-        }).finally(() => { pendingDesktop.delete(pending) })
-        pendingDesktop.add(pending)
+        const work = () => deliveries.using(item, deliver)
+        if (targetSessionId !== sessionId) return work()
+        deferSay(work, `contact: ${id} not shown`)
         return Promise.resolve()
       }
       if (said) {
         if (said.media === 'voice') keepVoiceFile(host.file('voice'), part.file)
-        const media = { kind: said.media, file: relative(host.config.dataDir, part.file).split(sep).join('/') }
+        const media = { kind: said.media, file: item?.file ?? relative(host.config.dataDir, part.file).split(sep).join('/') }
         await dispatchDesktop(async () => {
-          await conversations.say(targetSessionId, id, said.words, said.media === 'voice' ? '你发的语音' : '你发的表情', media)
+          await conversations.say(targetSessionId, id, said.words, said.media === 'voice' ? '你发的语音' : '你发的表情', media, undefined, { item, sources })
           if (part.stickerId) {
             try { transports?.usedSticker(part.stickerId) } catch (error) {
               host.log(`contact: sticker usage not recorded: ${(error as Error).message}`)
@@ -513,23 +533,11 @@ export function contact(host: Host) {
         })
         return '发了。'
       }
-      // Desktop kin_send_file: stage into `<dataDir>/shared/` so `/api/kin/media` can serve images inline and files safely.
-      const allowedRoots = [resolve(host.file('voice')), resolve(join(host.file('memes'), 'originals')), resolve(host.file('shared'))]
-        .map((dir) => safeRealpath(dir) ?? dir)
-      const resolvedSrc = safeRealpath(part.file) ?? resolve(part.file)
-      let staged = resolvedSrc
-      if (!allowedRoots.some((root) => resolvedSrc.startsWith(root + sep))) {
-        const sharedDir = host.file('shared')
-        mkdirSync(sharedDir, { recursive: true, mode: 0o700 })
-        const cleanName = basename(part.file).replace(/[\x00-\x1f<>:"/\\|?*]/g, '_').replace(/^\.+/, '_').slice(0, 96) || 'file'
-        staged = join(sharedDir, `${createHash('sha256').update(id).digest('hex').slice(0, 12)}-${cleanName}`)
-        copyFileSync(part.file, staged)
-        chmodSync(staged, 0o600)
-      }
-      const rel = relative(safeRealpath(host.config.dataDir) ?? resolve(host.config.dataDir), safeRealpath(staged) ?? staged).split(sep).join('/')
+      if (!item) throw new Error('没有找到桌面附件')
+      const rel = item.file
       const name = basename(part.file)
       const isRenderableMedia = part.kind === 'image' || part.kind === 'voice'
-      if (part.kind === 'voice') keepVoiceFile(host.file('voice'), staged)
+      if (part.kind === 'voice') keepVoiceFile(host.file('voice'), host.file(rel))
       const media = isRenderableMedia ? { kind: part.kind as 'image' | 'voice', file: rel } : undefined
       const attachment = !isRenderableMedia ? { kind: part.kind as 'file' | 'video', file: rel, name } : undefined
       const text = isRenderableMedia
@@ -537,25 +545,27 @@ export function contact(host: Host) {
         : `[${PART_WORDS[part.kind]}：${name}]（/api/kin/media?file=${encodeURIComponent(rel)}）`
       const noteText = part.kind === 'image' ? '你发给小光的图片' : part.kind === 'voice' ? '你发给小光的语音' : '你发给小光的文件'
       await dispatchDesktop(async () => {
-        const seq = await conversations.say(targetSessionId, id, text, noteText, media, attachment)
-        await host.mind.call('runtime-event', {
-          id, kind: 'delivery', at: new Date().toISOString(), text, state: 'accepted', message_id: seq, message_ids: [seq],
+        await conversations.say(targetSessionId, id, text, noteText, media, attachment, { item, sources })
+        deliveries.assertLive(item)
+        const receipt = await host.mind.call('runtime-event', {
+          id, kind: 'delivery', at: new Date().toISOString(), text, state: 'accepted', message_id: item.messageId, message_ids: [item.messageId],
           channel: 'app', delivery_id: id, origin: relay ? 'relay' : 'reply', expected_bubbles: 1,
           artifact: { path: part.file, name }, recipient_person_id: recipientId, conversation_key: key,
         }).catch((error: Error) => host.log(`contact: desktop file delivery event not recorded: ${error.message}`))
+        if (receipt) deliveries.rememberMedia(id, [receipt.source_id, receipt.record_id])
       })
       return '发到桌面聊天里了。'
     }
     const selfRelay = relay && recipientId === OWNER && scope.recipient_person_id === OWNER && scope.channel !== 'own'
-    const pending = 'file' in part && deliveries.list().find(row => row.key === key
-      && (row.state === 'pending' || row.state === 'unknown') && row.parts.some(p => 'file' in p && p.file === part.file && Boolean(p.original) === Boolean(part.original)))
+    const prior = deliveries.get(id)
+    const pending = prior?.state === 'pending' || prior?.state === 'unknown' ? prior : undefined
     const delivery = pending || deliveries.open({
       id, kind: relay ? 'relay' : 'reply', key, recipient: recipientId, transport: conversation.channel,
-      to: conversation.address, parts: [part], ...(relay ? { fromSession: sessionId } : {}),
+      to: conversation.address, parts: [part], sourceIds: sources, ...(relay ? { fromSession: sessionId } : {}),
       ...(selfRelay ? { selfRelay: true as const } : relay && quiet(rules) ? { notBefore: quietEnds(rules).toISOString() } : {}),
     })
     const sent = pending || await conversations.queue(key, () => deliveries.send(delivery.id, () => reaching.may(delivery)), { propagate: true })
-    if (sent.state === 'accepted') void remember()
+    if (sent.state === 'accepted') await remember()
     if (sent.state === 'accepted') return sent.sent[0]?.preview ? '微信已接收缩小的 JPEG 预览，原图仍在本机。' : '发过去了。'
     if (sent.state === 'unknown') return '发出去了，但还没确认对方收到；会按原来的编号核对，不用再发。'
     if (sent.state === 'pending' && !sent.reason) return '附件还在投递队列里，等渠道可用、允许投递时再发。'
@@ -585,6 +595,7 @@ export function contact(host: Host) {
       if (!running) conversations.rest(sessionId)
     },
     stream: (session, frame) => conversations.stream(session, frame),
+    observed: (messageId, observation, sourceId) => deliveries.observed(messageId, observation, sourceId),
     event(session, event) {
       const scope = host.ctx.get('kin')!.scopeOf(session.id)
       // Her own conversations (steward's `own`) reach no one: only the app and a platform chat are places to find someone.
@@ -641,6 +652,7 @@ export function contact(host: Host) {
         if (!place) throw new Error(`请指定${nameOf(target)}可用的渠道：${allPlaces.map(p => whereOf(p.channel)).join('、') || '暂无'}`)
       }
       if (scope.channel === 'own' && host.heartbeat.frozen) throw new Error('后台已冻结。')
+      const sources = mediaSources(sessionId, file)
       const safeFile = validateSendFile(file, host.config.dataDir)
       const isDesktopTarget = place ? place.channel === 'app' : !host.conversations()[scope.conversation_key]?.address
       let readyFile = safeFile
@@ -651,23 +663,25 @@ export function contact(host: Host) {
       const targetChannel = place ? place.channel : host.conversations()[scope.conversation_key]?.channel
       const part = await fileOf(readyFile, asked && (target.id === OWNER || targetChannel === 'feishu'))
       if ('file' in part && original) part.original = true
-      return here(sessionId, `file:${sessionId}:${callId}`, part, undefined, place && { ...place, recipient: target.id })
+      return here(sessionId, `file:${sessionId}:${callId}`, part, sources, readyFile !== safeFile, undefined, place && { ...place, recipient: target.id })
     },
     async voice(sessionId, callId, text, style) {
       const id = `voice:${sessionId}:${callId}`
+      const sources = mediaSources(sessionId, text)
       // The same id speaks once: a retried call sends the audio already made.
       const file = await (transports?.speak(text, id, style) ?? Promise.reject(new Error('渠道还没起来'))).catch((error: Error) => error)
       if (file instanceof Error) return `语音没说出来：${file.message}`
-      return here(sessionId, id, { file, kind: 'voice' }, { words: text, media: 'voice' })
+      return here(sessionId, id, { file, kind: 'voice' }, sources, true, { words: text, media: 'voice' })
     },
     async sticker(sessionId, callId, meaning) {
       const scope = host.ctx.get('kin')!.scopeOf(sessionId)
+      const sources = mediaSources(sessionId, meaning)
       const [best] = (await transports?.stickersAsync?.(meaning)) ?? transports?.stickers(meaning) ?? []
       if (!best) return '表情库里没有合适的，这次就不发了。'
       const conversation = host.conversations()[scope.conversation_key]
       const file = conversation?.address ? ((await transports?.prepareSticker?.(best.file)) ?? best.file) : best.file
       const answer = await here(sessionId, `sticker:${sessionId}:${callId}`,
-        { file, kind: 'image', stickerId: best.id, label: best.description },
+        { file, kind: 'image', stickerId: best.id, label: best.description }, sources, false,
         { words: `[表情：${best.description}]`, media: 'image' })
       return `${answer}（${best.description}）`
     },
@@ -746,7 +760,13 @@ export function contact(host: Host) {
 
   // Her stickers and voice messages, for her desktop chat to show (`kin-said` media): only what lies in those two folders.
   host.route('/api/kin/media', {
-    GET: async (request) => serveMedia(request, host.config.dataDir),
+    GET: async (request) => {
+      const params = new URL(request.url).searchParams
+      const file = params.get('file') ?? params.get('path') ?? ''
+      const rel = relative(host.config.dataDir, resolve(host.config.dataDir, file)).split(sep).join('/')
+      if (deliveries.withdrawn(rel)) return mediaError('media not found', 404)
+      return serveMedia(request, host.config.dataDir)
+    },
   })
 
   host.route('/api/kin/contact', {
@@ -820,6 +840,8 @@ export function contact(host: Host) {
       return { ok: true }
     },
   })
+
+  return { trackedSources: () => [...deliveries.trackedSources(), ...conversations.trackedSources()] }
 }
 
 /** A time as she is told it: the clock, with the date when it is not today. */

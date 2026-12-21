@@ -649,7 +649,7 @@ describe('Wave 4 UI: World summary, Memes, Calendar routines/edit, WindowNotes, 
     findButton(mApp.tree, '确认彻底删除').props.onClick()
     await mApp.flush()
     const actions = posts.filter((p) => p.url === 'api/kin/memories/action').map((p) => p.body.action)
-    assert.deepEqual(actions, ['quiet', 'memorable', 'delete'])
+    assert.deepEqual(actions, ['cleanup-status', 'quiet', 'memorable', 'delete'])
     mApp.unmount()
 
     // 3. Exploration controls in Wander.

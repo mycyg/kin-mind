@@ -9,7 +9,9 @@ import re
 import sqlite3
 import threading
 import uuid
+from collections import Counter, OrderedDict
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 
 # The rows `meta` starts with, written only when missing: an INSERT takes the write lock even when
@@ -249,24 +251,106 @@ def tombstoned(conn, *texts):
 
 _pool_local = threading.local()
 _POOL_MAX_PER_THREAD = 8
+_changed = threading.Condition()
+
+
+@dataclass
+class _PathState:
+    held: Counter = field(default_factory=Counter)
+    in_use: Counter = field(default_factory=Counter)
+    paused_by: int | None = None
+    generation: int = 0
+
+
+_paths: dict[str, _PathState] = {}
+
+
+def _release(key, state, counts):
+    with _changed:
+        owner = threading.get_ident()
+        counts[owner] -= 1
+        if not counts[owner]:
+            del counts[owner]
+        if not state.held and not state.in_use:
+            if state.paused_by is None:
+                del _paths[key]
+            else:
+                _changed.notify_all()
+
+
+@dataclass
+class _Entry:
+    conn: sqlite3.Connection
+    ident: tuple[int, int] | None
+    state: _PathState
+    generation: int
+    in_use: bool = True
+    retired: bool = False
+
+
+class _ThreadPool(OrderedDict):
+    def checkout(self, path, state, generation):
+        key = str(path)
+        entry = self.get(key)
+        if entry is not None and not entry.in_use:
+            if entry.ident is not None and entry.ident == _file_identity(path):
+                entry.in_use = True
+                self.move_to_end(key)
+                return entry
+            self.retire(key, entry)
+            entry = None
+
+        while entry is None and len(self) >= _POOL_MAX_PER_THREAD:
+            idle = next(((k, e) for k, e in self.items() if not e.in_use), None)
+            if idle is None:
+                break
+            self.retire(*idle)
+        conn = _open_connection(path)
+        fresh = _Entry(conn, _file_identity(path), state, generation)
+        with _changed:
+            state.held[threading.get_ident()] += 1
+        if entry is None:
+            self[key] = fresh
+        return fresh  # Nested borrowers never replace the outer entry.
+
+    def retire(self, key, entry):
+        entry.retired = True
+        if not entry.in_use:
+            # Keep the handle registered until close actually succeeds.
+            entry.conn.close()
+            if self.get(key) is entry:
+                del self[key]
+            _release(key, entry.state, entry.state.held)
+
+
+class _PoolOwner:
+    # Only thread-local storage holds the owner. A failed Future may keep the
+    # pool itself alive through a traceback long after the worker has exited.
+    def __init__(self):
+        self.pool = _ThreadPool()
+
+    def __del__(self):
+        for key, entry in list(self.pool.items()):
+            self.pool.retire(key, entry)
 
 
 def _thread_pool():
-    pool = getattr(_pool_local, "conns", None)
-    if pool is None:
-        from collections import OrderedDict
-        pool = OrderedDict()
-        _pool_local.conns = pool
-    return pool
+    if not hasattr(_pool_local, "owner"):
+        _pool_local.owner = _PoolOwner()
+    return _pool_local.owner.pool
 
 
 def _open_connection(path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(path, timeout=30, isolation_level=None)
-    conn.row_factory = sqlite3.Row
-    # No table declares a foreign key; references are kept by engine.delete()'s own cascade.
-    conn.execute("PRAGMA busy_timeout=30000")
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
+    try:
+        conn.row_factory = sqlite3.Row
+        # No table declares a foreign key; references are kept by engine.delete()'s own cascade.
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 
@@ -278,20 +362,76 @@ def _file_identity(path: Path):
         return None
 
 
-def _close_quietly(conn):
-    try:
-        conn.close()
-    except sqlite3.Error:
-        pass
-
-
 def close_path(path: str | Path):
-    """Close any cached thread-local pooled connection for `path`."""
+    """Retire this thread's handle now or when its transaction finishes."""
     key = str(Path(path).expanduser().resolve())
     pool = _thread_pool()
-    entry = pool.pop(key, None)
-    if entry is not None and not entry["in_use"]:
-        _close_quietly(entry["conn"])
+    if (entry := pool.get(key)) is not None:
+        pool.retire(key, entry)
+
+
+@contextmanager
+def _borrow_path(path: Path):
+    """Register before opening, including temporary and online backup connections."""
+    key = str(path)
+    owner = threading.get_ident()
+    pool = _thread_pool()
+    while True:
+        with _changed:
+            # A worker can acknowledge retirement even while borrowing another path.
+            stale = [
+                (k, e) for k, e in pool.items()
+                if not e.in_use and (e.retired or e.generation != e.state.generation)
+            ]
+            if not stale:
+                state = _paths.get(key)
+                if state is None:
+                    state = _paths[key] = _PathState()
+                if state.paused_by is None:
+                    state.in_use[owner] += 1
+                    generation = state.generation
+                    break
+                if state.paused_by == owner or state.in_use[owner]:
+                    raise Conflict("Database busy: cannot borrow during a switch")
+                _changed.wait()
+                continue
+        for k, entry in stale:
+            pool.retire(k, entry)
+    try:
+        yield state, generation
+    finally:
+        _release(key, state, state.in_use)
+
+
+@contextmanager
+def drain_path(path: str | Path, *, timeout: float = 30):
+    """Pause this process's borrowers through replacement, before moving any SQLite files.
+
+    Replacing just the main file while the old WAL is live can replay old pages into
+    the new database. Workers must return, revisit the pool or exit before timeout.
+    """
+    path = Path(path).expanduser().resolve()
+    key = str(path)
+    owner = threading.get_ident()
+    with _changed:
+        state = _paths.setdefault(key, _PathState())
+        if state.paused_by is not None or state.in_use[owner]:
+            raise Conflict("Database busy: switch already pending or caller holds a transaction")
+        state.paused_by = owner
+        state.generation += 1
+        _changed.notify_all()  # A worker waiting for another path may hold this one idle.
+    try:
+        close_path(path)
+        with _changed:
+            if not _changed.wait_for(lambda: not state.held and not state.in_use, timeout):
+                raise Conflict("Database busy: connections did not drain before timeout")
+        yield
+    finally:
+        with _changed:
+            state.paused_by = None
+            if not state.held and not state.in_use:
+                del _paths[key]
+            _changed.notify_all()
 
 
 class Database:
@@ -313,70 +453,37 @@ class Database:
         os.chmod(self.path, 0o600)
 
     def close_pooled(self):
-        """Close any cached thread-local connection for this database path."""
-        pool = _thread_pool()
-        entry = pool.pop(str(self.path), None)
-        if entry is not None and not entry["in_use"]:
-            _close_quietly(entry["conn"])
+        close_path(self.path)
 
     @contextmanager
     def connect(self, write=False):
         key = str(self.path)
-        ident = _file_identity(self.path)
         pool = _thread_pool()
-        entry = pool.get(key)
-        pooled = False
-        conn = None
-        if entry is not None:
-            if ident is None or entry["ident"] != ident:
-                # File was unlinked or replaced (e.g. restore/temp-DB reuse): evict stale FD.
-                pool.pop(key, None)
-                if not entry["in_use"]:
-                    _close_quietly(entry["conn"])
-                entry = None
-            elif not entry["in_use"]:
-                entry["in_use"] = True
-                pool.move_to_end(key)
-                conn = entry["conn"]
-                pooled = True
-        if conn is None:
-            conn = _open_connection(self.path)
-            if entry is None:
-                ident = _file_identity(self.path)
-                if ident is not None:
-                    while len(pool) >= _POOL_MAX_PER_THREAD:
-                        evict_key = next((k for k, v in pool.items() if not v["in_use"]), None)
-                        if evict_key is None:
-                            break
-                        evicted = pool.pop(evict_key)
-                        _close_quietly(evicted["conn"])
-                    entry = {"ident": ident, "conn": conn, "in_use": True}
-                    pool[key] = entry
-                    pooled = True
-        healthy = True
-        try:
-            conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-            yield conn
-            if conn.in_transaction:
-                conn.commit()
-        except BaseException as exc:
-            if isinstance(exc, sqlite3.Error):
-                healthy = False
-            if conn.in_transaction:
+        with _borrow_path(self.path) as (state, generation):
+            entry = pool.checkout(self.path, state, generation)
+            conn = entry.conn
+            healthy = True
+            try:
+                conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+                yield conn
+                if conn.in_transaction:
+                    conn.commit()
+            except BaseException as exc:
+                healthy = not isinstance(exc, sqlite3.Error)
                 try:
-                    conn.rollback()
+                    if conn.in_transaction:
+                        conn.rollback()
                 except sqlite3.Error:
                     healthy = False
-            raise
-        finally:
-            if pooled:
-                entry["in_use"] = False
-                if not healthy or _file_identity(self.path) != entry["ident"]:
-                    if pool.get(key) is entry:
-                        pool.pop(key, None)
-                    _close_quietly(conn)
-            else:
-                _close_quietly(conn)
+                raise
+            finally:
+                reusable = (healthy and not entry.retired and pool.get(key) is entry
+                            and entry.ident is not None and entry.ident == _file_identity(self.path))
+                with _changed:
+                    entry.in_use = False
+                    reusable = reusable and entry.generation == state.generation
+                if not reusable:
+                    pool.retire(key, entry)
 
     def generation(self, conn=None):
         if conn is not None:

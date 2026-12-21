@@ -4,35 +4,36 @@
  * for work a team does, who is on the team and its task board. Nothing shows while there is nothing to show.
  */
 import { useLayoutEffect, useRef, useState } from 'react'
-import { api, invalidateApi, useApi, useSensitiveRefs, type OrchestratorStatusData, type WorkRoomResponse } from '../api.js'
-import { ago, clock, day, formatSize, workFileName, workFileUrl, workFolder, MEMBERS, STATES, TASKS, VERDICTS, type WorkItem } from './work-helpers.js'
+import { api, invalidateApi, useApi, useSensitiveRefs, type OrchestratorStatusData, type WorkSummary, type WorkRoomResponse } from '../api.js'
+import { ago, clock, day, formatSize, workFileName, workFileUrl, workFolder, MEMBERS, STATES, TASKS, VERDICTS, approvals, seatOf, tellAttempt, type TellAttempt, type WorkItem } from './work-helpers.js'
 import { SpecialistLogo, specialistLabel } from './brand-icons.js'
 export * from './work-helpers.js'
 
 const mention = /^@([\w-][\w.-]*)(?:\s+|$)/
 
 export function Work() {
-  const { data, reload } = useApi<{ work: WorkItem[] }>('api/kin/work', 10_000)
+  const { data, reload } = useApi<WorkSummary>('api/kin/work', 10_000)
   const [stopping, setStopping] = useState<string>()
   const [answering, setAnswering] = useState<string>()
   const [telling, setTelling] = useState<Record<string, boolean>>({})
   const [tellOpen, setTellOpen] = useState<Record<string, boolean>>({})
   const [tellDraft, setTellDraft] = useState<Record<string, string>>({})
   const [tellStatus, setTellStatus] = useState<Record<string, string>>({})
-  const tellReqRef = useRef<Record<string, { id: string; sig: string }>>({})
+  const tellReqRef = useRef<Record<string, TellAttempt>>({})
   const [error, setError] = useState<string>()
   const items = data?.work ?? []
   const [roomOpen, setRoomOpen] = useState<Record<string, boolean>>({})
   const { resolve } = useSensitiveRefs(items.flatMap(item => [
-    item.labelRef, item.resultRef, item.label, item.result, item.progress,
+    item.labelRef, item.label, ...(item.blind ? [] : [item.resultRef, item.result, item.progress]),
     item.pendingApproval?.question, item.pendingApproval?.detail, item.pendingApproval?.fullDetail,
   ]))
-  const choosing = items.some(item => item.swarm && tellOpen[item.id])
-  const { data: status, error: statusError } = useApi<OrchestratorStatusData>(choosing ? 'api/kin/orchestrator/status' : undefined)
+  const choosing = items.some(item => item.swarm && !item.blind && tellOpen[item.id])
+  const { data: status, error: statusError, reload: reloadStatus } = useApi<OrchestratorStatusData>(choosing ? 'api/kin/orchestrator/status' : undefined)
   if (!items.length) return null
 
   const refresh = () => {
     invalidateApi('api/kin/work')
+    if (choosing) void reloadStatus()
     void reload()
   }
 
@@ -41,7 +42,7 @@ export function Work() {
       setError('这位专家需要人工审批。请进入「蜂群」，打开该任务，选择专家后点击「授权并发送」。')
       refresh()
     } else if (reason.status === 409 || /generation-conflict|\b409\b/.test(reason.message)) {
-      setError('任务已换轮，这次操作没有生效。请核对最新进度后重试。')
+      setError('任务已换轮或席位设置有变，请刷新并核对后再试。')
       refresh()
     } else setError(reason.message)
   }
@@ -78,15 +79,11 @@ export function Work() {
     const target = member?.[1]
     const message = draft.slice(member?.[0].length ?? 0)
     if (!message || telling[id]) return
-    const sig = JSON.stringify([item.generation ?? 1, target ?? '', message])
-    const reused = tellReqRef.current[id]?.sig === sig ? tellReqRef.current[id].id : crypto.randomUUID()
-    tellReqRef.current[id] = { id: reused, sig }
-    const requestId = reused
+    const attempt = tellAttempt(item, message, target, false, tellReqRef.current[id])
+    tellReqRef.current[id] = attempt
     setTelling((now) => ({ ...now, [id]: true }))
     setError(undefined)
-    void api<{ sent?: boolean }>('api/kin/work/tell', item.swarm
-      ? { id, text: message, target, structuredTarget: true, approveHuman: false, expectedGeneration: item.generation, requestId }
-      : { id, message, expectedGeneration: item.generation, requestId })
+    void api<{ sent?: boolean }>('api/kin/work/tell', attempt.body)
       .then((res) => {
         if (res?.sent !== true) throw new Error('未收到发送确认回执，请重试。')
         delete tellReqRef.current[id]
@@ -94,7 +91,10 @@ export function Work() {
         setTellStatus((now) => ({ ...now, [id]: target ? `已捎话给 @${specialistLabel(target)}` : '已捎话给帮手' }))
         refresh()
       })
-      .catch(failed)
+      .catch(reason => {
+        if (reason.status === 409) delete tellReqRef.current[id]
+        failed(reason)
+      })
       .finally(() => setTelling((now) => ({ ...now, [id]: false })))
   }
 
@@ -105,9 +105,10 @@ export function Work() {
         {items.map((item) => {
           const where = workFolder(item)
           const label = resolve(item.labelRef ?? item.label)
-          const note = item.state === 'running' ? item.progress : item.resultRef ?? item.result
+          const note = item.blind ? '盲评中 · 已完成 ' + item.blind.completed + '/' + item.blind.total : item.state === 'running' ? item.progress : item.resultRef ?? item.result
           const draft = tellDraft[item.id] ?? ''
           const changeDraft = (value: string) => {
+            delete tellReqRef.current[item.id]
             setTellDraft(now => ({ ...now, [item.id]: value }))
             setTellStatus(now => ({ ...now, [item.id]: '' }))
           }
@@ -149,7 +150,7 @@ export function Work() {
                     </div>
                   </div>
                 ) : null}
-                {item.files?.length ? (
+                {!item.blind && item.files?.length ? (
                   <div className="kin-work-files" aria-label="产物文件">
                     {item.files.map((file) => {
                       const href = workFileUrl(item.id, file)
@@ -163,23 +164,25 @@ export function Work() {
                   </div>
                 ) : null}
                 {item.crew ? <Crew {...item.crew} /> : null}
-                {item.swarm ? <>
+                {item.swarm && !item.blind ? <>
                   <button type="button" className="kin-chip kin-room-toggle" aria-expanded={!!roomOpen[item.id]}
                     onClick={() => setRoomOpen(now => ({ ...now, [item.id]: !now[item.id] }))}>
                     {roomOpen[item.id] ? '收起任务群' : '任务群'}{item.roomCount ? ` · ${item.roomCount}` : ''}
                   </button>
                   {roomOpen[item.id] ? <Room key={item.id} item={item} /> : null}
                 </> : null}
-                {tellOpen[item.id] ? <>
+                {!item.blind && tellOpen[item.id] ? <>
                   {item.swarm ? <div className="kin-room-members" aria-label="选择收话成员">
                     {statusError ? <span className="kin-error">成员列表读取失败，可直接输入 @成员 和消息。</span> : null}
-                    {status?.specialists?.filter(p => p.enabled).map(p => {
+                    {status?.specialists?.filter(p => p.enabled && (!item.seatStates || seatOf(item, p.id))).map(p => {
+                      const seat = seatOf(item, p.id)
                       const active = draft.match(mention)?.[1] === p.id
                       return <button type="button" className="kin-chip" key={p.id} aria-pressed={active}
                         data-active={active ? '' : undefined} disabled={telling[item.id]}
                         onClick={() => changeDraft((active ? '' : '@' + p.id + ' ') + draft.replace(mention, ''))}>
                         <SpecialistLogo id={p.id} backend={p.backend} model={p.model} size={18} />
                         @{specialistLabel(p.id, p.backend)}
+                        {active && seat && ' · ' + approvals[seat.mode]}
                       </button>
                     })}
                   </div> : null}
@@ -198,9 +201,9 @@ export function Work() {
               </div>
               {item.state === 'running' || item.swarm ? (
                 <div className="kin-work-btns">
-                  <button type="button" className="kin-link" onClick={() => setTellOpen((now) => ({ ...now, [item.id]: !now[item.id] }))}>
+                  {!item.blind && <button type="button" className="kin-link" onClick={() => setTellOpen((now) => ({ ...now, [item.id]: !now[item.id] }))}>
                     {tellOpen[item.id] ? '收起' : '捎句话'}
-                  </button>
+                  </button>}
                   {item.state === 'running' ? <button type="button" className="kin-btn" disabled={stopping === item.id} onClick={() => stop(item)}>
                     {stopping === item.id ? '在叫停…' : '停下'}
                   </button> : null}
@@ -217,7 +220,7 @@ export function Work() {
 
 function Room({ item }: { item: WorkItem }) {
   const { data, error, reload } = useApi<WorkRoomResponse>(`api/kin/work/room?id=${encodeURIComponent(item.id)}`, 4_000)
-  const messages = !error && data?.workId === item.id && data.generation >= (item.generation ?? 1) ? data.messages : []
+  const messages = !error && data?.workId === item.id && data.generation === (item.generation ?? 1) ? data.messages : []
   const { resolve } = useSensitiveRefs(messages.map(event => event.message))
   const list = useRef<HTMLDivElement>(null)
   const pinned = useRef(true)

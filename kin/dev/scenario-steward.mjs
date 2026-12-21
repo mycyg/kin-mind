@@ -31,12 +31,26 @@ class Steward extends Scripted {
       this.reviews.push({ chars: options.system.length + all.length, note: all.includes('便签') })
       return yield* reply('{"risk":"low","decision":"allow"}')
     }
+    if (options.model.startsWith('hive-')) return yield* hiveModel(this, options)
     if (options.model === 'chat') {
       this.chatTools = tools
       this.chatRequest = { tools: options.tools, system: options.system }
       // What was said since her last answer: the owner's words, the notices DSH or the host added, her recall.
-      const said = options.messages.slice(options.messages.findLastIndex((m) => m.role === 'assistant') + 1)
-        .filter((m) => m.role === 'user').map(textOf).join('\n')
+      const incoming = options.messages.slice(options.messages.findLastIndex((m) => m.role === 'assistant') + 1)
+      const said = incoming.filter((m) => m.role === 'user').map(textOf).join('\n')
+      if (this.chatAsk && said.includes('请转告专家，选蓝色。') && !this.chatAnswered) {
+        this.chatAnswered = true
+        return yield* call('kin_work_reply', { askId: this.chatAsk, text: '选蓝色' })
+      }
+      if (this.chatAnswered && !this.selected && incoming.some(m => m.role === 'tool' && textOf(m).includes(this.chatAsk))) {
+        this.selected = true
+        // A non-text predecessor makes the original block index observable on the real DSH surface.
+        yield { type: 'block-start', index: 0, blockType: 'reasoning' }
+        yield { type: 'reasoning-delta', index: 0, text: '合成校对记录' }
+        yield { type: 'block-end', index: 0, block: { type: 'reasoning', text: '合成校对记录' } }
+        for (const chunk of publicReply('样本已选蓝色。')) yield 'index' in chunk ? { ...chunk, index: 1 } : chunk
+        return
+      }
       // Each ask is acted on once: her recall and DSH's notices can repeat its words later.
       if (said.includes('宿主事实') && said.includes('做完了')) return yield* publicReply('整理好啦，清单写在你那个文件夹的 整理结果.md 里了。')
       if (said.includes('记一笔') && !this.jotted && tools.includes('subagent')) {
@@ -195,6 +209,7 @@ async function run(ctx, config, scripted) {
     const step = plans?.flatMap((plan) => plan.steps ?? []).find((s) => s.id === 'make')
     return step?.state === 'completed' ? step : undefined
   }, 600_000)
+  observeHive(ctx, config, scripted)
   return report
 }
 
@@ -212,3 +227,103 @@ function sessionEvents(agent) {
 }
 
 function* publicReply(text) { yield* reply(replyEnvelope(text)) }
+
+// Only the provider is scripted. DSH creates the isolated agents, executes their local
+// ask_kin tools and commits the results. No external CLI is enabled by this suite.
+function* hiveModel(script, options) {
+  const { model, messages } = options
+  const input = messages.map(textOf).join('\n')
+  const tools = messages.filter(m => m.role === 'tool')
+  const last = tools.at(-1)
+  const result = last && !last.isError ? JSON.parse(textOf(last)) : undefined
+  if (last?.isError) return yield* reply('工具未完成：' + textOf(last))
+  if (model === 'hive-master') {
+    if (input.includes('HIVE-CANCEL')) {
+      if (!last) return yield* call('work_each', { seats: ['judge'], prompt: '取消前不应执行' })
+      return yield* reply('审批已结束。')
+    }
+    const dispatch = (specialistId, prompt) => call('work_call_specialist', { specialistId, prompt })
+    if (!last) return yield* dispatch('alpha', '核对版本和颜色')
+    if (result.kind === 'parked') {
+      script.parked = result
+      if (result.needLoops === 1) return yield* dispatch('beta', '核对目录')
+    }
+    if (result.kind === 'queued' && result.specialistId === 'beta') return yield* dispatch('gamma', '核对索引')
+    if (result.kind === 'queued' || result.kind === 'parked') {
+      return yield* call('work_ask_owner', { specialistId: 'alpha', question: script.parked.waits[0].questions[0] })
+    }
+    if (result.askId) {
+      const waiting = script.parked
+      if (waiting.needLoops === 2) script.chatAsk = result.askId
+      // The owner can reply after the master has already gone idle. Only resume on delivery.
+      const delivery = messages.filter(m => m.role === 'user' && m.source?.kind === 'kin-work-delivery')
+        .flatMap(m => m.content.filter(b => b.type === 'text').map(b => JSON.parse(b.text)))
+        .find(e => e.kind === 'owner-reply' && e.askId === result.askId)
+      if (!delivery) return yield* reply('等待补充。')
+      return yield* call('work_call_specialist', { specialistId: 'alpha', resume: waiting.runId,
+        waitId: waiting.waits[0].waitId, prompt: delivery.text })
+    }
+    if (result.health === 'completed' && result.specialistId === 'alpha')
+      return yield* call('work_each', { seats: ['judge', 'reader'], prompt: '独立核对蓝色样本' })
+    return yield* reply(result.batchId ? '两份评阅已汇总。' : '本轮未取得评阅结果。')
+  }
+  if (model === 'hive-alpha') {
+    if (!last) return yield* call('ask_kin', { question: '用哪个版本？' })
+    if (tools.length === 1) return yield* call('ask_kin', { question: '用哪个颜色？' })
+    return yield* reply('核对完成，' + tools.map(m => JSON.parse(textOf(m)).answer).join('，'))
+  }
+  script.record({ type: 'model', model, input: model === 'hive-judge' ? input : undefined, tools: (options.tools ?? []).map(t => t.name) })
+  if (model === 'hive-reader') return yield* reply('阅'.repeat(3999) + '🪐🧭末')
+  if (model === 'hive-judge') return yield* reply(input.includes('独立核对蓝色样本') ? '蓝色样本符合要求' : '复核通过，保留蓝色')
+  return yield* reply(model === 'hive-beta' ? '目录已核对' : '索引已核对')
+}
+
+// Collect durable DSH events independently of the provider's requests. Only record the
+// synthetic Hive calls and their receipts, never the entire chat or model context.
+function observeHive(ctx, config, script) {
+  const record = script.record = row => appendFileSync(config.out + '.hive.jsonl', JSON.stringify(row) + '\n')
+  const pending = new Map()
+  const names = new Set(['work_call_specialist', 'work_ask_owner', 'ask_kin', 'kin_work_reply', 'work_each'])
+  ctx.on('session/event', (session, event) => {
+    const { type, data, seq } = event
+    const base = { sessionId: session.id, seq }
+    if (type === 'assistant/message') {
+      for (const block of data.message.content) {
+        if (block.type === 'tool-call' && names.has(block.name))
+          pending.set(block.id, { name: block.name, args: JSON.parse(block.arguments) })
+      }
+    } else if (type === 'tool/result') {
+      const { toolCallId, isError } = data.message
+      const tool = pending.get(toolCallId)
+      if (!tool) return
+      pending.delete(toolCallId)
+      const text = textOf(data.message)
+      record({ ...base, type, ...tool, isError: !!isError, result: isError ? text : JSON.parse(text) })
+    } else if (type === 'user/message' && data.source.kind === 'kin-work-delivery') {
+      for (const block of data.content) if (block.type === 'text') {
+        const resolved = ctx.kin.sensitiveRefs.resolveText(block.text)
+        const delivered = JSON.parse(resolved.text)
+        record({ ...base, type: data.source.kind, generation: data.source.generation, event: delivered })
+        if (delivered.specialistId === 'gamma' && delivered.health === 'completed') script.gammaDelivered = true
+      }
+    } else if (type === 'user/message' && data.source.kind === 'second-opinion-followup') {
+      record({ ...base, type: data.source.kind, id: data.id, source: data.source,
+        text: ctx.kin.sensitiveRefs.resolveText(textOf(data)).text })
+    }
+  })
+  // A real owner turn is required for kin_work_reply. Use the conversation bound by work/launch.
+  void (async () => {
+    const askId = await until(() => script.gammaDelivered && script.chatAsk, 180_000)
+    if (!askId) throw Error('missing second owner question or gamma delivery')
+    const { session: sessionId } = ctx.kinSteward.list().find(item => item.label === 'HIVE-MAIN')
+    await say(ctx, sessionId, '请转告专家，选蓝色。')
+    const agent = await agentOf(ctx, sessionId)
+    const event = sessionEvents(agent).findLast(e => e.type === 'assistant/message' &&
+      ctx.kin.sensitiveRefs.resolveText(textOf(e.data.message)).text === '样本已选蓝色。')
+    if (!event) throw Error('missing committed opinion source')
+    const { content, id: messageId } = event.data.message
+    const blockIndex = content.findIndex(b => b.type === 'text')
+    record({ type: 'selection', selection: { sessionId, seq: event.seq, messageId, kind: 'assistant', blockIndex },
+      blocks: content.map(b => b.type) })
+  })().catch(error => record({ type: 'error', error: String(error) }))
+}

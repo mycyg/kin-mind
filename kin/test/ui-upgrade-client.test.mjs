@@ -1,4 +1,5 @@
 import test from 'node:test'
+import { setMaxListeners } from 'node:events'
 import assert from 'node:assert/strict'
 import { readFileSync, readdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -20,7 +21,7 @@ const bundle = await build({
     "export { mount, jsx } from 'react'",
     "export * from './steward/brand-icons.js'",
     ...['api', 'index', 'theme', 'Page', 'Sky', 'AppearanceSettings', 'PathPicker', 'Settings',
-      'Channels', 'WeChatArchive', 'Chat', 'Now', 'steward/OrchestratorSettings', 'steward/SwarmStudio', 'steward/Work']
+      'Channels', 'WeChatArchive', 'Chat', 'World', 'Now', 'steward/OrchestratorSettings', 'steward/SwarmStudio', 'steward/Work']
       .map(name => "export * from './" + name + ".js'"),
   ].join('\n') },
   bundle: true, write: false, format: 'cjs', jsx: 'automatic', loader: { '.css': 'text' },
@@ -129,7 +130,7 @@ function fixture(t, routes = {}) {
   }
   const requests = (path, method) => calls.filter(c => c.path === path && (!method || method === c.method))
   return {
-    routes, calls, requests, storage, flush,
+    routes, calls, requests, storage, flush, intervals,
     post: path => one(requests(path, 'POST'), 'POST ' + path).body,
     get tree() { return view.tree },
     async mount(Component, props = {}) {
@@ -139,7 +140,15 @@ function fixture(t, routes = {}) {
     },
     async render() { view.rerender(); await flush() },
     async poll() { window.dispatchEvent(new Event('focus')); await flush() },
-    click: n => fire(typeof n === 'string' ? btn(view.tree, n) : n, 'onClick', { detail: 1 }),
+    click(n) {
+      // Emulate the browser's default action for the first native summary.
+      if (n.type === 'summary' && !n.props.onClick) {
+        const details = one(tags(view.tree, 'details').filter(d => d.children[0] === n), 'details parent')
+        details.hostObj.open = !details.hostObj.open
+        return flush()
+      }
+      return fire(typeof n === 'string' ? btn(view.tree, n) : n, 'onClick', { detail: 1 })
+    },
     change: (n, value) => {
       Object.assign(n.hostObj, typeof value === 'object' ? value : { value })
       return fire(n, 'onChange')
@@ -1243,7 +1252,10 @@ test('pending tell follows the task across selection and Dock changes, on both f
     if (!success) assert.match(text(composer(f)), /任务已换轮/)
     assert.equal(input(f).props.value, success ? '' : '甲的要求')
   }
-  assert.equal(new Set(f.requests(tell).map(c => c.body.requestId)).size, 1)
+  const attempts = f.requests(tell).map(c => c.body)
+  assert.equal(attempts.length, 2)
+  assert.equal(new Set(attempts.map(b => b.requestId)).size, 2)
+  assert.deepEqual(attempts[1], { ...attempts[0], requestId: attempts[1].requestId })
   await f.click('← 返回任务列表')
   assert.equal(cls(f.tree, 'ks-tasks').hostObj.scrollTop, 85)
   await f.click(taskRow(f, second.label))
@@ -1795,15 +1807,16 @@ test('a tell without a sent receipt preserves the draft and reuses its ID until 
   assert.notEqual(f.requests(tell).at(-1).body.requestId, calls[0].body.requestId)
 })
 
-test('each change of generation, approval intent, text or recipient starts a distinct tell', async t => {
+test('a generation conflict or changed approval intent, text or recipient starts a distinct tell', async t => {
   const item = { ...task }
   const f = await studio(t, item)
-  f.routes[tell] = () => fail()
+  f.routes[tell] = () => fail(409)
   await f.change(input(f), '检查')
   await address(f, 0)
   await f.click('开始下一轮')
   item.generation++
   await f.poll()
+  f.routes[tell] = () => fail()
   await f.click('开始下一轮')
   f.routes[config] = { ...team, specialists: team.specialists.map(p => ({ ...p, approvalMode: 'human-approve' })) }
   await f.poll()
@@ -2114,4 +2127,489 @@ test('Work member chips display CLI names while inserting the configured ID', as
   assert.equal(classes(members, 'kin-specialist-logo').length, 3)
   await f.click('@Claude Code')
   assert.equal(tag(f.tree, 'input').props.value, '@claude ')
+})
+
+const switches = [
+  ['启用专家 MCP 协作', 'specialistMcp', false, true],
+  ['专家经 Kin 互问', 'specialistPeerAsk', 'off', 'via-kin'],
+  ['零 Token 桌面哨兵通知', 'swarmSentinel', false, true],
+]
+const submitConfig = f => f.fire(tag(f.tree, 'form'), 'onSubmit')
+test('Hive switches survive an in-flight edit and the next save uses the acknowledged version', async t => {
+  let saved = { ...swarm, configVersion: 7 }
+  const first = Promise.withResolvers()
+  const f = fixture(t, { [models]: directory, [config]: ({ body }) => body ? first.promise : saved })
+  await f.mount(ui.OrchestratorSettings)
+  for (const [name] of switches) {
+    assert.equal(label(f.tree, name).props['aria-checked'], false)
+    await f.click(label(f.tree, name))
+  }
+  await submitConfig(f)
+  const request = f.post(config)
+  assert.equal(request.expectedConfigVersion, 7)
+  for (const [, field, , enabled] of switches) assert.equal(request[field], enabled)
+  await f.click(label(f.tree, switches[2][0]))
+  saved = { ...request, configVersion: 8 }
+  delete saved.expectedConfigVersion
+  first.resolve(saved)
+  await f.flush()
+  assert.match(text(f.tree), /有未保存的更改/)
+  assert.deepEqual(switches.map(([name]) => label(f.tree, name).props['aria-checked']), [true, true, false])
+  f.routes[config] = ({ body }) => body ? (saved = { ...body, configVersion: 9 }) : saved
+  await submitConfig(f)
+  const second = f.requests(config, 'POST')[1].body
+  assert.equal(second.expectedConfigVersion, 8)
+  assert.equal(second.swarmSentinel, false)
+  assert.match(text(f.tree), /蜂群配置已保存/)
+})
+
+test('Hive receipts default only absent fields requested at their defaults', async t => {
+  const cases = [['legacy', undefined, true], ['configVersion', undefined], ['configVersion', 7], ['configVersion', '8']]
+  for (const [, field] of switches) cases.push([field, undefined], [field, null], [field, 1])
+  for (const [field, value, legacy] of cases) await t.test(field + ' = ' + value, async t => {
+    const initial = { ...swarm, configVersion: 7 }
+    const f = fixture(t, { [models]: directory, [config]: ({ body }) => {
+      if (!body) return initial
+      const receipt = { ...body, configVersion: 8 }
+      if (legacy) for (const [, key] of switches) delete receipt[key]
+      else receipt[field] = value
+      return receipt
+    } })
+    await f.mount(ui.OrchestratorSettings)
+    await f.change(label(f.tree, '自定义模型'), 'draft-model')
+    const enable = switches.find(([, key]) => key === field && value === undefined)
+    if (enable) await f.click(label(f.tree, enable[0]))
+    await submitConfig(f)
+    for (const [, key, off, on] of switches) assert.equal(f.post(config)[key], enable?.[1] === key ? on : off)
+    if (legacy) {
+      assert.match(text(f.tree), /蜂群配置已保存/)
+      assert.doesNotMatch(text(f.tree), /有未保存的更改/)
+    } else {
+      assert.match(text(cls(f.tree, 'kin-error')), /保存回执/)
+      assert.match(text(f.tree), /有未保存的更改/)
+      assert.equal(label(f.tree, '自定义模型').props.value, 'draft-model')
+      if (enable) assert.equal(label(f.tree, enable[0]).props['aria-checked'], true)
+    }
+  })
+})
+
+const question = { kind: 'question', askId: 'ask-hive', specialistId: 'neon', question: '用哪一份材料？', proposedMode: 'yolo' }
+const seat = { specialistId: 'neon', mode: 'auto', seatRev: 0 }
+const progressing = { ...task, seatStates: [seat], configVersion: 4,
+  doing: [{ specialistId: 'neon', runId: 'demo', state: 'running', waits: [], progress: { text: '校对材料', count: 3 } }],
+  recent: { ...speech(4, task.started), message: '已核对目录' }, still: { running: true, since: task.started } }
+
+test('Dock Stack shows live progress and opens pending work beyond the first twelve by exact id', async t => {
+  const rows = [progressing, ...Array.from({ length: 11 }, (_, i) => ({ ...task, id: 'done-' + i, state: 'done' }))]
+  const last = { ...second, id: 'thirteenth', asks: [question], awaitingAdjustment: true, gateRejections: 1 }
+  const first = page([...rows, last])
+  Object.assign(first.summary, { waiting: 1, priorityWorkId: last.id })
+  const f = fixture(t, { [config]: team, [work]: ({ params }) => params.has('id')
+    ? { work: [{ ...last, label: '第十三项最新详情' }] } : first,
+    [room]: ({ params }) => ({ workId: params.get('id'), generation: 2, messages: [] }) })
+  await f.mount(ui.SwarmStudio, { initialWorkId: task.id })
+  assert.equal(classes(f.tree, 'ks-task').length, 13)
+  assert.equal(classes(cls(f.tree, 'ks-dock-stack'), 'ks-dock-card').length, 2)
+  assert.match(text(label(f.tree, '当前进展')), /Neon · 校对材料 ×3最近 · 已核对目录仍在运行/)
+  const pending = label(f.tree, '需处理的事项')
+  assert.match(text(pending), /需处理 · 1 项任务另一项任务提问 · 门禁待调整/)
+  assert.equal(f.calls.some(c => c.url === work + '?id=thirteenth'), false)
+  await f.click(tag(pending, 'button'))
+  assert.ok(f.calls.some(c => c.url === work + '?id=thirteenth'))
+  assert.equal(text(tag(cls(f.tree, 'ks-room'), 'h2')), '第十三项最新详情')
+  assert.match(text(cls(f.tree, 'ks-approval')), /用哪一份材料/)
+  assert.match(text(cls(f.tree, 'ks-adjust')), /已拒绝 1 次/)
+})
+
+test('Asks separates a text reply from a gate decision and retries the same question only', async t => {
+  const item = { ...progressing, asks: [{ kind: 'approval', id: 'gate-hive', tool: 'work_run_gate', summary: '确认执行' }, question] }
+  const f = await studio(t, item)
+  const reply = work + '/reply'
+  f.routes[reply] = { accepted: true, askId: 'other' }
+  assert.match(text(cls(f.tree, 'ks-approval')), /门禁审批 · 确认执行/)
+  await f.click('2 · 提问')
+  assert.doesNotMatch(text(cls(f.tree, 'ks-approval')), /允许这一次|拒绝/)
+  assert.equal(btn(f.tree, '发送答复').props.disabled, true)
+  await f.change(label(f.tree, '回答 Kin'), '  第二份  ')
+  await f.click('发送答复')
+  assert.equal(f.requests(answer).length, 0)
+  assert.equal(label(f.tree, '回答 Kin').props.value, '  第二份  ')
+  assert.match(text(f.tree), /答复失败/)
+  const body = f.post(reply)
+  assert.ok(body.requestId)
+  assert.deepEqual(body, { id: task.id, expectedGeneration: 2, askId: question.askId, requestId: body.requestId, text: '第二份' })
+  f.routes[reply] = { accepted: true, askId: question.askId }
+  await f.click('发送答复')
+  assert.deepEqual(f.requests(reply).map(c => c.body), [body, body])
+  assert.equal(f.requests(work + '/seat').length, 0)
+  f.routes[answer] = { answered: true, allow: true }
+  await f.click('允许这一次')
+  assert.deepEqual(f.post(answer), { id: task.id, approvalId: 'gate-hive', expectedGeneration: 2, allow: true })
+  assert.match(text(cls(f.tree, 'ks-receipt')), /已允许这一次/)
+})
+
+test('seat changes keep the selected mode across 409, refresh both revisions and confirm all four levels', async t => {
+  const item = { ...progressing }
+  const f = await studio(t, item)
+  const route = work + '/seat'
+  const select = () => tag(cls(f.tree, 'ks-seat'), 'select')
+  await f.click('席位与详情')
+  const modes = ['yolo', 'auto', 'kin-approve', 'human-approve']
+  assert.deepEqual(tags(select(), 'option').map(n => n.props.value), modes)
+  assert.deepEqual(tags(select(), 'option').map(text), ['全权执行', '工作区自动编辑', 'Kin 审批', '人工审批'])
+  f.routes[route] = () => {
+    item.configVersion = 5
+    item.seatStates = [{ ...seat, seatRev: 1, mode: 'kin-approve' }]
+    return fail(409)
+  }
+  await f.change(select(), 'yolo')
+  await f.click('确认调整')
+  assert.match(text(cls(f.tree, 'ks-seat')), /当前 · Kin 审批.*全权执行可在工作区外操作.*已保留你的选择/)
+  assert.equal(select().props.value, 'yolo')
+  const stale = f.post(route)
+  assert.equal(stale.expectedSeatRev, 0)
+  assert.equal(stale.configVersion, 4)
+  f.routes[route] = ({ body }) => {
+    const updated = { ...seat, mode: body.mode, seatRev: body.expectedSeatRev + 1 }
+    item.seatStates = [updated]
+    return updated
+  }
+  const ids = new Set([stale.requestId])
+  for (const [index, mode] of modes.entries()) {
+    if (index) await f.change(select(), mode)
+    await f.click('确认调整')
+    const body = f.requests(route, 'POST').at(-1).body
+    assert.ok(body.requestId && !ids.has(body.requestId))
+    ids.add(body.requestId)
+    assert.deepEqual(body, { id: task.id, expectedGeneration: 2, specialistId: 'neon', mode,
+      expectedSeatRev: index + 1, configVersion: 5, requestId: body.requestId })
+    assert.match(text(cls(f.tree, 'ks-seat')), /已调整为/)
+    assert.equal(btn(f.tree, '确认调整').props.disabled, true)
+  }
+})
+
+const fullPage = '材'.repeat(3999) + '🪐'
+test('zero-token details collapse repeated steps and read the timeline in code points', async t => {
+  const steps = [1, 2, 3].map(seq => ({ ...speech(seq, task.started), kind: 'status', message: '校对材料' }))
+  const f = await studio(t, progressing, [...steps, progressing.recent])
+  await f.click('席位与详情')
+  assert.match(text(cls(f.tree, 'ks-progress')), /校对材料 ×3/)
+  const timeline = () => cls(f.tree, 'ks-timeline')
+  assert.equal(timeline().type, 'details')
+  assert.equal(text(tag(timeline(), 'summary')), '时间线 · 4 条')
+  await f.click(tag(timeline(), 'summary'))
+  assert.equal(timeline().hostObj.open, true)
+  assert.deepEqual(tags(timeline(), 'p').map(text), ['校对材料 ×3', '已核对目录'])
+  assert.deepEqual(f.calls.filter(c => c.method === 'POST'), [])
+  const route = work + '/output'
+  f.routes[route] = { runId: 'demo', text: fullPage, nextOffset: 4000, codePoints: 4002 }
+  await f.click('查看全文')
+  const base = { id: task.id, expectedGeneration: 2, runId: 'demo' }
+  assert.deepEqual(f.post(route), base)
+  assert.equal(text(tag(timeline(), 'pre')), fullPage)
+  f.routes[route] = { runId: 'demo', text: '错页', codePoints: 4003 }
+  await f.click('加载更多')
+  assert.match(text(timeline()), /全文分页不完整/)
+  assert.equal(text(tag(timeline(), 'pre')), fullPage)
+  f.routes[route] = { runId: 'demo', text: '🧭尾', codePoints: 4002 }
+  await f.click('加载更多')
+  assert.deepEqual(f.requests(route, 'POST').slice(1).map(c => c.body), [{ ...base, offset: 4000 }, { ...base, offset: 4000 }])
+  assert.equal(text(tag(timeline(), 'pre')), fullPage + '🧭尾')
+  assert.deepEqual(f.calls.filter(c => c.method === 'POST').map(c => c.path), [route, route, route])
+  await f.click('收起全文')
+  assert.equal(tags(timeline(), 'pre').length, 0)
+})
+
+for (const legacy of [false, true]) test((legacy ? 'Work' : 'Studio') + ' retries the same tell, refreshes a changed seat on conflict and keeps the draft', async t => {
+  const item = { ...progressing }
+  const f = fixture(t, { [config]: team, [work]: () => page([item]), 'api/kin/orchestrator/status': team,
+    [room]: { workId: item.id, generation: 2, messages: [] }, [tell]: fail() })
+  await f.mount(legacy ? ui.Work : ui.SwarmStudio, { initialWorkId: item.id })
+  const draft = () => legacy ? tag(f.tree, 'input') : input(f)
+  const send = () => f.click(legacy ? '发送' : '开始下一轮')
+  if (legacy) await f.click('捎句话')
+  else await address(f, 0)
+  const message = legacy ? '@neon 再核对' : '再核对'
+  await f.change(draft(), message)
+  await send()
+  const original = f.post(tell)
+  assert.ok(original.requestId)
+  assert.deepEqual(original, { id: item.id, text: '再核对', target: 'neon', structuredTarget: true,
+    expectedGeneration: 2, approveHuman: false, requestId: original.requestId })
+  f.routes[tell] = () => {
+    item.seatStates = [{ ...seat, seatRev: 3, mode: 'yolo' }]
+    return fail(409)
+  }
+  await send()
+  assert.deepEqual(f.requests(tell)[1].body, original)
+  assert.equal(draft().props.value, message)
+  assert.match(text(f.tree), /请刷新/)
+  assert.match(text(f.tree), /全权执行/)
+  f.routes[tell] = { sent: true }
+  await send()
+  const updated = f.requests(tell)[2].body
+  assert.notEqual(updated.requestId, original.requestId)
+  assert.deepEqual(updated, { ...original, requestId: updated.requestId, expectedSeatRev: 3 })
+})
+
+const opinion = 'api/kin/chat/second-opinion'
+const sessionId = 'session'
+const selectedBlock = { sessionId, seq: 3, messageId: 'multi', kind: 'assistant', blockIndex: 2 }
+const chatProps = { visible: true, mode: 'full', sessionId, warmth: .5 }
+function reviewChat() {
+  const ctx = chatContext()
+  const words = text => ({ type: 'text', text })
+  const entry = (seq, type, data) => ({ type: 'persistent', event: { type, seq, time: task.started, data } })
+  ctx.binding.eventSource.publish({ entries: [
+    entry(1, 'user/message', { id: 'owner', source: { kind: 'user' }, content: [words('提问')] }),
+    entry(2, 'user/message', { id: 'said', source: { kind: 'kin-said', text: '主动发言' } }),
+    entry(3, 'assistant/message', { turn: 1, step: 1, message: { id: 'multi', content: [
+      words('第一段'), { type: 'tool-call', name: 'kin_work', arguments: '{}' }, words('原文第二段'),
+    ] } }),
+    entry(4, 'assistant/message', { turn: 2, step: 1, interrupted: true, message: { id: 'cut', content: [words('中断')] } }),
+    { type: 'transient', event: { time: task.started, data: { turn: 3, step: 1, attemptId: 'live', chunk: { type: 'text-delta', text: '流式片段' } } } },
+  ] })
+  return ui.createChat(ctx)
+}
+const opinionCalls = (f, action) => f.requests(opinion, 'POST').map(c => c.body).filter(b => b.action === action)
+test('Chat offers review only on committed Kin text and restores a pending approval for the original block after remount', async t => {
+  let review, reads = 0
+  const approval = { approvalId: 'permission', role: '只读评阅', backend: 'codex-cli', model: 'model-test', approvalMode: 'human-approve' }
+  const f = fixture(t, { ...homeRoutes, 'api/kin/orchestrator/status': { swarmEnabled: true, specialists: [expert] },
+    [opinion]: ({ body }) => {
+      switch (body.action) {
+        case 'list': return { requests: body.selection.blockIndex === 2 && review ? [review] : [] }
+        case 'start': return review = { requestId: body.requestId, specialistId: body.specialistId, state: 'running' }
+        case 'status': return review = { ...review, approval }
+        case 'approve':
+          review = { ...review, approval: undefined, state: 'completed', runId: 'private',
+            summary: fullPage, codePoints: 4002, truncated: true }
+          return fail()
+        case 'output': return ++reads === 1 ? { runId: 'wrong', text: '其他答卷' }
+          : { runId: 'private', text: '复核', codePoints: 4002 }
+        case 'tell':
+          review.delivered = true
+          return fail() // The host accepted it but the response did not arrive.
+      }
+    } })
+  const Chat = reviewChat()
+  await f.mount(Chat, chatProps)
+  const buttons = hosts(f.tree, n => n.props['aria-label'] === '叫别的 Agent 看看')
+  assert.equal(buttons.length, 3)
+  assert.match(text(f.tree), /流式片段/)
+  assert.deepEqual(opinionCalls(f, 'list').map(b => b.selection), [
+    { sessionId, seq: 2, messageId: 'said', kind: 'kin-said' }, { ...selectedBlock, blockIndex: 0 }, selectedBlock,
+  ])
+  await f.click(buttons[2])
+  await f.click(cls(label(f.tree, '选择复核专家'), 'kin-chip'))
+  const scope = { sessionId, requestId: review.requestId }
+  assert.ok(scope.requestId)
+  assert.deepEqual(opinionCalls(f, 'start'), [{ action: 'start', requestId: scope.requestId, selection: selectedBlock, specialistId: 'neon' }])
+  assert.deepEqual(opinionCalls(f, 'status'), [{ ...scope, action: 'status' }])
+  assert.match(text(label(f.tree, '复核意见')), /等待批准/)
+  await f.mount(Chat, chatProps)
+  assert.match(text(label(f.tree, '复核意见')), /model-test · 人工审批/)
+  await f.click('允许本次复核')
+  assert.deepEqual(opinionCalls(f, 'approve'), [{ ...scope, action: 'approve', approvalId: approval.approvalId, allow: true }])
+  assert.doesNotMatch(text(label(f.tree, '复核意见')), /等待批准|允许本次复核/)
+  await f.click('展开全文')
+  assert.match(text(label(f.tree, '复核意见')), /全文读取失败/)
+  assert.doesNotMatch(text(f.tree), /其他答卷/)
+  await f.click('展开全文')
+  const read = { ...scope, action: 'output', offset: 4000 }
+  assert.deepEqual(opinionCalls(f, 'output'), [read, read])
+  assert.equal(text(cls(label(f.tree, '复核意见'), 'kin-list-scroll')), fullPage + '复核')
+  await f.click('告诉 Kin')
+  assert.match(text(label(f.tree, '复核意见')), /已告诉 Kin/)
+  await f.mount(Chat, chatProps)
+  assert.match(text(label(f.tree, '复核意见')), /已告诉 Kin/)
+  assert.equal(tags(f.tree, 'button').filter(n => text(n) === '告诉 Kin').length, 0)
+  assert.deepEqual(opinionCalls(f, 'tell'), [{ ...scope, action: 'tell' }])
+  assert.equal(opinionCalls(f, 'start').length, 1)
+})
+
+test('a lost cancel receipt is reconciled on the same kin-said selection without a second cancellation', async t => {
+  const review = { requestId: 'cancel-only', specialistId: 'neon', state: 'running' }
+  const f = fixture(t, { ...homeRoutes, [opinion]: ({ body }) => {
+    if (body.action === 'cancel') { review.state = 'cancelled'; return fail() }
+    return { requests: body.selection?.kind === 'kin-said' ? [review] : [] }
+  } })
+  await f.mount(reviewChat(), chatProps)
+  await f.click(btn(label(f.tree, '复核意见'), '取消'))
+  assert.match(text(label(f.tree, '复核意见')), /已取消/)
+  await f.mount(reviewChat(), chatProps)
+  assert.match(text(label(f.tree, '复核意见')), /已取消/)
+  assert.deepEqual(opinionCalls(f, 'cancel'), [{ sessionId, requestId: review.requestId, action: 'cancel' }])
+  assert.deepEqual(opinionCalls(f, 'tell'), [])
+})
+
+test('Page windows compete for one notice, release unshown leases, ignore late show and open the acknowledged task', async t => {
+  const notice = work + '/notice'
+  const muted = 'kin:desktop-notify-muted'
+  const target = { ...second, asks: [question] }
+  const identity = { id: target.id, expectedGeneration: 2, eventId: question.askId }
+  const notes = []
+  let lease, acked = false, serial = 0
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  const f = fixture(t, { ...homeRoutes, [config]: { ...team, swarmSentinel: true },
+    [work]: ({ params }) => ({ ...page(params.has('id') ? [target] : [task]),
+      notices: acked ? [] : [{ ...identity, kind: 'question' }] }),
+    [room]: { workId: target.id, generation: 2, messages: [] },
+    [notice]: ({ body: { action, windowId, claimId } }) => {
+      if (lease?.expiresAt <= now) lease = undefined
+      if (lease ? lease.windowId !== windowId || lease.claimId !== claimId : claimId || action !== 'claim') return fail(409)
+      if (action === 'claim') return lease ??= { claimed: true, windowId, claimId: 'lease-' + ++serial, expiresAt: now + 1000 }
+      lease = undefined
+      acked = action === 'ack'
+      return { ok: true }
+    } })
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'Notification')
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, 'Notification', previous)
+    else delete globalThis.Notification
+  })
+  // Both Page instances share the fixture DOM and register their own polling listeners.
+  setMaxListeners(32, document, window)
+  globalThis.Notification = class {
+    static permission = 'granted'
+    constructor(title, options) { notes.push(this); this.body = options.body }
+    close() { this.closed = true }
+  }
+  window.focus = t.mock.fn()
+  const pages = [ui.createPage(chatContext()), ui.createPage(chatContext())]
+  const actions = action => f.requests(notice, 'POST').map(c => c.body).filter(b => b.action === action)
+  f.storage.set(muted, '1')
+  await f.mount(() => ui.jsx('main', { children: pages.map(Page => ui.jsx(Page, {})) }))
+  assert.equal(f.requests(notice).length, 0)
+  f.storage.delete(muted)
+  await f.poll()
+  assert.equal(new Set(actions('claim').map(b => b.windowId)).size, 2)
+  assert.equal(notes.length, 1)
+  assert.equal(notes[0].body, '有个问题等你回答')
+  const first = lease
+  f.storage.set(muted, '1')
+  window.dispatchEvent(new Event('storage'))
+  await f.flush()
+  assert.deepEqual(actions('release'), [{ ...identity, windowId: first.windowId, claimId: first.claimId, action: 'release' }])
+  assert.equal(notes[0].closed, true)
+  f.storage.delete(muted)
+  await f.poll()
+  assert.equal(notes.length, 2)
+  now = lease.expiresAt
+  notes[1].onshow()
+  await f.flush()
+  assert.equal(notes[1].closed, true)
+  assert.deepEqual(actions('ack'), [])
+  await f.poll()
+  const expired = lease
+  // No show, close or release before the lease expires. A new claim can now win.
+  now = expired.expiresAt
+  await f.poll()
+  assert.equal(notes.length, 4)
+  assert.notEqual(lease.claimId, expired.claimId)
+  notes[2].onshow()
+  assert.deepEqual(actions('ack'), [])
+  const final = lease
+  notes[3].onshow()
+  notes[3].onshow()
+  await f.flush()
+  assert.deepEqual(actions('ack'), [{ ...identity, windowId: final.windowId, claimId: final.claimId, action: 'ack' }])
+  notes[3].onclick()
+  await f.flush()
+  assert.equal(window.focus.mock.callCount(), 1)
+  assert.deepEqual(classes(f.tree, 'kin').map(n => n.props['data-section']).sort(), ['now', 'swarm'])
+  assert.equal(text(tag(cls(f.tree, 'ks-room'), 'h2')), target.label)
+  assert.match(text(cls(f.tree, 'ks-approval')), /用哪一份材料/)
+  assert.ok(f.calls.some(c => c.url === work + '?id=' + target.id))
+  assert.deepEqual(f.calls.filter(c => c.method === 'POST' && c.path !== notice).map(c => c.path), [])
+})
+
+test('World removes deleted memories immediately, keeps cleanup failure visible and reconciles the whole queue', async t => {
+  const route = 'api/kin/memories/action'
+  const memory = { id: 'memo-one', kind: 'fact', text: '仍在旧索引中的条目' }
+  let status = { cleanup: 'complete' }
+  const f = fixture(t, { 'api/kin/recall': { memories: [memory, { text: '独立条目' }] },
+    [route]: ({ body }) => body.action === 'delete' ? { deleted: true, cleanup: 'pending', job_ids: ['job-one'] } : status })
+  await f.mount(ui.World, { home, place: 'memories' })
+  await f.change(label(f.tree, '回忆'), '条目')
+  await f.key(label(f.tree, '回忆'), 'Enter')
+  assert.ok(text(f.tree).includes(memory.text))
+  await f.click('彻底删除')
+  await f.click('确认彻底删除')
+  assert.deepEqual(f.requests(route).at(-1).body, { action: 'delete', id: memory.id, kind: memory.kind })
+  assert.match(text(f.tree), /正在清理关联内容/)
+  await f.key(label(f.tree, '回忆'), 'Enter')
+  assert.doesNotMatch(text(f.tree), /仍在旧索引中的条目/)
+  assert.match(text(f.tree), /独立条目/)
+  const tick = async () => {
+    for (const fn of [...f.intervals]) fn()
+    await f.flush()
+  }
+  status = { cleanup: 'pending', cleanup_error: '归档暂时不可写', job_ids: ['job-one'] }
+  await tick()
+  const job = { action: 'cleanup-status', job_ids: ['job-one'] }
+  assert.deepEqual(f.requests(route).at(-1).body, job)
+  assert.match(text(f.tree), /关联内容清理失败，归档暂时不可写/)
+  status = { cleanup: 'complete' }
+  await tick()
+  assert.deepEqual(f.requests(route).slice(-2).map(c => c.body), [job, { action: 'cleanup-status' }])
+  assert.doesNotMatch(text(f.tree), /正在清理关联内容|归档暂时不可写|刷新进度/)
+})
+
+test('Studio and Work hide stale progress, files and recipient controls throughout a blind round', async t => {
+  const item = { ...progressing, blind: { completed: 1, total: 2 }, progress: '未揭晓内容',
+    files: [{ name: 'draft.txt', path: 'draft.txt', size: 8 }] }
+  const f = await studio(t, item)
+  const sealed = () => {
+    assert.match(text(f.tree), /盲评中 · 已完成 1\/2/)
+    assert.doesNotMatch(text(f.tree), /未揭晓内容|校对材料|已核对目录|draft.txt|捎句话|开始下一轮/)
+    assert.equal(f.requests(room).length, 0)
+  }
+  await f.click(label(f.tree, '任务详情与刷新'))
+  sealed()
+  assert.equal(classes(f.tree, 'ks-seat').length, 0)
+  await f.mount(ui.Work)
+  sealed()
+  assert.equal(classes(f.tree, 'kin-room-toggle').length, 0)
+})
+
+for (const legacy of [false, true]) test((legacy ? 'Work' : 'Studio') + ' keeps the original tell after a lost receipt and a newer round', async t => {
+  const item = { ...progressing, seatStates: [{ ...seat, seatRev: 4 }] }
+  const f = fixture(t, { [config]: team, [work]: () => page([item]), 'api/kin/orchestrator/status': team,
+    [room]: () => ({ workId: item.id, generation: item.generation, messages: [] }),
+    [tell]: () => {
+      item.generation++
+      item.seatStates = [{ ...seat, seatRev: 5 }]
+      return { ok: true }
+    } })
+  await f.mount(legacy ? ui.Work : ui.SwarmStudio, { initialWorkId: item.id })
+  const draft = () => legacy ? tag(f.tree, 'input') : input(f)
+  const send = () => f.click(legacy ? '发送' : '开始下一轮')
+  const latest = () => f.requests(tell, 'POST').at(-1).body
+  if (legacy) await f.click('捎句话')
+  else await address(f, 0)
+  const message = legacy ? '@neon 再检查' : '再检查'
+  await f.change(draft(), message)
+  await send()
+  const original = latest()
+  assert.equal(original.expectedGeneration, 2)
+  assert.equal(original.expectedSeatRev, 4)
+  await f.poll()
+  f.routes[tell] = () => { throw new TypeError('connection lost') }
+  await send()
+  assert.deepEqual(latest(), original)
+  assert.equal(draft().props.value, message)
+  await f.change(draft(), message + '一遍')
+  f.routes[tell] = () => fail(409)
+  await send()
+  const edited = latest()
+  assert.notEqual(edited.requestId, original.requestId)
+  assert.equal(edited.expectedGeneration, 3)
+  assert.equal(edited.expectedSeatRev, 5)
+  f.routes[tell] = { sent: true }
+  await send()
+  assert.notEqual(latest().requestId, edited.requestId)
+  assert.deepEqual(latest(), { ...edited, requestId: latest().requestId })
+  assert.equal(draft().props.value, '')
 })

@@ -5,6 +5,7 @@ import type {} from '@deepseek-ai/dsh-api-session-controller'
 import { SessionSeq, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-workspace'
 import z from '@deepseek-ai/schemastery'
+import { z as schema } from 'zod'
 import { createHash, randomUUID } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -25,9 +26,8 @@ import { createRotatingLog } from './log.js'
 import { mcpBridges } from './mcp-bridges/index.js'
 import { Mind, MindError } from './mind.js'
 import { CONTEXT_WINDOW, IDLE_COMPACT_TOKENS, PRESSURE_RATIO, HEADROOM_TOKENS, OUTPUT_BUDGET } from './model-budget.js'
-import { KinModel, LANES, PROVIDER, type Lane, type Route } from './models.js'
+import { KinModel, LANES, PROVIDER, type Lane, type MessageLink, type Route } from './models.js'
 import { KIN, memoriesOf, RECALL, type Dimension } from './render.js'
-import type { ReplyTarget } from './reply-output.js'
 import { DEFAULT_PERSONA, personaText } from './persona.js'
 import { steward } from './steward/index.js'
 import { canonicalPath } from './steward/workspace.js'
@@ -44,7 +44,11 @@ declare module '@deepseek-ai/cordis' {
 
 /** What the KIN preset's per-session plugin uses. */
 export interface Kin {
-  readonly replyTargets: Map<string, ReplyTarget>
+  readonly replyTargets: KinModel['replyTargets']
+  messageSources: KinModel['messageSources']
+  linkMessage: ReturnType<typeof sourceIndex>['linkMessage']
+  observed: ReturnType<typeof sourceIndex>['observed']
+  verifySources: ReturnType<typeof sourceIndex>['verify']
   readonly mind: Mind
   /** Her persona and who she knows, as her models read it. */
   persona(): string
@@ -184,7 +188,7 @@ export interface Scope {
 type Handler = (request: Request) => Promise<unknown>
 
 /** Her feature modules, each applied once with the host. */
-const MODULES: ((host: Host) => void)[] = [channels, health, talk, wechatArchive, steward, contact, calendar, mcpBridges, registerFsPickerRoutes, registerAppearanceRoutes]
+const MODULES = [channels, health, talk, wechatArchive, steward, contact, calendar, mcpBridges, registerFsPickerRoutes, registerAppearanceRoutes]
 
 export interface Config {
   dataDir: string
@@ -269,6 +273,195 @@ export class BadRequestError extends Error {
   constructor(message: string) {
     super(message)
     this.name = 'BadRequestError'
+  }
+}
+
+type ErasureReceipt = {
+  ok?: boolean
+  record_ids?: string[]
+  source_ids?: string[]
+  job_ids?: string[]
+  cleanup?: 'pending' | 'complete'
+  cleanup_error?: string
+}
+function strings(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string' && !!id) : []
+}
+
+/** Message identities stay usable before Core acknowledges the observation, including across restarts. */
+export function sourceIndex({ model, mind, load, save, sensitiveRefs, ctx }: Pick<Host, 'model' | 'mind' | 'load' | 'save' | 'sensitiveRefs'> & { ctx?: Context },
+  business: () => { sources: string[]; inputs: string[] }) {
+  const links = model.messageLinks
+  for (const [id, link] of load<[string, MessageLink][]>('message-sources.json', [])) links.set(id, link)
+  const persist = () => save('message-sources.json', [...links])
+  const linkMessage = (id: string, link: MessageLink) => {
+    if (model.erased.has(id)) return
+    links.set(id, { ...links.get(id), ...link })
+    persist()
+    const observation = links.get(id)?.observation
+    if (observation && link.sourceId) ctx?.get('kinContact')?.observed(id, observation, link.sourceId)
+  }
+  const handlers = new Set<Parameters<Host['onForgot']>[0]>()
+  const onForgot: Host['onForgot'] = handler => {
+    handlers.add(handler)
+    return () => { handlers.delete(handler) }
+  }
+  const pending = new Map<string, string>()
+  async function forgot(request: readonly string[]) {
+    const erased = new Set(request)
+    if (!erased.size) return
+    // Follow dependencies toward derived messages only. Removing a reply never removes its input.
+    const derived = new Map<string, string[]>()
+    for (const [id, link] of links) {
+      for (const key of [link.observation, link.sourceId, ...link.rests ?? []]) {
+        if (!key) continue
+        if (!derived.has(key)) derived.set(key, [])
+        derived.get(key)!.push(id)
+      }
+    }
+    for (const key of erased) for (const id of derived.get(key) ?? []) erased.add(id)
+    const ids = [...erased]
+    const at = Date.now()
+    for (const id of ids) if (!model.erased.has(id)) model.erased.set(id, at)
+    sensitiveRefs.markErased(ids)
+    const errors: unknown[] = []
+    const attempt = (fn: () => void) => { try { fn() } catch (e) { errors.push(e) } }
+    attempt(() => save('erased.json', Object.fromEntries(model.erased)))
+    const completed = await Promise.allSettled([...handlers].map(async handler => handler([...ids])))
+    for (const result of completed) if (result.status === 'rejected') errors.push(result.reason)
+    attempt(() => sensitiveRefs.purgeBySources(ids))
+    attempt(() => model.forgetSources(ids))
+    if (errors.length) {
+      const reason = errors.map(e => e instanceof Error ? e.message : String(e)).join('、')
+      for (const id of ids) pending.set(id, reason)
+      throw new AggregateError(errors, '部分来源清理失败，' + reason)
+    }
+    for (const id of ids) pending.delete(id)
+  }
+  const tracked = () => {
+    const { sources, inputs } = business()
+    const ids = new Set([...sources, ...sensitiveRefs.trackedSources()])
+    for (const [id, link] of links) {
+      if (model.erased.has(id)) continue
+      ids.add(id)
+      if (link.sourceId) ids.add(link.sourceId)
+      if (link.owner) inputs.push(id)
+      for (const key of link.rests ?? []) ids.add(key)
+    }
+    return { ids: [...ids], inputs }
+  }
+  async function checkSources(ids: readonly string[], inputs: readonly string[] = []) {
+    const sources = new Set(ids)
+    const owners = new Set(inputs)
+    const observations = new Map<string, string>()
+    for (const id of sources) {
+      const link = links.get(id)
+      if (link?.owner) owners.add(id)
+      if (link?.sourceId) sources.add(link.sourceId)
+      if (link?.observation && !link.sourceId) observations.set(link.observation, id)
+    }
+    if (!sources.size && !owners.size) return []
+    const result = await mind.call<{ deleted: string[]; assistant_source_ids?: Record<string, string> }>('deleted-sources', {
+      source_ids: [...sources], owner_input_ids: [...owners], assistant_output_ids: [...observations.keys()],
+    })
+    const deleted = new Set(result.deleted)
+    for (const id of sources) if (model.erased.has(id)) deleted.add(id)
+    let changed = false
+    for (const [key, id] of observations) {
+      const link = links.get(id)
+      const source = result.assistant_source_ids?.[key]
+      if (deleted.has(key) || (source && (deleted.has(source) || model.erased.has(source)))) deleted.add(id)
+      else if (source && link && !link.sourceId && !model.erased.has(id)) {
+        link.sourceId = source
+        ctx?.get('kinContact')?.observed(id, key, source)
+        changed = true
+      }
+    }
+    if (changed) persist()
+    return [...deleted]
+  }
+  const verify = async (ids: readonly string[], inputs?: readonly string[]) => {
+    const deleted = await checkSources(ids, inputs)
+    if (deleted.length) await forgot(deleted)
+    return deleted
+  }
+  const observed = async (id: string, key: string, sourceId: string) => {
+    if (links.get(id)?.observation !== key || model.erased.has(id)) return
+    await verify([id, key, sourceId])
+    if (links.get(id)?.observation !== key || model.erased.has(id)) return
+    if (model.erased.has(sourceId) || model.erased.has(key)) return forgot([id])
+    if (links.get(id)?.sourceId !== sourceId) linkMessage(id, { sourceId })
+  }
+  const recover = async (replay = false) => {
+    const { ids, inputs } = tracked()
+    const gone = await checkSources(ids, inputs)
+    try { await forgot([...(replay ? model.erased.keys() : pending.keys()), ...gone]) }
+    catch (error) {
+      // Known withdrawals are already hidden. Keep cleanup-status reachable while handlers retry.
+      if (!replay || !pending.size) throw error
+    }
+  }
+  const receipts = new Map<string, string[]>()
+  const cleanup = async (request: { job_id?: string; job_ids?: string[]; ids?: string[]; record_ids?: string[]; source_ids?: string[] }) => {
+    const jobs = [...(request.job_id ? [request.job_id] : []), ...request.job_ids ?? []]
+    const ids = new Set([...request.ids ?? [], ...request.record_ids ?? [], ...request.source_ids ?? [],
+      ...jobs.flatMap(job => receipts.get(job) ?? [])])
+    const failures = new Set<string>()
+    if (pending.size) {
+      try { await forgot([...pending.keys()]) }
+      catch (error) {
+        for (const [id, reason] of pending) if (!ids.size || ids.has(id)) failures.add(reason)
+        if (!pending.size) failures.add(String(error))
+      }
+    }
+    const result = await mind.call<ErasureReceipt>('cleanup-status', {
+      ...jobs.length ? { job_ids: jobs } : {}, ...ids.size ? { ids: [...ids] } : {},
+    })
+    if (result.cleanup_error) failures.add(result.cleanup_error)
+    const complete = result.cleanup === 'complete' && !failures.size
+    if (complete) for (const job of jobs) receipts.delete(job)
+    return { ...result, cleanup: complete ? 'complete' as const : 'pending' as const, job_ids: strings(result.job_ids),
+      ...(failures.size && { cleanup_error: [...failures].join('、') }) }
+  }
+  async function deleted(id: string, result: ErasureReceipt = {}) {
+    const ids = [...new Set([...(result.ok === false ? [] : [id]), ...strings(result.record_ids), ...strings(result.source_ids)])]
+    const job_ids = strings(result.job_ids)
+    for (const job of job_ids) receipts.set(job, ids)
+    const errors = result.cleanup_error ? [result.cleanup_error] : []
+    try { await forgot(ids) } catch (e) { errors.push(String(e)) }
+    let progress: ErasureReceipt = result
+    if (!result.cleanup || result.ok === false) {
+      try {
+        await recover()
+        progress = await cleanup({ job_ids, ids })
+      } catch (e) { errors.push(String(e)) }
+    }
+    return { ...result, ok: result.ok !== false, action: 'delete', id, deleted: result.ok !== false,
+      cleanup: errors.length || progress.cleanup !== 'complete' ? 'pending' : 'complete',
+      job_ids: strings(progress.job_ids), ...(errors.length && { cleanup_error: errors.join('、') }) }
+  }
+  return { linkMessage, onForgot, forgot, verify, observed, recover, cleanup, deleted }
+}
+
+const cleanupQuery = schema.object({
+  job_id: schema.string().min(1).optional(), job_ids: schema.array(schema.string().min(1)).optional(),
+  ids: schema.array(schema.string().min(1)).optional(), record_ids: schema.array(schema.string().min(1)).optional(),
+  source_ids: schema.array(schema.string().min(1)).optional(),
+})
+export function memoryAction(body: Host['body'], sources: ReturnType<typeof sourceIndex>,
+  apply: (params: { action: 'delete' | 'quiet' | 'unquiet' | 'memorable'; id: string; kind?: string; reason?: string }) => Promise<unknown>) {
+  return async (request: Request) => {
+    const params = await body<{ action: 'delete' | 'quiet' | 'unquiet' | 'memorable' | 'cleanup-status'
+      id: string; reason: string; kind: string }>(request)
+    const { action, id, kind, reason } = params
+    if (action === 'cleanup-status') {
+      const query = cleanupQuery.safeParse(params)
+      if (!query.success) throw new BadRequestError('清理作业编号无效')
+      return sources.cleanup(query.data)
+    }
+    if (typeof id !== 'string' || !id.trim()) throw new BadRequestError('缺少记忆编号')
+    if (!action || !['quiet', 'unquiet', 'memorable', 'delete'].includes(action)) throw new BadRequestError('不支持的记忆操作')
+    return apply({ action, id: id.trim(), kind, reason })
   }
 }
 
@@ -475,18 +668,14 @@ export function apply(ctx: Context, config: Config) {
   // this is where each walks its own route list.
   const sensitiveRefs = new SensitiveRefStore(config.dataDir)
   const model = new KinModel(ctx, (lane) => routes[lane] ?? [], sensitiveRefs)
-  const forgetHandlers = new Set<Parameters<Host['onForgot']>[0]>()
-  const onForgot: Host['onForgot'] = handler => {
-    forgetHandlers.add(handler)
-    return () => { forgetHandlers.delete(handler) }
-  }
+  const businesses: { trackedSources(): string[]; ownerInputIds?(): string[] }[] = []
+  const sources = sourceIndex({ model, mind, load, save, sensitiveRefs, ctx }, () => ({
+    sources: businesses.flatMap(service => service.trackedSources()),
+    inputs: businesses.flatMap(service => service.ownerInputIds?.() ?? []),
+  }))
+  const { onForgot, forgot, linkMessage } = sources
   let recovery = Promise.resolve()
-  const recoverTombstones = createRetryable(async () => {
-    const source_ids = sensitiveRefs.trackedSources()
-    const { deleted } = source_ids.length
-      ? await mind.call<{ deleted: string[] }>('deleted-sources', { source_ids }) : { deleted: [] }
-    await forgot([...new Set([...model.erased.keys(), ...deleted])])
-  })
+  const recoverTombstones = createRetryable(() => sources.recover(true))
   const swarmRecoveryReady = async () => {
     let current
     do {
@@ -626,6 +815,7 @@ export function apply(ctx: Context, config: Config) {
   // Steward recovery can await the resident mind while the heartbeat waits for Steward.
   const ensureReady = createRetryable(async () => {
     await mindReady()
+    await swarmRecoveryReady()
     // What a previous run left half done is settled before her state is read and her minute starts.
     const loadDimensions = async () => {
       const { state } = await mind.call('read', { projection: 'page' })
@@ -643,56 +833,58 @@ export function apply(ctx: Context, config: Config) {
   // What each session's context blocks rest on (memories and their sources), scanned incrementally from
   // the session log. Deletion reaches these blocks and checkpoints too: Core is asked before turns and
   // before idle/manual/overflow compaction so erased memories are redacted before reaching any model.
-  const scanned = new Map<string, { seq: number; ids: Set<string> }>()
+  const scanned = new WeakMap<Session, { seq: number; ids: Set<string> }>()
   const messageSources = (item: SessionEvent | undefined) => {
     const message = item?.type === 'user/message' ? item.data
       : item?.type === 'assistant/message' || item?.type === 'tool/result' ? item.data.message : undefined
-    if (!message) return []
-    const source = message.source
-    const from = source?.kind === 'kin-context' ? source.rests
-      : source?.kind === 'compact-checkpoint' ? model.summaries.get(source.compactionId)?.rests : undefined
-    return [...(from ?? []), ...sensitiveRefs.sourceIdsIn(message.content)]
+    return message ? model.messageSources(message) : []
   }
   const rest = (ids: Set<string>, session: Session, event: SessionEvent | undefined) => {
+    if (event?.type === 'assistant/message') {
+      const { turn, step, message } = event.data
+      const target = model.replyTargets.get(session.id)
+      const current = target?.id === `note:${session.id}:${turn}:${step}`
+      if (current || !model.messageLinks.has(message.id)) {
+        const link = { observation: `${session.id}:${event.seq}`,
+          ...(current && { rests: [...new Set([...target.sourceIds ?? [], ...(target.inputId ? [target.inputId] : [])])] }) }
+        if (current) linkMessage(message.id, link)
+        else model.messageLinks.set(message.id, link)
+      }
+    } else if (event?.type === 'user/message' && !model.messageLinks.has(event.data.id)) {
+      const source = event.data.source
+      if (source.kind === 'user') model.messageLinks.set(event.data.id, { owner: true })
+      if (source.kind === 'kin-said') model.messageLinks.set(event.data.id, { observation: source.id })
+      if (source.kind === 'kin-channel') {
+        for (const id of source.inputs) model.messageLinks.set(id, { owner: true })
+      }
+    }
     for (const id of messageSources(event)) ids.add(id)
     if (event?.type === 'compaction/start') {
       model.summaries.set(event.data.compactionId, { at: new Date(event.time).getTime(), rests: new Set() })
     } else if (event?.type === 'compaction/summary') {
       const summary = model.summaries.get(event.data.compactionId)
       if (!summary) return
-      for (const seq of event.data.shadowedSeqs) {
+      const exact = sensitiveRefs.sourceIdsIn(event.data.summary)
+      if (exact.length) for (const id of exact) summary.rests.add(id)
+      else for (const seq of event.data.shadowedSeqs) {
         for (const id of messageSources(session.eventAt(seq))) summary.rests.add(id)
       }
-      for (const id of sensitiveRefs.sourceIdsIn(event.data.summary)) summary.rests.add(id)
       for (const id of summary.rests) ids.add(id)
     }
   }
   const restsOf = (session: Session): ReadonlySet<string> => {
-    let entry = scanned.get(session.id)
+    let entry = scanned.get(session)
     const end = Number(session.seq)
-    if (!entry || end < entry.seq) scanned.set(session.id, entry = { seq: 0, ids: new Set() })
+    if (!entry || end < entry.seq) scanned.set(session, entry = { seq: 0, ids: new Set() })
     for (let seq = entry.seq; seq < end; seq++) rest(entry.ids, session, session.eventAt(SessionSeq(seq)))
     entry.seq = end
     return entry.ids
   }
-  const forgot = async (ids: readonly string[]) => {
-    if (!ids.length) return
-    const at = Date.now()
-    for (const id of ids) if (!model.erased.has(id)) model.erased.set(id, at)
-    sensitiveRefs.markErased(ids)
-    save('erased.json', Object.fromEntries(model.erased))
-    const completed = await Promise.allSettled([...forgetHandlers].map(async handler => handler([...ids])))
-    sensitiveRefs.purgeBySources(ids)
-    model.forgetSources(ids)
-    const failures = completed.flatMap(result => result.status === 'rejected' ? [result.reason] : [])
-    if (failures.length) throw new AggregateError(failures, '部分来源清理失败')
-  }
   const forget = async (session: Session) => {
-    const ids = [...restsOf(session)].filter((id) => !model.erased.has(id))
-    if (!ids.length) return
-    const { deleted } = await mind.call<{ deleted: string[] }>('deleted-sources', { source_ids: ids })
+    await swarmRecoveryReady()
+    const ids = [...restsOf(session)].filter(id => !model.erased.has(id))
+    const deleted = await sources.verify(ids)
     if (deleted.length) {
-      await forgot(deleted)
       // Ensure a compaction started immediately afterwards gets compaction/start.time > erasedAt
       // so the freshly built redacted checkpoint is not treated as stale.
       const at = Math.max(...deleted.map((id) => model.erased.get(id) ?? 0))
@@ -723,6 +915,8 @@ export function apply(ctx: Context, config: Config) {
     nudge: () => heartbeat.nudge(),
     timeline,
     seen: () => seen,
+    linkMessage, messageSources: message => model.messageSources(message),
+    observed: sources.observed, verifySources: sources.verify,
     sensitiveRefs, onForgot, sensitiveSourceIds: model.sensitiveSourceIds,
     erased: model.erased,
     forgot,
@@ -1355,18 +1549,7 @@ export function apply(ctx: Context, config: Config) {
     },
   })
   route('/api/kin/memories/action', {
-    POST: async (request) => {
-      const { action, id, kind, reason } = await body<{
-        action: 'quiet' | 'unquiet' | 'memorable' | 'delete'
-        id: string
-        kind?: string
-        reason?: string
-      }>(request)
-      const cleanId = typeof id === 'string' ? id.trim() : ''
-      if (!cleanId) throw new BadRequestError('缺少记忆编号')
-      if (!action || !['quiet', 'unquiet', 'memorable', 'delete'].includes(action)) {
-        throw new BadRequestError('不支持的记忆操作')
-      }
+    POST: memoryAction(body, sources, async ({ action, id: cleanId, kind, reason }) => {
       const note = typeof reason === 'string' ? reason.trim().slice(0, 600) : ''
       const scope = { channel: 'app', recipient_person_id: OWNER, conversation_key: 'app' }
       if (action === 'quiet' || action === 'unquiet') {
@@ -1421,32 +1604,40 @@ export function apply(ctx: Context, config: Config) {
         return { ok: true, action, id: cleanId }
       }
       // action === 'delete': delete in Core (reaching all derived layers) and immediately mark erased in host sessions.
-      let erasedResult: { source_ids?: string[] } | undefined
-      try {
-        erasedResult = await mind.call('erase-memory', {
-          id: cleanId,
-          ...(typeof kind === 'string' && kind.trim() ? { kind: kind.trim() } : {}),
-          ...(note ? { reason: note } : {}),
-        })
-      } catch (error) {
-        if (!isUnknownAction(error)) throw error
-        const answer = await mind.call<{ isError?: boolean; content?: { type?: string; text?: string }[] }>('chat-tool', {
-          name: 'delete_memory',
-          arguments: { object_id: cleanId },
-          ...scope,
-        })
-        if (answer?.isError) throw new BadRequestError(answer.content?.[0]?.text ?? '删除失败')
-        const parsed = parseChatToolJson(answer)
-        if (parsed && typeof parsed === 'object') erasedResult = parsed as { source_ids?: string[] }
+      let erasedResult: ErasureReceipt | undefined
+      const erase = async (): Promise<ErasureReceipt | undefined> => {
+        try {
+          return await mind.call<ErasureReceipt>('erase-memory', {
+            id: cleanId,
+            ...(typeof kind === 'string' && kind.trim() ? { kind: kind.trim() } : {}),
+            ...(note ? { reason: note } : {}),
+          })
+        } catch (error) {
+          if (!isUnknownAction(error)) throw error
+          const answer = await mind.call<ErasureReceipt & { isError?: boolean; content?: { type?: string; text?: string }[] }>('chat-tool', {
+            name: 'delete_memory',
+            arguments: { object_id: cleanId },
+            ...scope,
+          })
+          if (answer?.isError) throw new BadRequestError(answer.content?.[0]?.text ?? '删除失败')
+          const parsed = parseChatToolJson(answer)
+          const { record_ids, source_ids, job_ids, cleanup } = answer
+          const detail = parsed && typeof parsed === 'object' ? parsed as ErasureReceipt : {}
+          return { ...detail, cleanup: detail.cleanup ?? cleanup, job_ids: detail.job_ids ?? job_ids,
+            record_ids: [...new Set([...strings(record_ids), ...strings(detail.record_ids)])],
+            source_ids: [...new Set([...strings(source_ids), ...strings(detail.source_ids)])] }
+        }
       }
-      const erasedIds = [
-        cleanId,
-        ...(Array.isArray(erasedResult?.source_ids) ? erasedResult!.source_ids.filter((v): v is string => typeof v === 'string' && Boolean(v)) : []),
-      ]
-      await forgot(erasedIds)
+      try { erasedResult = await erase() }
+      catch (error) {
+        try { await sources.recover() }
+        catch (cleanup) { throw new AggregateError([error, cleanup], String(error) + '，清理未完成，' + String(cleanup)) }
+        throw error
+      }
+      const receipt = await sources.deleted(cleanId, erasedResult)
       heartbeat.nudge()
-      return { ok: true, action: 'delete', id: cleanId, deleted: true }
-    },
+      return receipt
+    }),
   })
   route('/api/kin/explore', {
     GET: async () => {
@@ -1819,7 +2010,13 @@ export function apply(ctx: Context, config: Config) {
         .catch((error: Error) => log('persona sync failed: ' + error.message))
     },
   }
-  for (const module of MODULES) module(host)
+  for (const module of MODULES) {
+    if (module === steward) businesses.push(steward(host))
+    else if (module === contact) businesses.push(contact(host))
+    else module(host)
+  }
+  const talkService = ctx.get('kinTalk')
+  if (talkService) businesses.push(talkService)
 
   log(`KIN is home at ${config.dataDir}`)
 }

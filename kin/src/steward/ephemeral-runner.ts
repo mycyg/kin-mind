@@ -3,7 +3,7 @@ import { basename, extname, join } from 'node:path'
 import { Ajv } from 'ajv'
 import { createAssistantMessage, createToolResultMessage, type ContentBlock, type GenerateOptions, type ToolSchema } from '@deepseek-ai/dsh-llm'
 import type { KinModel } from '../models.js'
-import { SensitiveRefStore, type SensitiveFileEntry } from '../sensitive-refs.js'
+import { creationRevision, SensitiveRefStore, type SensitiveFileEntry } from '../sensitive-refs.js'
 import { internalId } from './orchestrator-config.js'
 import { canonicalPath, guardedPath, saveState, workSearchFiles, workspaceCoordinator, type ExecutionBoundary } from './workspace.js'
 
@@ -12,11 +12,13 @@ export interface EphemeralRequest {
   workId: string
   prompt: string
   sourceIds: string[]
+  sensitiveSourceIds?: readonly string[]
+  onSources?: (sourceIds: string[]) => void
   model?: string
   signal: AbortSignal
   boundary: ExecutionBoundary
   verifyWorkspace?: () => void
-  creation?: { directory: string; planHash: string; stepHash: string; schema: Record<string, unknown> }
+  creation?: { directory: string; planKey: string; stepKey: string; schema: Record<string, unknown> }
   readWechat?: (query: string, signal: AbortSignal) => Promise<{ text: string; sourceIds: string[] }>
 }
 function tool(name: string, description: string, fields: string[], required = fields): ToolSchema {
@@ -44,10 +46,12 @@ export class EphemeralSwarmRunner {
     const state = join(canonicalPath(this.dataDir), 'swarm-state')
     const store = join(state, 'sensitive-store', runId)
     const output = creation
-      ? join(canonicalPath(creation.directory), '.kin-sensitive', internalId.parse(creation.planHash), internalId.parse(creation.stepHash))
+      ? join(canonicalPath(creation.directory), '.kin-sensitive', internalId.parse(creation.planKey), internalId.parse(creation.stepKey))
       : join(state, 'sensitive-outputs', workId)
     if (this.running.has(runId) || canonicalPath(store) !== store || canonicalPath(output) !== output) throw Error('invalid-run')
     const sources = new Set(req.sourceIds)
+    const sensitive = new Set(req.sourceIds.filter(id =>
+      req.sensitiveSourceIds?.includes(id) || this.refs.isSensitive([id]) || id.startsWith('wechat:')))
     const stop = new AbortController()
     const signal = AbortSignal.any([req.signal, stop.signal])
     signal.throwIfAborted()
@@ -64,13 +68,15 @@ export class EphemeralSwarmRunner {
       mkdirSync(join(state, 'sensitive-store'), { recursive: true, mode: 0o700 })
       mkdirSync(store, { mode: 0o700 })
       mkdirSync(output, { recursive: true, mode: 0o700 })
-      const observe = (ids: string[]) => {
+      const observe = (ids: string[], protectedIds: string[]) => {
         signal.throwIfAborted()
         ids.forEach(id => sources.add(id))
-        this.refs.registerCreationDir(output, [...sources], runId)
+        protectedIds.forEach(id => sensitive.add(id))
+        req.onSources?.(ids)
+        this.refs.registerCreationDir(output, [...sources], runId, { sensitiveSourceIds: [...sensitive] })
         saveState(join(store, 'run.json'), { runId, sourceIds: [...sources] })
       }
-      observe([])
+      observe([], [])
       const files = new Map<string, SensitiveFileEntry>()
       const tools = [tool('read', '读取已授权文件或本轮产物', ['path']),
         tool('write', '以相对文件名写入本轮托管产物', ['path', 'content']),
@@ -88,7 +94,8 @@ export class EphemeralSwarmRunner {
       ] }]
       const managed = (entry: SensitiveFileEntry) => {
         const stat = lstatSync(entry.absPath)
-        if (!stat.isFile() || stat.nlink !== 1 || canonicalPath(entry.absPath) !== entry.absPath) throw Error('invalid-artifact')
+        if (!stat.isFile() || stat.nlink !== 1 || canonicalPath(entry.absPath) !== entry.absPath ||
+          creationRevision(entry.absPath) !== entry.revision) throw Error('invalid-artifact')
         return readFileSync(entry.absPath, 'utf8')
       }
       const write = (path: string, content: string) => workspaceCoordinator.withLock(output, () => {
@@ -110,15 +117,19 @@ export class EphemeralSwarmRunner {
           relativePath = 'art_' + idx + ext
         }
         const absPath = join(output, relativePath)
-        const entry = { relativePath, absPath, sourceIds: [...sources], displayName: basename(path), originalRelative: path }
+        const entry: SensitiveFileEntry = { relativePath, absPath, runId, sourceIds: [...sources],
+          sensitiveSourceIds: [...sensitive], displayName: basename(path), originalRelative: path }
         this.refs.registerCreationFile(output, entry)
         writeFileSync(absPath, content, { mode: 0o600, flag: prior ? 'w' : 'wx' })
+        entry.revision = creationRevision(absPath)
+        if (!entry.revision) throw Error('invalid-artifact')
+        this.refs.registerCreationFile(output, entry)
         files.set(path, entry)
         return path
       }, signal)
       const complete = (text: string, structured?: Record<string, unknown>) => ({
         thread_id, runId, sourceIds: [...sources], files: [...files.values()], structured,
-        resultRef: this.refs.put(text, [...sources], 'swarm-result'),
+        resultRef: this.refs.put(text, [...sources], 'swarm-result', { sensitiveSourceIds: [...sensitive] }),
       })
       while (true) {
         signal.throwIfAborted()
@@ -167,7 +178,7 @@ export class EphemeralSwarmRunner {
             case 'work_read_wechat_context': {
               const reply = await req.readWechat!(args.query, signal)
               if (!reply.sourceIds.length) throw Error('missing-observation')
-              observe(reply.sourceIds)
+              observe(reply.sourceIds, reply.sourceIds)
               result = reply.text
               break
             }

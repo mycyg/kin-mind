@@ -19,7 +19,7 @@ export const inject = ['kinSteward', 'tools', 'systemPrompt']
 const GUIDE = '前台别连续多步查网页或反复起子代理拖慢聊天。'
   + '查资料、多网页核实、读桌面/工作文档出审阅批注或改稿（不动原稿）、算东西或整理长文这类耗时活，在 bubbles 里先回一句的同时用 kin_background 异步交给后台做事线在独立工作区完成，做好后自动送回。'
   + '要在小光指定本地文件夹里原地改文件或干活，先回一句并用 kin_delegate（需绝对路径，不确定就先问）；subagent 只用于必须立刻拿小段答案的极轻量协助。'
-  + '看进度用 kin_work，补话或续做用 kin_work_tell，叫停用 kin_work_stop；帮手等小光批准时，听小光亲口答复后再用 kin_work_answer。'
+  + '看进度用 kin_work，补话或续做用 kin_work_tell，叫停用 kin_work_stop。帮手提问时，用 kin_work_reply 转交小光的回答。帮手等小光批准时，听小光亲口答复后再用 kin_work_answer。'
 
 /** Only conclude early when the assistant spoke AND issued a single async handoff with no sibling tool failures. */
 export function spokeOnlyAsyncHandoff(agent: Agent): boolean {
@@ -111,6 +111,7 @@ export function apply(ctx: Context) {
         const note = item.state === 'running' ? (item.progress ? `，最近：${item.progress}` : '') + (item.crew ? `；${crewWords(item.crew)}` : '')
           : item.result ? `，结果：${item.result.slice(0, 300)}` : ''
         return `- 「${item.label}」在 ${item.folder}：${STATES[item.state]}（${item.started} 开始${item.ended ? `，${item.ended} 结束` : ''}）${note}；帮手 ${item.id}`
+          + (item.seatStates?.length ? '，可用席位 ' + item.seatStates.map(s => s.specialistId + ' ' + s.mode + ' seatRev=' + s.seatRev).join('、') : '')
       }).join('\n')
     },
   }))
@@ -121,13 +122,16 @@ export function apply(ctx: Context) {
     parameters: {
       worker: { type: 'string', required: true, description: '帮手的编号（kin_work 里列的）' },
       message: { type: 'string', required: true, description: '要说的话' },
+      expectedSeatRev: { type: 'integer', description: '定向传话时填 kin_work 中该席位的 seatRev' },
     },
     output: text,
     async execute(args, exec) {
       const agent = exec.agent
       const words = agent && ownerSpoke(agent) ? lastTurn(agent).filter(e => e.type === 'user/message' && spoken(e.data)) : []
       const ownerEventId = words.length === 1 && words[0].type === 'user/message' ? words[0].data.id : undefined
-      await steward.tell(args.worker, args.message, { ownerEventId })
+      if (args.expectedSeatRev !== undefined && (!Number.isSafeInteger(args.expectedSeatRev) || args.expectedSeatRev < 0))
+        throw Error('席位版本需要非负整数')
+      await steward.tell(args.worker, args.message, { ownerEventId, expectedSeatRev: args.expectedSeatRev })
       return '说了。'
     },
   }))
@@ -140,6 +144,17 @@ export function apply(ctx: Context) {
     async execute(args) {
       steward.stop(args.worker)
       return '叫停了。'
+    },
+  }))
+
+  ctx.tools.register(defineTool({
+    name: 'kin_work_reply',
+    description: '将小光的实际回答原文送回正在等待的文字问题。审批请用 kin_work_answer。',
+    parameters: { askId: { type: 'string', required: true }, text: { type: 'string', required: true } },
+    output: text,
+    async execute({ askId, text }, exec) {
+      if (!exec.agent || !ownerSpoke(exec.agent)) return '请等小光本人回答。'
+      return JSON.stringify(steward.reply(exec.agent.session.id, askId, text))
     },
   }))
 

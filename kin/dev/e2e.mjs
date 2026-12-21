@@ -1,6 +1,7 @@
 // Offline end-to-end check: a real headless DSH (this package's devDependency) with dsh-kin installed,
 // a scripted mock model, KIN's real Python mind on a fresh synthetic store, and dev/scenario.mjs.
 // Usage: node dev/e2e.mjs        (run `npm run build` first)
+import { isDeepStrictEqual } from 'node:util'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { bootDsh, kinDir, repo, signIn } from './env.mjs'
@@ -73,7 +74,8 @@ if (report.error) {
 // What the model was actually sent: KIN's requests carry the persona and recall; the coding session's do not.
 const bodies = mock.requests.map((request) => JSON.stringify(request.body))
 const kinRequests = bodies.filter((body) => body.includes('你是 KIN'))
-const kinTools = (mock.requests.find((request) => String(request.body.system ?? '').includes('你是 KIN'))?.body?.tools ?? [])
+const firstKin = mock.requests.find(request => JSON.stringify(request.body.system ?? '').includes('你是 KIN'))
+const kinTools = (firstKin?.body?.tools ?? [])
   .map((tool) => tool.name ?? tool.function?.name)
 const kinEvents = report.kinTurns.flatMap((turn) => turn.events)
 const checks = {
@@ -105,7 +107,8 @@ const checks = {
     const work = mock.requests.filter((r) => JSON.stringify(r.body).includes('帮我看看这个目录') && r.body?.tools?.length)
     return kin.length > 0 && kin.every((r) => effort(r) === 'low') && work.every((r) => effort(r) !== 'low')
   })(),
-  'KIN carries no todo or job tools': kinTools.length > 0 && !kinTools.some((name) => /^(todo_|job_)/.test(name)),
+  'KIN has exactly the native job and todo controls': kinTools.length > 0 && isDeepStrictEqual(
+    kinTools.filter(name => /^(todo_|job_)/.test(name)).sort(), ['job_kill', 'job_list', 'job_output', 'todo_write']),
   'mood said once while unchanged': kinEvents.filter((e) => e.source === 'kin-context' && e.text.includes('你此刻的感受')).length === 1,
   // Her heartbeat: Core's own review reaches the task lane through the bridge, with her persona, and commits.
   // A round completed (`done`); the latest one may already be waiting again, the minute being short at the dev pace.

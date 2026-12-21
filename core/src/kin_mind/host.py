@@ -108,6 +108,15 @@ def _dispatch(config, action, request):
     if registry and Path(registry).exists():
         binding = json.loads(Path(registry).read_text())["binding"]
         config = {**config, "session_id": binding["threadId"]}
+    if action == "cleanup-status":
+        from eventmem.core.repair import ReadOnlyStore
+        from .erasure import cleanup_status
+        db = ReadOnlyStore(Path(config["root"]) / "memory.sqlite3", immutable_if_idle=True)
+        if not db.path.exists():
+            return {"cleanup": "complete", "job_ids": []}
+        with db.connect() as conn:
+            conn.execute("PRAGMA busy_timeout=0")
+            return cleanup_status(conn, request, db.root)
     engine = Engine(Path(config["root"]))
     if action.startswith("wechat-archive-"):
         from .wechat_archive import service as archive
@@ -139,17 +148,14 @@ def _dispatch(config, action, request):
             return archive.backfill(data_dir, source, request["conv_id"], request["start"], request["end"],
                                     engine=engine, limit_episodes=request.get("limit_episodes", 8))
         if action == "wechat-archive-query":
-            result = archive.query(data_dir, {**request, "config": source}, engine=engine)
-            if request.get("record_observation") is not True:
-                return result
-            return {**result, **archive.observe(engine, Scope.model_validate(config["scope"]), result,
-                                                session=request.get("run_id") or "host")}
+            return archive.query(data_dir, {**request, "config": source}, engine=engine)
         if action == "wechat-archive-observe":
             observation = request.get("observation", request)
-            return archive.observe(engine, Scope.model_validate(config["scope"]), observation,
+            return archive.observe(engine, Scope.model_validate(config["scope"]), observation, data_dir=data_dir,
                                    session=request.get("run_id") or "host")
         if action == "wechat-archive-purge":
             return archive.purge(data_dir, engine=engine, scope=Scope.model_validate(config["scope"]),
+                                 op=request.get("op") or request.get("action"), op_id=request.get("opId"),
                                  conv_id=request.get("conv_id"), event_id=request.get("event_id"),
                                  all_data=request.get("all") is True or request.get("all_data") is True)
         raise ValueError("Unknown WeChat archive action")
@@ -163,9 +169,16 @@ def _dispatch(config, action, request):
         from .sealed import source_id
         scope = Scope.model_validate(config["scope"])
         inputs = {source_id("kin-owner-input", key, scope): key for key in request.get("owner_input_ids") or []}
+        outputs = {source_id("kin-assistant-output", key, scope): key for key in request.get("assistant_output_ids") or []}
+        wanted = set(request.get("source_ids") or ())
         with engine.db.connect() as conn:
-            gone = tombstoned(conn, [*(request.get("source_ids") or []), *inputs])
-        return {"deleted": sorted(inputs.get(sid, sid) for sid in gone)}
+            gone = tombstoned(conn, wanted | inputs.keys() | outputs.keys())
+            result = {"deleted": sorted((gone & wanted) | {inputs[sid] for sid in gone if sid in inputs}
+                                        | {outputs[sid] for sid in gone if sid in outputs})}
+            if outputs:
+                from .erasure import held
+                result["assistant_source_ids"] = {outputs[sid]: sid for sid in held(conn, outputs)}
+            return result
     if action.startswith("companion-"):
         from .companion_host import dispatch_companion
         return dispatch_companion(engine, config, action, request)
@@ -226,7 +239,7 @@ def _dispatch(config, action, request):
         if action == "private-note-save":
             return notes.save(request)
         if request.pop("recent", False):
-            return notes.recent()
+            return notes.recent(**request)
         return notes.read(**request)
     if action in {"chat-tools", "chat-tool"}:
         # Core's own tools in KIN's DSH conversations (chat_tools): their schemas, or one call.
@@ -678,7 +691,6 @@ def _dispatch(config, action, request):
         }
     if action == "erase-memory":
         from eventmem.core.db import Missing
-        from eventmem.core.maintenance import erase_set
         target_id = str(request.get("id") or "").strip()
         if not target_id:
             raise ValueError("erase-memory requires a non-empty id")
@@ -718,11 +730,7 @@ def _dispatch(config, action, request):
                 raise Missing(target_id)
             if not targets_to_delete:
                 return {"ok": True, "id": target_id, "source_ids": [], "already_deleted": True}
-            all_sources, all_records = set(), set()
-            for item_id in targets_to_delete:
-                recs, srcs = erase_set(conn, item_id)
-                all_records |= {r for r in recs if conn.execute("SELECT 1 FROM records WHERE id=? AND deleted=0", (r,)).fetchone()}
-                all_sources |= {s for s in srcs if conn.execute("SELECT 1 FROM sources WHERE id=? AND deleted=0", (s,)).fetchone()}
+        all_sources, all_records, job_ids = set(), set(), []
         deleted_total = 0
         for item_id in targets_to_delete:
             with engine.db.connect() as conn:
@@ -732,7 +740,17 @@ def _dispatch(config, action, request):
                     else conn.execute("SELECT 1 FROM records WHERE id=? AND deleted=0", (item_id,)).fetchone()
                 )
             if still_live:
-                res = engine.delete(item_id)
+                try:
+                    res = engine.delete(item_id)
+                except Exception as error:
+                    if not job_ids:
+                        raise
+                    return {"ok": False, "id": target_id, "source_ids": sorted(all_sources),
+                            "record_ids": sorted(all_records), "deleted_count": deleted_total, "job_ids": job_ids,
+                            "cleanup": "pending", "cleanup_error": type(error).__name__}
+                all_sources.update(res["source_ids"])
+                all_records.update(res["record_ids"])
+                job_ids.extend(res["job_ids"])
                 deleted_total += int(res.get("deleted_count") or 0)
         return {
             "ok": True,
@@ -740,6 +758,7 @@ def _dispatch(config, action, request):
             "source_ids": sorted(all_sources),
             "record_ids": sorted(all_records),
             "deleted_count": deleted_total,
+            "job_ids": job_ids, "cleanup": "pending" if job_ids else "complete",
         }
     if action == "exploration-decision-archive":
         # Operator action, as the wish archive's: it does not write without `--apply`, and the dry
@@ -867,7 +886,10 @@ def _dispatch(config, action, request):
         memory.ingest({**request, **_conversation(request, "agent:kin"), "kind": "assistant-message", "source_id": source["id"], "session": config["session_id"]})
         if _conversation(request, None).get("conversation_kind") == "group":
             return {"source_id": source["id"]}
-        return jobs.enqueue([source["id"]], config["agent_version"], origin="reflection", stimulus="assistant-result")
+        result = jobs.enqueue([source["id"]], config["agent_version"], origin="reflection", stimulus="assistant-result")
+        if request.get("include_source_id"):
+            return {**result, "source_id": source["id"]}
+        return result
     if action == "ingest":
         # Only an authenticated host calls this. Internal results have another origin.
         source = engine.receive(
@@ -1346,6 +1368,20 @@ def _dispatch(config, action, request):
         # just interrupted among them, rather than when the next exploration starts (OPS-03).
         directory = config.get("exploration_directory")
         swept = explorer.sweep_workdirs(directory) if directory else []
+        with engine.db.connect() as conn:
+            pending_files = [job[0] for job in conn.execute(
+                "SELECT id FROM jobs WHERE kind='erase_history' AND state!='complete' "
+                "AND (json_array_length(payload,'$.workdirs')>0 OR json_array_length(payload,'$.blobs')>0)")]
+            failed = [job[0] for job in conn.execute(
+                "SELECT id FROM jobs WHERE kind='erase_history' AND state='failed' AND json_extract(payload,'$.ids') IS NOT NULL")]
+        for job_id in pending_files:
+            engine.clean_files(job_id, immediate=True)
+        if failed:
+            from uuid import uuid4
+            from eventmem.core.jobs import Worker
+            worker = Worker(engine)
+            for offset in range(0, len(failed), 50):
+                worker.recover(failed[offset:offset+50], command_id=uuid4().hex, target="erase_history")
         return {"state": "recovered", "canceled_drafts": 0, "resumable_drafts": len(attempts),
                 "enrichment_rescheduled": enrichment_rescheduled,
                 "interrupted_explorations": interrupted, "live_explorations": retained,
@@ -1381,7 +1417,7 @@ RESIDENT_ACTIONS = frozenset({
     "traits", "trait-revoke",
     # Her chat tools (chat_tools: plans, store reads and writes, no model) and the owner's choices on her page.
     "chat-tools", "chat-tool", "owner-habit", "compact-db", "concern-archive",
-    "window-notes-list", "explore-controls", "erase-memory",
+    "window-notes-list", "explore-controls", "erase-memory", "cleanup-status", "wechat-archive-purge",
     "person-impressions-list", "person-impressions-edit",
     "wechat-archive-status", "wechat-archive-discover", "wechat-archive-set-tier", "wechat-archive-query", "wechat-archive-observe",
     "wechat-archive-event-update", "wechat-archive-event-merge",

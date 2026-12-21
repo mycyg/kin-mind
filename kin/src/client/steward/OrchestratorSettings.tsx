@@ -13,7 +13,7 @@ const CONFIG = 'api/kin/orchestrator/config'
 const STATUS = 'api/kin/orchestrator/status'
 const BACKENDS = ['claude-cli', 'codex-cli', 'agy-cli', 'dsh-route', 'kin-ephemeral'] as const
 const APPROVAL_LABELS: Record<ApprovalMode, string> = {
-  yolo: 'YOLO（沙箱内全自动）',
+  yolo: '全权执行',
   auto: 'Auto（工作区自动编辑）',
   'kin-approve': 'Kin 审批（派发前由 Kin 把关）',
   'human-approve': '人工审批（每次需小光点头）',
@@ -297,6 +297,34 @@ function validate(config: Config) {
   }
 }
 
+const defaults = {
+  specialistMcp: false, specialistPeerAsk: 'off', swarmSentinel: false,
+  kinHostReadAccess: 'off', wechatBrokerMode: 'strict', kinApprovalPolicy: 'off', kinMasterMemoryRecall: false,
+} as const
+
+function validReceipt(updated: Config, requested: Config, baseline?: number) {
+  if (!updated || !Array.isArray(updated.specialists) || !Array.isArray(updated.masterRoute)) return false
+  if (baseline !== undefined || updated.configVersion !== undefined) {
+    const version = updated.configVersion
+    if (typeof version !== 'number' || !Number.isSafeInteger(version) || version <= (baseline ?? 0)) return false
+  }
+  // Only absent legacy fields receive defaults. Explicit null is a malformed receipt.
+  const actual = { ...defaults, ...updated }
+  if (typeof actual.specialistMcp !== 'boolean' || typeof actual.swarmSentinel !== 'boolean' ||
+      !['off', 'via-kin'].includes(actual.specialistPeerAsk)) return false
+  const expected = { ...defaults, ...requested }
+  for (const key of Object.keys(expected) as (keyof Config)[]) {
+    if (key === 'configVersion' || key === 'specialists' || key === 'masterRoute' || key === 'backendSlots') continue
+    if (actual[key] === null || actual[key] !== expected[key]) return false
+  }
+  if (!BACKENDS.every(name => actual.backendSlots?.[name] === expected.backendSlots[name])) return false
+  const sameRows = <T extends object>(rows: T[], saved: T[]) => rows.length === saved.length &&
+    rows.every((row, i) => saved[i] && [...Object.keys(row), ...Object.keys(saved[i])].every(k =>
+      saved[i][k as keyof T] === row[k as keyof T]))
+  const profiles = (cfg: Config) => cfg.specialists.map(p => ({ approvalMode: 'auto', ...p }))
+  return sameRows(profiles(expected), profiles(actual)) && sameRows(expected.masterRoute, actual.masterRoute)
+}
+
 export function useOrchestratorEditor() {
   return {
     draft: useState<Config | null>(null), committed: useState<Config>(),
@@ -396,20 +424,18 @@ export function OrchestratorSettings({ editor, draft: controlled, onDraftChange 
           : { ...profile, model }
       })
       const expectedConfigVersion = baselineVersion ?? saved?.configVersion
-      const payload = { ...data, specialists, ...(expectedConfigVersion !== undefined ? { expectedConfigVersion } : {}) }
+      const requested = { ...defaults, ...data, specialists }
+      const payload = { ...requested, ...(expectedConfigVersion !== undefined ? { expectedConfigVersion } : {}) }
       const updated = await api<Config>(CONFIG, payload)
-      const validReceipt = !!updated && typeof updated === 'object' && Array.isArray(updated.specialists) &&
-        Array.isArray(updated.masterRoute) && typeof updated.swarmEnabled === 'boolean' &&
-        typeof updated.externalWorkRoot === 'string' && typeof updated.orchestrationPrinciple === 'string' &&
-        !!updated.backendSlots && typeof updated.backendSlots === 'object' &&
-        BACKENDS.every(name => typeof updated.backendSlots[name] === 'number') &&
-        (updated.kinHostReadAccess ?? 'off') === (data.kinHostReadAccess ?? 'off') &&
-        (updated.wechatBrokerMode ?? 'strict') === (data.wechatBrokerMode ?? 'strict') &&
-        (updated.kinApprovalPolicy ?? 'off') === (data.kinApprovalPolicy ?? 'off') &&
-        (updated.kinMasterMemoryRecall ?? false) === (data.kinMasterMemoryRecall ?? false) &&
-        (expectedConfigVersion === undefined ||
-          (typeof updated.configVersion === 'number' && Number.isSafeInteger(updated.configVersion) && updated.configVersion > expectedConfigVersion))
-      if (!validReceipt) throw new Error('未收到完整的配置保存回执，请重试。')
+      let valid = validReceipt(updated, requested, expectedConfigVersion)
+      // Legacy, unversioned directories can canonicalize custom model names.
+      // Confirm the canonical names independently, with every other field still matching.
+      if (!valid && expectedConfigVersion === undefined && updated && updated.configVersion === undefined &&
+          Array.isArray(updated.specialists) && updated.specialists.every(p => typeof p?.model === 'string' && p.model.trim())) {
+        const normalized = { ...requested, specialists: specialists.map((p, i) => ({ ...p, model: updated.specialists[i]?.model })) }
+        valid = validReceipt(updated, normalized) && validReceipt(await api<Config>(CONFIG), normalized)
+      }
+      if (!valid) throw new Error('未收到完整的配置保存回执，请重试。')
       invalidateApi('api/kin/orchestrator/')
       setCommitted(updated)
       setSavedHere(true)
@@ -464,6 +490,13 @@ export function OrchestratorSettings({ editor, draft: controlled, onDraftChange 
           <fieldset>
             <Switch label="启用蜂群模式" checked={data.swarmEnabled} change={swarmEnabled => change({ swarmEnabled })}
               hint="开启后，主模型会根据后台任务和专家特长，决定请哪些已启用的专家参与、怎样分工和何时并行。" />
+            <Switch label="启用专家 MCP 协作" checked={data.specialistMcp ?? false}
+              change={specialistMcp => change({ specialistMcp })} hint="专家可以报告进度，等 Kin 补充材料后继续。" />
+            <Switch label="专家经 Kin 互问" checked={data.specialistPeerAsk === 'via-kin'}
+              change={enabled => change({ specialistPeerAsk: enabled ? 'via-kin' : 'off' })}
+              hint="开启 MCP 协作后，专家可以请 Kin 向另一位专家转问。" />
+            <Switch label="零 Token 桌面哨兵通知" checked={data.swarmSentinel ?? false}
+              change={swarmSentinel => change({ swarmSentinel })} hint="需要你决定、任务卡住或完成时，在桌面提醒你。" />
             <Switch label="自主创作接入蜂群" checked={data.applyToCreation} change={applyToCreation => change({ applyToCreation })} />
             <Switch label="多路并发写代码（Git Worktree）" checked={data.enableGitWorktrees}
               change={enableGitWorktrees => change({ enableGitWorktrees })} />
@@ -478,12 +511,12 @@ export function OrchestratorSettings({ editor, draft: controlled, onDraftChange 
             </div>
             <div className="kin-swarm-section">
               <div className="kin-swarm-bar"><strong>总指挥 Kin 专属权限</strong></div>
-              <p className="kin-dim">仅总指挥 Kin 本人可用，外部 CLI 专家始终受限于当前沙箱与只读投喂区。</p>
+              <p className="kin-dim">取材设置只影响专用的文件查找和投喂工具。Kin 仍可使用已获授权的系统能力。</p>
               <div className="kin-swarm-grid">
                 <label>全盘寻文件与沙箱投喂
                   <select aria-label="全盘寻文件与沙箱投喂" value={data.kinHostReadAccess ?? 'off'}
                     onChange={e => change({ kinHostReadAccess: e.target.value as Config['kinHostReadAccess'] })}>
-                    <option value="off">关闭（仅限当前工作区）</option>
+                    <option value="off">关闭专用取材入口</option>
                     <option value="workspace-watch">仅白名单目录（只读复制进沙箱）</option>
                     <option value="full-home">全盘只读（自动跳过密钥与凭据，按需投喂）</option>
                   </select>
@@ -539,6 +572,7 @@ export function OrchestratorSettings({ editor, draft: controlled, onDraftChange 
                     strengths: '', weaknesses: '', notes: '' }],
                 })}>添加专家</button>
               </div>
+              <p className="kin-dim">全权执行使用外部专家的原生权限，可在工作区外操作。其余三档在工作区内执行，审批在派发前进行，人工审批遵循你选择的代理策略。</p>
               {data.specialists.map((profile, i) => <Specialist key={i} profile={profile} directory={directory}
                 saved={saved?.specialists.find(p => p.id === profile.id)}
                 change={patch => change({ specialists: data.specialists.map((p, j) => i === j ? { ...p, ...patch } : p) })}

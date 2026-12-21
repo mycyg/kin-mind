@@ -6,7 +6,7 @@ records keeps a copy of their words somewhere of its own: the event graph, the s
 and every revision of it, the wishes moved to their archive, plans, appraisals, compressed
 context. This module is the one place those layers are named, and the erase runs it inside the
 delete's own transaction — except the state history, whose rows are rewritten by a job in
-batches (below) because each rewritten row has to be hashed again.
+batches to keep the write transactions short.
 
 The rule is the same everywhere. An entry that cites erased material — a wish, a concern, a
 graph finding, an appraisal's proposal — loses its words (`ERASED`) and the erased references
@@ -15,20 +15,18 @@ review. Its identity, status and revision stay: an erase takes text out, it does
 anything on Kin's behalf. A graph node that still stands on other evidence, and is not a
 model-written claim, only loses the erased references.
 
-**Archives keep the originals.** A compaction archive or a backup is the copy of the store from
-before, and nothing here rewrites one. What an archive may never do is bring an erased text back:
-`history_compaction.restore` puts every row through the same scrub before it is written and then
-rebuilds the chain, so a restore from an archive that still holds the original words leaves the
-erase in force and the rest of the history rebuildable.
+Managed archives are scrubbed by the same job. Restoring a separately kept older copy
+also passes through the history walk before any of its words can return.
 """
 from __future__ import annotations
 
 import json
 import re
-import time
+import sqlite3
 import uuid
+from pathlib import Path
 
-from eventmem.core.db import Conflict, digest, dumps
+from eventmem.core.db import Conflict, dumps
 
 ERASED = "[已删除]"
 # Keys whose value is words somebody wrote. Everything else — ids, states, times, kinds,
@@ -348,8 +346,7 @@ def _deleted_after(conn, ids):
     """`after(mark)` for `read_by`: those of `ids` deleted after `mark` -- tombstones are in the
     order of the deletes -- and any the store keeps no deletion fact for, as if deleted now."""
     ordered, stamps, found = sorted(i for i in ids if isinstance(i, str)), {}, {}
-    for start in range(0, len(ordered), 500):
-        page = ordered[start:start + 500]
+    for page in pages(conn, ordered, 500):
         stamps.update((row[0], row[1]) for row in conn.execute(
             "SELECT key,rowid FROM tombstones WHERE key IN (" + ",".join("?" * len(page)) + ")", page))
 
@@ -429,7 +426,18 @@ def scrub(value, ids, *, erase=False, receipts=True):
         return value if all(a is b for a, b in zip(out, value)) else out
     if not isinstance(value, dict):
         return value
-    erase = erase or cites(value, ids)
+    deferred = value.get("kind") == "contact" and value.get("id") in ids
+    deferred_choice = value.get("action") == "defer" and value.get("desire_id") in ids
+    erase = erase or cites(value, ids - {value["id"]} if deferred else ids)
+    # A deferred reply can depend on a recalled source independently of its input.
+    lost_reason = deferred or deferred_choice or _field_cites(value, "reason", ids) or _field_cites(value, "content", ids)
+    if value.get("action") == "defer" and (erase or lost_reason) and value.get("resting"):
+        value = {**value, "resting": False}
+    if (value.get("held_reply") or deferred and value.get("status") == "waiting") and (
+            erase or lost_reason or _field_cites(value.get("contact_wait") or {}, "reason", ids)):
+        value = {**value, "status": "abandoned"}
+        value.pop("contact_wait", None)
+        value.pop("held_reply", None)
     sensitive_file = erase and (value.get("sensitive") is True or ".kin-sensitive/" in str(value.get("path", "")))
     out, changed = {}, False
     for key, item in value.items():
@@ -446,7 +454,8 @@ def scrub(value, ids, *, erase=False, receipts=True):
             new = item if all(a is b for a, b in zip(new, item)) else new
         elif erase and key in TEXT_KEYS:
             new = _blank(item, ids, receipts=receipts)
-        elif _field_cites(value, key, ids):
+        elif _field_cites(value, key, ids) or (key + FIELD_EVIDENCE not in value and (
+                deferred and key in ("reason", "content") or deferred_choice and key == "reason")):
             # A field copied from what was erased, whatever its shape: its words go.
             new = _blank(item, ids, receipts=receipts) if isinstance(item, str) else scrub(item, ids, erase=True, receipts=receipts)
         elif erase and key in TEXT_LISTS and isinstance(item, list):
@@ -492,11 +501,19 @@ def drop_deleted(conn, value, since=None, *, process=False):
     return scrub_process(value, frozenset(erased)) if process else scrub(value, frozenset(erased))
 
 
+def pages(conn, values, size=200, *, reserved=0):
+    if hasattr(conn, "getlimit"):
+        size = min(size, conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) - reserved)
+    if size <= 0:
+        raise ValueError("Too few SQLite variables for query")
+    for start in range(0, len(values), size):
+        yield values[start:start + size]
+
+
 def tombstoned(conn, ids):
     """Those of `ids` the store holds a deletion fact for."""
     ids, erased = sorted(set(ids)), set()
-    for start in range(0, len(ids), 500):
-        page = ids[start:start + 500]
+    for page in pages(conn, ids, 500):
         erased.update(row[0] for row in conn.execute(
             "SELECT key FROM tombstones WHERE key IN (" + ",".join("?" * len(page)) + ")", page))
     return erased
@@ -505,8 +522,7 @@ def tombstoned(conn, ids):
 def held(conn, ids):
     """Those of `ids` the store holds now, as records or sources."""
     ids, found = sorted({i for i in ids if isinstance(i, str)}), set()
-    for start in range(0, len(ids), 500):
-        page = ids[start:start + 500]
+    for page in pages(conn, ids, 500):
         marks = ",".join("?" * len(page))
         found.update(row[0] for row in conn.execute(f"SELECT id FROM records WHERE deleted=0 AND id IN ({marks})", page))
         found.update(row[0] for row in conn.execute(f"SELECT id FROM sources WHERE deleted=0 AND id IN ({marks})", page))
@@ -610,8 +626,7 @@ def tombstoned_since(conn, ids, mark):
     if not isinstance(mark, int) or isinstance(mark, bool):
         return tombstoned(conn, [i for i in ids if isinstance(i, str)])
     ids, erased = sorted({i for i in ids if isinstance(i, str)}), set()
-    for start in range(0, len(ids), 500):
-        page = ids[start:start + 500]
+    for page in pages(conn, ids, 500, reserved=1):
         erased.update(row[0] for row in conn.execute(
             "SELECT key FROM tombstones WHERE rowid>? AND key IN (" + ",".join("?" * len(page)) + ")", [mark, *page]))
     return erased
@@ -641,8 +656,7 @@ def mentions(conn, table, ids, columns="rowid AS key,data", *, column="data"):
     """Rows of `table` whose `column` names any of `ids`, found by text before anything is
     parsed. Each row once, keyed by the first column asked for."""
     ids, found = sorted(ids), {}
-    for start in range(0, len(ids), 200):
-        page = ids[start:start + 200]
+    for page in pages(conn, ids, 200):
         where = " OR ".join(f"instr({column},?)>0" for _ in page)
         for row in conn.execute(f"SELECT {columns} FROM {table} WHERE {where}", page).fetchall():
             found.setdefault(row[0], row)
@@ -664,6 +678,55 @@ def _table(conn, name):
     return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone())
 
 
+def legacy_reply_links(conn):
+    """Recover old links from scoped input and desire identities, never from similar wording."""
+    updates, review = {}, []
+    if not _table(conn, "mind_reply_choices"):
+        return updates, review
+    inputs = _table(conn, "mind_reply_inputs")
+    states = {}
+    for key, scope, input_id, raw in conn.execute(
+            "SELECT rowid,scope,input_id,data FROM mind_reply_choices WHERE json_valid(data) "
+            "AND json_type(data,'$.reason_evidence_ids') IS NULL"):
+        choice = json.loads(raw)
+        linked = set()
+        unresolved = False
+        for target in (input_id, choice.get("merged_into")):
+            if not target:
+                continue
+            source = choice.get("source_id") if target == input_id else None
+            if not source and inputs:
+                match = conn.execute("SELECT source_id FROM mind_reply_inputs WHERE scope=? AND id=?",
+                                     (scope, target)).fetchone()
+                source = match and match[0]
+            if source:
+                linked.update((target, source))
+            else:
+                unresolved = True
+        if did := choice.get("desire_id"):
+            if scope not in states:
+                row = _table(conn, "mind_state") and conn.execute(
+                    "SELECT data FROM mind_state WHERE scope=?", (scope,)).fetchone()
+                states[scope] = json.loads(row[0]).get("desires", {}) if row else {}
+            desire = states[scope].get(did, {})
+            for item in (desire, desire.get("contact_wait") or {}):
+                linked.update(item.get("reason_evidence_ids") or ())
+        if unresolved or not linked:
+            review.append({"scope": scope, "input_id": input_id})
+        else:
+            updates[key] = {**choice, "reason_evidence_ids": sorted(linked)}
+    return updates, review
+
+
+def _deferred_ids(conn, ids):
+    """Legacy choices may carry the only link from a reason to its deferred desire."""
+    if not _table(conn, "mind_reply_choices"):
+        return set()
+    choices = (json.loads(row["data"]) for row in mentions(conn, "mind_reply_choices", ids))
+    return {choice["desire_id"] for choice in choices if choice.get("desire_id")
+            and (cites(choice, ids) or _field_cites(choice, "reason", ids))}
+
+
 def erase(conn, records, sources, at, *, write=True, again=False, stopped=False):
     """Every layer except the state history, inside the caller's transaction; the history is
     `queue_history`'s. Returns what was changed, by layer, as counts.
@@ -681,17 +744,28 @@ def erase(conn, records, sources, at, *, write=True, again=False, stopped=False)
     # and nothing of it is left to open (sealed.py).
     from .sealed import erase as erase_sealed
     sealed = erase_sealed(conn, ids, write=write)
+    from .judgment_cache import invalidate
     if not ids or not _table(conn, "mind_state"):
-        return {"sealed_entries": sealed} if sealed else {}
+        counts = {"sealed_entries": sealed}
+        if ids:
+            counts["judgment_cache"] = invalidate(conn, ids, write=write)
+            (counts["recall_observations"], counts["recall_quiet"],
+             counts["recall_vectors"], counts["private_notes"]) = _recall_rows(conn, ids, ids, write=write)
+        return {key: value for key, value in counts.items() if value}
     graph, touched, affected_events, erased_nodes = _graph(conn, ids, frozenset(records), at, write=write)
+    links, _ = legacy_reply_links(conn)
+    deferred = _deferred_ids(conn, ids)
+    deferred.update(c["desire_id"] for c in links.values() if c.get("desire_id") and _field_cites(c, "reason", ids))
+    touched = touched | deferred
     counts, nodes, changed = {"graph": graph, "sealed_entries": sealed}, set(), {}
     counts["mind_event_digests"] = _erase_digests(conn, ids, affected_events, erased_nodes, at, write=write)
     if _table(conn, "mind_event_deferrals"):
         from .event_deferrals import forget
         counts["mind_event_deferrals"] = forget(conn, ids, write=write)
     for table in _tables(conn):
-        counts[table] = _plain(conn, table, ids, nodes if table == "mind_memory_nodes" else None, write=write,
-                               keys=changed.setdefault(table, set()))
+        targets = ids | deferred if table == "mind_state" else ids
+        counts[table] = _plain(conn, table, targets, nodes if table == "mind_memory_nodes" else None, write=write,
+                               keys=changed.setdefault(table, set()), links=links if table == "mind_reply_choices" else None)
     all_erased_nodes = frozenset().union(*affected_events.values(), *erased_nodes.values()) if (affected_events or erased_nodes) else frozenset()
     if all_erased_nodes and _table(conn, "mind_isolation_archive"):
         counts["mind_isolation_archive"] = counts.get("mind_isolation_archive", 0) + _erase_isolation_archive(
@@ -719,16 +793,7 @@ def erase(conn, records, sources, at, *, write=True, again=False, stopped=False)
                                            ids | touched, at, write=write)
     counts["context_receipts"] += rendered
     counts["mind_context_cache"] += compressed
-    if _table(conn, "mind_judgment_cache_deps"):
-        wanted = sorted(ids | touched)
-        if write:
-            from .judgment_cache import invalidate
-            counts["judgment_cache"] = invalidate(conn, wanted)
-        else:
-            counts["judgment_cache"] = sum(conn.execute(
-                "SELECT COUNT(DISTINCT token) FROM mind_judgment_cache_deps WHERE dependency IN ("
-                + ",".join("?" * len(page)) + ")", page).fetchone()[0]
-                for page in (wanted[start:start + 200] for start in range(0, len(wanted), 200)))
+    counts["judgment_cache"] = invalidate(conn, ids | touched, write=write)
     counts = {key: value for key, value in counts.items() if value}
     if write and (counts or not again):
         conn.execute("INSERT INTO metrics(name,value,created_at,data) VALUES('memory_erased',1,?,?)",
@@ -736,11 +801,15 @@ def erase(conn, records, sources, at, *, write=True, again=False, stopped=False)
     return counts
 
 
-def _plain(conn, table, ids, changed_ids=None, *, write=True, keys=None):
+def _plain(conn, table, ids, changed_ids=None, *, write=True, keys=None, links=None):
     changed, after = 0, None
     from .evidence_refs import TABLE as ORIGINALS
     from .evidence_refs import erase_kept
-    for row in mentions(conn, table, ids, "rowid AS key,path,data" if table == ORIGINALS else "rowid AS key,data"):
+    rows = mentions(conn, table, ids, "rowid AS key,path,data" if table == ORIGINALS else "rowid AS key,data")
+    if links:
+        seen = {row["key"] for row in rows}
+        rows.extend({"key": key} for key, choice in links.items() if key not in seen and _field_cites(choice, "reason", ids))
+    for row in rows:
         if table == ORIGINALS and row["path"] == "":
             # A table's kept originals: what they keep of the erased goes whole (evidence_refs).
             try:
@@ -759,7 +828,7 @@ def _plain(conn, table, ids, changed_ids=None, *, write=True, keys=None):
                     conn.execute(f"DELETE FROM {table} WHERE rowid=?", (row["key"],))
             continue
         try:
-            data = json.loads(row["data"])
+            data = links[row["key"]] if links and row["key"] in links else json.loads(row["data"])
         except ValueError:
             continue
         if table in PROCESS_TABLES:
@@ -833,6 +902,14 @@ def _context_receipts(conn, doomed, at, *, write=True):
     return changed
 
 
+def _references(value, ids):
+    if isinstance(value, dict):
+        return any(_references(item, ids) for item in value.values())
+    if isinstance(value, list):
+        return any(_references(item, ids) for item in value)
+    return isinstance(value, str) and value in ids
+
+
 def _recall_rows(conn, erased, doomed, *, write=True):
     """The admission observations naming anything the erase reached, the item vectors kept for it,
     the private notes resting on it, and the quiet marks on what it erased or resting on a message
@@ -841,7 +918,11 @@ def _recall_rows(conn, erased, doomed, *, write=True):
     doomed = frozenset(doomed) | frozenset(erased)
     observations = marks = vectors = private_notes = 0
     if doomed and _table(conn, "mind_private_notes"):
-        rows = mentions(conn, "mind_private_notes", doomed, "rowid AS key,id")
+        rows = []
+        for row in mentions(conn, "mind_private_notes", doomed, "rowid AS key,id,data"):
+            note = json.loads(row["data"])
+            if any(_references(note.get(key), doomed) for key in ("evidence_ids", "source_ids", "rests_on")):
+                rows.append(row)
         note_ids = {r["id"] for r in rows if isinstance(r["id"], str)}
         for row in rows if write else ():
             conn.execute("DELETE FROM mind_private_notes WHERE rowid=?", (row["key"],))
@@ -849,21 +930,26 @@ def _recall_rows(conn, erased, doomed, *, write=True):
         if note_ids:
             doomed = doomed | note_ids
     if doomed and _table(conn, RECALL_OBSERVATIONS):
-        rows = [row["key"] for row in mentions(conn, RECALL_OBSERVATIONS, doomed, "rowid AS key")]
+        rows = [row["key"] for row in mentions(conn, RECALL_OBSERVATIONS, doomed)
+                if _references(json.loads(row["data"]), doomed)]
         for key in rows if write else ():
             conn.execute(f"DELETE FROM {RECALL_OBSERVATIONS} WHERE rowid=?", (key,))
         observations = len(rows)
     if doomed and _table(conn, RECALL_QUIET):
         # A mark names its item (including graph/memory nodes) and, when the main session set it,
         # the message it cites (`evidence`).
-        rows = [row["key"] for row in mentions(conn, RECALL_QUIET, doomed, "rowid AS key")]
+        rows = {row["key"] for row in mentions(conn, RECALL_QUIET, doomed)
+                if _references(json.loads(row["data"]), doomed)}
+        for page in pages(conn, sorted(doomed)):
+            marks_ = ",".join("?" * len(page))
+            rows.update(row[0] for row in conn.execute(
+                f"SELECT rowid FROM {RECALL_QUIET} WHERE item_id IN ({marks_})", page))
         for key in rows if write else ():
             conn.execute(f"DELETE FROM {RECALL_QUIET} WHERE rowid=?", (key,))
         marks = len(rows)
     if doomed and _table(conn, RECALL_VECTORS):
         wanted = sorted(doomed)
-        for start in range(0, len(wanted), 200):
-            page = wanted[start:start + 200]
+        for page in pages(conn, wanted, 200):
             marks_ = ",".join("?" for _ in page)
             found = [row[0] for row in conn.execute(f"SELECT rowid FROM {RECALL_VECTORS} WHERE item_id IN ({marks_})", page)]
             for key in found if write else ():
@@ -1017,22 +1103,13 @@ def _erase_digests(conn, ids, affected_events, erased_nodes, at, *, write=True):
 
     rows = {}
     all_affected = set(ids)
-    for scope, identifiers in affected_events.items():
-        all_affected.update(identifiers)
-        targets = set(identifiers) | ancestors(conn, scope, identifiers)
-        for start in range(0, len(targets), 200):
-            page = sorted(targets)[start:start + 200]
-            marks_ = ",".join("?" for _ in page)
-            for row in conn.execute(
-                f"SELECT scope,event_id,state,dirty_at,data FROM mind_event_digests WHERE scope=? AND event_id IN ({marks_})",
-                (scope, *page),
-            ).fetchall():
-                rows[(row["scope"], row["event_id"])] = row
-    for scope, identifiers in erased_nodes.items():
-        all_affected.update(identifiers)
-        ordered = sorted(identifiers)
-        for start in range(0, len(ordered), 200):
-            page = ordered[start:start + 200]
+    for scope in affected_events.keys() | erased_nodes.keys():
+        identifiers = affected_events.get(scope, ())
+        targets = set(identifiers) | set(erased_nodes.get(scope, ()))
+        all_affected.update(targets)
+        if identifiers:
+            targets.update(ancestors(conn, scope, identifiers))
+        for page in pages(conn, sorted(targets), reserved=1):
             marks_ = ",".join("?" for _ in page)
             for row in conn.execute(
                 f"SELECT scope,event_id,state,dirty_at,data FROM mind_event_digests WHERE scope=? AND event_id IN ({marks_})",
@@ -1073,9 +1150,7 @@ def _erase_digests(conn, ids, affected_events, erased_nodes, at, *, write=True):
 
 def _erase_isolation_archive(conn, ids, node_ids, already_counted, *, write=True):
     changed = 0
-    ordered = sorted(node_ids)
-    for start in range(0, len(ordered), 200):
-        page = ordered[start:start + 200]
+    for page in pages(conn, sorted(node_ids)):
         marks_ = ",".join("?" for _ in page)
         for row in conn.execute(
             f"SELECT rowid AS key,data FROM mind_isolation_archive WHERE identifier IN ({marks_})", page
@@ -1111,9 +1186,16 @@ def _graph(conn, ids, records, at, *, write=True):
     touched = {}
     affected_events = {}
     erased_nodes = {}
+    revisions = _table(conn, "mind_graph_revisions")
+    search = _table(conn, "mind_graph_search")
+    identity = _table(conn, "mind_graph_identity")
     for table, edge in (("mind_graph_nodes", False), ("mind_graph_edges", True)):
+        if edge and not _table(conn, table):
+            continue
         for row in mentions(conn, table, ids, "id,scope,revision,state,data"):
             value = json.loads(row["data"])
+            if not cites(value, ids):
+                continue
             remaining = [ref for ref in value.get("evidence") or [] if isinstance(ref, dict)
                          and ref.get("source_id") not in ids and ref.get("record_id") not in ids]
             gone = (not remaining or row["id"] in records or value.get("kind") in CLAIM_KINDS
@@ -1140,21 +1222,23 @@ def _graph(conn, ids, records, at, *, write=True):
             else:
                 conn.execute("UPDATE mind_graph_nodes SET revision=?,state=?,updated_at=?,data=? WHERE id=?",
                              (revision, new["state"], at, dumps(new), row["id"]))
-                index_node(conn, new)
-                if gone:
+                if search:
+                    index_node(conn, new)
+                if gone and identity:
                     conn.execute("DELETE FROM mind_graph_identity WHERE node_id=?", (row["id"],))
-            conn.execute("INSERT OR REPLACE INTO mind_graph_revisions VALUES(?,?,?,?)",
-                         (row["id"], revision, "edge" if edge else "node", dumps(new)))
+            if revisions:
+                conn.execute("INSERT OR REPLACE INTO mind_graph_revisions VALUES(?,?,?,?)",
+                             (row["id"], revision, "edge" if edge else "node", dumps(new)))
     if not write:
         return len(touched), frozenset(touched), affected_events, erased_nodes
     # Every earlier revision, and every command's `before`, holds the same words.
-    for row in mentions(conn, "mind_graph_revisions", ids, "rowid AS key,id,data"):
+    for row in mentions(conn, "mind_graph_revisions", ids, "rowid AS key,id,data") if revisions else ():
         value = json.loads(row["data"])
         gone = touched.get(row["id"], (None, True))[1]
         new = scrub(value, ids) if gone else drop_refs(value, ids)
         if new != value:
             conn.execute("UPDATE mind_graph_revisions SET data=? WHERE rowid=?", (dumps(new), row["key"]))
-    for row in mentions(conn, "mind_graph_commands", ids, "rowid AS key,data"):
+    for row in mentions(conn, "mind_graph_commands", ids) if _table(conn, "mind_graph_commands") else ():
         value = json.loads(row["data"])
         before = value.get("before")
         if not isinstance(before, dict):
@@ -1189,16 +1273,22 @@ def erased_ids(conn):
     return frozenset(row[0] for row in conn.execute("SELECT key FROM tombstones"))
 
 
-def queue_history(engine, conn, ids, *, reuse=False):
+def queue_history(engine, conn, ids, *, reuse=False, blobs=(), workdirs=None):
     """Inside the delete's transaction: hand the history to the worker. Identifiers only — the
     job carries no words — and no scan here: which scopes and rows name them is looked up by the
     job on a read connection, so the delete does not hold the write lock across the history.
 
     `reuse`: a step for exactly these identifiers that is still to run is the one returned,
     rather than a second (the repair's rerun, CR-MEM-06). A step that failed is not reused."""
-    if not ids or not _table(conn, "mind_events"):
+    from .history_compaction import archive_pending
+    if not ids or not (blobs or workdirs or archive_pending(conn, ids, engine.db.root) or _table(conn, "mind_events")):
         return None
     payload = {"ids": sorted(ids)}
+    if blobs:
+        payload["blobs"] = sorted(blobs)
+    if workdirs:
+        payload["workdirs"] = [{"path": path, "run_id": Path(path).name, "state": state}
+                               for path, state in sorted(workdirs.items())]
     if reuse:
         row = conn.execute("SELECT id FROM jobs WHERE kind='erase_history' AND state IN ('pending','retry','running')"
                            " AND payload=? LIMIT 1", (dumps(payload),)).fetchone()
@@ -1223,6 +1313,75 @@ def history_covered(conn):
             for owed in data.get("passes") or ():
                 covered.update(owed.get("ids") or ())
     return frozenset(covered)
+
+
+def cleanup_status(conn, request, root):
+    """Read the original receipts and unfinished passes without running or waiting for a worker."""
+    from .history_compaction import archive_pending
+    jobs = set(request.get("job_ids") or ())
+    if request.get("job_id"):
+        jobs.add(request["job_id"])
+    ids = set(request.get("record_ids") or ()) | set(request.get("source_ids") or ()) | set(request.get("ids") or ())
+    everything = not jobs and not ids
+    owed = set()
+    if _table(conn, "mind_memory_migrations"):
+        for (raw,) in conn.execute("SELECT data FROM mind_memory_migrations WHERE name=?", (HISTORY_MIGRATION,)):
+            for task in json.loads(raw).get("passes", ()):
+                owed.update(task["ids"])
+    pending, errors, found, planned = [], [], set(), set()
+    runners = []
+    files = 0
+    rows = conn.execute(
+        "SELECT id,kind,state,error,payload FROM jobs WHERE kind IN ('erase_history','purge_vectors') "
+        "AND (state!='complete' OR id IN (SELECT value FROM json_each(?)) "
+        "OR (kind='erase_history' AND ? AND json_extract(payload,'$.ids') IS NOT NULL))",
+        (dumps(sorted(jobs)), bool(owed)))
+    for job, kind, state, error, raw in rows:
+        payload = json.loads(raw)
+        if payload.get("run") and state != "complete":
+            runners.append((job, state, error))
+        linked = set(payload.get("ids", ()))
+        if not everything and job not in jobs and not linked.intersection(ids):
+            continue
+        found.add(job)
+        if kind == "erase_history":
+            planned.update(linked)
+        ids.update(linked)
+        if payload.get("run") and not owed:
+            continue
+        remaining = len(payload.get("blobs", ())) + len(payload.get("workdirs", ()))
+        if state != "complete" or remaining or (kind == "erase_history" and owed.intersection(linked)):
+            pending.append(job)
+            files += remaining
+            if error:
+                errors.append(error)
+            elif state in ("failed", "canceled"):
+                errors.append(state)
+    if everything:
+        ids.update(erased_ids(conn))
+    elif ids.intersection(owed):
+        for job, state, error in runners:
+            if job not in pending and state in ("failed", "retry"):
+                pending.append(job)
+                errors.append(error or state)
+    erased = ids if everything else tombstoned(conn, ids)
+    unfinished = owed.intersection(erased)
+    if _table(conn, "mind_events"):
+        unknown = erased - history_covered(conn)
+        unfinished.update(unknown & planned)
+        # Only old deletions lacking a receipt need a lookup in the history itself.
+        unknown -= planned
+        if unknown and _spans(conn, unknown):
+            unfinished.update(unknown)
+    archives = archive_pending(conn, erased, root)
+    if jobs - found and not erased:
+        errors.append("cleanup-receipt-missing")
+        pending.extend(sorted(jobs - found))
+    result = {"cleanup": "pending" if pending or unfinished or archives else "complete",
+              "job_ids": pending, "history_ids": len(unfinished), "files": files, "archives": len(archives)}
+    if errors:
+        result["cleanup_error"] = ", ".join(dict.fromkeys(errors))
+    return result
 
 
 def history_owed(conn):
@@ -1253,12 +1412,18 @@ def history_step(engine, payload):
     overlap, fail or are retried only ever read where the last one got to."""
     if payload.get("ids"):
         with engine.db.connect() as conn:
+            from . import history_compaction
+            archives = history_compaction.archive_pending(conn, payload["ids"], engine.db.root)
+            if archives:
+                history_compaction.erase_archives(conn, archives)
             # What is already rewritten, or owed by a pass, is not walked again (CR-MEM-06).
             ids = frozenset(payload["ids"]) - history_covered(conn)
             spans = _spans(conn, ids) if ids and _table(conn, "mind_events") else {}
 
         def plan(conn):
             _ready(conn)
+            if archives:
+                history_compaction.record_cleanup(conn, archives)
             for scope, (first, last) in sorted(spans.items()):
                 _add_pass(conn, scope, ids, first, last)
             if spans:
@@ -1316,7 +1481,7 @@ def _ready(conn):
 def _spans(conn, ids):
     """For each scope, the first and the last revision whose row names any of `ids`."""
     spans = {}
-    for row in mentions(conn, "mind_events", ids, "rowid AS key,scope,revision"):
+    for row in mentions(conn, "mind_events", ids | _deferred_ids(conn, ids), "rowid AS key,scope,revision"):
         first, last = spans.get(row["scope"], (row["revision"], row["revision"]))
         spans[row["scope"]] = (min(first, row["revision"]), max(last, row["revision"]))
     return spans
@@ -1433,7 +1598,8 @@ def _patched(state, patch, ids):
         section = out.get(key)
         if key not in out:
             continue
-        if inner is None or not isinstance(section, dict) or cites(section, ids):
+        if (inner is None or not isinstance(section, dict) or cites(section, ids)
+                or any(_field_cites(section, k.removesuffix(FIELD_EVIDENCE), ids) for k in inner)):
             out[key] = scrub(section, ids)
             continue
         cleaned = {k: scrub(v, ids) if k in inner else v for k, v in section.items()}
@@ -1452,6 +1618,7 @@ class Walk:
     @classmethod
     def before(cls, conn, scope, revision, ids, *, orig_hash=None, trusted=False):
         from . import history
+        ids = frozenset(ids) | _deferred_ids(conn, ids)
         if revision is None or not conn.execute("SELECT 1 FROM mind_events WHERE scope=? AND revision=?",
                                                 (scope, revision)).fetchone():
             return cls(ids, None, revision)

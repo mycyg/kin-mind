@@ -14,7 +14,9 @@ export function noteSources(note: PrivateNote) {
 
 export function noteText(note: PrivateNote, store?: SensitiveRefStore) {
   const deps = noteSources(note)
-  return store?.isSensitive(deps) ? store.put(note.text, deps, 'private-note') : note.text
+  return store && deps.length ? store.put(note.text, deps, 'note', {
+    sensitiveSourceIds: deps.filter(id => store.isSensitive([id])),
+  }) : note.text
 }
 export const toolNoteId = (stepId: string, call: string) => `${stepId}:tool:${call}`
 

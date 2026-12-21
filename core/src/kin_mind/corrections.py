@@ -6,14 +6,17 @@ words that said it was wrong are a source already -- the owner's message, or wha
 her page, taken in as the owner's own words -- and her next review takes them in like any other: it
 sets right what else rests on the old version (appraisal SYSTEM, 事实更正必须优先于先前的推测).
 """
-from eventmem.core.db import digest
+import json
+
+from eventmem.core.db import Conflict
 from eventmem.core.models import RevisionInput
+
+from .erasure import pages
 
 LIMIT = 2000
 
 
 def _mark_impressions_dirty(mind, conn, *, record=None, node=None, evidence_ids=()):
-    import json
     from . import person_impressions
     from .companions import is_person, person_a
 
@@ -39,9 +42,9 @@ def _mark_impressions_dirty(mind, conn, *, record=None, node=None, evidence_ids=
         ref_ids.extend(r for r in (node.get("record_ids") or ()) if isinstance(r, str))
     # Also inspect sources' metadata for person attribution
     src_ids = sorted({i for i in ref_ids if i.startswith("src_")})
-    if src_ids:
-        marks = ",".join("?" * len(src_ids))
-        for (raw,) in conn.execute(f"SELECT data FROM sources WHERE scope=? AND id IN ({marks})", (scope, *src_ids)).fetchall():
+    for page in pages(conn, src_ids, reserved=1):
+        marks = ",".join("?" * len(page))
+        for (raw,) in conn.execute(f"SELECT data FROM sources WHERE scope=? AND id IN ({marks})", (scope, *page)).fetchall():
             try:
                 meta = (json.loads(raw) or {}).get("metadata") or {}
             except ValueError:
@@ -76,31 +79,47 @@ def correct(mind, memory_id, correction, evidence_id):
     if not isinstance(memory_id, str) or not memory_id.startswith(("mem_", "graph_")):
         raise ValueError("memory_id is a mem_ or graph_ id from recall")
     engine, line = mind.engine, "\n更正：" + correction.strip()
-    command = "correction:" + digest([memory_id, correction, evidence_id])[:32]
-    with engine.db.connect() as conn:
-        # What told her it was wrong is evidence she has: a source of hers, current.
-        refs = mind._evidence(conn, [evidence_id])
-        if not mind._fresh(conn, refs):
-            raise ValueError("evidence_id is not a current source")
+    command = f"correction:{evidence_id}:{memory_id}"
     if memory_id.startswith("mem_"):
-        record = engine.get(memory_id)
-        revised = engine.revise(memory_id, RevisionInput(expected_revision=record["revision"], command_id=command,
-                                action="correct", content=record["content"] + line, reason="更正"))
+        # Link the evidence under the same lock as the revision. A delete sees both or neither.
         with engine.db.connect(write=True) as conn:
-            for ref in refs:
-                if ref["record_id"] != memory_id:
-                    conn.execute("INSERT OR IGNORE INTO dependencies VALUES(?,?)", (memory_id, ref["record_id"]))
-            _mark_impressions_dirty(mind, conn, record=record, evidence_ids=[evidence_id])
+            refs = mind._evidence(conn, [evidence_id])
+            if not mind._fresh(conn, refs):
+                raise ValueError("evidence_id is not a current source")
+            record = engine._get(conn, memory_id)
+            revised = engine.revise(memory_id, RevisionInput(
+                expected_revision=record["revision"], command_id=command, action="correct",
+                content=record["content"] + line, reason="更正"), conn=conn)
+            before = conn.execute("SELECT data FROM revisions WHERE record_id=? AND revision=?",
+                                  (memory_id, revised["revision"] - 1)).fetchone()
+            if not before or revised["id"] != memory_id or revised["content"] != json.loads(before[0])["content"] + line:
+                raise Conflict("Correction event already used with different parameters")
+            if revised["revision"] > record["revision"]:
+                for ref in refs:
+                    if ref["record_id"] != memory_id:
+                        conn.execute("INSERT OR IGNORE INTO dependencies VALUES(?,?)", (memory_id, ref["record_id"]))
+                _mark_impressions_dirty(mind, conn, record=record, evidence_ids=[evidence_id])
         return {"state": "corrected", "memory_id": memory_id, "revision": revised["revision"]}
     from .graph import EventGraph
     graph = EventGraph(mind)
     with engine.db.connect() as conn:
+        if not mind._fresh(conn, mind._evidence(conn, [evidence_id])):
+            raise ValueError("evidence_id is not a current source")
         node = graph.get(conn, memory_id, follow=True)
         # A host event's node keeps no words of its own: recall shows its message, which the correction joins.
         words = node.get("text") or "\n".join(engine._get(conn, rid)["content"] for rid in node.get("record_ids", [])[:1]) or node["title"]
     # It rests on what it was made of and on what corrected it: recall still says whose words it was.
-    graph.revise({"command_id": command, "id": node["id"], "expected_revision": node["revision"], "action": "correct",
+    applied = graph.revise({"command_id": command, "id": node["id"], "expected_revision": node["revision"], "action": "correct",
                   "changes": {"text": words + line}, "evidence_ids": [*node.get("source_ids", []), evidence_id], "reason": "更正"})
     with engine.db.connect(write=True) as conn:
-        _mark_impressions_dirty(mind, conn, node=node, evidence_ids=[evidence_id])
-    return {"state": "corrected", "memory_id": node["id"]}
+        revision = applied["after_revisions"].get(node["id"])
+        saved = conn.execute("SELECT data FROM mind_graph_revisions WHERE id=? AND revision=?",
+                             (node["id"], revision)).fetchone()
+        before = applied["before"].get(node["id"], {})
+        original = before.get("text") or "\n".join(
+            engine._get(conn, rid)["content"] for rid in before.get("record_ids", [])[:1]) or before.get("title", "")
+        if not saved or json.loads(saved[0]).get("text") != original + line:
+            raise Conflict("Correction event already used with different parameters")
+        if revision > node["revision"]:
+            _mark_impressions_dirty(mind, conn, node=node, evidence_ids=[evidence_id])
+    return {"state": "corrected", "memory_id": node["id"], "revision": revision}

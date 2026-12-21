@@ -12,6 +12,7 @@ import { exploring } from './explore.js'
 import { helpers } from './helpers.js'
 import { createOrchestrator } from './orchestrator.js'
 import { permission } from './permission.js'
+import { secondOpinion } from './second-opinion.js'
 import { skills } from './skills.js'
 import { work } from './work.js'
 
@@ -28,8 +29,8 @@ export function steward(host: Host) {
   const orch = createOrchestrator(host)
   orch.registerRoutes(host)
   host.setSwarmRecoveryReady(orch.recover().then(() => recoverCreationManifests(host)))
-  host.onForgot(ids => orch.forgot(ids))
-  work(host, permit, skillLib.dir, orch)
+  const works = work(host, permit, skillLib.dir, orch)
+  const opinions = secondOpinion(host, orch)
   const run = helpers(host, permit)
   const outings = {
     exploration: exploring(host, run, skillLib.dir),
@@ -98,4 +99,14 @@ export function steward(host: Host) {
       return new Response(readFileSync(target), { headers })
     },
   })
+  return {
+    runPrivate: orch.runPrivate, outputs: orch.outputs, orchestrator: orch,
+    trackedSources: () => [...new Set([...works.trackedSources(), ...opinions.trackedSources()])],
+    ownerInputIds: opinions.ownerInputIds,
+    invalidate: async (ids: readonly string[]) => { await Promise.all([works.invalidate(ids), opinions.invalidate(ids)]) },
+  }
 }
+
+export type { PrivateDispatch } from './swarm-contracts.js'
+export type { PrivateInput } from './orchestrator.js'
+export type StewardRuntime = ReturnType<typeof steward>

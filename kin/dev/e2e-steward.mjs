@@ -33,6 +33,7 @@ while (!existsSync(out) && Date.now() < deadline && dsh.exitCode === null) await
 
 // Her page's routes, as the browser calls them.
 const pages = {}
+const hive = {}, hiveChecks = {}
 if (existsSync(out)) {
   const login = await fetch(await url, { redirect: 'manual' })
   const cookie = login.headers.getSetCookie().map((value) => value.split(';')[0]).join('; ')
@@ -54,6 +55,16 @@ if (existsSync(out)) {
       pages.outing = await readPage('outing')
     }
   }
+  if (!JSON.parse(readFileSync(out, 'utf8')).error) {
+    console.log('Hive uses a real DSH host with scripted kin-test models. No external CLI probes (§13.2).')
+    try {
+      await runHive(await url, cookie, hive, hiveChecks)
+    } catch (error) {
+      hive.error = error.stack ?? String(error)
+      hiveChecks['Hive · real host scenario completed'] = false
+      console.error(hive.error)
+    }
+  }
 }
 dsh.kill('SIGTERM')
 await Promise.race([new Promise((done) => dsh.once('exit', done)), new Promise((done) => setTimeout(done, 5000))])
@@ -72,8 +83,10 @@ if (report.error) {
   process.exit(1)
 }
 
+writeFileSync(out, JSON.stringify({ ...report, hive, hiveChecks }, null, 2))
 const events = (turn) => turn?.events ?? []
 const checks = {
+  ...hiveChecks,
   'KIN has her steward tools and DSH\'s subagent ones': ['kin_delegate', 'kin_work', 'kin_work_tell', 'kin_work_stop', 'subagent', 'send_message', 'list_agents']
     .every((tool) => report.kinTools.includes(tool)),
   'with no folder named, no worker starts': report.ledgerAfterNoFolder === 0 && events(report.noFolder).some((e) => e.type === 'tool/result'),
@@ -97,3 +110,186 @@ console.log(`Auto reviews: ${report.reviews?.length ?? 0}, largest ${Math.max(0,
 console.log(`outing: ${JSON.stringify(pages.outing?.body ?? null)}`)
 console.log(`report: ${out}`)
 process.exit(Object.values(checks).every(Boolean) ? 0 : 1)
+
+
+// Exercise the same authenticated HTTP boundary as Studio, with real DSH agents and
+// synthetic kin-test models. External CLI execution stays disabled (see §13.2 probes).
+async function runHive(base, cookie, evidence, checks) {
+  const log = out + '.hive.jsonl'
+  const events = () => existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : []
+  const request = async (route, body, expected = 200) => {
+    const response = await fetch(new URL('api/kin/' + route, base), {
+      headers: { cookie, 'content-type': 'application/json' },
+      ...(body && { method: 'POST', body: JSON.stringify(body) }), signal: AbortSignal.timeout(60_000),
+    })
+    const result = await response.json()
+    if (response.status !== expected) throw Error(route + ' HTTP ' + response.status + ' ' + JSON.stringify(result).slice(0, 400))
+    return result
+  }
+  let stoppingId
+  async function waitFor(label, probe) {
+    for (const end = Date.now() + 90_000; Date.now() < end && dsh.exitCode === null;) {
+      const failure = events().find(e => e.type === 'error' || (e.isError && e.sessionId !== stoppingId))
+      if (failure) throw Error(label + ' ' + JSON.stringify(failure))
+      const value = await probe()
+      if (value) return value
+      await new Promise(resolve => setTimeout(resolve, 100))
+    }
+    throw Error('Timeout waiting for ' + label)
+  }
+  const config = 'orchestrator/config'
+  const initial = await request(config)
+  const specialists = ['alpha', 'beta', 'gamma', 'reader', 'judge'].map(id => ({
+    id, enabled: true, backend: 'dsh-route', model: 'kin-test/hive-' + id,
+    approvalMode: id === 'judge' ? 'human-approve' : 'auto', strengths: '', weaknesses: '', notes: '',
+  }))
+  const single = await request(config, { ...initial, swarmEnabled: true, specialistMcp: true, swarmSentinel: true,
+    expectedConfigVersion: initial.configVersion, specialists, masterRoute: [{ provider: 'kin-test', model: 'hive-master' }],
+    maxGlobalSlots: 1, maxSlotsPerWork: 2, backendSlots: { ...initial.backendSlots, 'dsh-route': 2 } })
+  const launch = async label => (await request('work/launch', { label, task: label, scratch: true, requestId: label })).work
+  const { id, generation } = await launch('HIVE-MAIN')
+  const identity = { id, expectedGeneration: generation }
+  const view = async workId => (await request('work?id=' + encodeURIComponent(workId))).work[0]
+  const room = async workId => (await request('work/room?id=' + encodeURIComponent(workId))).messages
+  const untilWork = (workId, label, ready) => waitFor(label, async () => {
+    const item = await view(workId)
+    evidence.lastWork = item
+    if (ready(item)) return item
+    if (item.state !== 'running') throw Error(label + ' ended early: ' + item.state)
+  })
+  const main = (label, ready) => untilWork(id, label, ready)
+  const first = evidence.single = await main('single slot', item => item.asks?.some(a => a.kind === 'question')
+    && ['beta', 'gamma'].every(s => item.doing?.some(r => r.specialistId === s && r.state === 'queued')))
+  const alpha = first.doing.find(r => r.specialistId === 'alpha')
+  const askId = first.asks.find(a => a.kind === 'question').askId
+  checks['Hive · alpha is parked with beta and gamma waiting in a single slot'] = single.maxGlobalSlots === 1 &&
+    generation === 1 && first.generation === generation && alpha?.state === 'parked' && alpha.waits.length === 1 &&
+    alpha.waits[0].questions[0] === '用哪个版本？' && !events().some(e => ['hive-beta', 'hive-gamma'].includes(e.model))
+
+  const answer = { ...identity, askId, text: '采用乙版', requestId: 'hive-owner-choice' }
+  const receipt = evidence.reply = await request('work/reply', answer)
+  const replay = evidence.replay = await request('work/reply', answer)
+  const again = evidence.parkedAgain = await main('second question in one slot', item =>
+    item.asks?.some(a => a.kind === 'question' && a.askId !== askId))
+  const second = again.doing?.find(r => r.runId === alpha.runId)
+  checks['Hive · the same agent asks again before capacity changes'] =
+    again.generation === generation && again.configVersion === single.configVersion && second?.state === 'parked' &&
+    second.waits[0].questions[0] === '用哪个颜色？' && second.waits[0].waitId !== alpha.waits[0].waitId &&
+    ['beta', 'gamma'].every(s => again.doing.some(r => r.specialistId === s && r.state === 'queued'))
+
+  const expanded = await request(config, { ...single, expectedConfigVersion: single.configVersion, maxGlobalSlots: 2 })
+  evidence.expanded = await main('ordered dispatch', item =>
+    ['beta', 'gamma'].every(s => item.spokenSpecialists.includes(s)))
+  const early = await room(id)
+  const launches = events().filter(e => ['hive-beta', 'hive-gamma'].includes(e.model))
+  checks['Hive · increasing capacity runs beta before gamma while alpha remains parked'] =
+    expanded.maxGlobalSlots === 2 && expanded.configVersion > single.configVersion &&
+    launches.map(e => e.model).join() === 'hive-beta,hive-gamma' &&
+    early.filter(e => e.kind === 'speech').slice(0, 2).map(e => e.specialistId).join() === 'beta,gamma'
+
+  const blind = evidence.blind = await main('private review and approval', item =>
+    item.blind?.completed === 1 && item.asks?.some(a => a.kind === 'approval' && a.tool === 'work_each'))
+  const trace = events()
+  const results = name => trace.filter(e => e.type === 'tool/result' && e.name === name)
+  const dispatches = results('work_call_specialist').filter(e => e.sessionId === id)
+  const detached = dispatches.filter(e => e.result.kind === 'queued')
+  checks['Hive · detached calls returned their queued receipts to the master'] =
+    detached.map(e => e.result.specialistId).join() === 'beta,gamma' &&
+    detached.every(e => e.result.phase === 'waiting-slot' && e.result.blockedBy.includes(alpha.runId))
+  const asks = results('ask_kin')
+  const questions = results('work_ask_owner')
+  const viaChat = results('kin_work_reply')
+  const deliveries = trace.filter(e => e.type === 'kin-work-delivery' && e.sessionId === id)
+  const completed = deliveries.filter(e => e.event.health === 'completed')
+  checks['Hive · both detached results returned exactly once to the same generation'] =
+    completed.length === 2 && detached.every(d => completed.some(e => e.generation === generation &&
+      e.event.runId === d.result.runId && e.event.specialistId === d.result.specialistId))
+  const replies = deliveries.filter(e => e.event.kind === 'owner-reply')
+  const parked = dispatches.filter(e => e.result.kind === 'parked')
+  const resumed = dispatches.filter(e => e.args.resume)
+  checks['Hive · two questions resume the same isolated agent with distinct waits'] =
+    asks.length === 2 && asks[0].sessionId === asks[1].sessionId && asks[0].sessionId !== id &&
+    asks.map(e => e.args.question).join() === '用哪个版本？,用哪个颜色？' &&
+    asks.map(e => e.result.answer).join() === '采用乙版,选蓝色' &&
+    parked.length === 2 && resumed.length === 2 && parked[0].result.waits[0].waitId !== parked[1].result.waits[0].waitId &&
+    parked.every(({ result }, i) => result.runId === alpha.runId && result.needLoops === i + 1 &&
+      resumed[i].args.resume === alpha.runId && resumed[i].args.waitId === result.waits[0].waitId) &&
+    resumed[1].result.health === 'completed' && resumed[1].result.runId === alpha.runId
+  checks['Hive · HTTP replay and the owner chat tool each deliver one reply in generation one'] =
+    receipt.accepted && replay.accepted && receipt.askId === askId && replay.askId === askId &&
+    questions.length === 2 && questions[0].result.askId === askId && viaChat.length === 1 &&
+    viaChat[0].result.accepted && viaChat[0].result.askId === questions[1].result.askId &&
+    replies.length === 2 && questions[1].result.askId === again.asks[0].askId && replies.every((e, i) => e.generation === generation && e.event.askId === questions[i].result.askId &&
+      e.event.text === asks[i]?.result.answer) && blind.generation === generation
+  const sealed = evidence.sealed = await room(id)
+  checks['Hive · one finished seat reveals no private speech while its peer awaits approval'] =
+    blind.blind.total === 2 && !sealed.some(e => e.batchId || ['reader', 'judge'].includes(e.specialistId)) &&
+    !JSON.stringify(blind).includes('阅'.repeat(100))
+  const approvalId = blind.asks.find(a => a.tool === 'work_each').id
+  const allowed = await request('work/answer', { ...identity, approvalId, allow: true })
+  const finished = evidence.finished = await main('completed review', item => item.state === 'done')
+  const finalRoom = evidence.room = await room(id)
+  const batch = finalRoom.filter(e => e.batchId)
+  const each = events().filter(e => e.sessionId === id && e.name === 'work_each')
+  checks['Hive · approval reveals exactly one ordered, contiguous batch and settles the work'] =
+    allowed.answered && allowed.allow && finished.generation === generation && !finished.blind && !finished.doing &&
+    finished.pendingApprovalCount === 0 && !finished.activeRuns.length && each.length === 1 &&
+    batch.length === 2 && batch[1].seq === batch[0].seq + 1 && batch.map(e => e.specialistId).join() === 'judge,reader' &&
+    batch.every((e, i) => e.seatIndex === i && e.seatTotal === 2 && e.seatOutcome === 'ok' &&
+      e.batchId === each[0].result.batchId && e.runId === each[0].result.seats[i].runId)
+  const output = { ...identity, runId: batch.find(e => e.specialistId === 'reader').runId }
+  const page = evidence.firstPage = await request('work/output', output)
+  const tail = evidence.nextPage = await request('work/output', { ...output, offset: page.nextOffset })
+  checks['Hive · output paginates at 4,000 Unicode code points without splitting emoji'] =
+    page.runId === output.runId && tail.runId === output.runId && page.codePoints === 4002 && tail.codePoints === 4002 &&
+    page.nextOffset === 4000 && Array.from(page.text).length === 4000 && tail.nextOffset === undefined &&
+    page.text + tail.text === '阅'.repeat(3999) + '🪐🧭末'
+
+  const cancelled = await launch('HIVE-CANCEL')
+  await untilWork(cancelled.id, 'cancel at approval', item => item.asks?.some(a => a.tool === 'work_each'))
+  stoppingId = cancelled.id
+  const stop = await request('work/stop', { id: cancelled.id, expectedGeneration: cancelled.generation })
+  const stopped = evidence.stopped = await untilWork(cancelled.id, 'stopped', item => item.state === 'stopped')
+  checks['Hive · cancellation withdraws the open approval without publishing a batch'] =
+    stop.stopping && !stopped.pendingApprovalCount && !stopped.blind && !stopped.activeRuns.length &&
+    !(await room(cancelled.id)).some(e => e.batchId) && !events().some(e => e.type === 'model' && e.input?.includes('取消前不应执行'))
+
+  const { selection, blocks } = await waitFor('committed chat selection', () => events().find(e => e.type === 'selection'))
+  const { sessionId } = selection
+  const opinion = (action, args) => request('chat/second-opinion', { action, sessionId, ...args })
+  const review = { requestId: 'hive-opinion' }
+  const start = await opinion('start', { ...review, selection, specialistId: 'judge' })
+  const pending = await waitFor('restore opinion approval', async () =>
+    (await opinion('list', { selection })).requests.find(r => r.requestId === start.requestId && r.approval))
+  await opinion('approve', { ...review, approvalId: pending.approval.approvalId, allow: true })
+  const result = await waitFor('opinion', async () => {
+    const r = await opinion('status', review)
+    return r.state !== 'running' && r
+  })
+  const selected = events().filter(e => e.model === 'hive-judge' && e.input.endsWith('\n样本已选蓝色。'))
+  checks['Hive · list restores the exact chat block and approval before private review'] =
+    blocks.join() === 'reasoning,text' && selection.blockIndex === 1 && viaChat[0]?.sessionId === sessionId &&
+    start.requestId === review.requestId && pending.selection.messageId === selection.messageId &&
+    pending.selection.blockIndex === 1 && pending.approval.approvalMode === 'human-approve' &&
+    selected.length === 1 && !selected[0].tools.length && !selected[0].input.includes('合成校对记录') &&
+    result.state === 'completed' && result.summary === '复核通过，保留蓝色'
+  const told = evidence.told = await opinion('tell', review)
+  const retold = evidence.retold = await opinion('tell', review)
+  const after = evidence.opinion = await opinion('list', { selection })
+  const followups = events().filter(e => e.type === 'second-opinion-followup' && e.source.requestId === review.requestId)
+  checks['Hive · replaying tell yields the original receipt and one committed follow-up'] =
+    told.delivered && retold.delivered && told.messageId === retold.messageId && followups.length === 1 &&
+    followups[0].id === told.messageId && followups[0].sessionId === sessionId &&
+    followups[0].source.messageId === selection.messageId && followups[0].text.includes('样本已选蓝色。\n复核意见\n复核通过，保留蓝色') &&
+    after.requests.length === 1 && after.requests[0].delivered
+
+  const notices = async () => (await request('work?id=' + encodeURIComponent(id))).notices ?? []
+  const notice = (await notices()).find(n => n.id === id && n.kind === 'completion')
+  const claim = { ...identity, eventId: notice.eventId, windowId: 'desk-one' }
+  const lease = await request('work/notice', { ...claim, action: 'claim' })
+  await request('work/notice', { ...claim, windowId: 'desk-two', action: 'claim' }, 409)
+  const ack = evidence.ack = await request('work/notice', { ...claim, action: 'ack', claimId: lease.claimId })
+  checks['Hive · one desktop claims the completion, excludes another and acknowledges it'] =
+    notice.expectedGeneration === generation && lease.claimed && lease.windowId === claim.windowId && !!lease.claimId &&
+    ack.ok && !(await notices()).some(n => n.eventId === notice.eventId)
+}

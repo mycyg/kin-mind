@@ -4,6 +4,7 @@ import json
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 
 from .db import Conflict, Database, Deleted, Missing, digest, dumps, tokenize
@@ -455,7 +456,7 @@ class Engine:
             self._relation(
                 conn, rid, "part_of", record.parent_id, {"basis": "document structure"}
             )
-        if index:
+        if index and self._indexable(conn, data):
             self._index_text(conn, data)
             self._dirty(conn, data)
         return data
@@ -653,14 +654,18 @@ class Engine:
         ids = sorted(set(data.get("source_ids") or ()))
         if not ids:
             return True
-        marks = ",".join("?" for _ in ids)
-        unindexed = {row[0] for row in conn.execute(
-            f"SELECT source_id,rule FROM source_evidence_class WHERE source_id IN ({marks})", ids)
-            if origin_of_rule(row[1]) in UNINDEXED_ORIGINS}
-        return not unindexed.issuperset(ids)
+        from kin_mind.erasure import pages
+        for page in pages(conn, ids, 400):
+            marks = ",".join("?" for _ in page)
+            unindexed = {row[0] for row in conn.execute(
+                f"SELECT source_id,rule FROM source_evidence_class WHERE source_id IN ({marks})", page)
+                if origin_of_rule(row[1]) in UNINDEXED_ORIGINS}
+            if not unindexed.issuperset(page):
+                return True
+        return False
 
-    def revise(self, rid, change: RevisionInput):
-        with self.db.connect(write=True) as conn:
+    def revise(self, rid, change: RevisionInput, *, conn=None):
+        with (self.db.connect(write=True) if conn is None else nullcontext(conn)) as conn:
 
             def run():
                 data = self._get(conn, rid)
@@ -910,13 +915,7 @@ class Engine:
         with self.db.connect(write=True) as conn:
             stamp = now()
             deleted, source_ids = erase_set(conn, rid)
-            blobs_to_remove = set()
-            for sid in source_ids:
-                row = conn.execute(
-                    "SELECT blob FROM sources WHERE id=?", (sid,)
-                ).fetchone()
-                if row:
-                    blobs_to_remove.add(row[0])
+            blobs_to_remove, record_ids, removed_sources, tombstoned_sources = set(), set(), set(), set()
             for current in deleted:
                 row = conn.execute(
                     "SELECT rowid FROM records WHERE id=?", (current,)
@@ -925,6 +924,9 @@ class Engine:
                     conn.execute("DELETE FROM search WHERE rowid=?", (row[0],))
                     old_data = self._get(conn, current)
                     record_deleted(conn, old_data, stamp)
+                    blobs_to_remove.update(r[0] for r in conn.execute(
+                        "SELECT json_extract(data,'$.locator.blob') FROM revisions WHERE record_id=?", (current,)
+                    ) if r[0])
                     if old_data["locator"].get("blob"):
                         blobs_to_remove.add(old_data["locator"]["blob"])
                 family_ids = [
@@ -942,7 +944,8 @@ class Engine:
                 conn.execute(
                     "INSERT OR IGNORE INTO tombstones VALUES(?,?)", (current, stamp)
                 )
-                conn.execute("DELETE FROM records WHERE id=?", (current,))
+                if conn.execute("DELETE FROM records WHERE id=?", (current,)).rowcount:
+                    record_ids.add(current)
                 conn.execute("DELETE FROM revisions WHERE record_id=?", (current,))
                 conn.execute("DELETE FROM evidence WHERE record_id=?", (current,))
                 conn.execute(
@@ -969,14 +972,20 @@ class Engine:
                     conn.execute(
                         "INSERT OR IGNORE INTO tombstones VALUES(?,?)", (sid, stamp)
                     )
-                    conn.execute("DELETE FROM sources WHERE id=?", (sid,))
+                    tombstoned_sources.add(sid)
+                    row = conn.execute("DELETE FROM sources WHERE id=? RETURNING blob", (sid,)).fetchone()
+                    if row:
+                        removed_sources.add(sid)
+                        if row[0]:
+                            blobs_to_remove.add(row[0])
                     conn.execute(
                         "DELETE FROM source_evidence_class WHERE source_id=?", (sid,)
                     )
-            erased = frozenset(deleted) | frozenset(source_ids)
+            source_ids = removed_sources
+            erased = frozenset(record_ids) | tombstoned_sources
             # A settled exploration that names any of it kept copies in its working directory that
             # no row of the store reaches: they lose their words once this commits (OPS-03).
-            from kin_mind.workdirs import erased_runs, sweep_erased
+            from kin_mind.workdirs import erased_runs
             workdirs = erased_runs(conn, erased)
             # Stored command results and session sets name what they returned; the ones that
             # name something erased may hold its text. The rest are other people's receipts.
@@ -986,15 +995,15 @@ class Engine:
             # The mind's own layers, inside this transaction; its state history by a job. The
             # compressed context that names what was erased goes whatever the scope's sweep
             # setting; a scope that opted into the sweep still loses the whole cache as before.
-            erase_derived(conn, deleted, source_ids, stamp)
+            erase_derived(conn, record_ids, tombstoned_sources, stamp)
             from kin_mind.maintenance import purge_context_cache_on_erase
             purge_context_cache_on_erase(conn)
-            queue_history(self, conn, erased)
+            history_job = queue_history(self, conn, erased, blobs=blobs_to_remove, workdirs=workdirs)
             # A job about something erased keeps its row and loses its payload; one still to
             # run is canceled. Found by the identifiers in the payload, not by reading them all.
-            # Never cancel `erase_history` jobs whose payload intentionally lists erased IDs.
+            # Cleanup jobs intentionally carry the IDs they still owe work for.
             for job in mentions(conn, "jobs", erased, "id,kind,state,payload", column="payload"):
-                if job["kind"] == "erase_history":
+                if job["kind"] in ("erase_history", "purge_vectors"):
                     continue
                 try:
                     payload = json.loads(job["payload"])
@@ -1021,31 +1030,62 @@ class Engine:
                     " WHERE id=?",
                     (job["id"],),
                 )
-            self.enqueue("purge_vectors", {}, f"purge:{uuid.uuid4().hex}", conn=conn)
+            purge_job = self.enqueue("purge_vectors", {"ids": sorted(erased)}, f"purge:{uuid.uuid4().hex}", conn=conn)
             self.db.bump(conn)
-        with self.db.connect(write=True) as conn:
-            for blob in blobs_to_remove:
-                if (
-                    not conn.execute(
-                        "SELECT 1 FROM sources WHERE blob=? LIMIT 1", (blob,)
-                    ).fetchone()
-                    and not conn.execute(
-                        "SELECT 1 FROM records WHERE json_extract(data,'$.locator.blob')=? LIMIT 1",
-                        (blob,),
-                    ).fetchone()
-                ):
-                    (self.db.blobs / blob).unlink(missing_ok=True)
-        sweep_erased(workdirs)
         with self.cache_lock:
             self.cache.clear()
-        self.gc_blobs()
+        if history_job and (blobs_to_remove or workdirs):
+            self.clean_files(history_job, immediate=True)
         return {
             "id": rid,
             "status": "deleted",
             "deleted_count": len(deleted),
             "revision": 0,
-            "source_ids": [],
+            "source_ids": sorted(source_ids),
+            "record_ids": sorted(record_ids),
+            "history_job": history_job,
+            "job_ids": [job for job in (history_job, purge_job) if job],
         }
+
+    @staticmethod
+    def _blob_used(conn, blob):
+        return any(conn.execute(sql, (blob,)).fetchone() for sql in (
+            "SELECT 1 FROM sources WHERE deleted=0 AND blob=? LIMIT 1",
+            "SELECT 1 FROM records WHERE deleted=0 AND json_extract(data,'$.locator.blob')=? LIMIT 1",
+            "SELECT 1 FROM revisions v JOIN records r ON r.id=v.record_id WHERE r.deleted=0 "
+            "AND json_extract(v.data,'$.locator.blob')=? LIMIT 1",
+        ))
+
+    def clean_files(self, job_id, *, immediate=False):
+        """Retire each item only after its filesystem operation has succeeded."""
+        from kin_mind.workdirs import sweep_erased
+        with self.db.connect() as conn:
+            payload = json.loads(conn.execute("SELECT payload FROM jobs WHERE id=?", (job_id,)).fetchone()[0])
+        for key in ("blobs", "workdirs"):
+            for item in payload.get(key, ()):
+                try:
+                    with self.db.connect(write=True) as conn:
+                        pending = json.loads(conn.execute("SELECT payload FROM jobs WHERE id=?", (job_id,)).fetchone()[0])
+                        if item not in pending.get(key, ()):
+                            continue
+                        if key == "blobs":
+                            if Path(item).name == item and item not in (".", "..") and not self._blob_used(conn, item):
+                                (self.db.blobs / item).unlink(missing_ok=True)
+                        else:
+                            directory = Path(item["path"])
+                            if directory.name != item["run_id"]:
+                                raise OSError("Exploration directory does not match run")
+                            sweep_erased({str(directory): item["state"]})
+                        pending[key].remove(item)
+                        if not pending[key]:
+                            del pending[key]
+                        conn.execute("UPDATE jobs SET payload=? WHERE id=?", (dumps(pending), job_id))
+                except OSError as exc:
+                    if not immediate:
+                        raise
+                    with self.db.connect(write=True) as conn:
+                        conn.execute("UPDATE jobs SET error=? WHERE id=? AND state='pending'",
+                                     (type(exc).__name__, job_id))
 
     def gc_blobs(self):
         # Perform the filesystem walk outside SQLite BEGIN IMMEDIATE so scanning thousands
@@ -1081,21 +1121,10 @@ class Engine:
         if not candidates:
             return
         # Re-verify only the few stale candidate names via indexed lookups before unlinking.
-        still_used = set()
-        with self.db.connect() as conn:
-            for path in candidates:
-                name = path.name
-                if (
-                    conn.execute("SELECT 1 FROM sources WHERE blob=? AND deleted=0 LIMIT 1", (name,)).fetchone()
-                    or conn.execute(
-                        "SELECT 1 FROM records WHERE json_extract(data,'$.locator.blob')=? AND deleted=0 LIMIT 1",
-                        (name,),
-                    ).fetchone()
-                ):
-                    still_used.add(name)
         for path in candidates:
-            if path.name not in still_used:
-                path.unlink(missing_ok=True)
+            with self.db.connect(write=True) as conn:
+                if not self._blob_used(conn, path.name):
+                    path.unlink(missing_ok=True)
 
     def enqueue(self, kind, payload, key, dependencies=(), *, conn=None, priority=100):
         if conn is None:

@@ -140,3 +140,40 @@ def test_appraisal_sees_only_private_role_material_and_erasure_roots(tmp_path):
     with mind.engine.db.connect(write=True) as conn:
         _recall_rows(conn, {source['id']}, {source['id']})
     assert notes.appraisal_context()['notes'] == []
+
+
+@pytest.mark.parametrize("deleted", [0, 2000])
+def test_all_note_dependencies_are_saved_and_rechecked(tmp_path, deleted):
+    mind, source = setup(tmp_path)
+    notes = PrivateNotes(mind)
+    ids = [f"src_synthetic{i}" for i in range(2001)]
+    ids[deleted] = source["id"]
+    request = {"id": "many", "group_id": "g", "text": "synthetic", "source_ids": ids + ids[:1]}
+    notes.save(request)
+    with mind.engine.db.connect() as conn:
+        raw = conn.execute("SELECT data FROM mind_private_notes WHERE id='many'").fetchone()[0]
+        assert json.loads(raw)["rests_on"] == ids
+    mind.engine.delete(source["id"])
+    assert notes.read()["notes"] == []
+    with pytest.raises(Conflict):
+        notes.save(request)
+    notes.save({"id": "many", "group_id": "g", "text": "independent"})
+    with pytest.raises(Conflict):
+        notes.save({**request, "on_conflict": "keep"})
+    with pytest.raises(Conflict):
+        notes.save({**request, "text": "independent"})
+
+
+def test_late_note_checks_input_after_source_is_physically_gone(tmp_path):
+    mind, source = setup(tmp_path)
+    notes = PrivateNotes(mind)
+    request = {"id": "late", "group_id": "g", "text": "synthetic", "input_id": "input-1"}
+    mind.engine.delete(source["id"])
+    with pytest.raises(Conflict):
+        notes.save(request)
+    notes.save({**request, "input_id": "input-2"})
+    with pytest.raises(Conflict):
+        notes.save(request)
+    for invalid in (None, "", False, {}, [""]):
+        with pytest.raises(ValueError):
+            notes.save({**request, "source_ids": invalid})

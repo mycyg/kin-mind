@@ -1,4 +1,6 @@
 /** The page's side of KIN's host routes (src/index.ts), and the shapes Core answers with. */
+import type { OpenWait, OwnerQuestion, RunState, SeatState } from '../steward/swarm-contracts.js'
+export type { SeatState, OwnerReply } from '../steward/swarm-contracts.js'
 import { useCallback, useEffect, useRef, useState } from 'react'
 
 // Browser-relative routes: the page's carrier resolves them against its own base.
@@ -112,6 +114,9 @@ export interface OrchestratorConfigData {
   wechatBrokerMode?: 'strict' | 'brokered'
   kinApprovalPolicy?: 'off' | 'safe-auto' | 'commander-full'
   kinMasterMemoryRecall?: boolean
+  specialistMcp?: boolean
+  specialistPeerAsk?: 'off' | 'via-kin'
+  swarmSentinel?: boolean
   swarmEnabled: boolean
   enableGitWorktrees: boolean
   maxWorktreesPerWork: number
@@ -163,6 +168,8 @@ export interface WorkRoomMessage {
   chain: string[]
   artifact_ids: string[]
   timestamp?: string
+  retracted?: boolean
+  seatOutcome?: 'ok' | 'failed' | 'timeout' | 'aborted'
   approval?: WorkRoomApprovalMeta
 }
 export interface WorkRoomResponse { workId: string; generation: number; messages: WorkRoomMessage[] }
@@ -174,6 +181,72 @@ export interface ActiveSpecialistRun {
   role: 'work' | 'polish' | 'audit'
   auditMode?: 'cross-specialist' | 'independent-session'
   startedAt: string
+}
+export interface WorkFile { name: string; path: string; size?: number; mtimeMs?: number; url?: string }
+export interface WorkApproval { id: string; question: string; detail?: string; fullDetail?: string; askedAt: number }
+export interface WaitingApproval { id: string; tool: string; summary: string; detail?: string }
+
+export type WorkAsk = ({ kind: 'approval' } & WaitingApproval) | ({ kind: 'question' } & OwnerQuestion)
+export interface WorkNotice {
+  id: string
+  expectedGeneration: number
+  eventId: string
+  kind: 'approval' | 'question' | 'completion' | 'stalled'
+}
+export interface WorkOutput { runId: string; text: string; codePoints: number; nextOffset?: number }
+
+export interface Work {
+  configVersion?: number
+  doing?: Array<{ runId: string; specialistId: string; state: RunState; waits: OpenWait[]
+    progress?: { text: string; count: number; at: number } }>
+  recent?: { seq: number; runId: string; message: string }
+  still?: { running: boolean; since: string }
+  blind?: { total: number; completed: number }
+  seatStates?: SeatState[]
+  asks?: WorkAsk[]
+  gateRejections?: number
+  adjustment?: { approvalId: string; revision: number; reminded?: boolean; scope?: string }
+  awaitingAdjustment?: boolean
+  auditRunId?: string
+  id: string
+  label: string
+  generation?: number
+  swarm?: boolean
+  team?: boolean
+  scratch?: boolean
+  allowedSpecialists?: string[]
+  activeRuns?: ActiveSpecialistRun[]
+  spokenSpecialists?: string[]
+  enableWorktrees?: boolean
+  auditMode?: 'cross-specialist' | 'independent-session'
+  pendingApprovalCount?: number
+  tainted?: 'wechat-sensitive' | false
+  labelRef?: string
+  resultRef?: string
+  gateVerdict?: string
+  roomCount?: number
+  folder: string
+  state: 'running' | 'done' | 'stopped' | 'failed' | 'interrupted'
+  started: string
+  ended?: string
+  result?: string
+  progress?: string
+  files?: WorkFile[]
+  stagedInputs?: Array<{ name: string; bytes: number; note?: string; stagedAt?: string }>
+  waiting?: WaitingApproval[]
+  pendingApproval?: WorkApproval | null
+  crew?: {
+    members: { name: string; status: 'running' | 'inactive' | 'provisioning' | 'failed'; job?: string }[]
+    tasks: { title: string; status: 'pending' | 'in_progress' | 'completed' | 'deleted'; owner?: string }[]
+  }
+}
+
+export interface WorkSummary {
+  work: Work[]
+  total?: number
+  hasMore?: boolean
+  summary?: WorkSummaryCounts
+  notices?: WorkNotice[]
 }
 export interface WorkSummaryCounts {
   priorityWorkId?: string | null
@@ -592,10 +665,30 @@ export interface Settings {
 }
 export type Feature = 'dreams' | 'diary_replies' | 'sealed_entries' | 'anniversaries' | 'window_notes' | 'recall_admission' | 'person_impressions'
 
+export interface MemoryCleanupStatus {
+  cleanup: 'pending' | 'complete'
+  job_ids: string[]
+  source_ids?: string[]
+  record_ids?: string[]
+  history_ids?: number
+  files?: number
+  archives?: number
+  cleanup_error?: string
+}
+
+export interface McpBridgeEdit {
+  id: string
+  enabled?: boolean
+  urlAction: 'keep' | 'replace' | 'clear'
+  url?: string
+  headers?: Record<string, string>
+  clearHeaders?: boolean
+}
+
 export interface McpBridgeStatus {
   id: string
   url: string
-  scope: 'all' | 'owner-private'
+  hasUrl: boolean
   enabled: boolean
   connected: boolean
   toolCount: number

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { after, before, describe, it } from 'node:test'
 import { build } from 'esbuild'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, realpathSync, symlinkSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
@@ -9,17 +10,20 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { createTestSession as makeSession } from './helpers/session.mjs'
 
 const kinRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const tempRoot = mkdtempSync(join(kinRoot, '.test-context-dedup-'))
+const tempRoot = mkdtempSync(join(realpathSync(tmpdir()), '.test-context-dedup-'))
 const outDir = join(tempRoot, 'dist')
+symlinkSync(join(kinRoot, 'node_modules'), join(tempRoot, 'node_modules'), 'junction')
 
 let renderMod
 let presetMod
 let talkPresetMod
 let talkIndexMod
 
+let SensitiveRefStore
 before(async () => {
   await build({
     entryPoints: [
+      join(kinRoot, 'src/sensitive-refs.ts'),
       join(kinRoot, 'src/render.ts'),
       join(kinRoot, 'src/preset.ts'),
       join(kinRoot, 'src/talk/preset.ts'),
@@ -32,6 +36,7 @@ before(async () => {
     splitting: true,
     packages: 'external',
   })
+  ;({ SensitiveRefStore } = await import(pathToFileURL(join(outDir, 'sensitive-refs.js')).href))
   renderMod = await import(pathToFileURL(join(outDir, 'render.js')).href)
   presetMod = await import(pathToFileURL(join(outDir, 'preset.js')).href)
   talkPresetMod = await import(pathToFileURL(join(outDir, 'talk/preset.js')).href)
@@ -454,6 +459,7 @@ describe('talk/preset.ts & talk/index.ts: silent reply-choice recording & scoped
     assert.equal(silentCalls[1].args.input_id, 'wechat:1')
     assert.equal(silentCalls[1].args.action, 'merged')
     assert.equal(silentCalls[1].args.merged_into, 'wechat:2')
+    for (const call of silentCalls) assert.deepEqual(call.args.reason_evidence_ids, ['wechat:1', 'wechat:2'])
 
     // Case 2: Turn sent a sticker with no extra text -> must NOT record reply-choice(silent)!
     mindCalls.length = 0
@@ -488,7 +494,13 @@ describe('talk/preset.ts & talk/index.ts: silent reply-choice recording & scoped
       at: '2026-12-03T00:00:00Z',
       due: '2026-12-03T00:05:00Z',
     }
+    const dir = mkdtempSync(join(tempRoot, 'talk-friend-'))
+    const handlers = new Set()
     const fakeHost = {
+      ready: Promise.resolve(),
+      onForgot: fn => { handlers.add(fn); return () => handlers.delete(fn) },
+      model: { erased: new Map() },
+      sensitiveRefs: new SensitiveRefStore(dir),
       ctx: {
         provide() {},
         get: (name) => {
@@ -524,6 +536,11 @@ describe('talk/preset.ts & talk/index.ts: silent reply-choice recording & scoped
     const outcome = await repliesTick()
     assert.equal(outcome?.state, 'complete')
     assert.equal(followups.length, 1)
+    const ref = followups[0].content[0].text
+    assert.match(ref, /^@kin-ref:/)
+    assert.equal(followups[0].source.sections[0].text, ref)
+    assert.deepEqual(followups[0].source.rests, ['src_f1', 'feishu:m1'])
+    assert.ok(fakeHost.sensitiveRefs.get(ref).text.includes(heldReply.text))
     assert.equal(readCalls[0]?.recipient_person_id, 'person:friend_b')
     assert.equal(readCalls[0]?.conversation_key, 'feishu:friend_b')
     assert.equal(toolCalls[0]?.recipient_person_id, 'person:friend_b')

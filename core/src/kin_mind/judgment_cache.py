@@ -4,30 +4,29 @@ No request path creates, reads or accepts cached judgments. Cleanup remains so
 deleting an old source also removes its words from legacy cached results.
 """
 
-def _present(conn):
-    return bool(conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE name='mind_judgment_cache'").fetchone())
+from .erasure import pages
 
 
-def invalidate(conn, identifiers):
-    """Targeted purge: every cached judgment that rested on one of these identifiers.
-
-    Called from the record, deletion and graph-change paths. A deleted source purges
-    rather than expires, so no erased evidence survives inside a cached value.
-    """
-    wanted = [i for i in dict.fromkeys(identifiers) if isinstance(i, str) and i]
-    if not wanted or not _present(conn):
+def invalidate(conn, identifiers, *, write=True):
+    """Count each existing judgment once, even when several dependencies match."""
+    wanted = sorted({i for i in identifiers if isinstance(i, str) and i})
+    tables = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE name IN ('mind_judgment_cache','mind_judgment_cache_deps')")}
+    if not wanted or "mind_judgment_cache_deps" not in tables:
         return 0
-    marks = ",".join("?" * len(wanted))
-    tokens = [r[0] for r in conn.execute(
-        "SELECT DISTINCT token FROM mind_judgment_cache_deps WHERE dependency IN (" + marks + ")",
-        wanted)]
-    return _drop(conn, tokens)
-
-
-def _drop(conn, tokens):
-    dropped = 0
-    for token in tokens:
-        dropped += conn.execute("DELETE FROM mind_judgment_cache WHERE token=?", (token,)).rowcount
-        conn.execute("DELETE FROM mind_judgment_cache_deps WHERE token=?", (token,))
-    return dropped
+    tokens = set()
+    for page in pages(conn, wanted):
+        marks = ",".join("?" * len(page))
+        tokens.update(row[0] for row in conn.execute(
+            f"SELECT DISTINCT token FROM mind_judgment_cache_deps WHERE dependency IN ({marks})", page))
+    count = 0
+    for page in pages(conn, list(tokens)):
+        where = " WHERE token IN (" + ",".join("?" * len(page)) + ")"
+        if "mind_judgment_cache" in tables:
+            if write:
+                count += conn.execute("DELETE FROM mind_judgment_cache" + where, page).rowcount
+            else:
+                count += conn.execute("SELECT count(*) FROM mind_judgment_cache" + where, page).fetchone()[0]
+        if write:
+            conn.execute("DELETE FROM mind_judgment_cache_deps" + where, page)
+    return count

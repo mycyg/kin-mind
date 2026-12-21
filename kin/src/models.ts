@@ -20,7 +20,7 @@ import type {} from './index.js'
 import { modelRequest, rememberRoute } from './model-history.js'
 import type { Context } from '@deepseek-ai/cordis'
 import {
-  BlockAssembler, LlmAdapter, LlmError, ReasoningEffortId, type GenerateOptions, type LlmFailure, type LlmResolvedModelInfo, type StreamChunk,
+  BlockAssembler, LlmAdapter, LlmError, ReasoningEffortId, type GenerateOptions, type RequestMessage, type LlmFailure, type LlmResolvedModelInfo, type StreamChunk,
 } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-agent-default-model'
 import type {} from '@deepseek-ai/dsh-compaction'
@@ -71,7 +71,8 @@ const protectedArguments: Record<string, readonly string[]> = {
 }
 
 /** Rebuild deltas from the authoritative assembled blocks. Opaque replay data can repeat the entire answer. */
-async function* protectOutput(output: AsyncIterable<StreamChunk>, store: SensitiveRefStore, sources: string[]): AsyncIterable<StreamChunk> {
+async function* protectOutput(output: AsyncIterable<StreamChunk>, store: SensitiveRefStore,
+  sources: string[], sensitiveSourceIds: string[]): AsyncIterable<StreamChunk> {
   const assembled = new BlockAssembler()
   let terminal: Extract<StreamChunk, { type: 'finish' }> | undefined
   for await (const chunk of output) {
@@ -86,7 +87,7 @@ async function* protectOutput(output: AsyncIterable<StreamChunk>, store: Sensiti
   }
   for (const [index, original] of assembled.blocks().entries()) {
     if (original.type === 'text' || original.type === 'reasoning') {
-      const text = original.text ? store.put(original.text, sources, original.type === 'text' ? 'reply' : 'reasoning') : ''
+      const text = original.text ? store.put(original.text, sources, original.type === 'text' ? 'reply' : 'reasoning', { sensitiveSourceIds }) : ''
       yield { type: 'block-start', index, blockType: original.type }
       yield { type: original.type === 'text' ? 'text-delta' : 'reasoning-delta', index, text }
       yield { type: 'block-end', index, block: { type: original.type, text } }
@@ -101,7 +102,7 @@ async function* protectOutput(output: AsyncIterable<StreamChunk>, store: Sensiti
           const value = parsed[field]
           if (value === undefined) continue
           if (typeof value !== 'string') throw new Error('敏感工具参数类型错误')
-          if (value) parsed[field] = store.put(value, sources, name + '.' + field)
+          if (value) parsed[field] = store.put(value, sources, name + '.' + field, { sensitiveSourceIds })
         }
         args = JSON.stringify(parsed)
       }
@@ -114,8 +115,48 @@ async function* protectOutput(output: AsyncIterable<StreamChunk>, store: Sensiti
   yield { type: 'finish', reason: { kind: reason.kind } }
 }
 
+export interface MessageLink {
+  owner?: boolean
+  observation?: string
+  sourceId?: string
+  rests?: string[]
+}
+
 export class KinModel extends LlmAdapter {
-  readonly replyTargets = new Map<string, ReplyTarget>()
+  readonly replyTargets = new Map<string, ReplyTarget & { signal?: AbortSignal }>()
+  readonly messageLinks = new Map<string, MessageLink>()
+
+  /** Only dependencies represented by this message. Recalled sources are not automatically sensitive. */
+  messageSources(message: RequestMessage): string[] {
+    const source = message.source
+    const ids = new Set<string>()
+    if (source?.kind === 'kin-context') {
+      for (const id of source.rests ?? []) ids.add(id)
+    } else if (source?.kind === 'compact-checkpoint') {
+      const summary = this.summaries.get(source.compactionId)
+      if (summary) for (const id of summary.rests) {
+        const erased = this.erased.get(id)
+        if (erased === undefined || erased >= summary.at) ids.add(id)
+      }
+    } else if (message.id && (message.role === 'assistant' || source?.kind === 'user'
+        || source?.kind === 'kin-channel' || source?.kind === 'kin-said' || source?.kind === 'second-opinion-followup')) {
+      ids.add(message.id)
+      const link = this.messageLinks.get(message.id)
+      if (link?.sourceId) ids.add(link.sourceId)
+      if (link?.observation) ids.add(link.observation)
+      if (source?.kind === 'kin-channel') {
+        ids.add(source.source)
+        for (const id of source.inputs) ids.add(id)
+      }
+      if (source?.kind === 'kin-said') {
+        ids.add(source.id)
+        for (const id of link?.rests ?? []) ids.add(id)
+      }
+      if (source?.kind === 'second-opinion-followup') ids.add(source.messageId)
+    }
+    for (const id of this.store?.sourceIdsIn(message.content) ?? []) ids.add(id)
+    return [...ids]
+  }
   /** Most recently heard Core source_id per session, for automatic tool-argument fallback without printing raw hashes into chat context. */
   readonly lastSources = new Map<string, string>()
   /** Per-step record of whether a completed chat step actually saved a non-empty private_note (`undefined` on cold/restarted sessions -> fail-closed). */
@@ -169,6 +210,9 @@ export class KinModel extends LlmAdapter {
       if (![...active].some(id => erased.has(id))) continue
       this.lastSilentNote.delete(session)
       this.sensitiveSourceIds.delete(session)
+    }
+    for (const [session, target] of this.replyTargets) {
+      if (target.sourceIds?.some(id => erased.has(id))) this.lastSilentNote.delete(session)
     }
     for (const [session, id] of this.lastSources) if (erased.has(id)) this.lastSources.delete(session)
   }
@@ -270,40 +314,58 @@ export class KinModel extends LlmAdapter {
 
   async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     const lane = laneOf(options.model)
-    // Older sessions can already contain the relay envelope. Do not feed it back as spoken dialogue.
-    const filtered = options.messages.map((message) => {
-      // A block of her context that rests on something deleted since: its words (including source.sections) are not sent again.
-      if (message.role === 'user' && message.source?.kind === 'kin-context' && message.source.rests?.some((id) => this.erased.has(id))) {
-        return { role: 'user' as const, content: [{ type: 'text' as const, text: '（这里原来有一段你想起来的事，其中有后来被删掉的内容，已经撤下。）' }] }
-      }
-      const summary = message.role === 'user' && message.source?.kind === 'compact-checkpoint' ? this.summaries.get(message.source.compactionId) : undefined
-      if (summary && [...summary.rests].some((id) => (this.erased.get(id) ?? 0) >= summary.at)) {
-        return { ...message, content: [{ type: 'text' as const, text: '（这里原来是前面对话的摘要，其中有后来被删掉的内容，已经撤下；前面说过的事，需要时用 kin_recall 找。）' }] }
-      }
-      if (message.role !== 'assistant') return message
-      const keepUnclosedThought = lane === 'task'
-      const content = message.content.map((block) => block.type === 'text' ? { ...block, text: answerText(block.text, { keepUnclosedThought }) } : block)
-      if (content.every((block, i) => block.type !== 'text' || block.text === (message.content[i] as { text: string }).text)) return message
-      return { ...message, content, source: { ...message.source, replayState: undefined } }
-    })
-    const store = this.store ?? this.ctx.kin?.sensitiveRefs
     const session = !options.purpose && options.sessionId
-    const active = new Set(session ? this.sensitiveSourceIds.get(session) : undefined)
-    const hydrate = (ids: string[]) => {
-      for (const id of ids) active.add(id)
-      if (session) this.sensitiveSourceIds.set(session, active)
+    const target = session && lane === 'chat' ? this.replyTargets.get(session) : undefined
+    if (session && lane === 'chat' && (!target || target.sessionId !== session || (target.signal && target.signal !== options.signal)))
+      throw LlmError.fromFailure({ message: '会话输出边界尚未就绪，未调用模型', code: 'REPLY_CONTEXT_MISSING' })
+    const store = this.store ?? this.ctx.kin?.sensitiveRefs
+    // A chat retry may have a different post-compaction surface. Rebuild both sets from that request.
+    const active = new Set(session && !target ? this.sensitiveSourceIds.get(session) : undefined)
+    const dependencies = new Set<string>()
+    const hydrate = (all: string[], sensitive: string[]) => {
+      for (const id of all) dependencies.add(id)
+      for (const id of sensitive) active.add(id)
     }
-    const messages = store ? filtered.map(message => {
-      if (message.role === 'user' && message.source?.kind === 'kin-context') {
-        const ids = message.source.rests?.filter(id => store.isSensitive([id])) ?? []
-        if (ids.length) hydrate(ids)
+    let inputId: string | undefined
+    const messages = options.messages.map((message): RequestMessage => {
+      const ids = this.messageSources(message)
+      const source = message.source
+      if (ids.some(id => this.erased.has(id)) || store?.isErased(ids)) {
+        const text = source?.kind === 'compact-checkpoint'
+          ? '（这里原来是前面对话的摘要，其中有后来被删掉的内容，已经撤下；前面说过的事，需要时用 kin_recall 找。）'
+          : '（这里原来有一段你想起来的事，其中有后来被删掉的内容，已经撤下。）'
+        return { role: 'user', content: [{ type: 'text', text }] }
       }
-      return store.resolveAllRefsInObject(message, hydrate)
-    }) : filtered
-    const sources = [...active]
-    if (sources.length && !store) throw new Error('敏感引用存储未就绪')
+      if (target && source?.kind === 'user') inputId = message.id
+      if (target && source?.kind === 'kin-channel') inputId = source.inputs.at(-1)
+      if (target && source?.kind === 'second-opinion-followup') inputId = undefined
+      if (target || source?.kind === 'kin-context' || source?.kind === 'compact-checkpoint')
+        hydrate(ids, ids.filter(id => store?.isSensitive([id])))
+      // Older sessions can contain the relay envelope. Preserve the frozen SDK message.
+      if (message.role === 'assistant') {
+        const content = message.content.map(block => block.type === 'text'
+          ? { ...block, text: answerText(block.text, { keepUnclosedThought: lane === 'task' }) } : block)
+        if (content.some((block, i) => block.type === 'text' && block.text !== (message.content[i] as { text: string }).text))
+          message = { ...message, content, source: { ...message.source, replayState: undefined } }
+      }
+      return store ? store.resolveAllRefsInObject(message, hydrate) : message
+    })
+    const sources = [...new Set([...dependencies, ...active])], sensitiveSourceIds = [...active]
+    if (sensitiveSourceIds.length && !store) throw new Error('敏感引用存储未就绪')
+    // The note writer can wrap a local cancellation in a save error.
+    let localAbort: LlmFailure | undefined
     const checkLive = () => {
-      if (sources.some(id => this.erased.has(id))) throw LlmError.fromFailure({ code: 'ABORTED', message: '来源已撤回' })
+      if (target && this.replyTargets.get(target.sessionId) !== target)
+        localAbort = { code: 'ABORTED', message: '这一步回复已结束' }
+      else if (sources.some(id => this.erased.has(id)) || store?.isErased(sources))
+        localAbort = { code: 'ABORTED', message: '来源已撤回' }
+      if (localAbort) throw LlmError.fromFailure(localAbort)
+    }
+    if (session && active.size) this.sensitiveSourceIds.set(session, active)
+    else if (target) this.sensitiveSourceIds.delete(target.sessionId)
+    if (target) {
+      if (options.messages.length || inputId !== undefined) target.inputId = inputId
+      target.sourceIds = [...dependencies]
     }
     const tokenCache = new Map<string, number>()
     const fileText = (ref: Parameters<typeof this.ctx.llm.fileRequestText>[0]) => this.ctx.llm.fileRequestText(ref)
@@ -344,8 +406,6 @@ export class KinModel extends LlmAdapter {
         }
       }
     }
-    const target = options.sessionId && !options.purpose && lane === 'chat' ? this.replyTargets.get(options.sessionId) : undefined
-    if (options.sessionId && !options.purpose && lane === 'chat' && !target) throw LlmError.fromFailure({ message: '会话输出边界尚未就绪，未调用模型', code: 'REPLY_CONTEXT_MISSING' })
     const failed: LastCall['failed'] = []
     let failure: LlmFailure | undefined
     const key = (route: Route) => route.provider + '/' + route.model
@@ -440,8 +500,8 @@ export class KinModel extends LlmAdapter {
             acceptedEmpty = empty
             checkLive()
             this.recordStepNote(target.id, hasNote)
-            this.recordSilentNote(target.sessionId, empty, empty && noteText && sources.length
-              ? store!.put(noteText, sources, 'silent-note') : noteText)
+            this.recordSilentNote(target.sessionId, empty, empty && noteText && sensitiveSourceIds.length
+              ? store!.put(noteText, sources, 'silent-note', { sensitiveSourceIds }) : noteText)
           },
           save: async (note, reply) => {
             if (attempt.signal.aborted || options.signal?.aborted) throw LlmError.fromFailure({ message: '回复已取消，未保存札记', code: 'ABORTED' })
@@ -456,7 +516,7 @@ export class KinModel extends LlmAdapter {
             if (saved.state !== 'saved') throw new Error('note not saved')
           },
         }) : source()
-        const safe = sources.length ? protectOutput(output, store!, sources) : output
+        const safe = sensitiveSourceIds.length ? protectOutput(output, store!, sources, sensitiveSourceIds) : output
         for await (const chunk of safe) {
           checkLive()
           if (chunk.type === 'finish') {
@@ -502,7 +562,11 @@ export class KinModel extends LlmAdapter {
         }
         if (!answering && !acceptedEmpty && !failure) failure = { code: 'NO_RESPONSE', message: '模型没有返回内容' }
       } catch (error) {
-        if (sources.length) {
+        if (localAbort) {
+          yield { type: 'finish', reason: { kind: 'aborted', failure: localAbort } }
+          return
+        }
+        if (sensitiveSourceIds.length) {
           const code = (error as { code?: string }).code ?? 'ROUTE_FAILED'
           error = LlmError.fromFailure({ code, message: '敏感请求未完成' })
         }
