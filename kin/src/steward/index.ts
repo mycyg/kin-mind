@@ -34,7 +34,7 @@ export function steward(host: Host) {
   const run = helpers(host, permit)
   const outings = {
     exploration: exploring(host, run, skillLib.dir),
-    creation: creating(host, run, skillLib.dir, orch),
+    creation: creating(host, run, skillLib.dir, orch, works.runCreation),
   }
 
   // 出门 and 心愿: what she is out exploring or making right now, what came of the last one, and a stop.

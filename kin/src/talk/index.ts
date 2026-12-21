@@ -182,9 +182,7 @@ export function talk(host: Host) {
             const words = `（${stamp(reply.at)}，你想晚点再回这条：「${reply.text}」——当时想的是：${reply.reason}。`
               + '现在可以接着回了；已经不必回的话，用 kin_reply 选不回。）'
             const rests = deps(reply)
-            const text = host.sensitiveRefs.put(words, rests, 'held-reply', {
-              sensitiveSourceIds: rests.filter(id => host.sensitiveRefs.isSensitive([id])),
-            })
+            const text = words
             if (!current(reply)) continue
             agent.followup(createUserMessage({
               content: [{ type: 'text', text }], source: { kind: 'kin-context', form: 'snapshot', rests, sections: [{ name: 'kin-context', text }] },

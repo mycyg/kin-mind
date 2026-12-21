@@ -54,6 +54,7 @@ import type { Permit } from './permission.js'
 import { RECALL, renderContext } from '../render.js'
 import { ensureInputsDir, inputsDirFor, readInputsManifest, stageHostFile } from './host-staging.js'
 import { DEFAULT_WORKSPACE_WATCH, normalizeWorkspaceConfig, WORKSPACE_WATCH_FILE } from './workspace-watch.js'
+import { sanitizeExploreRoots } from '../fs-picker.js'
 import { skillsGuide } from './skills.js'
 
 declare module '@deepseek-ai/cordis' {
@@ -152,6 +153,8 @@ export interface Work {
   ended?: string
   /** Isolated temporary scratch workspace (background research/writing without an owner project folder). */
   scratch?: boolean
+  /** Autonomous creation step running through Swarm Studio so the owner can watch, steer or stop it live. */
+  creation?: boolean
   /** The worker leads a DSH Agent Team: teammates of its own in the same folder. */
   team?: boolean
   /** The worker's approvals she has been told are waiting, by DSH's id for each. */
@@ -172,6 +175,23 @@ export interface Work {
 export interface Crew {
   members: { name: string; status: 'running' | 'inactive' | 'provisioning' | 'failed'; job?: string }[]
   tasks: { title: string; status: 'pending' | 'in_progress' | 'completed' | 'deleted'; owner?: string }[]
+}
+
+export interface CreationWorkRequest {
+  label: string
+  folder: string
+  prompt: string
+  signal: AbortSignal
+  onStarted?: () => void
+}
+export interface CreationWorkResult {
+  sessionId: string
+  state: Work['state']
+  result?: string
+  files: string[]
+  specialists: string[]
+  gateVerdict?: Work['gateVerdict']
+  model?: string
 }
 
 /** What the KIN preset's steward plugin (steward/preset.ts) uses. */
@@ -224,9 +244,9 @@ const MEMBER: Record<Crew['members'][number]['status'], string> = { running: '�
 
 const sensitiveLabel = '微信相关任务'
 export function workView(item: Work): Work {
-  const { id, session, folder, started, ended, state, scratch, team, generation = 1, swarm, tainted,
+  const { id, session, folder, started, ended, state, scratch, creation, team, generation = 1, swarm, tainted,
     gateVerdict, roomCount, labelRef, resultRef, files } = item
-  return { id, session, folder, started, ended, state, scratch, team, generation, swarm, tainted, gateVerdict, roomCount,
+  return { id, session, folder, started, ended, state, scratch, creation, team, generation, swarm, tainted, gateVerdict, roomCount,
     seatStates: item.seatStates, allowedSpecialists: item.allowedSpecialists?.slice(), enableWorktrees: item.enableWorktrees, auditMode: item.auditMode,
     files: files?.slice(), ...(tainted ? { label: item.label === WITHDRAWN ? WITHDRAWN : sensitiveLabel,
       labelRef: isKinRef(labelRef) ? labelRef : undefined, resultRef: isKinRef(resultRef) ? resultRef : undefined }
@@ -277,7 +297,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
     return root
   }
   function reclaimScratch(item: Work) {
-    if (!item.scratch || !item.folder) return
+    if (!item.scratch || item.creation || !item.folder) return
     const target = resolve(item.folder)
     if (dirname(target) !== resolve(tmpdir(), 'kin-bg')) scratchRoot(target)
     rmSync(target, { recursive: true, force: true })
@@ -410,6 +430,8 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
     for (const id of wechatTasks.keys()) releaseWechat(id)
     for (const timer of quiet.values()) clearTimeout(timer)
     for (const pending of asking.values()) clearTimeout(pending.timer)
+    for (const wake of creationWaiters.values()) wake()
+    creationWaiters.clear()
   }, 'kin steward waits')
 
   const isRegularFile = (filePath: string) => {
@@ -834,27 +856,29 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
         }
       }
     }
-    if (item.scratch && item.folder && existsSync(item.folder)) {
-      const scratchFiles: string[] = []
+    if ((item.scratch || item.creation) && item.folder && existsSync(item.folder)) {
+      const scannedFiles: string[] = []
+      const limit = item.creation ? 24 : 12
       const walk = (dir: string, depth: number) => {
-        if (depth > 3 || scratchFiles.length >= 12) return
+        if (depth > 3 || scannedFiles.length >= limit) return
         let entries: Dirent<string>[]
         try { entries = readdirSync(dir, { withFileTypes: true }) } catch { return }
         for (const entry of entries) {
-          if (entry.name.startsWith('.')) continue
+          if (entry.name.startsWith('.') || entry.isSymbolicLink()) continue
           const full = join(dir, entry.name)
           if (entry.isDirectory()) walk(full, depth + 1)
           else if (entry.isFile()) {
             try {
-              const st = statSync(full)
-              if (st.size > 0 && st.size <= 50 * 1024 * 1024 && item.scratchBaseline?.[full] !== fileMark(full)) scratchFiles.push(full)
+              const st = lstatSync(full)
+              if (st.isFile() && st.nlink === 1 && st.size > 0 && st.size <= 50 * 1024 * 1024 &&
+                  (item.creation || item.scratchBaseline?.[full] !== fileMark(full))) scannedFiles.push(full)
             } catch {}
           }
-          if (scratchFiles.length >= 12) break
+          if (scannedFiles.length >= limit) break
         }
       }
       walk(item.folder, 0)
-      for (const src of scratchFiles) if (isRegularFile(src)) out.push(src)
+      for (const src of scannedFiles) if (isRegularFile(src)) out.push(src)
     }
     return item.swarm ? [...new Set(out)] : [...new Set(out)].slice(0, 16)
   }
@@ -1252,7 +1276,8 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       (!agent.inbox?.nextTurn.length && !agent.inbox?.nextStep.length)))
   }
   const canEnterGating = (item: Work, gen: number) => canCommitSettle(item, gen) &&
-    !stopping.has(item.id) && item.swarm && !item.tainted && !item.gateVerdict
+    !stopping.has(item.id) && item.swarm && !item.tainted && !item.creation && !item.gateVerdict
+  const creationWaiters = new Map<string, () => void>()
   const pendingSlots = (item: Work) => orchestrator?.worktrees.list().filter(t =>
     t.workId === item.id && t.generation === (item.generation ?? 1) && t.role === 'slot') ?? []
   const finish = (item: Work, status: string, files: string[], said?: string) => {
@@ -1273,10 +1298,15 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
     item.result = item.tainted ? undefined : said?.slice(0, 2000) || undefined
     item.files = files.length ? files : undefined
     item.resultSources = dependencies(item)
-    item.owed = { memory: status, word: true }
+    if (!item.creation) item.owed = { memory: status, word: true }
     notice(item, 'completion', randomUUID())
     save()
-    drain(item)
+    if (!item.creation) drain(item)
+    const wakeCreation = creationWaiters.get(item.id)
+    if (wakeCreation) {
+      creationWaiters.delete(item.id)
+      wakeCreation()
+    }
   }
   const settle = (item: Work, session?: Session, gen = item.generation ?? 1) => {
     if (!recovered) {
@@ -1657,9 +1687,15 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
     const data = canonicalPath(host.config.dataDir)
     const inputsDir = item.swarm && !item.tainted && orchestrator
       ? ensureInputsDir(item.materialRoot ??= orchestrator.config().externalWorkRoot, item.id, data) : undefined
-    return { workspaceRoot: root, dataDir: data, ...(inputsDir && { inputsDir, readOnlyRoots: [inputsDir] }),
-      readableRoots: [root, ...inputsDir ? [inputsDir] : [], ...skillsDir && !item.tainted ? [skillsDir] : []],
-      writableRoots: item.tainted ? [] : [root], exemptDirs: [root, ...skillsDir && !item.tainted ? [skillsDir] : []],
+    const watch = item.creation && !item.tainted
+      ? normalizeWorkspaceConfig(host.load(WORKSPACE_WATCH_FILE, DEFAULT_WORKSPACE_WATCH)) : undefined
+    const watchRoots = watch?.enabled ? sanitizeExploreRoots(watch.roots, host.config.dataDir) : []
+    const readOnlyRoots = [...(inputsDir ? [inputsDir] : []), ...watchRoots]
+    const writableRoots = item.tainted ? [] : [root, ...(item.creation && skillsDir ? [skillsDir] : [])]
+    return { workspaceRoot: root, dataDir: data, ...(inputsDir && { inputsDir }),
+      ...(readOnlyRoots.length ? { readOnlyRoots } : {}),
+      readableRoots: [root, ...readOnlyRoots, ...skillsDir && !item.tainted ? [skillsDir] : []],
+      writableRoots, exemptDirs: [root, ...skillsDir && !item.tainted ? [skillsDir] : []],
       blockedDirs: [data, join(data, 'swarm-state'), join(root, '.kin-context')],
       strictIsolation: !!item.tainted, tainted: item.tainted, requireErasableStorage: !!item.tainted,
       writeScope: item.tainted ? 'strict-roots-only' : 'workspace-sandbox',
@@ -2013,6 +2049,11 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
         item.state = 'stopped'
         item.ended = new Date().toISOString()
       }
+      const wakeCreation = creationWaiters.get(item.id)
+      if (wakeCreation) {
+        creationWaiters.delete(item.id)
+        wakeCreation()
+      }
       item.tainted = 'wechat-sensitive'
       item.label = WITHDRAWN
       delete item.labelRef
@@ -2169,6 +2210,11 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       }
       const skillHint = skillsDir ? skillsGuide(skillsDir) + '\n' : ''
       verifyLaunchFolder()
+      if (swarm && binding && task.trim()) {
+        const ownerRun = 'owner_' + randomUUID()
+        if (inputIds.length) record(item, ownerRun, inputIds)
+        binding.room.speak({ runId: ownerRun, specialistId: 'owner', generation: 1, purpose: 'ordinary' }, task.trim())
+      }
       agent.followup(createUserMessage({
         content: [{ type: 'text', text: swarm ? orchestrator!.buildMasterPrompt(task, {
           seatModes: item.seatModes, allowedSpecialists: item.allowedSpecialists, enableWorktrees: item.enableWorktrees,
@@ -2259,7 +2305,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       const agent = item.tainted ? undefined : await agentOf(id)
       checkGeneration(item, opts?.expectedGeneration)
       const verifyProjectFolder = () => {
-        if (item.scratch) return
+        if (item.scratch || item.creation) return
         let root: string
         try { root = projectFolder(item.folder) }
         catch { conflict('workspace-changed') }
@@ -2381,7 +2427,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
           record(item, ownerRun, pendingRefSources)
           b.room.speak({ runId: ownerRun, specialistId: 'owner', generation, purpose: 'ordinary' }, '@' + target + ' ' + text)
           if (humanApproved) recordHumanDecision(b, 'allowed-once', [{ id: target, role: '只读' }])
-          const reply = await orchestrator!.runSpecialistTool(b, { specialistId: target, prompt: text, humanApproved, approvedConfig })
+          const reply = await orchestrator!.runSpecialistTool(b, { specialistId: target, prompt: text, humanApproved, approvedConfig, fromOwner: true })
           if (!b.isCurrent()) conflict('generation-conflict')
           if (reply.stderr === 'config-changed') conflict('config-changed')
           if (reply.stderr === 'workspace-changed') conflict('workspace-changed')
@@ -2391,6 +2437,13 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
           const summary = projected.response && ids.length
             ? protectedText(projected.response, [...ids, reply.runId], 'tell-result') : projected.response
           text = '@' + target + ' ' + text + '\n成员回复 ' + reply.runId + '\n' + (summary ?? reply.health)
+        } else if (item.swarm && text.trim()) {
+          const b = bindings.get(id)
+          if (b) {
+            const ownerRun = 'owner_' + randomUUID()
+            if (pendingRefSources.length) record(item, ownerRun, pendingRefSources)
+            b.room.speak({ runId: ownerRun, specialistId: 'owner', generation, purpose: 'ordinary' }, text.trim())
+          }
         }
         verifyProjectFolder()
         agent.followup(message(note))
@@ -2542,9 +2595,9 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       if (item.tainted) {
         if (!item.files?.includes(target)) throw new BadRequestError('not a work file')
       } else {
-        if (!item.scratch && !item.verifiedFiles?.includes(target)) throw new BadRequestError('not a work file')
+        if (!item.scratch && !item.creation && !item.verifiedFiles?.includes(target)) throw new BadRequestError('not a work file')
         const checked = isSafeReadablePath(target, [root], { dataDir: host.config.dataDir, workspaceRoot: root,
-          exemptDirs: item.scratch ? [root] : [] })
+          exemptDirs: (item.scratch || item.creation) ? [root] : [] })
         if (!checked.ok || checked.realPath !== target) throw new BadRequestError('file unavailable')
       }
       const stat = lstatSync(target)
@@ -2556,7 +2609,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
     }
   }
   const workFilesView = (item: Work) => {
-    const paths = item.tainted || item.scratch ? item.files : item.verifiedFiles
+    const paths = item.tainted || item.scratch || item.creation ? item.files : item.verifiedFiles
     return [...new Set(paths)].flatMap(file => {
       try {
         const root = fileRoot(item)
@@ -2909,7 +2962,86 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       finally { if (fd !== undefined) closeSync(fd) }
     },
   })
-  return { invalidate, trackedSources: () => unique(orchestrator?.outputs.trackedSources(),
+  async function runCreation(req: CreationWorkRequest): Promise<CreationWorkResult> {
+    if (!orchestrator?.config().swarmEnabled) throw Error('unsupported')
+    await ready
+    req.signal.throwIfAborted()
+    const presets = ctx.get('agentPresets')
+    if (presets) {
+      const preset = await presets.resolve('kin-swarm-master').catch(() => undefined)
+      if (preset?.id !== 'kin-swarm-master' || preset.broken) throw Error('unsupported')
+    }
+    const folder = canonicalPath(req.folder)
+    const own = await host.conversation('own-swarm-creator', { channel: 'own', title: 'KIN 自己的事：蜂群创作' })
+    const masterRouteSnapshot = orchestrator.masterRouteSnapshot()
+    const { sessionId } = await controller().create({ cwd: folder, agentPreset: presets ? 'kin-swarm-master' : WORKER_PRESET })
+    const item: Work = {
+      id: sessionId, session: own.sessionId, label: req.label, folder, canonicalFolder: folder,
+      creation: true, generation: 1, swarm: true, masterRouteSnapshot, state: 'running', started: new Date().toISOString(),
+    }
+    ledger[sessionId] = item
+    save()
+    let resolveDone!: (value: CreationWorkResult) => void
+    const done = new Promise<CreationWorkResult>(resolve => { resolveDone = resolve })
+    const collectOutcome = (): CreationWorkResult => {
+      const events = orchestrator.room(sessionId)?.watch() ?? []
+      const specialists = [...new Set(events
+        .filter(e => e.generation === (item.generation ?? 1) && e.kind === 'speech' && !['owner', 'master', 'kin-approver'].includes(e.specialistId))
+        .map(e => e.specialistId))]
+      return {
+        sessionId,
+        state: item.state,
+        result: item.result,
+        files: item.files?.slice() ?? [],
+        specialists,
+        gateVerdict: item.gateVerdict,
+        model: masterRouteSnapshot?.model ?? 'kin/task',
+      }
+    }
+    const onAbort = () => {
+      if (ledger[sessionId]?.state === 'running' && !stopping.has(sessionId)) {
+        try { ctx.kinSteward.stop(sessionId) } catch {}
+      }
+    }
+    creationWaiters.set(sessionId, () => resolveDone(collectOutcome()))
+    req.signal.addEventListener('abort', onAbort, { once: true })
+    try {
+      await controller().rename({ sessionId, title: req.label })
+      const agent = await agentOf(sessionId)
+      bind(item, agent, req.prompt)
+      const binding = bindings.get(sessionId)
+      const inputsDir = binding?.boundary.inputsDir
+      const skillHint = skillsDir ? skillsGuide(skillsDir) + '\n' : ''
+      if (binding) {
+        binding.room.speak({ runId: 'create_' + randomUUID(), specialistId: 'master', generation: 1, purpose: 'ordinary' }, '开始自主创作：' + req.label)
+      }
+      const prompt = orchestrator.buildMasterPrompt(req.prompt, {
+        seatModes: item.seatModes, allowedSpecialists: item.allowedSpecialists, enableWorktrees: false,
+        inputsDir, stagedInputs: inputsDir ? readInputsManifest(inputsDir)?.entries : undefined,
+        workId: sessionId, folder, scratch: false, hasGitWorktree: false, skillHint,
+      })
+      req.signal.throwIfAborted()
+      req.onStarted?.()
+      agent.followup(createUserMessage({
+        content: [{ type: 'text', text: prompt }],
+        source: { kind: 'agent-message', form: 'relay', senderSessionId: own.sessionId as SessionId },
+      }))
+      if (item.state !== 'running') return collectOutcome()
+      return await done
+    } catch (error) {
+      if (ledger[sessionId] === item && item.state === 'running') {
+        reset(item)
+        orchestrator.purgeWork(item.id)
+        delete ledger[sessionId]
+        save()
+      }
+      throw error
+    } finally {
+      creationWaiters.delete(sessionId)
+      req.signal.removeEventListener('abort', onAbort)
+    }
+  }
+  return { invalidate, runCreation, trackedSources: () => unique(orchestrator?.outputs.trackedSources(),
     ...Object.values(ledger).flatMap(i => [i.sourceIds, i.resultSources, i.protectedIds, ...Object.values(i.dependencies ?? {}),
       ...(i.materials ?? []).map(m => m.sourceIds), ...(i.pendingCompletions ?? []).map(c => c.sourceIds)])) }
 }

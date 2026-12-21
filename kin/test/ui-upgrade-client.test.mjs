@@ -2818,3 +2818,44 @@ test('returned group IDs follow their draft rows across removal and insertion du
   const second = f.requests(route, 'POST').at(-1).body
   assert.deepEqual(second.groups.map(g => [g.id, g.name]), [['group:g1', '乙改名'], [undefined, '丙']])
 })
+
+test('Swarm Studio renders Kin note bubbles, clickable local file pills, @mention chips, compact blind cards, and plain previews', async t => {
+  const workWithFile = {
+    ...progressing,
+    state: 'done',
+    progress: undefined,
+    result: '已请 @codex 和 @agy 完成核对，产出见 [swarm_check.md](</tmp/demo/works/abc/swarm_check.md>) 与 [pass_check.md](pass_check.md)，联系 dev@example.com 留存。',
+    ended: '2026-12-21T11:12:00.000Z',
+    recent: { seq: 11, runId: 'r2', specialistId: 'astra', message: '### 结论 用一个最小任务验证链路', kind: 'speech' },
+    files: [
+      { name: 'swarm_check.md', path: 'swarm_check.md', size: 505, mtimeMs: 1 },
+      { name: 'pass_check.md', path: 'pass_check.md', size: 19, mtimeMs: 2 },
+    ],
+  }
+  const blindMsgs = [
+    { seq: 10, generation: 2, batchId: 'batch_demo', seatIndex: 0, seatTotal: 2, seatOutcome: 'ok', runId: 'r1',
+      specialistId: 'neon', kind: 'speech', message: '方案一结论', chain: ['neon'], artifact_ids: [], timestamp: task.started },
+    { seq: 11, generation: 2, batchId: 'batch_demo', seatIndex: 1, seatTotal: 2, seatOutcome: 'ok', runId: 'r2',
+      specialistId: 'astra', kind: 'speech', message: '方案二结论', chain: ['astra'], artifact_ids: [], timestamp: task.started },
+  ]
+  const f = await studio(t, workWithFile, blindMsgs)
+  // Left dock recent preview strips raw markdown heading prefixes
+  assert.match(text(cls(f.tree, 'ks-dock-stack')), /最近 · 结论 用一个最小任务验证链路/)
+  assert.doesNotMatch(text(cls(f.tree, 'ks-dock-stack')), /### 结论/)
+  // Blind review header shows @mention badges for participating specialists
+  const blindMentions = classes(cls(f.tree, 'ks-blind-head'), 'kin-rt-mention').map(text)
+  assert.deepEqual(blindMentions, ['@Neon', '@Astra'])
+  // Kin closing summary renders inside a Kin commander chat bubble with @mention pills and clean clickable file chips
+  const kinBubbles = hosts(f.tree, n => n.type === 'article' && n.props['data-from'] === 'kin')
+  assert.equal(kinBubbles.length, 1)
+  const kinBubble = kinBubbles[0]
+  assert.deepEqual(classes(kinBubble, 'kin-rt-mention').map(text), ['@Codex', '@Antigravity'])
+  assert.doesNotMatch(text(kinBubble), /\/tmp\/demo\/works\/abc/)
+  assert.match(text(kinBubble), /dev@example\.com/)
+  const fileBtns = classes(kinBubble, 'kin-rt-file')
+  assert.equal(fileBtns.length, 2)
+  assert.deepEqual(fileBtns.map(b => [b.type, text(b)]), [['button', 'swarm_check.md'], ['button', 'pass_check.md']])
+  // Compact blind card CSS enforces bounded side-by-side height without stretching short cards
+  assert.match(css, /\.ks-blind-cards\s*\{[^}]*align-items:\s*start/)
+  assert.match(css, /\.ks-blind-group:not\(\[data-stacked\]\)\s+\.ks-blind-card\s+\.ks-body\s*\{[^}]*max-height:/)
+})

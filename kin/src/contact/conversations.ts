@@ -475,7 +475,7 @@ export class Conversations {
     const found = this.channelConversation(session.id)
     if (frame.type !== 'chunk' || frame.chunk.type !== 'text-delta' || writing?.attempt !== frame.attemptId || !found) return
     // Sensitive answers arrive as complete handles. Forward their bubbles once, at commit.
-    if (frame.chunk.text.includes(KIN_REF_PREFIX) || this.host.model?.sensitiveSourceIds?.get(session.id)?.size) return
+    if (frame.chunk.text.includes(KIN_REF_PREFIX)) return
     writing.blocks.set(frame.chunk.index, (writing.blocks.get(frame.chunk.index) ?? '') + frame.chunk.text)
     const text = [...writing.blocks].sort(([a], [b]) => a - b).map(([, block]) => answerText(block)).join('\n\n')
     // The last piece may still be growing.
@@ -615,13 +615,9 @@ export class Conversations {
       }
       const parts = partsOf(text).flatMap(part => {
         if (!('text' in part) || !isKinRef(part.text)) return [part]
-        const store = this.host.sensitiveRefs
-        const sensitive = new Set<string>()
-        const resolved = store.resolveText(part.text, (_, ids) => ids.forEach(id => sensitive.add(id)))
+        const resolved = this.host.sensitiveRefs.resolveText(part.text)
         if (resolved.hadErased) return []
-        const bubbles = partsOf(resolved.text)
-        if (bubbles.length <= 1) return [part]
-        return bubbles.map(bubble => ({ text: store.put(wordsIn(bubble), resolved.hydratedSourceIds, 'reply', { sensitiveSourceIds: [...sensitive] }) }))
+        return partsOf(resolved.text)
       })
       let same = 0
       while (live && same < live.parts.length && same < parts.length && wordsIn(live.parts[same]!) === wordsIn(parts[same]!)) same++

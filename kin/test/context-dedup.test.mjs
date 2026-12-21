@@ -536,11 +536,11 @@ describe('talk/preset.ts & talk/index.ts: silent reply-choice recording & scoped
     const outcome = await repliesTick()
     assert.equal(outcome?.state, 'complete')
     assert.equal(followups.length, 1)
-    const ref = followups[0].content[0].text
-    assert.match(ref, /^@kin-ref:/)
-    assert.equal(followups[0].source.sections[0].text, ref)
+    const text = followups[0].content[0].text
+    assert.ok(!text.includes('@kin-ref:'))
+    assert.equal(followups[0].source.sections[0].text, text)
     assert.deepEqual(followups[0].source.rests, ['src_f1', 'feishu:m1'])
-    assert.ok(fakeHost.sensitiveRefs.get(ref).text.includes(heldReply.text))
+    assert.ok(text.includes(heldReply.text))
     assert.equal(readCalls[0]?.recipient_person_id, 'person:friend_b')
     assert.equal(readCalls[0]?.conversation_key, 'feishu:friend_b')
     assert.equal(toolCalls[0]?.recipient_person_id, 'person:friend_b')

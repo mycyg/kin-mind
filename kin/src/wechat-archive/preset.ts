@@ -1,7 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import type { WeChatArchiveService } from './index.js'
+import { citableLocator, type WeChatArchiveService } from './index.js'
 
 export const name = 'kin-wechat-archive'
 export const inject = ['kin', 'kinWechatArchive', 'tools', 'systemPrompt']
@@ -20,27 +20,15 @@ const output = {
 export function apply(ctx: Context) {
   const archive = ctx.kinWechatArchive
   const visible = () => archive.isEnabled() && archive.hasAuthorizedConversations()
-  const read = async (params: Parameters<WeChatArchiveService['query']>[0]) => {
+  const read = async (params: Parameters<WeChatArchiveService['query']>[0], callId?: string) => {
     if (!visible()) throw new Error('暂时没有可查询的微信会话。')
-    const { source_ids, observations, ...result } = await archive.query({ ...params, record_observation: true })
-    const store = ctx.kin?.sensitiveRefs
-    if (!store) return JSON.stringify(result)
-    const sources: string[] = Array.isArray(source_ids) ? source_ids.filter(id => typeof id === 'string' && id.startsWith('src_')) : []
-    if (!sources.length) {
-      if (Object.values(result).some(value => Array.isArray(value) ? value.length : value && typeof value === 'object')) throw new Error('微信查询未登记来源。')
-      return JSON.stringify(result)
+    const { source_ids: sourceIds, observations: _observations, ...result } = await archive.query({ ...params, record_observation: true })
+    if (callId && Array.isArray(sourceIds)) {
+      const rests = sourceIds.filter((id): id is string => typeof id === 'string' && Boolean(id))
+      if (rests.length) ctx.kin?.linkMessage?.(callId, { rests })
     }
-    // Store separate hits separately. Only a joint event or an unscoped result depends on the whole set.
-    const protect = (row: Record<string, unknown> | null) => {
-      const targets = [row?.conv_id, row?.event_id, row?.conv_ids, row?.event_ids].flat().filter(Boolean)
-      const matched = (observations ?? []).filter((o: { targets: string[] }) =>
-        targets.length && targets.length === o.targets.length && targets.every(id => o.targets.includes(id as string)))
-        .map((o: { source_id: string }) => o.source_id)
-      return store.put(JSON.stringify(row), matched.length ? matched : sources, 'wechat-row')
-    }
-    if (sources.length === 1) return store.put(JSON.stringify(result), sources, 'wechat')
-    return JSON.stringify(Object.fromEntries(Object.entries(result).map(([name, value]) => [name,
-      Array.isArray(value) ? value.map(protect) : typeof value === 'boolean' ? value : protect(value)])))
+    const locator = citableLocator(params, result)
+    return JSON.stringify(locator ? { locator, ...result } : result)
   }
   const tools = [
     defineTool({
@@ -53,7 +41,7 @@ export function apply(ctx: Context) {
         ...range,
       },
       output,
-      execute: (args) => args.event_id ? read({ op: 'event_detail', event_id: args.event_id }) : read({ ...args, op: 'events' }),
+      execute: (args, exec) => args.event_id ? read({ op: 'event_detail', event_id: args.event_id }, exec?.callId) : read({ ...args, op: 'events' }, exec?.callId),
     }),
     defineTool({
       name: 'kin_wechat_search',
@@ -66,7 +54,7 @@ export function apply(ctx: Context) {
         ...range,
       },
       output,
-      execute: (args) => read({ ...args, op: 'search' }),
+      execute: (args, exec) => read({ ...args, op: 'search' }, exec?.callId),
     }),
     defineTool({
       name: 'kin_wechat_thread',
@@ -77,14 +65,14 @@ export function apply(ctx: Context) {
         ...range,
       },
       output,
-      execute: (args) => read({ ...args, op: 'thread' }),
+      execute: (args, exec) => read({ ...args, op: 'thread' }, exec?.callId),
     }),
     defineTool({
       name: 'kin_wechat_file_context',
       description: '用文件名或项目名查微信里的相关事件和文件收发前后的原话。',
       parameters: { file_name: { type: 'string', required: true, description: '文件名或项目名' }, limit },
       output,
-      execute: (args) => read({ ...args, op: 'file_context' }),
+      execute: (args, exec) => read({ ...args, op: 'file_context' }, exec?.callId),
     }),
   ]
   let available = visible() ? tools : []

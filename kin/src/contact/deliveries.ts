@@ -320,18 +320,12 @@ export class Deliveries {
     }
   }
 
-  private protect(parts: Part[], session?: string, dependencies: string[] = []) {
+  private protect(parts: Part[], session?: string, dependencies: string[] = []): { parts: Part[]; sourceIds?: string[]; sensitiveSourceIds?: string[] } {
     const store = this.host.sensitiveRefs
     const active = session ? this.host.model?.sensitiveSourceIds?.get(session) : undefined
     const sourceIds = [...new Set([...dependencies, ...(active ?? []), ...(store?.sourceIdsIn(parts) ?? [])])]
     if (!sourceIds.length) return { parts }
-    const sensitiveSourceIds = sourceIds.filter(id => active?.has(id) || store?.isSensitive([id]))
-    if (!sensitiveSourceIds.length) return { parts, sourceIds }
-    const protectedParts = parts.map(part => {
-      if (!('text' in part) || isKinRef(part.text)) return part
-      return { text: store.put(part.text, sourceIds, 'delivery', { sensitiveSourceIds }) }
-    })
-    return { parts: protectedParts, sourceIds, sensitiveSourceIds }
+    return { parts, sourceIds }
   }
 
   /** Core may acknowledge the observation after the final paragraph has joined a live delivery. */

@@ -180,6 +180,12 @@ function receipt(params: Row, result: Row, call: string): WeChatReadReceipt | un
   return { call, locator, title, ...(revision !== undefined ? { revision } : {}), text: JSON.stringify(result, null, 2).slice(0, 24000), at: new Date().toISOString() }
 }
 
+/** Compute a citable `wechat://event|thread|file/...` locator for a read query result, if available. */
+export function citableLocator(params: Row, result: Row): string | undefined {
+  const read = receipt(params, result, 'locator')
+  return read && /^wechat:\/\/(?:event|thread|file)\//.test(read.locator) ? read.locator : undefined
+}
+
 /** This listener has no model, settings or write routes. Its credentials never work on the model bridge. */
 function readServer(host: Host, query: (params: Parameters<WeChatArchiveService['query']>[0], active: () => boolean) => Promise<Row>) {
   type Grant = { secret: Buffer; owner: string; reads?: WeChatReadReceipt[] }
@@ -210,10 +216,7 @@ function readServer(host: Host, query: (params: Parameters<WeChatArchiveService[
       if (read && grant.reads) {
         const { source_ids } = result
         if (Array.isArray(source_ids)) read.source_ids = source_ids
-        const refs = host.sensitiveRefs
-        grant.reads.push(refs && source_ids?.length ? {
-          ...read, title: refs.put(read.title, source_ids, 'wechat-title'), text: refs.put(read.text, source_ids, 'wechat-receipt'),
-        } : read)
+        grant.reads.push(read)
       }
       const citable = Boolean(read && /^wechat:\/\/(?:event|thread|file)\//.test(read.locator))
       send(200, citable && read ? { locator: read.locator, ...result } : result)

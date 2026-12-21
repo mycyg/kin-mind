@@ -230,6 +230,7 @@ export interface SpecialistArgs {
   needsApproval?: boolean
   humanApproved?: boolean
   approvedConfig?: ExecutionSnapshot
+  fromOwner?: boolean
   creation?: EphemeralRequest['creation']
   readWechat?: EphemeralRequest['readWechat']
   sourceIds?: string[]
@@ -785,10 +786,16 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
         peerAvailable: to => !peerOff && cfg.specialistPeerAsk === 'via-kin' && eligibleSpecialists(b).some(p => p.id === to),
         claimQuestion() { if (run.chain.loops >= maxNeedLoops) return false; run.chain.loops++; return true } })
       if (!grant || !active()) { grant?.revoke(); return }
-      const server = { command: process.execPath, args: [swarmMcpScriptPath()] }
+      const electron = Boolean(process.versions.electron)
+      const mcpEnv = electron ? { ...grant.env, ELECTRON_RUN_AS_NODE: '1' } : grant.env
+      const server = {
+        command: process.execPath,
+        args: [swarmMcpScriptPath()],
+        ...(electron ? { env: { ELECTRON_RUN_AS_NODE: '1' } } : {}),
+      }
       if (backend === 'codex-cli') argv.splice(2, 0, '-c', 'mcp_servers.kin_swarm={command=' +
         JSON.stringify(server.command) + ',args=' + JSON.stringify(server.args) + ',env_vars=' +
-        JSON.stringify(Object.keys(grant.env)) + ',tool_timeout_sec=660,required=true}')
+        JSON.stringify(Object.keys(mcpEnv)) + ',tool_timeout_sec=660,required=true}')
       else {
         argv.push(backend === 'claude-cli' ? '--mcp-config' : '--settings', JSON.stringify({ mcpServers: { kin_swarm: server } }))
         if (backend === 'claude-cli') {
@@ -798,7 +805,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
         }
       }
       return { get argv() { return grant.isActive() ? argv : undefined },
-        get env() { return grant.isActive() ? grant.env : undefined }, revoke: grant.revoke }
+        get env() { return grant.isActive() ? mcpEnv : undefined }, revoke: grant.revoke }
     }
     return prepare
   }
@@ -1209,6 +1216,18 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
             t.started()
             run?.running()
           }
+          if (!audit && args.purpose !== 'polish' && !erasable && !relay && !args.fromOwner) {
+            const rawDispatch = args.prompt.includes('\n只执行以下补充指令\n')
+              ? args.prompt.slice(args.prompt.indexOf('\n只执行以下补充指令\n') + '\n只执行以下补充指令\n'.length)
+              : args.prompt
+            const compact = rawDispatch.trim().replace(/\n{3,}/g, '\n\n')
+            const snippet = Array.from(compact).length > 500 ? Array.from(compact).slice(0, 500).join('') + '…' : compact
+            if (snippet) {
+              const dispatchRunId = runId()
+              b.recordSources?.(dispatchRunId, ids)
+              room.speak({ runId: dispatchRunId, generation, specialistId: 'master', purpose: 'ordinary' }, '@' + id + ' ' + snippet)
+            }
+          }
           const req: SpecialistRequest = { ...limits, workId, generation, runId: rid,
             approvedMode: profile.approvalMode, onHealth: h => { if (h === 'running') started() },
             onLockControl: run && (lock => { if (run.key.runId === rid) run.onLockControl(lock) }),
@@ -1375,8 +1394,11 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
           slotOrder: 0, folder: root, signal })).runId
       }
       const dir = join(canonicalPath(data), 'works', '.gate-' + randomUUID())
+      const inputsDir = input.boundary.inputsDir
       const boundary = stage ? worktrees.boundary(stage, input.boundary) : { ...input.boundary, workspaceRoot: dir, lockRoot: dir,
-        readableRoots: [dir], writableRoots: [dir], exemptDirs: [dir], protectedRoots: [...input.boundary.protectedRoots ?? [], root] }
+        readableRoots: [dir, ...(inputsDir ? [inputsDir] : [])],
+        readOnlyRoots: [...input.boundary.readOnlyRoots ?? [], ...(inputsDir ? [inputsDir] : [])],
+        writableRoots: [dir], exemptDirs: [dir], protectedRoots: [...input.boundary.protectedRoots ?? [], root] }
       const binding: WorkMasterBinding = { ...input, workId, generation, boundary, expectedWorkspace: canonicalPath(boundary.workspaceRoot), verifyWorkspace: checkOriginalWorkspace, signal, room, isCurrent: input.isCurrent,
         allowedSpecialists: input.allowedSpecialists, enableWorktrees: input.enableWorktrees, scratch: input.scratch, sourceIds: (input as WorkMasterBinding & GateInput).sourceIds ?? (() => []) }
       const paths = (changes: readonly TreeChange[]) => changes.filter(c => c.targetType === 'file').map(c => c.path)
@@ -1413,12 +1435,22 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
           if (latest.id !== audit.id) throw Error('config-changed')
           const specialistId = latest.id
           auditMode = latest.auditMode
+          const auditProfile = eligibleSpecialists(input).find(p => p.id === specialistId)
+          const stagedHint = inputsDir
+            ? (auditProfile?.backend === 'claude-cli'
+              ? ' Read-only reference materials (if referenced): ' + inputsDir + '.'
+              : ' 如需对照任务原始材料，可只读查阅参考目录 ' + inputsDir + '。')
+            : ''
+          const auditPrompt = auditProfile?.backend === 'claude-cli'
+            ? 'Independent read-only final audit. Use read-only file inspection/search tools to review the candidate files and related source inside the workspace, focusing on merged content.' + stagedHint + ' Do not run terminal or shell commands (builds and tests run separately), and do not read files, configs, or skills outside the workspace. Return JSON only: {"verdict":"passed"} to approve, {"verdict":"needs_revision","feedback":"specific edits"} to request changes, or {"verdict":"failed"} if unverifiable.\n'
+            : auditProfile?.backend === 'codex-cli'
+              ? '独立只读终审。请只读核查当前工作区内的候选文件与关联源码（可用只读文件查看/搜索命令如 cat、sed、head、rg、ls 读取工作区内容，禁止修改文件、禁止运行构建或测试命令，也不要读取工作区外的其他目录、配置或技能文档）。' + stagedHint + '仅返回 JSON，通过用 {"verdict":"passed"}，要求修改用 {"verdict":"needs_revision","feedback":"具体修改建议"}，确实无法核验时用 {"verdict":"failed"}。\n'
+              : '独立只读终审。仅使用只读文件读取/搜索工具逐项核查工作区内的候选文件与关联源码，重点核对合并内容；' +
+                '不要执行任何终端或 Shell 命令（门禁已单独运行构建与测试），也不要读取工作区外的任何文件、配置或技能文档。' + stagedHint + '仅返回 JSON，' +
+                '通过用 {"verdict":"passed"}，要求修改用 {"verdict":"needs_revision","feedback":"具体修改建议"}，无法核验用 {"verdict":"failed"}。\n'
           const result = await dispatch(binding, { specialistId, write: false, purpose, ephemeral: true, candidatePaths: paths(changes),
             auditMode, ...approvedFor(specialistId, '只读终审'),
-            prompt: '独立只读终审。仅使用只读文件读取/搜索工具逐项核查工作区内的候选文件与关联源码，重点核对合并内容；' +
-              '不要执行任何终端或 Shell 命令（门禁已单独运行构建与测试），也不要读取工作区外的任何文件、配置或技能文档。仅返回 JSON，' +
-              '通过用 {"verdict":"passed"}，要求修改用 {"verdict":"needs_revision","feedback":"具体修改建议"}，无法核验用 {"verdict":"failed"}。\n' +
-              JSON.stringify({ changes, mergedFiles }) })
+            prompt: auditPrompt + JSON.stringify({ changes, mergedFiles }) })
           if (result.response) {
             auditRunId = result.runId
             auditReport = prefix(result.response)
@@ -2344,6 +2376,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
     buildMasterPrompt(task, opts) {
       const eligible = eligibleSpecialists(opts)
       const claudeIds = eligible.filter(p => p.backend === 'claude-cli').map(p => p.id)
+      const sampleAt = eligible.slice(0, 2).map(p => '@' + p.id).join('、')
       const profiles = eligible.map(({ id, backend, model, reasoningEffort, approvalMode, strengths, weaknesses, notes }) =>
         [id, backend, model, reasoningEffort, '审批:' + approvalMode, '擅长' + strengths, '短板' + weaknesses, notes].filter(Boolean).join(' · '))
       return [task, '你是任务 ' + opts.workId + ' 的总指挥 Kin。工作目录为 ' + opts.folder, cfg.orchestrationPrinciple,
@@ -2355,6 +2388,9 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
         ...profiles, '可用工具 ' + tools.join('、'), opts.scratch && '原稿只读，产物写入当前工作区。',
         opts.hasGitWorktree && !opts.scratch && opts.enableWorktrees !== false && cfg.enableGitWorktrees && '需要并行修改时可以分配独立 Git 工作树。',
         '交付候选文件或合并工作树时用 work_run_gate 独立核验。按实际回执说明结果和文件位置。',
+        '本任务群以小群对话形式协作：分工、讨论或收尾汇总时可用 work_room_post 在群里自然发言' +
+          (sampleAt ? '（点名专家用 @ID，如 ' + sampleAt + '）' : '（点名专家用 @ID）') +
+          '，提及产物时只写文件名或相对路径，不要贴整段本地绝对路径。',
         opts.wechatNote, opts.skillHint].filter(Boolean).join('\n')
     },
     async runSensitiveEphemeral(req) {

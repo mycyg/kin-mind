@@ -26,13 +26,21 @@ export async function copyText(text: string): Promise<boolean> {
   }
 }
 
-export function RichText({ text }: { text: string }) {
+export interface RichTextOptions {
+  /** Maps lowercase handle / alias (without @) to display name for inline @mention pills. */
+  mentions?: ReadonlyMap<string, string>
+  /** Resolves a local file markdown link target/label to an open callback (e.g. artifact preview). */
+  openFile?: (path: string, label: string) => (() => void) | undefined
+}
+
+export function RichText({ text, mentions, openFile }: { text: string } & RichTextOptions) {
   const blocks = splitCodeBlocks(text)
+  const opts: RichTextOptions | undefined = mentions || openFile ? { mentions, openFile } : undefined
   return (
     <div className="kin-rt">
       {blocks.map((block, index) => block.kind === 'code'
         ? <CodeBlock key={index} lang={block.lang} text={block.text} />
-        : <Prose key={index} text={block.text} />)}
+        : <Prose key={index} text={block.text} opts={opts} />)}
     </div>
   )
 }
@@ -131,7 +139,7 @@ function isTableStart(lines: string[], idx: number): boolean {
   return TABLE_SEP_RE.test(sep)
 }
 
-function Prose({ text }: { text: string }) {
+function Prose({ text, opts }: { text: string; opts?: RichTextOptions }) {
   const lines = text.split('\n')
   const nodes: ReactNode[] = []
   let i = 0
@@ -143,7 +151,7 @@ function Prose({ text }: { text: string }) {
 
     const heading = line.match(HEADING_RE)
     if (heading) {
-      nodes.push(<p key={key++} className="kin-rt-h" data-level={heading[1]!.length}>{inline(heading[2]!)}</p>)
+      nodes.push(<p key={key++} className="kin-rt-h" data-level={heading[1]!.length}>{inline(heading[2]!, 0, opts)}</p>)
       i++
       continue
     }
@@ -160,12 +168,12 @@ function Prose({ text }: { text: string }) {
         <div key={key++} className="kin-rt-table-wrap">
           <table className="kin-rt-table">
             <thead>
-              <tr>{headers.map((cell, ci) => <th key={ci}>{inline(cell)}</th>)}</tr>
+              <tr>{headers.map((cell, ci) => <th key={ci}>{inline(cell, 0, opts)}</th>)}</tr>
             </thead>
             {bodyRows.length ? (
               <tbody>
                 {bodyRows.map((row, ri) => (
-                  <tr key={ri}>{headers.map((_, ci) => <td key={ci}>{inline(row[ci] ?? '')}</td>)}</tr>
+                  <tr key={ri}>{headers.map((_, ci) => <td key={ci}>{inline(row[ci] ?? '', 0, opts)}</td>)}</tr>
                 ))}
               </tbody>
             ) : null}
@@ -183,7 +191,7 @@ function Prose({ text }: { text: string }) {
       }
       nodes.push(
         <ul key={key++} className="kin-rt-list">
-          {items.map((item, idx) => <li key={idx}>{inline(item)}</li>)}
+          {items.map((item, idx) => <li key={idx}>{inline(item, 0, opts)}</li>)}
         </ul>,
       )
       continue
@@ -197,7 +205,7 @@ function Prose({ text }: { text: string }) {
       }
       nodes.push(
         <ol key={key++} className="kin-rt-list kin-rt-ol">
-          {items.map((item, idx) => <li key={idx}>{inline(item)}</li>)}
+          {items.map((item, idx) => <li key={idx}>{inline(item, 0, opts)}</li>)}
         </ol>,
       )
       continue
@@ -209,7 +217,7 @@ function Prose({ text }: { text: string }) {
         quoted.push(lines[i]!.match(QUOTE_RE)![1]!)
         i++
       }
-      nodes.push(<blockquote key={key++} className="kin-rt-quote">{inlineLines(quoted)}</blockquote>)
+      nodes.push(<blockquote key={key++} className="kin-rt-quote">{inlineLines(quoted, opts)}</blockquote>)
       continue
     }
 
@@ -226,17 +234,17 @@ function Prose({ text }: { text: string }) {
       para.push(lines[i]!)
       i++
     }
-    nodes.push(<p key={key++} className="kin-rt-p">{inlineLines(para)}</p>)
+    nodes.push(<p key={key++} className="kin-rt-p">{inlineLines(para, opts)}</p>)
   }
 
   return <>{nodes}</>
 }
 
-function inlineLines(lines: string[]): ReactNode {
+function inlineLines(lines: string[], opts?: RichTextOptions): ReactNode {
   return lines.map((line, idx) => (
     <Fragment key={idx}>
       {idx > 0 ? <br /> : null}
-      {inline(line)}
+      {inline(line, 0, opts)}
     </Fragment>
   ))
 }
@@ -262,12 +270,50 @@ function scanBareUrl(text: string, start: number): number {
   return i
 }
 
-function scanMarkdownLink(text: string, start: number): { label: string; href: string; end: number } | null {
+const LOCAL_FILE_TARGET = /^(?:file:\/\/\/|\/|~\/|\.\.?\/|[A-Za-z]:[/\\])/
+const RELATIVE_FILE_TARGET = /^(?![A-Za-z][A-Za-z0-9+.-]*:)[^\s<>:"|?*#]+\.[A-Za-z0-9]{1,10}(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+)?)?$/
+
+function classifyLinkTarget(raw: string): { kind: 'http' | 'file'; href: string } | null {
+  if (raw.startsWith('http://') || raw.startsWith('https://')) return { kind: 'http', href: raw }
+  if (LOCAL_FILE_TARGET.test(raw) || RELATIVE_FILE_TARGET.test(raw)) {
+    const clean = raw.startsWith('file://') ? decodeSafeUri(raw.replace(/^file:\/\/(?:localhost)?/, '')) : raw
+    return { kind: 'file', href: clean }
+  }
+  return null
+}
+
+function decodeSafeUri(value: string): string {
+  try { return decodeURIComponent(value) } catch { return value }
+}
+
+function cleanFileLabel(label: string, path: string): string {
+  const trimmed = label.trim()
+  const baseOf = (raw: string) => {
+    const withoutLine = raw.replace(/#L\d+(?:-L?\d+)?$/i, '').replace(/:\d+(?::\d+)?$/, '')
+    const parts = withoutLine.split(/[/\\]/).filter(Boolean)
+    return parts.at(-1) || trimmed || raw
+  }
+  if (!trimmed || LOCAL_FILE_TARGET.test(trimmed)) return baseOf(trimmed || path)
+  return trimmed
+}
+
+function scanMarkdownLink(text: string, start: number): { kind: 'http' | 'file'; label: string; href: string; end: number } | null {
   const closeBracket = text.indexOf(']', start + 1)
   if (closeBracket <= start + 1) return null
   if (text[closeBracket + 1] !== '(') return null
   const hrefStart = closeBracket + 2
-  if (!text.startsWith('http://', hrefStart) && !text.startsWith('https://', hrefStart)) return null
+  const label = text.slice(start + 1, closeBracket)
+  // Support CommonMark angle-bracketed destinations: [file.md](</path/with spaces/file.md>)
+  if (text[hrefStart] === '<') {
+    const closeAngle = text.indexOf('>', hrefStart + 1)
+    if (closeAngle > hrefStart + 1 && text[closeAngle + 1] === ')') {
+      const target = text.slice(hrefStart + 1, closeAngle).trim()
+      const classified = classifyLinkTarget(target)
+      if (!classified) return null
+      return { ...classified, label, end: closeAngle + 2 }
+    }
+    return null
+  }
   let i = hrefStart
   let parens = 0
   while (i < text.length) {
@@ -275,7 +321,11 @@ function scanMarkdownLink(text: string, start: number): { label: string; href: s
     if (/\s/.test(ch)) return null
     if (ch === '(') { parens++; i++; continue }
     if (ch === ')') {
-      if (parens === 0) return { label: text.slice(start + 1, closeBracket), href: text.slice(hrefStart, i), end: i + 1 }
+      if (parens === 0) {
+        const classified = classifyLinkTarget(text.slice(hrefStart, i))
+        if (!classified) return null
+        return { ...classified, label, end: i + 1 }
+      }
       parens--
       i++
       continue
@@ -283,6 +333,36 @@ function scanMarkdownLink(text: string, start: number): { label: string; href: s
     i++
   }
   return null
+}
+
+const MENTION_BEFORE = /[A-Za-z0-9_.-]/
+const MENTION_AFTER = /[A-Za-z0-9_-]/
+
+function scanMention(text: string, start: number, mentions: ReadonlyMap<string, string>): { display: string; end: number } | null {
+  if (start > 0 && MENTION_BEFORE.test(text[start - 1]!)) return null
+  if (text.startsWith('@kin-ref:', start)) return null
+  const rest = text.slice(start + 1)
+  const lower = rest.toLowerCase()
+  let bestKey = ''
+  let bestDisplay = ''
+  for (const [key, display] of mentions) {
+    if (!key || key.length <= bestKey.length) continue
+    if (!lower.startsWith(key)) continue
+    const next = rest[key.length]
+    if (next && MENTION_AFTER.test(next)) continue
+    bestKey = key
+    bestDisplay = display
+  }
+  return bestKey ? { display: bestDisplay, end: start + 1 + bestKey.length } : null
+}
+
+function FileGlyph() {
+  return (
+    <svg className="kin-rt-file-icon" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M4 2.5h5.2L12.5 5.8V13.5H4V2.5Z" />
+      <path d="M9 2.5v3.5h3.5" />
+    </svg>
+  )
 }
 
 function findDelimited(text: string, start: number, delim: string): number {
@@ -301,7 +381,7 @@ function findDelimited(text: string, start: number, delim: string): number {
   return -1
 }
 
-function inline(text: string, depth = 0): ReactNode {
+function inline(text: string, depth = 0, opts?: RichTextOptions): ReactNode {
   if (depth > 4) return text
   const nodes: ReactNode[] = []
   let buf = ''
@@ -333,7 +413,7 @@ function inline(text: string, depth = 0): ReactNode {
       const end = findDelimited(text, i, '**')
       if (end !== -1) {
         flush()
-        nodes.push(<strong key={key++}>{inline(text.slice(i + 2, end), depth + 1)}</strong>)
+        nodes.push(<strong key={key++}>{inline(text.slice(i + 2, end), depth + 1, opts)}</strong>)
         i = end + 2
         continue
       }
@@ -344,7 +424,7 @@ function inline(text: string, depth = 0): ReactNode {
       const end = findDelimited(text, i, '~~')
       if (end !== -1) {
         flush()
-        nodes.push(<del key={key++}>{inline(text.slice(i + 2, end), depth + 1)}</del>)
+        nodes.push(<del key={key++}>{inline(text.slice(i + 2, end), depth + 1, opts)}</del>)
         i = end + 2
         continue
       }
@@ -358,23 +438,50 @@ function inline(text: string, depth = 0): ReactNode {
       }
       if (end > i + 1) {
         flush()
-        nodes.push(<em key={key++}>{inline(text.slice(i + 1, end), depth + 1)}</em>)
+        nodes.push(<em key={key++}>{inline(text.slice(i + 1, end), depth + 1, opts)}</em>)
         i = end + 1
         continue
       }
     }
 
-    // Markdown link: [label](https://...) with balanced parentheses
+    // Markdown link: [label](https://...) or local file [label](</path/to/file>)
     if (ch === '[') {
       const link = scanMarkdownLink(text, i)
       if (link) {
         flush()
-        nodes.push(
-          <a key={key++} className="kin-rt-link" href={link.href} target="_blank" rel="noopener noreferrer">
-            {inline(link.label, depth + 1)}
-          </a>,
-        )
+        if (link.kind === 'http') {
+          nodes.push(
+            <a key={key++} className="kin-rt-link" href={link.href} target="_blank" rel="noopener noreferrer">
+              {inline(link.label, depth + 1, opts)}
+            </a>,
+          )
+        } else {
+          const display = cleanFileLabel(link.label, link.href)
+          const open = opts?.openFile?.(link.href, display)
+          nodes.push(open ? (
+            <button key={key++} type="button" className="kin-rt-file" data-clickable="" title={display} onClick={open}>
+              <FileGlyph />
+              <span>{display}</span>
+            </button>
+          ) : (
+            <span key={key++} className="kin-rt-file" title={link.href}>
+              <FileGlyph />
+              <span>{display}</span>
+            </span>
+          ))
+        }
         i = link.end
+        continue
+      }
+    }
+
+    // Inline @mention chips when configured (e.g. Swarm group chat)
+    if (ch === '@' && opts?.mentions?.size) {
+      const mention = scanMention(text, i, opts.mentions)
+      if (mention) {
+        flush()
+        nodes.push(<span key={key++} className="kin-rt-mention">@{mention.display}</span>)
+        i = mention.end
         continue
       }
     }

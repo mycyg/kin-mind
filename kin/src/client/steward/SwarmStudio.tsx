@@ -108,7 +108,7 @@ function Studio({ session, onSelect, onOpenSettings, onRefresh, warmth = .5 }: S
   const [created, setCreated] = session.created
   const rail = useRef<HTMLDivElement>(null)
   const recent = useRef<string[]>([])
-  const projects = [...new Set([...items.filter(i => workFolder(i) !== '临时工作区' && !i.tainted).map(i => i.folder), ...recent.current])].slice(0, 3)
+  const projects = [...new Set([...items.filter(i => workFolder(i) !== '临时工作区' && !i.creation && !i.tainted).map(i => i.folder), ...recent.current])].slice(0, 3)
   useEffect(() => { if (filter === 'all' && page) recent.current = projects }, [page])
   // Keep the selected row in place when another task starts or changes priority.
   const anchor = useRef<{ id: string; filter: Filter; index: number }>()
@@ -246,6 +246,16 @@ function elapsed(since: string) {
 
 const phases = { preflight: '准备中', queued: '排队中', starting: '启动中', running: '执行中', parked: '等待中', ending: '收尾中', ended: '已结束' }
 
+function plainPreview(text: string) {
+  return text
+    .replace(/\[([^\]]+)\]\((?:<[^>]+>|[^)]+)\)/g, '$1')
+    .replace(/^\s*#{1,6}\s+/gm, '')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
 function Progress({ item }: { item: WorkItem }) {
   const lines = item.blind ? [] : (item.doing ?? []).map(run => {
     const progress = run.progress
@@ -262,7 +272,7 @@ function Progress({ item }: { item: WorkItem }) {
   if (item.blind) return <span>{statusOf(item)}</span>
   return <>
     {lines.length ? lines.map((line, index) => <span key={index}>{resolve(line)}</span>) : <span>{resolve(statusOf(item))}</span>}
-    {recent && <span>最近 · {resolve(recent)}</span>}
+    {recent && <span>最近 · {plainPreview(resolve(recent))}</span>}
     {item.still?.running && <small>仍在运行 · {elapsed(item.still.since)}</small>}
   </>
 }
@@ -535,6 +545,17 @@ function Room({ item, config, warmth, positions, session, error }: {
   }
   const note = item.blind ? statusOf(item) : item.state === 'running' ? item.progress : item.resultRef ?? item.result
   const running = item.state === 'running'
+  const profiles = config?.specialists ?? []
+  const mentions = buildMentionMap(profiles)
+  const openFile = (href: string, label: string) => {
+    const clean = href.replace(/#L\d+(?:-L?\d+)?$/i, '').replace(/:\d+(?::\d+)?$/, '').replace(/\\/g, '/')
+    const match = files.find(f => clean === f.path || clean.endsWith('/' + f.path))
+      ?? (() => {
+        const byName = files.filter(f => f.name === label || clean.endsWith('/' + f.name))
+        return byName.length === 1 ? byName[0] : undefined
+      })()
+    return match ? () => setPreview(match.path) : undefined
+  }
   return <div className="ks-room">
     <header className="ks-head" data-scrolled={scrolled ? '' : undefined}>
       <div className="ks-row">
@@ -581,8 +602,28 @@ function Room({ item, config, warmth, positions, session, error }: {
       </>}
       <button className="ks-btn ks-primary" onClick={() => reload(true)}>刷新</button>
     </Dialog>}
-    <Feed id={id} profiles={config?.specialists ?? []} positions={positions} messages={messages} resolve={resolve} warmth={warmth} onScrolled={setScrolled}>
-      {note && !messages.some(m => m.message === note) && <RichText text={resolve(note)} />}
+    <Feed id={id} profiles={profiles} positions={positions} messages={messages} resolve={resolve} warmth={warmth} mentions={mentions} openFile={openFile} onScrolled={setScrolled}>
+      {note && !messages.some(m => m.message === note) && (item.blind ? (
+        <div className="ks-blind-wait" role="status">
+          <Orb size={28} warmth={warmth} />
+          <strong>{resolve(note)}</strong>
+          <small>各位专家正在独立思考，全部完成后同时揭晓</small>
+        </div>
+      ) : running ? (
+        <div className="ks-action">{resolve(note)}</div>
+      ) : (
+        <article className="kin-room-message" data-from="kin">
+          <Orb size={32} warmth={warmth} />
+          <div className="ks-body">
+            <header>
+              <strong>Kin</strong>
+              {item.swarm && <span className="ks-role-badge">总指挥</span>}
+              {item.ended && <time>{clock(item.ended)}</time>}
+            </header>
+            <RichText text={resolve(note)} mentions={mentions} openFile={openFile} />
+          </div>
+        </article>
+      ))}
       {!concealed && !room.data && item.swarm && !room.error && <p className="ks-muted">正在读取任务群…</p>}
       {!messages.length && !note && !active.length && !room.error && (room.data || !item.swarm) && <p className="ks-muted">还没有消息</p>}
       {active.map(run => <div key={run.id} className="ks-action">{run.title}
@@ -775,9 +816,29 @@ function separator(prev: WorkRoomMessage | undefined, event: WorkRoomMessage) {
     prev?.generation !== event.generation ? `第 ${event.generation} 轮` : ''].filter(Boolean).join(' · ')
 }
 
-function Feed({ id, profiles, messages, positions, resolve, warmth, onScrolled, children }: {
+function buildMentionMap(profiles: SpecialistProfile[]) {
+  const map = new Map<string, string>([
+    ['kin', 'Kin'],
+    ['master', 'Kin'],
+    ['总指挥', 'Kin'],
+    ['claude', 'Claude Code'],
+    ['claude code', 'Claude Code'],
+    ['codex', 'Codex'],
+    ['agy', 'Antigravity'],
+    ['antigravity', 'Antigravity'],
+  ])
+  for (const p of profiles) {
+    const label = expertName(p.id, profiles)
+    map.set(p.id.toLowerCase(), label)
+    map.set(label.toLowerCase(), label)
+  }
+  return map
+}
+
+function Feed({ id, profiles, messages, positions, resolve, warmth, mentions, openFile, onScrolled, children }: {
   profiles: SpecialistProfile[]
   id: string; messages: WorkRoomMessage[]; positions: Map<string, Position>; resolve: Resolve; warmth: number
+  mentions: ReadonlyMap<string, string>; openFile: (path: string, label: string) => (() => void) | undefined
   onScrolled?: (scrolled: boolean) => void; children: ReactNode
 }) {
   const scroll = useRef<HTMLDivElement>(null)
@@ -857,7 +918,13 @@ function Feed({ id, profiles, messages, positions, resolve, warmth, onScrolled, 
               {line && <div className="ks-divider">{line}</div>}
               <section className="ks-blind-group" aria-label="独立盲评对比" data-stacked={stacked ? '' : undefined}>
                 <header className="ks-blind-head">
-                  <strong>各想各的 · 独立盲评 {group.items.length} 席</strong>
+                  <div className="ks-blind-title">
+                    <Orb size={18} warmth={warmth} />
+                    <strong>各想各的 · 独立盲评 {group.items.length} 席</strong>
+                    <span className="ks-blind-mentions">
+                      {group.items.map(m => <span key={m.seq} className="kin-rt-mention">@{expertName(m.specialistId, profiles)}</span>)}
+                    </span>
+                  </div>
                   <button type="button" className="ks-btn ks-blind-toggle"
                     onClick={() => setStackedBatches(cur => ({ ...cur, [group.batchId]: !cur[group.batchId] }))}>
                     {stacked ? '切为并排对比' : '切为流式展开'}
@@ -880,7 +947,7 @@ function Feed({ id, profiles, messages, positions, resolve, warmth, onScrolled, 
                           {outcome && <span className="ks-blind-outcome">{outcome}</span>}
                           {m.timestamp != null && <time>{clock(m.timestamp)}</time>}
                         </header>
-                        <RichText text={resolve(m.message)} />
+                        <RichText text={resolve(m.message)} mentions={mentions} openFile={openFile} />
                       </div>
                     </article>
                   })}
@@ -924,7 +991,7 @@ function Feed({ id, profiles, messages, positions, resolve, warmth, onScrolled, 
                     </button>
                     {event.chain.length > 2 && <details className="ks-log"><summary>传话路径</summary>{event.chain.map(nameOf).join(' → ')}</details>}
                   </>}
-                  <RichText text={text} />
+                  <RichText text={text} mentions={mentions} openFile={openFile} />
                 </div>
               </article>
             )}

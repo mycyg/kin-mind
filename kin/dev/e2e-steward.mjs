@@ -185,7 +185,9 @@ async function runHive(base, cookie, evidence, checks) {
   checks['Hive · increasing capacity runs beta before gamma while alpha remains parked'] =
     expanded.maxGlobalSlots === 2 && expanded.configVersion > single.configVersion &&
     launches.map(e => e.model).join() === 'hive-beta,hive-gamma' &&
-    early.filter(e => e.kind === 'speech').slice(0, 2).map(e => e.specialistId).join() === 'beta,gamma'
+    early.some(e => e.kind === 'speech' && e.specialistId === 'owner') &&
+    early.some(e => e.kind === 'speech' && e.specialistId === 'master' && e.message.startsWith('@beta ')) &&
+    early.filter(e => e.kind === 'speech' && !['owner', 'master'].includes(e.specialistId)).slice(0, 2).map(e => e.specialistId).join() === 'beta,gamma'
 
   const blind = evidence.blind = await main('private review and approval', item =>
     item.blind?.completed === 1 && item.asks?.some(a => a.kind === 'approval' && a.tool === 'work_each'))

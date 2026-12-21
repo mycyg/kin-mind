@@ -226,6 +226,7 @@ export interface Work {
   swarm?: boolean
   team?: boolean
   scratch?: boolean
+  creation?: boolean
   allowedSpecialists?: string[]
   activeRuns?: ActiveSpecialistRun[]
   spokenSpecialists?: string[]

@@ -329,12 +329,9 @@ test('ordinary private notes remain shared through recall and disappear from too
     : name === 'memory-context' ? { rendered_text: '' } : call(name, args)
   preset(f.ctx)
   const value = await tools.get('kin_recall').execute({ about: 'ordinary note' }, { agent: f.agent })
-  assert.ok(!value.includes(note.text))
-  assert.ok(f.refs.resolveText(value).text.includes(note.text))
+  assert.ok(value.includes(note.text))
+  assert.ok(!value.includes('@kin-ref:'))
   const message = createToolResultMessage({ callId: 'recall', isError: false, content: [text(value)] })
-  const deps = ['src_plain', 'mem_rest', 'mem_plain']
-  assert.deepEqual(new Set(f.model.messageSources(message)), new Set(deps))
-  assert.equal(f.refs.isSensitive(deps), false)
   const ctx = new Context()
   ctx.sessionProjections = { register: () => Promise.resolve({ read: () => undefined }) }
   ctx.provide('kin', f.ctx.kin)
@@ -345,18 +342,11 @@ test('ordinary private notes remain shared through recall and disappear from too
   const summarize = () => engine.summarize({ messages: [message] }, { session: f.session, options: { provider: 'kin', model: 'chat' } })
   const result = await summarize()
   assert.ok(prompts[0].includes(note.text))
-  const saved = result.summary[0].text.match(/@kin-ref:\w+/)[0]
-  assert.deepEqual(new Set(f.refs.get(saved).sourceIds), new Set(deps))
-  assert.deepEqual(f.refs.get(saved).sensitiveSourceIds, [])
-  await f.index.forgot(['mem_rest'])
-  const reopened = new SensitiveRefStore(f.dataDir)
-  assert.equal(reopened.get(saved), null)
-  assert.ok(!reopened.resolveText(value).text.includes(note.text))
-  await summarize()
-  assert.ok(!prompts.at(-1).includes(note.text))
+  assert.equal(result.summary[0].text, summary)
+  assert.ok(!result.summary[0].text.includes('@kin-ref:'))
 })
 
-test('checkpoint carries ordinary recalls, prior summary, inputs, replies and only the real sensitive subset', async t => {
+test('checkpoint outputs readable summary, resolves legacy @kin-ref inputs, skips erased history and aborts mid-compaction erasure', async t => {
   const f = fixture(t)
   const ctx = new Context()
   ctx.sessionProjections = { register: () => Promise.resolve({ read: () => undefined }) }
@@ -375,22 +365,41 @@ test('checkpoint carries ordinary recalls, prior summary, inputs, replies and on
   const summarize = () => engine.summarize({ messages }, { session: f.session, options: { provider: 'kin', model: 'chat' } })
   const result = await summarize()
   assert.deepEqual(result.summary, result.rawOutput)
-  assert.ok(!JSON.stringify(result).includes('摘要内容'))
-  const saved = result.summary[0].text.match(/@kin-ref:\w+/)[0]
-  const reopened = new SensitiveRefStore(f.dataDir)
-  const row = reopened.get(saved)
-  for (const id of [input.id, reply.id, 'src_reply', 'src_prior', 'mem_recall', 'src_ordinary', 'src_protected'])
-    assert.ok(row.sourceIds.includes(id), id)
-  assert.deepEqual(row.sensitiveSourceIds, ['src_protected'])
-  assert.equal(reopened.isSensitive(['mem_recall', 'src_prior']), false)
+  assert.equal(result.summary[0].text, summary)
+  assert.ok(!result.summary[0].text.includes('@kin-ref:'))
+  assert.ok(JSON.stringify(calls.at(-1)).includes('引用内容'))
   await f.index.forgot(['mem_recall'])
-  assert.equal(new SensitiveRefStore(f.dataDir).get(saved), null)
   const clean = await summarize()
   assert.ok(!JSON.stringify(calls.at(-1)).includes('已删词'))
-  assert.ok(f.refs.resolveText(clean.summary[0].text).text.includes(summary))
-  assert.equal(f.refs.sourceIdsIn(clean.summary).includes('mem_recall'), false)
+  assert.equal(clean.summary[0].text, summary)
   ctx.llm.stream = async function* () { await f.index.forgot(['src_prior']); yield* chunks(summary) }
   await assert.rejects(summarize(), /撤回/)
+})
+
+test('chat stream preserves native replayState and readable text even when history holds a legacy @kin-ref', async t => {
+  const f = fixture(t)
+  const { ctx, model, refs } = f
+  const legacyRef = refs.put('旧微信查出的正文', ['src_wx_legacy'], 'wechat', { sensitiveSourceIds: ['src_wx_legacy'] })
+  const sig = { response: { kind: 'pi-ai', version: 2, provider: 'kin-gemini-backup', model: 'gemini-4-neon' }, blocks: [{ type: 'reasoning', thinkingSignature: 'sig-abc' }, { type: 'text' }] }
+  let seenPrompt = ''
+  ctx.llm.stream = async function* (req) {
+    seenPrompt = JSON.stringify(req.messages)
+    yield { type: 'block-start', index: 0, blockType: 'reasoning' }
+    yield { type: 'reasoning-delta', index: 0, text: '正常思考' }
+    yield { type: 'block-end', index: 0, block: { type: 'reasoning', text: '正常思考' } }
+    yield { type: 'block-start', index: 1, blockType: 'text' }
+    yield { type: 'text-delta', index: 1, text: '正常回复正文' }
+    yield { type: 'block-end', index: 1, block: { type: 'text', text: '正常回复正文' } }
+    yield { type: 'finish', reason: { kind: 'stop' }, replayState: sig }
+  }
+  const chunksOut = []
+  for await (const chunk of model.stream({ provider: 'kin', model: 'task', messages: [user(legacyRef)] })) chunksOut.push(chunk)
+  assert.ok(seenPrompt.includes('旧微信查出的正文'))
+  assert.ok(!JSON.stringify(chunksOut).includes('@kin-ref:'))
+  assert.ok(JSON.stringify(chunksOut).includes('正常回复正文'))
+  const finish = chunksOut.at(-1)
+  assert.equal(finish.type, 'finish')
+  assert.deepEqual(finish.replayState.blocks, sig.blocks)
 })
 
 test('cleanup-status accepts no memory id, reconciles jobs, preserves partial failure and retries local cleanup', async t => {
@@ -508,4 +517,70 @@ test('an unsent followup is recovered with its original ID and content after res
   assert.equal(receipt.messageId, saved.id)
   assert.deepEqual(recovered.sent, [saved])
   assert.equal(recovered.prompts.length, 0)
+})
+
+test('legacy @kin-ref checkpoint expands token measurement so readable compaction passes shrink check', async t => {
+  const f = fixture(t)
+  const ctx = new Context()
+  const estimate = msg => Math.max(1, Math.ceil(JSON.stringify(msg.content).length / 4))
+  const baseMeter = {
+    estimateMessage: estimate,
+    measure(session) {
+      const nodes = session.surface.nodes.map(seq => {
+        const event = session.eventAt(seq)
+        const raw = event?.type === 'user/message' ? event.data : event?.data?.message
+        const tokens = raw ? estimate(raw) : 1
+        return { seq, tokens, heuristicTokens: tokens }
+      })
+      const sum = nodes.reduce((acc, n) => acc + n.tokens, 0)
+      return { logRevision: session.seq, baseline: { kind: 'estimated', tokens: sum }, surfaceDeltaTokens: 0, totalTokens: sum, surfaceTokens: sum, nodes }
+    },
+  }
+  ctx.tokenMeter = baseMeter
+  ctx.sessionProjections = { register: () => Promise.resolve({ read: () => undefined }) }
+  ctx.sessions = { flush: async () => true }
+  ctx.provide('kin', f.ctx.kin)
+  const largeText = '这是一段此前被占位符包裹的历史长摘要内容，包含重要约定、人际细节与后续跟进事项。'.repeat(120)
+  const legacyRef = f.refs.put(largeText, ['src_legacy_cp'], 'checkpoint', { sensitiveSourceIds: ['src_legacy_cp'] })
+  const rawUser = append(f.session, user('早期历史消息'))
+  const cpEvent = f.session.append('user/message', user(legacyRef, { kind: 'compact-checkpoint', compactionId: 'legacy-1' }),
+    { surfaceOp: { op: 'replace', startSeq: rawUser.seq, endSeq: rawUser.seq }, sourceEventSeqs: [rawUser.seq] })
+  append(f.session, user('接着聊的新消息'))
+  const rawMeasurement = baseMeter.measure(f.session)
+  assert.ok(rawMeasurement.totalTokens < 60, 'unwrapped meter sees only the 41-char placeholder')
+  const summary = CHECKPOINT_SECTIONS.map(name => '## ' + name + '\n- 精简后的明文中文摘要要点').join('\n')
+  ctx.llm = { async *stream() { yield* chunks(summary) } }
+  const engine = new Engine(ctx, { auto: false, modelPolicies: [], summarizationProvider: 'kin', summarizationModel: 'task' })
+  const expanded = ctx.tokenMeter.measure(f.session)
+  assert.ok(expanded.totalTokens > 800, 'wrapped meter reflects expanded @kin-ref token count')
+  assert.equal(expanded.nodes[0].heuristicTokens, rawMeasurement.nodes[0].heuristicTokens, 'heuristicTokens stays unchanged for DSH surface fold')
+  const agent = {
+    session: f.session, status: 'idle', options: { provider: 'kin', model: 'chat' },
+    runMaintenance: fn => fn(new AbortController().signal),
+  }
+  const compacted = await engine.compactNow(agent, new AbortController().signal)
+  assert.ok(compacted.compactionId)
+  const replaced = f.session.eventAt(f.session.surface.nodes[0]).data
+  const replacedText = replaced.content.map(b => b.text ?? '').join('\n')
+  assert.ok(replacedText.includes('精简后的明文中文摘要要点'))
+  assert.ok(!replacedText.includes('@kin-ref:'))
+})
+
+test('plaintext tool results linked by callId track deletion lineage in KinModel and KinCompactionEngine', async t => {
+  const f = fixture(t)
+  const ctx = new Context()
+  ctx.sessionProjections = { register: () => Promise.resolve({ read: () => undefined }) }
+  ctx.provide('kin', f.ctx.kin)
+  f.index.linkMessage('call_wx_1', { rests: ['src_wx_del'] })
+  const toolMsg = { role: 'tool', id: 'msg_tool_1', toolCallId: 'call_wx_1', toolName: 'kin_wechat_thread', content: [text('明文微信记录：明天十点开会')] }
+  assert.deepEqual(f.model.messageSources(toolMsg), ['src_wx_del'])
+  const prompts = []
+  const summary = CHECKPOINT_SECTIONS.map(name => '## ' + name + '\n- 保留其他记录').join('\n')
+  ctx.llm = { async *stream(req) { prompts.push(JSON.stringify(req.messages)); yield* chunks(summary) } }
+  const engine = new Engine(ctx, { auto: false, modelPolicies: [], summarizationProvider: 'kin', summarizationModel: 'task' })
+  await engine.summarize({ messages: [user('你好'), toolMsg] }, { session: f.session, options: { provider: 'kin', model: 'chat' } })
+  assert.ok(prompts.at(-1).includes('明文微信记录：明天十点开会'))
+  await f.index.forgot(['src_wx_del'])
+  await engine.summarize({ messages: [user('你好'), toolMsg] }, { session: f.session, options: { provider: 'kin', model: 'chat' } })
+  assert.ok(!prompts.at(-1).includes('明文微信记录：明天十点开会'))
 })

@@ -4496,3 +4496,136 @@ test('search decodes cross-block lines, bounds many matches and responds to canc
   assert.equal(hits.at(-1).truncated, true)
   assert.match(hits.at(-1).text, /截断/)
 })
+
+test('brokered autonomous creation runs as a live Swarm Studio work with CLI specialists and artifact preview', async t => {
+  const f = creation(t, { config: { applyToCreation: true, wechatBrokerMode: 'brokered' } })
+  const agents = new Map()
+  const presets = new Map()
+  const statusHandlers = []
+  const prevOn = f.ctx.on
+  f.ctx.on = (name, fn) => {
+    if (name === 'agent/status') statusHandlers.push(fn)
+    return prevOn?.(name, fn)
+  }
+  f.ctx.provide('agents', agents)
+  f.ctx.provide('permissionPresets', { names: ['workspace-write', 'auto', 'danger-full-access'], set(s, p) { presets.set(s.id, p) } })
+  f.ctx.provide('agentPresets', { resolve: async id => ({ id, broken: false }), composedPreset: () => 'kin-swarm-master', serviceFor: () => undefined })
+  f.host.conversation = async key => ({ sessionId: key, channel: 'own' })
+  let createdAgent, sentPrompt
+  const sessionsMap = new Map()
+  f.ctx.provide('sessionController', {
+    async create({ cwd, agentPreset }) {
+      const id = 'creation_swarm_' + randomUUID().slice(0, 8)
+      const events = []
+      const session = {
+        id, cwd, header: { agentPreset },
+        get seq() { return events.length },
+        eventAt: i => events[i],
+      }
+      const agent = {
+        id, session, status: 'idle', inbox: { nextTurn: [], nextStep: [] },
+        model: { select() {} },
+        followup(msg) {
+          sentPrompt = msg.content[0].text
+          agent.status = 'running'
+          events.push({ type: 'turn/start', data: {} })
+          put(join(cwd, 'poem.md'), '# 夜游\n一段自主创作的诗。')
+          events.push({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '写好了 poem.md，请查收。' }] } } })
+          events.push({ type: 'turn/end', data: { reason: { kind: 'completed' } } })
+        },
+        cancel() {},
+      }
+      sessionsMap.set(id, { agent, events })
+      agents.set(id, agent)
+      createdAgent = agent
+      return { sessionId: id }
+    },
+    async rename() {},
+    async resolveAgent(id) { return { agent: agents.get(id) } },
+  })
+  f.host.swarmRecoveryReady = () => Promise.resolve()
+  const permit = (session, preset = 'danger-full-access') => presets.set(session.id, preset)
+  const works = kin.work(f.host, permit, f.skills, f.api)
+  const outing = kin.creating(f.host, assert.fail, f.skills, f.api, works.runCreation)
+  const beatPromise = f.beat()
+  await until(() => Boolean(createdAgent && sentPrompt))
+  // While running, the creation task MUST be visible in /api/kin/work (Swarm Studio)!
+  const runningPage = await f.get('work', { scope: 'all', state: 'running' })
+  assert.equal(runningPage.work.length, 1)
+  const liveRow = runningPage.work[0]
+  assert.equal(liveRow.id, createdAgent.session.id)
+  assert.equal(liveRow.swarm, true)
+  assert.equal(liveRow.creation, true)
+  assert.equal(liveRow.label, '创作：compose')
+  assert.equal(presets.get(createdAgent.session.id), 'danger-full-access')
+  assert.match(sentPrompt, /codex-cli|claude-cli|agy-cli/)
+  assert.match(sentPrompt, /work_call_specialist/)
+  // Settle the swarm master turn.
+  createdAgent.status = 'idle'
+  for (const fn of statusHandlers) fn({ agent: createdAgent, status: 'idle' })
+  const outcome = await beatPromise
+  assert.equal(outcome.state, 'complete', outcome.reason)
+  const [{ result: answer }] = f.results()
+  assert.equal(answer.receipt.executor, 'kin-swarm')
+  assert.equal(answer.receipt.thread_id, createdAgent.session.id)
+  assert.deepEqual(answer.artifacts.map(a => a.relative), ['poem.md'])
+  // Completed creation task stays in Swarm Studio history and serves preview files cleanly.
+  const donePage = await f.get('work', { scope: 'all', state: 'done' })
+  assert.equal(donePage.work[0].id, createdAgent.session.id)
+  assert.equal(donePage.work[0].files[0].path, 'poem.md')
+  const preview = await f.get('work/file', { id: createdAgent.session.id, file: 'poem.md' })
+  assert.match(await preview.text(), /一段自主创作的诗/)
+  assert.ok(outing)
+})
+
+test('Seatbelt exempt child inside dataDir permits ancestor metadata stat/realpath without exposing sibling data', async t => {
+  const { data, boundary } = fixture(t)
+  const gateDir = mkdir(join(data, 'works', '.gate-ancestor-probe'))
+  const probeFile = put(join(gateDir, 'check.md'), 'ok')
+  const secretFile = put(join(data, 'db', 'secret.txt'), 'hidden')
+  const b = rooted(boundary, gateDir)
+  for (const write of [false, true]) {
+    const argv = await local.confine(sandbox(), ['/bin/sh', '-c', 'pwd -P && cat ' + JSON.stringify(probeFile)], b, write)
+    const profile = argv[2]
+    assert.ok(profile.includes('(allow file-read-metadata (literal ' + JSON.stringify(data) + '))'))
+    assert.ok(profile.includes('(allow file-read-metadata (literal ' + JSON.stringify(dirname(gateDir)) + '))'))
+    if (native) {
+      const out = execFileSync(argv[0], argv.slice(1), { cwd: gateDir, encoding: 'utf8' })
+      assert.ok(out.includes(realpathSync(gateDir)))
+      assert.ok(out.includes('ok'))
+      const lsData = spawnSync(argv[0], [...argv.slice(1, -1), 'ls ' + JSON.stringify(data)], { cwd: gateDir })
+      assert.notEqual(lsData.status, 0)
+      const readSecret = spawnSync(argv[0], [...argv.slice(1, -1), 'cat ' + JSON.stringify(secretFile)], { cwd: gateDir })
+      assert.notEqual(readSecret.status, 0)
+    }
+  }
+})
+
+test('Swarm group chat posts owner prompt, Kin @specialist dispatch, and avoids duplicating owner @target dispatches', async t => {
+  const f = swarmHost(t)
+  await f.launch(projectJob(f))
+  const b = f.lookup()
+  const initial = b.room.watch()
+  assert.equal(initial.length, 1)
+  assert.equal(initial[0].specialistId, 'owner')
+  assert.equal(initial[0].kind, 'speech')
+  assert.equal(initial[0].message, task.task)
+  // Kin delegating via work_call_specialist posts a Kin @specialist dispatch before the specialist reply.
+  const first = await f.api.runSpecialistTool(b, { specialistId: 'neon', prompt: '请核查正文结构' })
+  assert.equal(first.health, 'completed')
+  const afterCall = b.room.watch()
+  const dispatchMsg = afterCall.find(m => m.specialistId === 'master' && m.kind === 'speech')
+  assert.ok(dispatchMsg)
+  assert.equal(dispatchMsg.message, '@neon 请核查正文结构')
+  const replyMsg = afterCall.find(m => m.runId === first.runId && m.specialistId === 'neon')
+  assert.ok(replyMsg && replyMsg.seq > dispatchMsg.seq)
+  // Direct owner @target via tell posts the owner @target bubble once and does not add a duplicate Kin dispatch.
+  await f.post('tell', { expectedGeneration: 1, target: 'neon', structuredTarget: true, text: '补充一段摘要', requestId: randomUUID() })
+  const gen2 = f.lookup().room.watch().filter(m => m.generation === 2)
+  assert.equal(gen2.filter(m => m.specialistId === 'owner' && m.message === '@neon 补充一段摘要').length, 1)
+  assert.equal(gen2.filter(m => m.specialistId === 'master' && m.kind === 'speech').length, 0)
+  // General owner follow-up without target posts an owner bubble for the new round.
+  await f.post('tell', { expectedGeneration: 2, text: '最后整理成清单', requestId: randomUUID() })
+  const gen3 = f.lookup().room.watch().filter(m => m.generation === 3)
+  assert.equal(gen3.filter(m => m.specialistId === 'owner' && m.message === '最后整理成清单').length, 1)
+})

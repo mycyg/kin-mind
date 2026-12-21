@@ -141,6 +141,14 @@ export async function confine(sandbox: Sandbox, argv: string[], boundary: Execut
   for (const root of [home, ...tempRoots])
     reads += ' (deny file-read-data (subpath ' + JSON.stringify(root) + '))'
   reads += denyRead(data)
+  if (exemptChild) {
+    // Allow stat/getcwd/realpath along ancestor directories between dataDir and an exempt child workspace
+    // (scratch, direct gate staging, creation) without allowing directory listing or reading sibling entries.
+    for (let dir = dirname(workspaceRoot); inside(dir, data); dir = dirname(dir)) {
+      reads += ' (allow file-read-metadata (literal ' + JSON.stringify(dir) + '))'
+      if (dir === data) break
+    }
+  }
 
   const runtime = backend === 'codex-cli' ? ['.codex']
     : backend === 'claude-cli' ? ['.claude', '.claude.json', 'Library/Keychains', 'Library/Caches/claude',

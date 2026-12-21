@@ -22,7 +22,7 @@ import * as contact from './contact/preset.js'
 import * as mcpBridgesPreset from './mcp-bridges/preset.js'
 import * as wechatArchivePreset from './wechat-archive/preset.js'
 import { MindError } from './mind.js'
-import { noteText, replyNoteContext, type PrivateNote } from './reply-context.js'
+import { noteSources, noteText, replyNoteContext, type PrivateNote } from './reply-context.js'
 import { REPLY_INSTRUCTION } from './reply-output.js'
 import { PROVIDER } from './models.js'
 import { RECALL, extractLegacyContextHints, mergeMomentState, mergeStandingState, renderContext, stamp, when } from './render.js'
@@ -500,11 +500,8 @@ export function apply(ctx: Context) {
     const continuity = elsewhere.length ? '和这个人在其他对话里最近的记录（按原时间）：\n'
       + elsewhere.map(turn => dialogueLine({ ...turn, text: turn.text.slice(0, 500) }, kin.nameOf(scope.recipient_person_id))).join('\n') : ''
     const dependencies = [...new Set([...rests, ...elsewhere.map(turn => turn.source_id)])]
-    const sensitive = kin.sensitiveRefs?.isSensitive(dependencies)
     const context = [here, days, away, asked, recalled, continuity, work].filter(Boolean).join('\n')
-    const text = sensitive && context ? kin.sensitiveRefs.put(context, dependencies, 'context', {
-      sensitiveSourceIds: dependencies.filter(id => kin.sensitiveRefs.isSensitive([id])),
-    }) : context
+    const text = context
     if (!text) {
       if (feeling !== undefined && feeling !== hints.feeling) {
         if (feeling) feelings.set(session, feeling)
@@ -519,8 +516,8 @@ export function apply(ctx: Context) {
         ...(recalled && receipt ? { receipt } : {}),
         ...(dependencies.length ? { rests: dependencies } : {}),
         ...(recalled && emittedImpressions ? { impressions: emittedImpressions } : {}),
-        ...(!sensitive && recalled && moodEmitted && feeling ? { mood: feeling } : {}),
-        ...(!sensitive && recalled && standingEmitted && standingText ? { standing: standingText } : {}),
+        ...(recalled && moodEmitted && feeling ? { mood: feeling } : {}),
+        ...(recalled && standingEmitted && standingText ? { standing: standingText } : {}),
         ...(needHere ? { here: true } : {}),
         ...(elsewhereSeenIds.length ? { elsewhereIds: elsewhereSeenIds } : {}),
         ...(recalled && emittedMemoryKeys.length ? { memoryKeys: emittedMemoryKeys } : {}),
@@ -748,10 +745,9 @@ export function apply(ctx: Context) {
           impressionKey: impressionDigest,
         } : {}),
       })
-      const memories = rendered.text && rendered.rests.length && kin.sensitiveRefs
-        ? kin.sensitiveRefs.put(rendered.text, rendered.rests, 'recall', {
-          sensitiveSourceIds: rendered.rests.filter(id => kin.sensitiveRefs.isSensitive([id])),
-        }) : rendered.text
+      const rests = [...new Set([...rendered.rests, ...notes.flatMap(noteSources)])]
+      if (rests.length && exec.callId) kin.linkMessage?.(exec.callId, { rests })
+      const memories = rendered.text
       return [memories, mine.length ? '你当时心里记下的（只有你自己知道）：\n' + mine.join('\n') : '']
         .filter(Boolean).join('\n') || '没想起什么相关的。'
     },

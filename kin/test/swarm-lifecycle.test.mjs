@@ -537,3 +537,29 @@ test('stop waits for a directly dispatched specialist outside LiveRuns even when
   assert.equal(f.item.state, 'stopped')
   assert.equal(f.api.ordinaryLive(scope), 0)
 })
+
+test('kin_swarm MCP injects ELECTRON_RUN_AS_NODE=1 for codex-cli and claude-cli under Electron', async t => {
+  const prevElectron = Object.getOwnPropertyDescriptor(process.versions, 'electron')
+  Object.defineProperty(process.versions, 'electron', { value: '35.0.0', configurable: true, enumerable: true })
+  t.after(() => {
+    if (prevElectron) Object.defineProperty(process.versions, 'electron', prevElectron)
+    else delete process.versions.electron
+  })
+  const captured = {}
+  const { tool } = runtime(t, async req => {
+    const argv = req.profile.backend === 'codex-cli' ? ['codex', 'exec', '-'] : ['claude', '--print', '--tools', 'Read']
+    const grant = await req.prepareLaunch({ argv, backend: req.profile.backend })
+    captured[req.profile.backend] = { argv: [...grant.argv], env: { ...grant.env } }
+    grant.revoke()
+    return finish('ok')
+  }, { specialistMcp: true })
+  await tool('work_call_specialist', { specialistId: 'astra', prompt: 'check codex' }).run()
+  await tool('work_call_specialist', { specialistId: 'opus', prompt: 'check claude' }).run()
+  assert.equal(captured['codex-cli'].env.ELECTRON_RUN_AS_NODE, '1')
+  assert.match(captured['codex-cli'].argv.join(' '), /ELECTRON_RUN_AS_NODE/)
+  assert.equal(captured['claude-cli'].env.ELECTRON_RUN_AS_NODE, '1')
+  const mcpIdx = captured['claude-cli'].argv.indexOf('--mcp-config')
+  assert.ok(mcpIdx >= 0)
+  const mcpCfg = JSON.parse(captured['claude-cli'].argv[mcpIdx + 1])
+  assert.equal(mcpCfg.mcpServers.kin_swarm.env.ELECTRON_RUN_AS_NODE, '1')
+})

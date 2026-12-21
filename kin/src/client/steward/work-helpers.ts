@@ -22,7 +22,7 @@ export function folderName(path: string): string {
 }
 
 export function workFolder(item: WorkItem) {
-  return item.scratch ? '临时工作区' : folderName(item.folder)
+  return item.scratch ? '临时工作区' : item.creation ? '自主创作' : folderName(item.folder)
 }
 
 export function workFileName(file: WorkFile, files: WorkFile[]) {

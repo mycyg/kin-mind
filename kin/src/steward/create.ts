@@ -13,6 +13,7 @@ import type { ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
 import { z } from 'zod'
 import { creationRevision, isKinRef, type SensitiveFileEntry } from '../sensitive-refs.js'
 import type { Orchestrator } from './orchestrator.js'
+import type { CreationWorkRequest, CreationWorkResult } from './work.js'
 import { canonicalPath, guardedPath, inside, readState, saveState, type ExecutionBoundary } from './workspace.js'
 import type { Host } from '../index.js'
 import { runWithWechat, type Helpers } from './helpers.js'
@@ -536,7 +537,64 @@ async function runSwarm(host: Host, run: Helpers, orch: Orchestrator, claimed: C
   }
 }
 
-export function creating(host: Host, run: Helpers, skillsDir?: string, orchestrator?: Orchestrator) {
+const LIVE_SWARM_CREATION_BRIEF = '请作为总指挥完成下面选定的自主创作、工作协助或计算步骤。附带的记忆背景与白名单工作目录只供参考，不要往外发消息，也严禁修改、覆盖或删除小光任何原文件——所有产物一律写入当前工作区。\n'
+  + '你可以根据任务需要直接动笔，也可以用 work_call_specialist / work_each 调度可用的专家协同完成与核验；涉及小光本地文件时，可用 work_host_find / work_host_read / work_stage_file 准备材料，需要查微信讨论背景时可用 work_read_wechat_context 核对口径。\n'
+  + '本次创作必须在当前工作区内写出至少 1 个非空产物文件（哪怕只是随笔、小诗、草图或推演笔记，也要存成工作区里的 .md / .txt 等文件）。\n'
+  + '如果是随笔、小诗、灵感卡片、手写信或创意草稿，请保持 Kin 自己鲜活、自然的口吻；如果是帮小光分担工作的审阅/调研/改稿/脚本，请扎实、结构清晰、可直接拿来用。\n'
+  + '收尾时请简要写明完成了什么、产物文件在工作区里的相对路径，以及已核对或遗留的事项。\n'
+
+function collectWorkspaceFiles(workspace: string, maxFiles: number): string[] {
+  if (!lstatSync(workspace, { throwIfNoEntry: false })?.isDirectory()) return []
+  const base = realpathSync(workspace)
+  const found: string[] = []
+  const walk = (dir: string, depth: number) => {
+    if (depth > 4 || found.length >= maxFiles) return
+    for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (entry.name.startsWith('.') || entry.isSymbolicLink() || /^(?:swarm-state|sensitive-creation-index\.json)$/i.test(entry.name)) continue
+      const full = join(dir, entry.name)
+      if (entry.isDirectory()) walk(full, depth + 1)
+      else if (entry.isFile()) {
+        try {
+          const st = lstatSync(full)
+          if (st.isFile() && st.nlink === 1 && st.size > 0) found.push(relative(base, realpathSync(full)))
+        } catch {}
+      }
+      if (found.length >= maxFiles) break
+    }
+  }
+  walk(base, 0)
+  return found
+}
+
+function buildLiveSwarmStructured(resultText: string | undefined, fallbackGoal: string, files: string[], gateVerdict?: string) {
+  const trimmed = resultText?.trim() ?? ''
+  const fenced = /```json\s*([\s\S]*?)```/i.exec(trimmed)?.[1] ?? (trimmed.startsWith('{') && trimmed.endsWith('}') ? trimmed : undefined)
+  if (fenced) {
+    try {
+      const parsed = JSON.parse(fenced) as { summary?: unknown; artifacts?: unknown; verification?: unknown; remaining?: unknown }
+      if (parsed && typeof parsed === 'object' && typeof parsed.summary === 'string' && parsed.summary.trim()) {
+        const listed = Array.isArray(parsed.artifacts)
+          ? parsed.artifacts.filter((p): p is string => typeof p === 'string' && files.includes(p))
+          : []
+        return {
+          summary: parsed.summary.trim(),
+          artifacts: (listed.length ? listed : files).slice(0, artifactBounds.max),
+          verification: Array.isArray(parsed.verification) ? parsed.verification.map(String) : (gateVerdict === 'passed' ? ['已通过蜂群独立核验'] : []),
+          remaining: Array.isArray(parsed.remaining) ? parsed.remaining.map(String) : [],
+        }
+      }
+    } catch {}
+  }
+  return {
+    summary: trimmed.slice(0, 1600) || `已完成自主创作：${fallbackGoal}`,
+    artifacts: files.slice(0, artifactBounds.max),
+    verification: gateVerdict === 'passed' ? ['已通过蜂群独立核验'] : ['已完成工作区产物核对'],
+    remaining: [],
+  }
+}
+
+export function creating(host: Host, run: Helpers, skillsDir?: string, orchestrator?: Orchestrator,
+  runCreation?: (req: CreationWorkRequest) => Promise<CreationWorkResult>) {
   const { mind } = host
   const settings = () => host.load<{ creation_directory?: string; companion?: { shared_session?: boolean } }>('mind-config.json', {})
   const root = creationRoot(host)
@@ -773,7 +831,53 @@ export function creating(host: Host, run: Helpers, skillsDir?: string, orchestra
           receipt: { executor: 'dsh-helper', model: 'kin/task', thread_id: made.session,
             ...(made.wechatReads?.length ? { wechat_reads: made.wechatReads } : {}) } }
       }
-      const made = swarm ? await runSwarm(host, runOrdinary, swarm, claimed, root, activity, sources, signal, onStarted, skillsDir)
+      const liveSwarm = async () => {
+        const { planKey, stepKey } = creationKeys(plan.id, step.id)
+        const workspace = join(root, planKey, stepKey)
+        checkWorkspace(host, workspace)
+        mkdirSync(workspace, { recursive: true, mode: 0o700 })
+        beginWriting(host, claimed, root, workspace, sources, false)
+        const timeoutMs = Math.min(3600, swarm!.config().workTotalBudgetSec) * 1000
+        const budget = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+        try {
+          const made = await runCreation!({
+            label: '创作：' + plan.goal,
+            folder: workspace,
+            prompt: LIVE_SWARM_CREATION_BRIEF + JSON.stringify(payload),
+            signal: budget,
+            onStarted,
+          })
+          budget.throwIfAborted()
+          const relFiles = collectWorkspaceFiles(workspace, artifactBounds.max)
+          const structured = buildLiveSwarmStructured(made.result, step.goal || plan.goal, relFiles, made.gateVerdict)
+          const gates = made.gateVerdict ? [{ verdict: made.gateVerdict }] : []
+          return {
+            workspace,
+            complete: made.state === 'done' && relFiles.length > 0,
+            structured,
+            files: undefined,
+            receipt: {
+              executor: 'kin-swarm',
+              thread_id: made.sessionId,
+              configured_route: host.load<{ creation_model?: string }>('mind-config.json', {}).creation_model ?? 'kin/task',
+              model: made.model ?? 'kin/task',
+              specialists_used: made.specialists,
+              gate_receipts: gates,
+              swarm: { specialists: made.specialists, gates },
+            },
+          }
+        } finally {
+          refs?.finishCreation(workspace, lease.id)
+        }
+      }
+      const strictSensitive = Boolean(swarm && swarm.config().wechatBrokerMode === 'strict' && (
+        provenance?.has_wechat_sensitive || provenance?.requires_erasable_storage || provenance?.sensitive_source_ids?.length ||
+        refs?.isSensitive([...sources]) || [...sources].some(id => id.startsWith('wechat:'))
+      ))
+      const made = swarm
+        ? (runCreation && !strictSensitive
+          ? await liveSwarm()
+          : await runSwarm(host, runOrdinary, swarm, claimed, root, activity, sources, signal, onStarted, skillsDir))
         : await classic()
       checkLive()
       const { workspace, files } = made

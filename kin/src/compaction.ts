@@ -120,12 +120,60 @@ export function formatCompactionMessage(message: Message): string {
   return parts.length ? `${header}\n${parts.join('\n')}` : header
 }
 
+function messageContainsKinRef(message: Message): boolean {
+  for (const block of message.content) {
+    if (block.type === 'text' && block.text.includes('@kin-ref:')) return true
+    if (block.type === 'tool-call' && block.arguments.includes('@kin-ref:')) return true
+  }
+  return false
+}
+
+const KIN_REF_METER_WRAPPED = Symbol('kin-ref-meter-wrapped')
+
 export default class KinCompactionEngine extends BasicCompactionEngine {
   private readonly syncedInFlight = new WeakSet<Session>()
 
   constructor(ctx: Context, config: KinCompactionConfig = {}) {
     const { idleCompactTokens = IDLE_COMPACT_TOKENS, idleCompactMs = IDLE_COMPACT_MS, ...basicConfig } = config
     super(ctx, basicConfig)
+    // Expand legacy @kin-ref: placeholders when pricing surface nodes so compressing
+    // existing sessions into readable checkpoints never fails DSH's shrink check.
+    const meter = ctx.tokenMeter as (typeof ctx.tokenMeter & { [KIN_REF_METER_WRAPPED]?: boolean }) | undefined
+    if (meter && typeof meter.measure === 'function' && typeof meter.estimateMessage === 'function' && !meter[KIN_REF_METER_WRAPPED]) {
+      const originalMeasure = meter.measure.bind(meter)
+      meter[KIN_REF_METER_WRAPPED] = true
+      meter.measure = (session, header) => {
+        const measurement = originalMeasure(session, header)
+        const store = (ctx as { get?: (k: string) => { sensitiveRefs?: import('./sensitive-refs.js').SensitiveRefStore } | undefined }).get?.('kin')?.sensitiveRefs
+        if (!store || !measurement?.nodes?.length) return measurement
+        let totalDelta = 0
+        let nodes: typeof measurement.nodes | undefined
+        for (let i = 0; i < measurement.nodes.length; i++) {
+          const node = measurement.nodes[i]!
+          const event = session.eventAt(node.seq)
+          const raw = event?.type === 'user/message' ? event.data
+            : event?.type === 'assistant/message' || event?.type === 'tool/result' ? event.data.message : undefined
+          if (!raw || !messageContainsKinRef(raw)) continue
+          const resolved = store.resolveAllRefsInObject(raw)
+          const delta = Math.max(0, meter.estimateMessage(resolved) - meter.estimateMessage(raw))
+          if (delta <= 0) continue
+          if (!nodes) nodes = measurement.nodes.slice()
+          ;(nodes as { seq: SessionSeq; tokens: number; heuristicTokens: number }[])[i] = { ...node, tokens: node.tokens + delta }
+          totalDelta += delta
+        }
+        if (!nodes || totalDelta === 0) return measurement
+        return {
+          ...measurement,
+          nodes,
+          surfaceTokens: measurement.surfaceTokens + totalDelta,
+          totalTokens: measurement.totalTokens + totalDelta,
+        }
+      }
+      ctx.effect(() => () => {
+        meter.measure = originalMeasure
+        delete meter[KIN_REF_METER_WRAPPED]
+      }, 'kin compaction ref token pricing')
+    }
     // LlmRuntime converts adapter exceptions back into terminal chunks. Stop recovery at the
     // agent boundary too: text handed to a channel may still be in flight when this error arrives.
     ctx.on('agent/request-error', async ({ agent, turn, step }, next) => {
@@ -343,18 +391,12 @@ export default class KinCompactionEngine extends BasicCompactionEngine {
     if (finish.kind === 'error' || finish.kind === 'aborted') throw LlmError.fromFailure(finish.failure)
     if (finish.kind !== 'stop') throw new Error(`compaction did not finish a checkpoint: ${finish.kind}`)
     const blocks = assembler.blocks()
-    let rawOutput = store ? store.resolveAllRefsInObject(blocks, collect) : blocks
+    const rawOutput = store ? store.resolveAllRefsInObject(blocks, collect) : blocks
     validateCheckpoint(rawOutput)
     if (store && sources.size) {
       await kin.verifySources?.([...sources])
       signal?.throwIfAborted()
       if ([...sources].some(id => kin.erased.has(id)) || store.isErased([...sources])) throw new Error('压缩期间来源已撤回')
-      const checkpoint = rawOutput.filter(block => block.type === 'text').map(block => block.text).join('\n')
-      const ref = store.put(checkpoint, [...sources], 'checkpoint', { sensitiveSourceIds: [...sensitive] })
-      // A single reference keeps the framed replacement small. DSH checks its actual cost before commit.
-      const text = CHECKPOINT_SECTIONS.map((name, i) => '## ' + name + '\n- ' + (i ? '（无）' : ref)).join('\n')
-      rawOutput = [{ type: 'text', text }]
-      validateCheckpoint(rawOutput)
     }
     return { summary: rawOutput.filter(block => block.type === 'text'), rawOutput, llmStreamCall: true as const,
       provider, model, maxTokens, ...(assembler.usage ? { usage: assembler.usage } : {}) }

@@ -1349,3 +1349,52 @@ it('records observation receipts for event-only file_context and list queries', 
   assert.deepEqual(receipts[1].source_ids, ['src-list-only'])
   access.revoke()
 })
+
+it('kin_wechat_query sets ELECTRON_RUN_AS_NODE, rejects empty stdout, and kin_wechat_* tools return matching locators & link sources', async t => {
+  const { enable, ctx, host } = fixture(t)
+  await enable()
+  const linked = []
+  ctx.provide('kin', { linkMessage(id, link) { linked.push({ id, link }) } })
+  const registered = []
+  ctx.provide('tools', { include(provider) { registered.push(provider); return () => {} } })
+  ctx.provide('systemPrompt', { getSectionOrder: () => 50, section: () => () => {} })
+  preset.apply(ctx)
+  host.mind.call = async (_action, args) => {
+    if (args.op === 'events') return { events: [event], source_ids: ['src_ev_1'] }
+    if (args.op === 'thread') return { conv_id: conv, messages: thread, source_ids: ['src_th_1'] }
+    if (args.op === 'search') return { hits: [{ conv_id: conv, msg_id: 'm1', text: '样张甲' }], source_ids: ['src_sr_1'] }
+    if (args.op === 'file_context') return { matches: [{ file: { conv_id: conv, msg_id: 'm2', file_name: '稿件.pdf' }, context: thread }], source_ids: ['src_fc_1'] }
+    return {}
+  }
+  const byName = name => registered[0].get(name)
+  const evOut = JSON.parse(await byName('kin_wechat_events').execute({}, { callId: 'c_ev' }))
+  assert.equal(evOut.locator, 'wechat://event/wxev_1')
+  const thOut = JSON.parse(await byName('kin_wechat_thread').execute({ conv_id: conv }, { callId: 'c_th' }))
+  assert.equal(thOut.locator, 'wechat://thread/' + conv + '/m1..m2')
+  const srOut = JSON.parse(await byName('kin_wechat_search').execute({ query: '样张' }, { callId: 'c_sr' }))
+  assert.equal(srOut.locator, 'wechat://thread/' + conv + '/m1')
+  const fcOut = JSON.parse(await byName('kin_wechat_file_context').execute({ file_name: '稿件.pdf' }, { callId: 'c_fc' }))
+  assert.equal(fcOut.locator, 'wechat://file/' + conv + '/m2')
+  assert.deepEqual(linked, [
+    { id: 'c_ev', link: { rests: ['src_ev_1'] } },
+    { id: 'c_th', link: { rests: ['src_th_1'] } },
+    { id: 'c_sr', link: { rests: ['src_sr_1'] } },
+    { id: 'c_fc', link: { rests: ['src_fc_1'] } },
+  ])
+
+  // Verify registerWechatQueryTool passes ELECTRON_RUN_AS_NODE=1 and fails loudly on empty stdout.
+  const probeScript = join(host.config.dataDir, 'probe-env.mjs')
+  const emptyScript = join(host.config.dataDir, 'probe-empty.mjs')
+  writeFileSync(probeScript, 'process.stdout.write(JSON.stringify({ runAsNode: process.env.ELECTRON_RUN_AS_NODE, url: process.env.KIN_WECHAT_URL }))\n')
+  writeFileSync(emptyScript, '// intentionally writes nothing\n')
+  const toolMap = new Map()
+  const fakeAgent = { ctx: { tools: { register(tool) { toolMap.set(tool.name, tool); return () => toolMap.delete(tool.name) } } } }
+  const cleanup1 = helpers.registerWechatQueryTool(fakeAgent, { url: 'http://127.0.0.1:9999/query', token: 'tok', cliPath: probeScript, revoke() {}, receipts: () => [] })
+  const probeRes = JSON.parse(await toolMap.get('kin_wechat_query').execute({ op: 'list' }, { agent: fakeAgent }))
+  assert.equal(probeRes.runAsNode, '1')
+  assert.equal(probeRes.url, 'http://127.0.0.1:9999/query')
+  cleanup1()
+  const cleanup2 = helpers.registerWechatQueryTool(fakeAgent, { url: 'http://127.0.0.1:9999/query', token: 'tok', cliPath: emptyScript, revoke() {}, receipts: () => [] })
+  await assert.rejects(() => toolMap.get('kin_wechat_query').execute({ op: 'list' }, { agent: fakeAgent }), /微信查询失败/)
+  cleanup2()
+})

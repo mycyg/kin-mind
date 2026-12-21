@@ -856,6 +856,30 @@ body[data-ds-dark-theme] .kin-rt-pre, .kin[data-mode="dark"] .kin-rt-pre { backg
 .kin-rt-table th, .kin-rt-table td { padding: 5px 8px; text-align: left; border-bottom: 1px solid var(--kin-hairline); }
 .kin-rt-table th { font-weight: 600; background: rgb(128 128 128 / .08); }
 .kin-rt-link { color: inherit; text-decoration: underline; text-underline-offset: 2px; word-break: break-all; }
+.kin-rt-file {
+  display: inline-flex; align-items: center; gap: 4px; max-width: 100%;
+  padding: 1px 8px; margin: 0 2px; border-radius: 7px; vertical-align: -1px;
+  font: inherit; font-size: .88em; font-weight: 500; line-height: 1.45;
+  color: var(--kin-ink); background: color-mix(in srgb, var(--kin-ink) 6%, transparent);
+  border: 1px solid var(--kin-hairline);
+}
+.kin-rt-file > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kin-rt-file-icon { flex: none; opacity: .75; }
+button.kin-rt-file {
+  cursor: pointer; color: var(--kin-focus); background: var(--kin-accent-soft);
+  border-color: color-mix(in srgb, var(--kin-accent-solid) 24%, transparent);
+  transition: background 140ms var(--kin-ease-out), border-color 140ms var(--kin-ease-out);
+}
+@media (hover: hover) and (pointer: fine) {
+  button.kin-rt-file:hover {
+    background: color-mix(in srgb, var(--kin-accent-decorative) 22%, transparent);
+    border-color: color-mix(in srgb, var(--kin-accent-solid) 38%, transparent);
+  }
+}
+.kin-rt-mention {
+  display: inline-block; padding: 0 6px; margin: 0 1px; border-radius: 6px;
+  font-size: .92em; font-weight: 600; color: var(--kin-focus); background: var(--kin-accent-soft);
+}
 .kin-creation-md-bar { display: flex; justify-content: flex-end; margin-bottom: 6px; }
 
 /* Non-destructive notice when a background poll fails while live data stays mounted */

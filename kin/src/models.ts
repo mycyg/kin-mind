@@ -20,7 +20,7 @@ import type {} from './index.js'
 import { modelRequest, rememberRoute } from './model-history.js'
 import type { Context } from '@deepseek-ai/cordis'
 import {
-  BlockAssembler, LlmAdapter, LlmError, ReasoningEffortId, type GenerateOptions, type RequestMessage, type LlmFailure, type LlmResolvedModelInfo, type StreamChunk,
+  LlmAdapter, LlmError, ReasoningEffortId, type GenerateOptions, type RequestMessage, type LlmFailure, type LlmResolvedModelInfo, type StreamChunk,
 } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-agent-default-model'
 import type {} from '@deepseek-ai/dsh-compaction'
@@ -61,75 +61,6 @@ export interface RouteProfile {
   readonly routes: readonly Route[]
 }
 
-const protectedArguments: Record<string, readonly string[]> = {
-  kin_background: ['title', 'task', 'wechat_query'],
-  kin_delegate: ['title', 'task', 'wechat_query'],
-  kin_work_tell: ['message'],
-  kin_note: ['text'],
-  kin_tell: ['text'],
-  kin_recall: ['about'],
-}
-
-function redactSensitiveFailure(failure: LlmFailure): LlmFailure {
-  const code = failure.code || 'ROUTE_FAILED'
-  const status = failure.status
-  if (code === 'ABORTED' || code === 'CONTEXT_WINDOW_EXCEEDED'
-    || code === 'INVALID_REPLY_ENVELOPE' || code === 'REPLY_NOTE_SAVE_FAILED') {
-    return failure
-  }
-  const tag = [status ? `HTTP ${status}` : '', code !== 'ROUTE_FAILED' ? code : ''].filter(Boolean).join(' · ')
-  return {
-    ...(status !== undefined ? { status } : {}),
-    code,
-    message: tag ? `敏感上下文请求失败（${tag}）` : '敏感上下文请求失败（上游报错）',
-  }
-}
-
-/** Rebuild deltas from the authoritative assembled blocks. Opaque replay data can repeat the entire answer. */
-async function* protectOutput(output: AsyncIterable<StreamChunk>, store: SensitiveRefStore,
-  sources: string[], sensitiveSourceIds: string[]): AsyncIterable<StreamChunk> {
-  const assembled = new BlockAssembler()
-  let terminal: Extract<StreamChunk, { type: 'finish' }> | undefined
-  for await (const chunk of output) {
-    assembled.push(chunk)
-    if (chunk.type === 'finish') terminal = chunk
-  }
-  if (!terminal) throw new Error('敏感回复未收到结束确认')
-  const { reason } = terminal
-  if (reason.kind === 'error' || reason.kind === 'aborted') {
-    yield { type: 'finish', reason: { kind: reason.kind, failure: redactSensitiveFailure(reason.failure) } }
-    return
-  }
-  for (const [index, original] of assembled.blocks().entries()) {
-    if (original.type === 'text' || original.type === 'reasoning') {
-      const text = original.text ? store.put(original.text, sources, original.type === 'text' ? 'reply' : 'reasoning', { sensitiveSourceIds }) : ''
-      yield { type: 'block-start', index, blockType: original.type }
-      yield { type: original.type === 'text' ? 'text-delta' : 'reasoning-delta', index, text }
-      yield { type: 'block-end', index, block: { type: original.type, text } }
-    } else if (original.type === 'tool-call') {
-      const { id, name } = original
-      let args = original.arguments
-      if (Object.hasOwn(protectedArguments, name)) {
-        let parsed: Record<string, unknown>
-        try { parsed = JSON.parse(args) } catch { throw new Error('敏感工具参数格式错误') }
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('敏感工具参数格式错误')
-        for (const field of protectedArguments[name]) {
-          const value = parsed[field]
-          if (value === undefined) continue
-          if (typeof value !== 'string') throw new Error('敏感工具参数类型错误')
-          if (value) parsed[field] = store.put(value, sources, name + '.' + field, { sensitiveSourceIds })
-        }
-        args = JSON.stringify(parsed)
-      }
-      yield { type: 'block-start', index, blockType: 'tool-call' }
-      yield { type: 'tool-call-delta', index, id, name, argumentsDelta: args }
-      yield { type: 'block-end', index, block: { type: 'tool-call', id, name, arguments: args } }
-    } else throw new Error('不支持的敏感输出类型')
-  }
-  if (assembled.usage) yield { type: 'usage', usage: assembled.usage }
-  yield { type: 'finish', reason: { kind: reason.kind } }
-}
-
 export interface MessageLink {
   owner?: boolean
   observation?: string
@@ -168,6 +99,15 @@ export class KinModel extends LlmAdapter {
         for (const id of link?.rests ?? []) ids.add(id)
       }
       if (source?.kind === 'second-opinion-followup') ids.add(source.messageId)
+    } else if (message.role === 'tool') {
+      const toolCallId = 'toolCallId' in message && typeof message.toolCallId === 'string' ? message.toolCallId : ''
+      for (const key of [toolCallId, message.id]) {
+        if (!key) continue
+        const link = this.messageLinks.get(key)
+        if (!link) continue
+        if (link.sourceId) ids.add(link.sourceId)
+        for (const id of link.rests ?? []) ids.add(id)
+      }
     }
     for (const id of this.store?.sourceIdsIn(message.content) ?? []) ids.add(id)
     return [...ids]
@@ -515,8 +455,7 @@ export class KinModel extends LlmAdapter {
             acceptedEmpty = empty
             checkLive()
             this.recordStepNote(target.id, hasNote)
-            this.recordSilentNote(target.sessionId, empty, empty && noteText && sensitiveSourceIds.length
-              ? store!.put(noteText, sources, 'silent-note', { sensitiveSourceIds }) : noteText)
+            this.recordSilentNote(target.sessionId, empty, noteText)
           },
           save: async (note, reply) => {
             if (attempt.signal.aborted || options.signal?.aborted) throw LlmError.fromFailure({ message: '回复已取消，未保存札记', code: 'ABORTED' })
@@ -531,8 +470,7 @@ export class KinModel extends LlmAdapter {
             if (saved.state !== 'saved') throw new Error('note not saved')
           },
         }) : source()
-        const safe = sensitiveSourceIds.length ? protectOutput(output, store!, sources, sensitiveSourceIds) : output
-        for await (const chunk of safe) {
+        for await (const chunk of output) {
           checkLive()
           if (chunk.type === 'finish') {
             finished = true
@@ -580,19 +518,6 @@ export class KinModel extends LlmAdapter {
         if (localAbort) {
           yield { type: 'finish', reason: { kind: 'aborted', failure: localAbort } }
           return
-        }
-        if (sensitiveSourceIds.length) {
-          const err = error as { code?: string; status?: number; message?: string }
-          const safeFailure = redactSensitiveFailure({
-            code: err.code ?? 'ROUTE_FAILED',
-            ...(typeof err.status === 'number' ? { status: err.status } : {}),
-            message: err.message ?? '',
-          })
-          this.ctx.logger?.('kin')?.warn(
-            'sensitive route failed on %s/%s (status=%s code=%s)',
-            route.provider, route.model, safeFailure.status ?? '-', safeFailure.code,
-          )
-          error = LlmError.fromFailure(safeFailure)
         }
         if (options.signal?.aborted) {
           failure = { code: 'ABORTED', message: (error as Error).message || '请求已取消' }

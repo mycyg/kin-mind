@@ -29,7 +29,7 @@ export const WORKER_PRESET = 'standard'
 const READ_ONLY_WORKSPACE_TOOLS = new Set(['read', 'read_image', 'glob', 'grep', 'web_search', 'web_fetch', 'structured_output'])
 const READ_WRITE_WORKSPACE_TOOLS = new Set([...READ_ONLY_WORKSPACE_TOOLS, 'write', 'edit'])
 const BASH_WORKSPACE_EXTRA_TOOLS = new Set([
-  'bash', 'skill', 'todo', 'todo_write', 'subagent', 'subagent_fork', 'subagent_control',
+  'bash', 'skill', 'load_workspace_dependencies', 'todo', 'todo_write', 'subagent', 'subagent_fork', 'subagent_control',
   'list_agents', 'send_message', 'wait_agent', 'list_subagent_models', 'present',
 ])
 const READ_PATH_TOOLS = new Set(['read', 'read_image', 'glob', 'grep'])
@@ -243,10 +243,12 @@ export function registerWechatQueryTool(agent: Agent, access: WeChatAccess, log?
       const signal = exec.signal ? AbortSignal.any([exec.signal, lifetime.signal]) : lifetime.signal
       try {
         const { stdout } = await execNode(process.execPath, argv, {
-          env: { KIN_WECHAT_URL: access.url, KIN_WECHAT_TOKEN: access.token }, signal,
+          env: { ELECTRON_RUN_AS_NODE: '1', KIN_WECHAT_URL: access.url, KIN_WECHAT_TOKEN: access.token }, signal,
         })
         if (signal.aborted || await access.isCurrent?.() === false) throw Error('微信授权已变更。')
-        return stdout.trimEnd()
+        const out = stdout.trimEnd()
+        if (!out) throw Error('微信查询没有返回结果。')
+        return out
       } catch (error) {
         // execFile.message includes the original search terms. Only log the CLI diagnostic.
         const failure = error as Error & { stderr?: string; code?: string | number }
@@ -528,6 +530,7 @@ export function helpers(host: Host, permit: Permit): Helpers {
       return { kind: 'deny', reason: `Workspace exploration allows only ${allowedList} tools (blocked ${exec.name}).` }
     }
     if (exec.name === 'structured_output' || exec.name === 'web_search' || exec.name === 'web_fetch' || exec.name === 'skill'
+      || exec.name === 'load_workspace_dependencies'
       || exec.name === 'todo' || exec.name === 'todo_write' || exec.name === 'subagent' || exec.name === 'subagent_fork'
       || exec.name === 'subagent_control' || exec.name === 'list_agents' || exec.name === 'send_message'
       || exec.name === 'wait_agent' || exec.name === 'list_subagent_models' || exec.name === 'present') {

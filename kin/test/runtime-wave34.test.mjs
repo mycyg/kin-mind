@@ -984,10 +984,10 @@ describe('Deferred replies and managed media after a deletion', () => {
     proceed.resolve()
     await tick
     assert.equal(messages.length, 1)
-    const ref = messages[0].content[0].text
-    assert.equal(messages[0].source.sections[0].text, ref)
-    assert.deepEqual(host.sensitiveRefs.get(ref).sourceIds, ['src_b', 'input-b', 'mem_b'])
-    assert.deepEqual(host.sensitiveRefs.get(ref).sensitiveSourceIds, [])
+    const text = messages[0].content[0].text
+    assert.ok(!text.includes('@kin-ref:'))
+    assert.equal(messages[0].source.sections[0].text, text)
+    assert.deepEqual(messages[0].source.rests, ['src_b', 'input-b', 'mem_b'])
     assert.deepEqual(calls.filter(x => x.action === 'chat-tool').map(x => x.args.arguments.request.desire_id), ['wish-b'])
     assert.deepEqual(host.load('replies.json'), [])
   })
@@ -1389,25 +1389,26 @@ describe('Deferred replies and managed media after a deletion', () => {
     assert.equal(existsSync(clip), false)
   })
 
-  it('keeps ordinary dependencies ordinary in mixed notes and nested deliveries, including after reopening', async () => {
+  it('keeps plaintext notes and deliveries while still resolving legacy @kin-ref records and withdrawing on erasure', async () => {
     const { host, dir } = fixture()
     const refs = host.sensitiveRefs
     refs.track(['src_sensitive'])
     const note = replyContextMod.noteText({
       text: 'note', source_ids: ['src_sensitive'], evidence_ids: ['mem_plain'],
     }, refs)
+    assert.equal(note, 'note')
+    const legacyRef = refs.put('legacy-secret', ['src_sensitive'], 'legacy', { sensitiveSourceIds: ['src_sensitive'] })
     const deliveries = new deliveriesMod.Deliveries(host, () => undefined, async () => {})
     const delivery = deliveries.open({ id: 'mixed', kind: 'reply', key: 'app', recipient: 'test', transport: 'app',
-      to: { chat: 'test', kind: 'direct' }, parts: [{ text: 'bubble ' + note }], sourceIds: ['src_plain'] })
+      to: { chat: 'test', kind: 'direct' }, parts: [{ text: 'bubble ' + legacyRef }], sourceIds: ['src_plain'] })
+    assert.equal(delivery.parts[0].text, 'bubble ' + legacyRef)
+    assert.deepEqual(new Set(delivery.sourceIds), new Set(['src_plain', 'src_sensitive']))
     const reopened = new SensitiveRefStore(dir)
+    assert.equal(reopened.resolveText(delivery.parts[0].text).text, 'bubble legacy-secret')
     assert.equal(reopened.isSensitive(['mem_plain', 'src_plain']), false)
-    assert.deepEqual(reopened.get(note).sensitiveSourceIds, ['src_sensitive'])
-    const mixed = reopened.get(delivery.parts[0].text)
-    assert.deepEqual(mixed.sensitiveSourceIds, ['src_sensitive'])
-    assert.deepEqual(new Set(mixed.sourceIds), new Set(['mem_plain', 'src_plain', 'src_sensitive']))
-    reopened.purgeBySources(['src_plain'])
-    assert.equal(reopened.get(delivery.parts[0].text), null)
-    assert.equal(reopened.get(note).text, 'note')
+    reopened.purgeBySources(['src_sensitive'])
+    assert.equal(reopened.get(legacyRef), null)
+    assert.equal(reopened.resolveText(delivery.parts[0].text).hadErased, true)
   })
 })
 
