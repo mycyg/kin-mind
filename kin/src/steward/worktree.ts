@@ -94,7 +94,22 @@ export function assertSafeWorktreeGitSemantics(target: GitTarget | string) {
   requireThat(entries.every(e => /^100(644|755) blob /.test(e)), unsupported)
   requireThat(!fields(git(t, ['ls-files', '-v', '-z'])).some(e => /^[a-zS] /.test(e)), unsafe)
   requireThat(!fields(git(t, ['ls-files', '--stage', '-z'])).some(e => /^(?:160000|120000) /.test(e)), unsupported)
-  requireThat(!line(t, ['config', '--get-regexp', '^filter\\.'], true) &&
+  const localFilters = line(t, ['config', '--local', '--get-regexp', '^filter\\.'], true)
+  const allFilters = line(t, ['config', '--get-regexp', '^filter\\.'], true)
+    .split('\n').filter(Boolean)
+  const nonLfsFilters = allFilters.filter(entry => !/^filter\.lfs\./i.test(entry))
+  // A system/global `filter.lfs.*` driver (e.g. GitHub Actions ubuntu-latest or `git lfs install`)
+  // is inert unless the repository itself enables a filter in `.gitattributes` or `info/attributes`.
+  let lfsAttrDeclared = false
+  if (allFilters.length > nonLfsFilters.length) {
+    for (const file of [join(t.root, '.gitattributes'), join(t.gitDir, 'info', 'attributes')]) {
+      const s = stat(file)
+      if (s?.isFile() && /\bfilter\s*=\s*\S+/i.test(readFileSync(file, 'utf8'))) lfsAttrDeclared = true
+    }
+    const headAttrs = invoke(t, ['show', `${baseHeadSha}:.gitattributes`])
+    if (headAttrs.status === 0 && /\bfilter\s*=\s*\S+/i.test(decode(headAttrs.stdout))) lfsAttrDeclared = true
+  }
+  requireThat(!localFilters && !nonLfsFilters.length && !lfsAttrDeclared &&
     /^(?:|false|no|off|0)$/i.test(config('core.autocrlf')) && config('core.eol') !== 'crlf', transform)
   const paths = git(t, ['ls-tree', '-r', '--name-only', '-z', 'HEAD'])
   for (const source of [[], ['--source=' + baseHeadSha]]) {

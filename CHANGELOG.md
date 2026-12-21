@@ -8,8 +8,9 @@
   - Broaden Kin's autonomous exploration and idle-review guidance across own hobbies/play (kept primary so Kin stays playful rather than turning into a work-only bot), caring about life/companions, mining chat/WeChat clues, and inspecting whitelisted workspace files with mandatory bidirectional File ↔ Chat Context cross-checking.
   - Wire `wechat_archive_enabled` end-to-end (`index.ts` / `heartbeat.ts` / `explore.ts` → `host.py` → `exploration.py` / `dsh_executor.py`), allow `computer` exploration when authorized WeChat archive is active even without workspace roots, and add optional `Findings.actionable_work` (registered in `erasure.TEXT_KEYS` for full source erasure) to bridge discovered work clues into autonomous `create` plans.
   - Fix `explore.ts` `allowWrite` wiring with deterministic copy-only `noOverwriteRoots` enforcement across `write`, `edit`, and `bash` in `helpers.ts`: creating new copy files (e.g. `*_Kin整理.md`) is allowed when `allowWrite` is enabled, while overwriting, editing, or deleting any existing original file is strictly blocked.
-- **Adjacent pipeline reliability** (`kin/src/steward/create.ts`, `kin/src/health/checks.ts`, `kin/src/channels/feishu.ts`):
+- **Adjacent pipeline reliability & Ubuntu CI worktree fix** (`kin/src/steward/{create,worktree}.ts`, `kin/src/health/checks.ts`, `kin/src/channels/feishu.ts`, `kin/test/orchestrator.test.mjs`):
   - Suppress benign `execution-outcome-final` race noise on `plan-interrupt` after `plan-result` settles, register `'wechat-sync': '微信工作同步'` with tailored remediation guidance in `health/checks.ts`, and add one short-backoff retry for transient network failures during Feishu `catchUp()`.
+  - Allow inert system/global `filter.lfs.*` driver entries (such as GitHub Actions `ubuntu-latest` `/etc/gitconfig` or `git lfs install`) during `assertSafeWorktreeGitSemantics` when the repository itself defines no local `filter.*` and no `filter=` attributes in `.gitattributes` or `.git/info/attributes`, fixing all 9 Linux CI failures in `orchestrator.test.mjs`.
 
 ## 2026-12-21 — Preflight Token Budget Fix, Completed Task Follow-Up, and v2 Unified-Tonal UI Polish
 
