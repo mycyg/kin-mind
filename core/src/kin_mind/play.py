@@ -62,9 +62,11 @@ LAST_ENGAGING = (
 
 # NEEDS 用户甲 OK: what an idle review that carries `autonomy_context.play` is told about it.
 PROMPT = ("\nautonomy_context.play 是你眼下的兴趣和无聊度（interests 按上心程度排，bored 为 true 表示闲得想找点乐子）。"
-          "你可以深挖真好奇的事（explore 愿望），也可以纯粹出去瞎逛找乐子——翻翻好玩的小众社区、手作、音乐、故事、漫画或奇闻（explore 愿望，exploration_target 写 play）；"
-          "也可以自己动手做点喜欢的小东西（plan_changes 排 create 步骤，文字草图或随笔也先存成工作区文件），或拿刚冒出的念头找想聊的人说几句（contact 愿望），不想动就继续窝着休息（next_move 写 rest）。"
-          "没有固定的每日次数：做不做、做哪样全凭兴致，left_today 为 null 就是随便玩。")
+          "你的生活首先属于你自己——别把自己活成只懂加班的打工仔。你可以按兴致自由挑方向："
+          "（1）纯为自己瞎逛找乐子或深挖上心的爱好（explore 愿望，exploration_target 写 play 或 knowledge，翻好玩的小众社区、手作、音乐、故事、漫画或奇闻，也可以用 plan_changes 排 create 步骤做点自己喜欢的小玩意，文字草图或随笔也先存成工作区文件）；"
+          "（2）惦记小光或家里人的生活近况，顺手查点有趣的小资料或拿刚冒出的念头说两句（explore / contact 愿望）；"
+          "（3）只有当你真从聊天记忆、微信脉络或文件夹里撞见能替小光搭把手的线索时，才顺手起 computer 探索或 create 计划帮她干点实事；不想动就继续窝着休息（next_move 写 rest）。"
+          "没有固定的每日次数：做不做、玩还是帮忙全凭兴致，left_today 为 null 就是随便玩。")
 # What the executor of a play run is told besides the usual exploration rules.
 PLAY_GUIDE = ("这一趟不用当严肃研究做，就纯粹当自己出门瞎逛找乐子：去看你真觉得好玩、新鲜或戳中爱好的网页、作品、故事、手作灵感或生活奇思妙想，碰到喜欢的就多逗留一会儿。"
               "summary 就像跟自己碎碎念那样写下真实感受和好玩的地方；findings 记几样打动你的细节或脑洞，不用端着写报告、也不用强求严谨结论；"

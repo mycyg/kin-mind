@@ -29,7 +29,7 @@ const RESTART_TODO = '在 DSH 的插件页把 KIN 关掉再打开'
 /** Her heartbeat's lanes as her page says them; a lane another module adds is shown by its own name. */
 export const LANE_NAMES: Record<string, string> = {
   review: '静下来想事情', daily: '每日复盘', enrichment: '整理记忆', preparation: '预热回忆', exploration: '出门探索', creation: '做东西',
-  contact: '主动联系', deliveries: '核对送达', others: '替别人想事情', replies: '接回晚点的回复',
+  contact: '主动联系', deliveries: '核对送达', others: '替别人想事情', replies: '接回晚点的回复', 'wechat-sync': '微信工作同步',
 }
 const laneName = (lane: string) => LANE_NAMES[lane] ?? lane
 
@@ -240,7 +240,9 @@ function rounds(heartbeat: Heartbeat): Finding[] {
     if ((beat?.failures ?? 0) < 3) continue
     found.push({
       key: 'lane:' + lane, level: 'error', title: `「${laneName(lane)}」连续 ${beat!.failures} 次没做成`, detail: beat!.reason,
-      todo: '多半是做事线接不上模型；DSH 日志里有每次的原因',
+      todo: lane === 'wechat-sync'
+        ? '检查微信数据库路径、解密密钥或数据源状态，再在设置的「微信工作上下文」点「立即同步」'
+        : '多半是做事线接不上模型；DSH 日志里有每次的原因',
     })
   }
   for (const [lane, since] of heartbeat.rounds) {

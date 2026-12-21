@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import {
   api, extractClientKinRefs, useApi, useSensitiveRefs, type FsListData, type OrchestratorConfigData,
   type SpecialistProfile, type WorkRoomMessage, type WorkRoomResponse, type WorkSummary,
@@ -93,6 +93,7 @@ function Standalone(props: StudioProps) {
 function Studio({ session, onSelect, onOpenSettings, onRefresh, warmth = .5 }: StudioProps & { session: StudioSession }) {
   const config = useApi<OrchestratorConfigData>('api/kin/orchestrator/config', 30_000)
   const { filter: [filter, setFilter], limit: [limit, setLimit], positions, railTop } = session
+  const [filterInstant, setFilterInstant] = useState(false)
   // Refetch the whole visible prefix. Changes in server priority cannot strand duplicates between pages.
   const route = `api/kin/work?scope=all&state=${filter}&limit=${limit}&offset=0`
   const list = useApi<WorkSummary>(route, 4_000)
@@ -184,10 +185,13 @@ function Studio({ session, onSelect, onOpenSettings, onRefresh, warmth = .5 }: S
           {config.error && <button className="ks-btn" onClick={() => void config.reload()}>读取设置失败，重试</button>}
           {config.data && !config.data.swarmEnabled && <button className="ks-btn" onClick={onOpenSettings}>设置 → 模型与权限</button>}
           <button className="ks-btn ks-primary" onClick={() => select()}>＋ 新建任务</button>
-          <div className="ks-filters" role="group" aria-label="筛选任务">
+          <div className="ks-filters" role="group" aria-label="筛选任务" data-instant={filterInstant ? '' : undefined}
+            style={{ '--ks-filter-i': Math.max(0, (Object.keys(filters) as Filter[]).indexOf(filter)) } as CSSProperties}>
+            <span className="ks-filter-thumb" aria-hidden="true" />
             {(Object.keys(filters) as Filter[]).map(key => <button key={key} aria-pressed={key === filter}
-              onClick={() => {
+              onClick={e => {
                 if (filter === key) return
+                setFilterInstant(e.detail === 0)
                 setFilter(key)
                 setLimit(30)
                 railTop.current = 0
@@ -273,14 +277,14 @@ function DockStack({ items, selected, priority, select }: {
   const pending = [...rows.values()].filter(i => i.awaitingAdjustment || i.adjustment || i.pendingApprovalCount || cardsFor(i).length)
   const { resolve } = useSensitiveRefs([...rows.values()].map(i => i.labelRef ?? i.label))
   return <div className="ks-dock-stack">
-    <section className="ks-dock-card" aria-label="当前进展">
-      <strong>当前进展</strong>
+    <section className="ks-dock-card" aria-label="当前进展" data-live={active?.state === 'running' ? '' : undefined}>
+      <strong>{active?.state === 'running' && <span className="ks-live-dot" aria-hidden="true" />}当前进展</strong>
       {active ? <button onClick={() => select(active.id)}>
         <b>{resolve(active.labelRef ?? active.label)}</b>
         <Progress item={active} />
       </button> : <span>暂无任务</span>}
     </section>
-    <section className="ks-dock-card" aria-label="需处理的事项">
+    <section className="ks-dock-card" aria-label="需处理的事项" data-pending={pending.length ? '' : undefined}>
       <strong>需处理 · {pending.length} 项任务</strong>
       {pending.length ? pending.map(row => {
         const labels: string[] = cardsFor(row).map(a => a.kind === 'question' ? '提问' : a.gate ? '门禁审批' : '审批')
@@ -508,6 +512,7 @@ function Room({ item, config, warmth, positions, session, error }: {
   const [stopError, setStopError] = useState<string>()
   const [details, setDetails] = useState(false)
   const [preview, setPreview] = useState<string>()
+  const [scrolled, setScrolled] = useState(false)
   useEffect(() => { setPreview(undefined) }, [generation, concealed])
   const folder = workFolder(item)
   const allowed = item.swarm && !item.tainted && !concealed
@@ -531,7 +536,7 @@ function Room({ item, config, warmth, positions, session, error }: {
   const note = item.blind ? statusOf(item) : item.state === 'running' ? item.progress : item.resultRef ?? item.result
   const running = item.state === 'running'
   return <div className="ks-room">
-    <header className="ks-head">
+    <header className="ks-head" data-scrolled={scrolled ? '' : undefined}>
       <div className="ks-row">
         <h2 title={resolve(item.labelRef ?? item.label)}>{resolve(item.labelRef ?? item.label)}</h2>
         {!concealed && <button className="ks-btn" onClick={() => setPreview('')}>产物 {files.length}</button>}
@@ -576,7 +581,7 @@ function Room({ item, config, warmth, positions, session, error }: {
       </>}
       <button className="ks-btn ks-primary" onClick={() => reload(true)}>刷新</button>
     </Dialog>}
-    <Feed id={id} profiles={config?.specialists ?? []} positions={positions} messages={messages} resolve={resolve} warmth={warmth}>
+    <Feed id={id} profiles={config?.specialists ?? []} positions={positions} messages={messages} resolve={resolve} warmth={warmth} onScrolled={setScrolled}>
       {note && !messages.some(m => m.message === note) && <RichText text={resolve(note)} />}
       {!concealed && !room.data && item.swarm && !room.error && <p className="ks-muted">正在读取任务群…</p>}
       {!messages.length && !note && !active.length && !room.error && (room.data || !item.swarm) && <p className="ks-muted">还没有消息</p>}
@@ -588,7 +593,7 @@ function Room({ item, config, warmth, positions, session, error }: {
       {!concealed && !!files.length && <Files files={files} id={id} open={setPreview} />}
     </Feed>
     {!withdrawn && <Approval item={item} asks={asks} session={session} refresh={reload} resolve={resolve} openSeats={() => setDetails(true)} />}
-    {(item.swarm || running) && !concealed && <Composer item={item} experts={allowed} profiles={config?.specialists ?? []} warmth={warmth} session={session} refresh={reload} />}
+    {!concealed && <Composer item={item} experts={allowed} profiles={config?.specialists ?? []} warmth={warmth} session={session} refresh={reload} />}
     {!concealed && preview !== undefined && <Dialog panel title={preview ? '产物预览' : '任务产物'} close={() => setPreview(undefined)}>
       {preview && <button className="ks-btn" onClick={() => setPreview('')}>← 全部产物</button>}
       {preview ? <Artifact key={JSON.stringify([generation, preview, artifact?.size, artifact?.mtimeMs])} file={artifact} files={files} id={id} />
@@ -603,6 +608,13 @@ type SeatRequest = {
   configVersion: number; mode: ApprovalMode; requestId: string
 }
 type SeatDraft = { mode?: ApprovalMode; attempt?: SeatRequest; pending?: boolean; error?: string; receipt?: SeatState }
+
+const seatTiers: { value: ApprovalMode; short: string }[] = [
+  { value: 'yolo', short: '全权' },
+  { value: 'auto', short: '自动' },
+  { value: 'kin-approve', short: 'Kin' },
+  { value: 'human-approve', short: '人工' },
+]
 
 function Seat({ item, seat, session, refresh }: {
   item: WorkItem; seat: SeatState; session: StudioSession; refresh: (includeConfig?: boolean) => void
@@ -636,8 +648,13 @@ function Seat({ item, seat, session, refresh }: {
     <strong>{nameOf(specialistId)} · {rolesHere?.join('、') || '未派发'}</strong>
     <span>当前 · {approvals[seat.mode]}</span>
     {item.state === 'running' && configVersion !== undefined && <>
-      <div className="ks-row">
-        <select aria-label={nameOf(specialistId) + ' 席位权限'} value={mode} disabled={draft.pending}
+      <div className="ks-row ks-seat-controls">
+        <div className="ks-seat-tiers" role="group" aria-label={nameOf(specialistId) + ' 权限档位'}>
+          {seatTiers.map(tier => <button key={tier.value} type="button" title={approvals[tier.value]}
+            aria-pressed={mode === tier.value} disabled={draft.pending}
+            onClick={() => update({ mode: tier.value })}>{tier.short}</button>)}
+        </div>
+        <select className="ks-seat-select-sr" aria-label={nameOf(specialistId) + ' 席位权限'} value={mode} disabled={draft.pending}
           onChange={e => update({ mode: e.target.value as ApprovalMode })}>
           {Object.entries(approvals).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
         </select>
@@ -721,13 +738,33 @@ function Timeline({ item, messages, resolve }: { item: WorkItem; messages: WorkR
   </>
 }
 
-function groups(messages: WorkRoomMessage[]) {
-  const result: WorkRoomMessage[][] = []
+type FeedGroup =
+  | { kind: 'status'; items: WorkRoomMessage[] }
+  | { kind: 'blind'; batchId: string; items: WorkRoomMessage[] }
+  | { kind: 'single'; items: [WorkRoomMessage] }
+
+const seatOutcomeText: Record<string, string> = {
+  failed: '执行失败', timeout: '已超时', aborted: '已中止',
+}
+
+function groups(messages: WorkRoomMessage[]): FeedGroup[] {
+  const result: FeedGroup[] = []
   for (const message of messages) {
     const last = result.at(-1)
-    if (last && message.kind === 'status' && !message.approval && last[0].kind === 'status' && !last[0].approval
-      && message.timestamp && !separator(last.at(-1), message)) last.push(message)
-    else result.push([message])
+    if (last?.kind === 'status' && message.kind === 'status' && !message.approval
+      && message.timestamp && !separator(last.items.at(-1), message)) {
+      last.items.push(message)
+    } else if (message.kind === 'status' && !message.approval) {
+      result.push({ kind: 'status', items: [message] })
+    } else if (message.kind === 'speech' && !message.approval && message.batchId) {
+      if (last?.kind === 'blind' && last.batchId === message.batchId && !separator(last.items.at(-1), message)) {
+        last.items.push(message)
+      } else {
+        result.push({ kind: 'blind', batchId: message.batchId, items: [message] })
+      }
+    } else {
+      result.push({ kind: 'single', items: [message] })
+    }
   }
   return result
 }
@@ -738,14 +775,16 @@ function separator(prev: WorkRoomMessage | undefined, event: WorkRoomMessage) {
     prev?.generation !== event.generation ? `第 ${event.generation} 轮` : ''].filter(Boolean).join(' · ')
 }
 
-function Feed({ id, profiles, messages, positions, resolve, warmth, children }: {
+function Feed({ id, profiles, messages, positions, resolve, warmth, onScrolled, children }: {
   profiles: SpecialistProfile[]
-  id: string; messages: WorkRoomMessage[]; positions: Map<string, Position>; resolve: Resolve; warmth: number; children: ReactNode
+  id: string; messages: WorkRoomMessage[]; positions: Map<string, Position>; resolve: Resolve; warmth: number
+  onScrolled?: (scrolled: boolean) => void; children: ReactNode
 }) {
   const scroll = useRef<HTMLDivElement>(null)
   const content = useRef<HTMLDivElement>(null)
   const pos = useRef(positions.get(id) ?? { top: 0, pinned: true, seen: 0 })
   const [unread, setUnread] = useState(0)
+  const [stackedBatches, setStackedBatches] = useState<Record<string, boolean>>({})
   const latest = messages.at(-1)?.seq ?? 0
   const restored = useRef(false)
   const follow = () => {
@@ -754,6 +793,7 @@ function Feed({ id, profiles, messages, positions, resolve, warmth, children }: 
     if (pos.current.pinned) el.scrollTop = el.scrollHeight
     else if (!restored.current && latest) el.scrollTop = pos.current.top
     if (latest) restored.current = true
+    onScrolled?.(el.scrollTop > 4)
   }
   useLayoutEffect(() => {
     positions.set(id, pos.current)
@@ -774,7 +814,10 @@ function Feed({ id, profiles, messages, positions, resolve, warmth, children }: 
     if (log) log.open = true
     node.scrollIntoView({ block: 'center' })
     const viewport = scroll.current
-    if (viewport) pos.current.pinned = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 12
+    if (viewport) {
+      pos.current.pinned = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 12
+      onScrolled?.(viewport.scrollTop > 4)
+    }
     node.classList.remove('ks-highlight')
     void node.offsetWidth
     node.classList.add('ks-highlight')
@@ -789,6 +832,7 @@ function Feed({ id, profiles, messages, positions, resolve, warmth, children }: 
         const pinned = el.scrollHeight - el.scrollTop - el.clientHeight < 12
         pos.current.top = el.scrollTop
         pos.current.pinned = pinned
+        onScrolled?.(el.scrollTop > 4)
         if (pinned) {
           pos.current.seen = latest
           setUnread(0)
@@ -803,22 +847,61 @@ function Feed({ id, profiles, messages, positions, resolve, warmth, children }: 
           pos.current.pinned = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 12
         })
       }}>
-        {rows.map(([event, ...rest], index) => {
-          const prev = rows[index - 1]?.at(-1)
+        {rows.map((group, index) => {
+          const event = group.items[0]
+          const prev = rows[index - 1]?.items.at(-1)
           const line = separator(prev, event)
+          if (group.kind === 'blind' && group.items.length >= 2) {
+            const stacked = !!stackedBatches[group.batchId]
+            return <Fragment key={event.seq}>
+              {line && <div className="ks-divider">{line}</div>}
+              <section className="ks-blind-group" aria-label="独立盲评对比" data-stacked={stacked ? '' : undefined}>
+                <header className="ks-blind-head">
+                  <strong>各想各的 · 独立盲评 {group.items.length} 席</strong>
+                  <button type="button" className="ks-btn ks-blind-toggle"
+                    onClick={() => setStackedBatches(cur => ({ ...cur, [group.batchId]: !cur[group.batchId] }))}>
+                    {stacked ? '切为并排对比' : '切为流式展开'}
+                  </button>
+                </header>
+                <div className="ks-blind-cards">
+                  {group.items.map(m => {
+                    const who = m.specialistId
+                    const profile = profiles.find(p => p.id === who)
+                    const from = who === 'owner' ? 'owner' : ['master', 'kin', 'kin-approver'].includes(who) ? 'kin' : 'specialist'
+                    const outcome = m.seatOutcome && m.seatOutcome !== 'ok' ? seatOutcomeText[m.seatOutcome] : undefined
+                    return <article key={m.seq} className="kin-room-message ks-blind-card" data-seq={m.seq}
+                      data-from={from} data-brand={from === 'specialist' ? detectBrand(profile ?? who) : undefined}>
+                      <div className="ks-body" title={`第 ${m.generation} 轮 · #${m.seq}`}>
+                        <header>
+                          {from === 'kin' ? <Orb size={20} warmth={warmth} />
+                            : from === 'owner' ? <span className="ks-avatar ks-owner ks-owner-sm" aria-hidden="true">你</span>
+                            : <SpecialistLogo className="ks-avatar" id={who} backend={profile?.backend} model={profile?.model} size={20} />}
+                          <strong>{nameOf(who)}</strong>
+                          {outcome && <span className="ks-blind-outcome">{outcome}</span>}
+                          {m.timestamp != null && <time>{clock(m.timestamp)}</time>}
+                        </header>
+                        <RichText text={resolve(m.message)} />
+                      </div>
+                    </article>
+                  })}
+                </div>
+              </section>
+            </Fragment>
+          }
           const speaker = event.specialistId
           const name = nameOf(speaker)
           const profile = profiles.find(p => p.id === speaker)
           const from = speaker === 'owner' ? 'owner' : ['master', 'kin', 'kin-approver'].includes(speaker) ? 'kin' : 'specialist'
           const receipt = event.approval
           const source = event.source_seq == null ? undefined : bySeq.get(event.source_seq)
-          const combined = !!event.timestamp && !line && prev?.specialistId === speaker && prev.kind !== 'status' && event.kind !== 'status'
+          const prevWasBlind = rows[index - 1]?.kind === 'blind' && (rows[index - 1]?.items.length ?? 0) >= 2
+          const combined = !!event.timestamp && !line && !prevWasBlind && prev?.specialistId === speaker && prev.kind !== 'status' && event.kind !== 'status'
           const text = resolve(event.message)
           return <Fragment key={event.seq}>
             {line && <div className="ks-divider">{line}</div>}
-            {rest.length ? <details className="ks-log">
-              <summary>执行记录 · {rest.length + 1} 条</summary>
-              {[event, ...rest].map(m => <p key={m.seq} data-seq={m.seq}>{nameOf(m.specialistId)} · {resolve(m.message)}</p>)}
+            {group.kind === 'status' && group.items.length > 1 ? <details className="ks-log">
+              <summary>执行记录 · {group.items.length} 条</summary>
+              {group.items.map(m => <p key={m.seq} data-seq={m.seq}>{nameOf(m.specialistId)} · {resolve(m.message)}</p>)}
             </details> : receipt && text !== '（内容已撤回）' ? (
               <div className="ks-action" data-seq={event.seq}>
                 {receipt.reviewer === 'kin-approver' ? 'Kin' : '你'}
@@ -1062,7 +1145,8 @@ function Composer({ item, experts, profiles, warmth, session, refresh }: {
         <div className="ks-row">
           {!!recipients.length && <button className="ks-btn" disabled={busy} aria-label="选择收件人" aria-expanded={open}
             onClick={() => { setAnchor(open ? undefined : -1); setIndex(0); box.current?.focus() }}>@</button>}
-          <textarea ref={box} value={draft.message} rows={1} aria-label="补充要求" placeholder="补充要求…" disabled={busy}
+          <textarea ref={box} value={draft.message} rows={1} aria-label="补充要求"
+            placeholder={!running && !item.swarm ? '任务已完成，输入新想法继续下一轮…' : '补充要求…'} disabled={busy}
             aria-controls={open ? 'ks-mentions' : undefined} aria-activedescendant={open ? `ks-option-${selected}` : undefined}
             onCompositionStart={() => { composing.current = true; setAnchor(undefined) }}
             onCompositionEnd={() => { composing.current = false }}
@@ -1094,10 +1178,10 @@ function Composer({ item, experts, profiles, warmth, session, refresh }: {
       {error && <p className="ks-danger" role="alert">{error}</p>}
       <div className="ks-row ks-start">
         <span role="status" className={invalidTarget ? 'ks-danger' : undefined}>
-          {invalidTarget ? '这位专家已不可用，请移除收件人。' : item.swarm ? hint : '给帮手捎句话'}
+          {invalidTarget ? '这位专家已不可用，请移除收件人。' : item.swarm ? hint : running ? '给帮手捎句话' : '将沿用原工作区和产物继续新一轮对话。'}
         </span>
         <button className="ks-btn ks-primary" disabled={disabled} onClick={send}>
-          {busy ? '发送中…' : human ? '授权并发送' : item.swarm ? '开始下一轮' : '发送'}
+          {busy ? '发送中…' : human ? '授权并发送' : item.swarm ? '开始下一轮' : running ? '发送' : '继续下一轮'}
         </button>
       </div>
     </div>

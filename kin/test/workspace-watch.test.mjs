@@ -12,21 +12,25 @@ const outDir = join(tempRoot, 'dist')
 
 let watchMod
 let helpersMod
+let checksMod
 
 before(async () => {
   await build({
     entryPoints: [
       join(kinRoot, 'src/steward/workspace-watch.ts'),
       join(kinRoot, 'src/steward/helpers.ts'),
+      join(kinRoot, 'src/health/checks.ts'),
     ],
     outdir: outDir,
+    outbase: join(kinRoot, 'src'),
     format: 'esm',
     platform: 'node',
     bundle: true,
     packages: 'external',
   })
-  watchMod = await import(pathToFileURL(join(outDir, 'workspace-watch.js')).href)
-  helpersMod = await import(pathToFileURL(join(outDir, 'helpers.js')).href)
+  watchMod = await import(pathToFileURL(join(outDir, 'steward', 'workspace-watch.js')).href)
+  helpersMod = await import(pathToFileURL(join(outDir, 'steward', 'helpers.js')).href)
+  checksMod = await import(pathToFileURL(join(outDir, 'health', 'checks.js')).href)
 })
 
 after(() => {
@@ -203,5 +207,31 @@ describe('workspace-watch read-only scanner & path guard', () => {
     assert.equal(rwRun.fileReads.length, 1)
     assert.equal(rwRun.fileReads[0].tool, 'write')
     assert.ok(rwRun.fileReads[0].path.endsWith(join('kin-notes', 'note.md')))
+
+    // 3) Copy-only mode (noOverwriteRoots): creating NEW copy files is allowed, while editing/overwriting/deleting existing originals is strictly denied
+    childSessionId = 'child-3'
+    const existingOriginal = join(root, 'a.md')
+    writeFileSync(existingOriginal, '# original owner doc\n')
+    const newCopy = join(root, 'a_Kin整理.md')
+    const copyPromise = runHelper({
+      label: 'copy-only', prompt: 'test', cwd: helperCwd, timeoutMs: 5000,
+      signal: new AbortController().signal, readOnlyRoots: [root], writableDirs: [helperCwd, root],
+      noOverwriteRoots: [root], allowBash: true,
+    })
+    await new Promise((r) => setImmediate(r))
+    const copyAgent = { session: { id: childSessionId, header: { parentSession: 'own-sess' } } }
+    assert.equal((await preExecHook({ name: 'write', arguments: { file_path: newCopy }, agent: copyAgent }, async () => ({ kind: 'allow' }))).kind, 'allow')
+    assert.equal((await preExecHook({ name: 'write', arguments: { file_path: existingOriginal }, agent: copyAgent }, async () => ({ kind: 'allow' }))).kind, 'deny')
+    assert.equal((await preExecHook({ name: 'edit', arguments: { file_path: existingOriginal }, agent: copyAgent }, async () => ({ kind: 'allow' }))).kind, 'deny')
+    assert.equal((await preExecHook({ name: 'bash', arguments: { command: `rm ${existingOriginal}` }, agent: copyAgent }, async () => ({ kind: 'allow' }))).kind, 'deny')
+    assert.equal((await preExecHook({ name: 'bash', arguments: { command: `sed -i '' 's/a/b/' ${existingOriginal}` }, agent: copyAgent }, async () => ({ kind: 'allow' }))).kind, 'deny')
+    assert.equal((await preExecHook({ name: 'bash', arguments: { command: `echo hi > ${existingOriginal}` }, agent: copyAgent }, async () => ({ kind: 'allow' }))).kind, 'deny')
+    assert.equal((await preExecHook({ name: 'bash', arguments: { command: `python3 -c "print(open('${existingOriginal}').read())"` }, agent: copyAgent }, async () => ({ kind: 'allow' }))).kind, 'allow')
+    onRunActive({ stopReason: 'completed', output: [] })
+    await copyPromise
+  })
+
+  it('maps wechat-sync lane name and surfaces persistent sync failures in health checks', () => {
+    assert.equal(checksMod.LANE_NAMES['wechat-sync'], '微信工作同步')
   })
 })

@@ -19,7 +19,7 @@ import type { Host } from '../index.js'
 import type { WeChatAccess, WeChatReadReceipt } from '../wechat-archive/index.js'
 import { PROVIDER } from '../models.js'
 import { applySwarmPermission, cordisService, preExecuteWorkCommand, withToolsService } from './backends.js'
-import { filterSystemPromptSections, guardedPath, validateReadImagePath, workSearchFiles, type ExecutionBoundary } from './workspace.js'
+import { canonicalPath, filterSystemPromptSections, guardedPath, validateReadImagePath, workSearchFiles, type ExecutionBoundary } from './workspace.js'
 import type { Permit } from './permission.js'
 import { expandRootPath, isSafeReadablePath } from './workspace-watch.js'
 
@@ -39,11 +39,12 @@ const PATH_ARG_KEYS = ['path', 'file_path', 'filePath', 'dir', 'directory', 'roo
 
 const PROTECTED_BASH_RE = /(?:~\/\.ssh|\/\.ssh\b|Keychains|kin-bridge\.env|channels\.json|models\.json|mind-config\.json|mcp-bridges\.json|wechat-archive\.json|wechat-archive\.sqlite3?|wechat-shadow|wechat-vectors|memory\.sqlite3|eventmem\.sqlite3|db_storage)/i
 const DESTRUCTIVE_BASH_CMD_RE = /(?:^|[;&|\n])\s*(?:sudo\s+)?(?:rm|unlink|shred|rmdir|mv)\b/i
+const INPLACE_OVERWRITE_BASH_RE = /(?:^|[;&|\n])\s*(?:sed\s+-i\b|perl\s+-[^\s]*i\b|truncate\b)|(?:^|[^0-9>])>(?!>)\s*|(?:\|\s*tee\s+(?!-a\b))/i
 
 /** Extract candidate absolute or `~/` file paths from a bash command string. */
 export function extractBashPaths(command: string): string[] {
   const found = new Set<string>()
-  const pattern = /"((?:\/|~\/)[^"\n]+)"|'((?:\/|~\/)[^'\n]+)'|(?<=[\s=:(,])((?:\/|~\/)[^\s"'`;&|<>()]+)/g
+  const pattern = /"((?:\/|~\/)[^"\n]+)"|'((?:\/|~\/)[^'\n]+)'|(?<=[\s=:(,>])((?:\/|~\/)[^\s"'`;&|<>()]+)/g
   for (const match of command.matchAll(pattern)) {
     const raw = (match[1] ?? match[2] ?? match[3] ?? '').trim().replace(/[.,;:]+$/, '')
     if (raw.length > 1) found.add(raw)
@@ -51,40 +52,57 @@ export function extractBashPaths(command: string): string[] {
   return [...found]
 }
 
-/** Deterministic guard for bash commands inside scoped helpers: blocks runtime DB/secrets and destructive ops on owner roots. */
+/** Deterministic guard for bash commands inside scoped helpers: blocks runtime DB/secrets and destructive/overwrite ops on owner roots. */
 export function checkSafeBashCommand(
   command: string,
-  opts: { dataDir: string; readOnlyRoots: readonly string[]; writableDirs: readonly string[] },
+  opts: {
+    dataDir: string
+    readOnlyRoots: readonly string[]
+    writableDirs: readonly string[]
+    noOverwriteRoots?: readonly string[]
+  },
 ): { ok: boolean; reason?: string } {
   if (!command.trim()) return { ok: true }
   if (PROTECTED_BASH_RE.test(command)) {
     return { ok: false, reason: 'protected-runtime-or-credential-path-blocked' }
   }
-  const dataRoot = resolve(opts.dataDir)
-  const writableResolved = opts.writableDirs.map((d) => resolve(expandRootPath(d)))
-  const readOnlyResolved = opts.readOnlyRoots.map((d) => resolve(expandRootPath(d)))
-  const home = resolve(homedir())
+  const norm = (p: string) => canonicalPath(expandRootPath(p))
+  const dataRoot = norm(opts.dataDir)
+  const writableResolved = opts.writableDirs.map(norm)
+  const readOnlyResolved = opts.readOnlyRoots.map(norm)
+  const noOverwriteResolved = (opts.noOverwriteRoots ?? []).map(norm)
+  const home = norm(homedir())
   const paths = extractBashPaths(command)
   const isInside = (target: string, base: string) => target === base || target.startsWith(base + sep)
 
   for (const raw of paths) {
-    const abs = resolve(expandRootPath(raw))
+    const abs = norm(raw)
     if (isInside(abs, dataRoot) && !writableResolved.some((w) => isInside(abs, w))) {
       return { ok: false, reason: 'protected-runtime-directory-blocked' }
     }
   }
 
   if (DESTRUCTIVE_BASH_CMD_RE.test(command)) {
-    // Reject bare destructive commands targeting home or cwd parent, or any path inside readOnlyRoots.
+    // Reject bare destructive commands targeting home or cwd parent, or any path inside readOnlyRoots / noOverwriteRoots.
     if (/\brm\s+-[^\s]*r[^\s]*f|\brm\s+-[^\s]*f[^\s]*r/i.test(command)) {
       const touchesHomeOrDot = /(?:^|\s)(?:~\/?|\/|\.\.?\/?)(?:\s|$|[;&|])/.test(command)
       if (touchesHomeOrDot) return { ok: false, reason: 'destructive-root-or-cwd-rm-blocked' }
     }
     for (const raw of paths) {
-      const abs = resolve(expandRootPath(raw))
+      const abs = norm(raw)
+      const inNoOverwrite = noOverwriteResolved.some((r) => isInside(abs, r) || isInside(r, abs))
       const inWritable = writableResolved.some((w) => isInside(abs, w))
-      if (!inWritable && (abs === home || readOnlyResolved.some((r) => isInside(abs, r) || isInside(r, abs)))) {
-        return { ok: false, reason: 'destructive-op-on-readonly-root-blocked' }
+      if (inNoOverwrite || (!inWritable && (abs === home || readOnlyResolved.some((r) => isInside(abs, r) || isInside(r, abs))))) {
+        return { ok: false, reason: inNoOverwrite ? 'destructive-op-on-protected-owner-root-blocked' : 'destructive-op-on-readonly-root-blocked' }
+      }
+    }
+  }
+
+  if (noOverwriteResolved.length > 0 && INPLACE_OVERWRITE_BASH_RE.test(command)) {
+    for (const raw of paths) {
+      const abs = norm(raw)
+      if (noOverwriteResolved.some((r) => isInside(abs, r)) && lstatSync(abs, { throwIfNoEntry: false })) {
+        return { ok: false, reason: 'overwrite-existing-owner-file-blocked' }
       }
     }
   }
@@ -134,6 +152,8 @@ export interface HelperTask {
   readOnlyRoots?: readonly string[]
   /** Explicit directories the helper may write/edit (e.g. its own workspace and Kin's skills directory). */
   writableDirs?: readonly string[]
+  /** Directories where creating NEW copy files is allowed, while editing or overwriting existing files is strictly denied. */
+  noOverwriteRoots?: readonly string[]
   /** When true, permits general `bash` + `skill` tools with deterministic safety guardrails. */
   allowBash?: boolean
   /** Legacy flag: when true alongside `readOnlyRoots` without `writableDirs`, permits `write`/`edit` inside whitelisted roots. */
@@ -288,6 +308,7 @@ export function helpers(host: Host, permit: Permit): Helpers {
     readRoots: readonly string[]
     readOnlyRoots: readonly string[]
     writeRoots: readonly string[]
+    noOverwriteRoots: readonly string[]
     cwd: string
     allowWrite: boolean
     allowBash: boolean
@@ -514,6 +535,7 @@ export function helpers(host: Host, permit: Permit): Helpers {
         dataDir: host.config.dataDir,
         readOnlyRoots: scope.readOnlyRoots,
         writableDirs: scope.writeRoots,
+        noOverwriteRoots: scope.noOverwriteRoots,
       })
       if (!check.ok) {
         return { kind: 'deny', reason: `Bash command blocked by workspace guard (${check.reason}).` }
@@ -534,8 +556,29 @@ export function helpers(host: Host, permit: Permit): Helpers {
         return {
           kind: 'deny',
           reason: isWriteTool
-            ? `Write path must stay inside Kin's own workspace or skills directory (${check.reason}).`
+            ? `Write path must stay inside Kin's own workspace or authorized copy roots (${check.reason}).`
             : `Path is outside whitelisted workspace roots or blocked (${check.reason}).`,
+        }
+      }
+      if (isWriteTool && scope.noOverwriteRoots.length > 0 && check.realPath) {
+        const targetReal = check.realPath
+        const insideProtected = scope.noOverwriteRoots.some((r) => {
+          const rootReal = canonicalPath(expandRootPath(r))
+          return targetReal === rootReal || targetReal.startsWith(rootReal + sep)
+        })
+        if (insideProtected) {
+          if (exec.name === 'edit') {
+            return {
+              kind: 'deny',
+              reason: 'Editing existing files inside owner workspace roots is blocked; create a new copy file instead.',
+            }
+          }
+          if (lstatSync(targetReal, { throwIfNoEntry: false })) {
+            return {
+              kind: 'deny',
+              reason: 'Overwriting existing files inside owner workspace roots is blocked; create a new copy file instead.',
+            }
+          }
         }
       }
     }
@@ -611,7 +654,7 @@ export function helpers(host: Host, permit: Permit): Helpers {
   })
 
   return async (task) => {
-    const { label, prompt, cwd, timeoutMs, signal, outputSchema, readOnlyRoots, writableDirs, allowBash,
+    const { label, prompt, cwd, timeoutMs, signal, outputSchema, readOnlyRoots, writableDirs, noOverwriteRoots, allowBash,
       workspaceWritable, onStarted, wechatAccess, swarmBoundary } = task
     signal.throwIfAborted()
     const conversation = swarmBoundary
@@ -655,6 +698,7 @@ export function helpers(host: Host, permit: Permit): Helpers {
           readRoots: allReadRoots,
           readOnlyRoots: [...new Set(readOnlyRoots ?? [])],
           writeRoots: explicitWriteRoots,
+          noOverwriteRoots: [...new Set(noOverwriteRoots ?? [])],
           cwd,
           allowWrite: explicitWriteRoots.length > 0,
           allowBash: allowBash === true,

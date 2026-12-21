@@ -148,7 +148,8 @@ export class ResidentPipe {
 const FOREGROUND_ACTIONS = new Set([
   'ensure-initialized', 'memory-context', 'context-delivery-begin', 'context-delivery-ack',
   'deleted-sources', 'ingest', 'private-notes', 'private-note-save',
-  'chat-tool', 'chat-tools', 'reply-choice', 'observe', 'runtime-event', 'wechat-archive-query',
+  'chat-tool', 'chat-tools', 'reply-choice', 'observe', 'runtime-event',
+  'wechat-archive-query', 'wechat-archive-status', 'wechat-archive-purge',
 ])
 
 export class Mind {

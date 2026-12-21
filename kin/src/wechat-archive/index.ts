@@ -295,6 +295,7 @@ export function wechatArchive(host: Host, memory?: Map<string, string>) {
   let tiers: string | undefined
   let counts: string | undefined
   let pulse: WeChatEventsPulse | null = null
+  let pulseInvalidated = false
   let pulseRevision = 0
   let lastSync = 0
   let syncing: Promise<Row> | undefined
@@ -303,6 +304,7 @@ export function wechatArchive(host: Host, memory?: Map<string, string>) {
   const notify = () => { for (const listener of listeners) listener() }
   const clearPulse = () => {
     pulse = null
+    pulseInvalidated = true
     pulseRevision++
     syncing = undefined
     lastSync = 0
@@ -372,7 +374,13 @@ export function wechatArchive(host: Host, memory?: Map<string, string>) {
       for (const row of pending) if (row.opId !== report?.opId) await finishPurge(row)
       if (report) await finishPurge(report)
       return report
-    }).catch(() => {
+    }).catch((error: unknown) => {
+      const detail = error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+      const redacted = (lastKey ? detail.replaceAll(lastKey, '[已隐藏]') : detail)
+        .replace(/[a-f0-9]{64}/gi, '[已隐藏]')
+        .replace(/wxid_[a-z0-9_-]+|[a-z0-9_-]+(?:@|%40)chatroom/gi, '[微信账号]')
+        .slice(0, 240)
+      host.log('wechat archive recover: ' + redacted)
       throw Error('微信归档清理尚未完成，请重试。')
     }).finally(() => { if (cleaning === task) cleaning = undefined })
     cleaning = task
@@ -451,14 +459,20 @@ export function wechatArchive(host: Host, memory?: Map<string, string>) {
       notify()
     }
   }
-  const status = async () => {
+  const status = async (hydrateBoot = false) => {
     const auth = await authorization()
-    const result = await rpc('status', {}, auth)
+    const raw = await rpc('status', {}, auth)
     ensure(auth.revision)
-    if (result.stats) setAuthorized(Number(result.stats.conversations_query || 0), Number(result.stats.conversations_memory || 0))
-    return result
+    const { pulse: bootPulse, ...rest } = raw
+    if (rest.stats) setAuthorized(Number(rest.stats.conversations_query || 0), Number(rest.stats.conversations_memory || 0))
+    if (hydrateBoot && !pulseInvalidated && !pulse && config.enabled && authorized && bootPulse?.active_events?.length) {
+      ensure(auth.revision)
+      pulse = bootPulse
+    }
+    return { ...rest, syncing: Boolean(syncing) }
   }
-  const refreshStatus = () => status().catch((error: Error) => host.log('wechat archive status: ' + error.message))
+  const refreshStatus = (hydrateBoot = false) =>
+    status(hydrateBoot).catch((error: Error) => host.log('wechat archive status: ' + error.message))
   const query = async (params: Parameters<WeChatArchiveService['query']>[0], active?: () => boolean) => {
     const auth = await authorization()
     if (active && !active()) throw Error('微信查询已结束。')
@@ -528,7 +542,7 @@ export function wechatArchive(host: Host, memory?: Map<string, string>) {
     if (config.enabled) void refreshStatus()
   })
   void service.ready().then(async () => {
-    if (config.enabled) await host.ready.then(refreshStatus, () => undefined)
+    if (config.enabled) await host.ready.then(() => refreshStatus(true), () => undefined)
   }, error => host.log('wechat archive: ' + error.message))
 
   const syncNow = async (forceEventize = false) => {

@@ -2613,3 +2613,49 @@ for (const legacy of [false, true]) test((legacy ? 'Work' : 'Studio') + ' keeps 
   assert.deepEqual(latest(), { ...edited, requestId: latest().requestId })
   assert.equal(draft().props.value, '')
 })
+
+test('completed non-swarm tasks allow continuing conversation in both Studio and Work', async t => {
+  const doneSolo = { ...task, id: 'solo-done', swarm: false, state: 'done', generation: 1, result: '首轮报告已完成' }
+  const f = await studio(t, doneSolo)
+  assert.equal(hosts(composer(f), n => n.props['aria-label'] === '选择收件人' || n.props['aria-label'] === '@成员').length, 0)
+  assert.equal(text(one(hosts(composer(f), n => n.props.role === 'status'), 'solo prompt')), '将沿用原工作区和产物继续新一轮对话。')
+  assert.equal(text(cls(composer(f), 'ks-primary')), '继续下一轮')
+  await f.change(input(f), { value: '请补充第二季度对比表', selectionStart: 10 })
+  await f.click('继续下一轮')
+  const sent = f.post(tell)
+  assert.ok(sent.requestId)
+  assert.deepEqual(sent, { id: 'solo-done', message: '请补充第二季度对比表', expectedGeneration: 1, requestId: sent.requestId })
+  assert.equal(input(f).props.value, '')
+  await f.mount(ui.Work)
+  await f.click('捎句话')
+  await f.change(tag(f.tree, 'input'), '再核对脚注')
+  await f.click('发送')
+  assert.equal(f.requests(tell, 'POST').at(-1).body.message, '再核对脚注')
+})
+
+test('Studio groups revealed blind batch speeches into a toggleable side-by-side stage and syncs 4-tier seat pills', async t => {
+  const blindMsgs = [
+    { seq: 10, generation: 2, batchId: 'batch_demo', seatIndex: 0, seatTotal: 2, seatOutcome: 'ok', runId: 'r1',
+      specialistId: 'neon', kind: 'speech', message: '方案一结论', chain: ['neon'], artifact_ids: [], timestamp: task.started },
+    { seq: 11, generation: 2, batchId: 'batch_demo', seatIndex: 1, seatTotal: 2, seatOutcome: 'ok', runId: 'r2',
+      specialistId: 'astra', kind: 'speech', message: '方案二结论', chain: ['astra'], artifact_ids: [], timestamp: task.started },
+  ]
+  const f = await studio(t, progressing, blindMsgs)
+  const group = cls(f.tree, 'ks-blind-group')
+  assert.equal(group.props['aria-label'], '独立盲评对比')
+  assert.equal(group.props['data-stacked'], undefined)
+  assert.equal(classes(group, 'ks-blind-card').length, 2)
+  assert.match(text(group), /各想各的 · 独立盲评 2 席.*方案一结论.*方案二结论/)
+  await f.click('切为流式展开')
+  assert.equal(cls(f.tree, 'ks-blind-group').props['data-stacked'], '')
+  await f.click('切为并排对比')
+  assert.equal(cls(f.tree, 'ks-blind-group').props['data-stacked'], undefined)
+  await f.click('席位与详情')
+  const tiers = cls(f.tree, 'ks-seat-tiers')
+  await f.click(btn(tiers, '全权'))
+  assert.equal(tag(cls(f.tree, 'ks-seat'), 'select').props.value, 'yolo')
+  assert.equal(btn(tiers, '全权').props['aria-pressed'], true)
+  // v2 unified-tonal CSS contract: zero left accent stripes on selected task, zero hardcoded mustard approval card
+  assert.doesNotMatch(css, /\.ks-task\[aria-current=true\]::before/)
+  assert.doesNotMatch(css, /#fff1d7|#e5c792|#63421a/)
+})

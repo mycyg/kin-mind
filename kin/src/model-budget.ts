@@ -147,13 +147,20 @@ export function estimateRequestTokens(options: GenerateOptions, imagePricing?: L
     tokens += countTextTokens(typeof options.system === 'string' ? options.system : JSON.stringify(options.system), cache)
   }
   for (const message of options.messages) {
-    const normalized = {
-      ...message,
+    // Only serialize wire-visible message fields; internal log metadata such as `source`
+    // (e.g. kin-context `rests` provenance arrays) and `id` are never sent to the LLM.
+    const normalized: Record<string, unknown> = {
+      role: message.role,
       content: message.content.map(block => {
         if (block.type === 'image') { images.push(block); return { type: 'image' } }
         if (block.type === 'file' && fileText) return { type: 'text', text: fileText(block.attachment) }
         return block
       }),
+    }
+    if (message.role === 'tool') {
+      if ('toolCallId' in message && message.toolCallId !== undefined) normalized.toolCallId = message.toolCallId
+      if ('toolName' in message && message.toolName !== undefined) normalized.toolName = message.toolName
+      if ('isError' in message && message.isError !== undefined) normalized.isError = message.isError
     }
     tokens += countTextTokens(JSON.stringify(normalized), cache)
   }

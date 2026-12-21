@@ -88,7 +88,7 @@ export const CREATION_EPHEMERAL_SCHEMA = {
 }
 
 const BRIEF = '请在这个工作区里完成下面选定的创作、工作协助或计算步骤。附带的记忆背景只用来参考，别往外发消息、读渠道密钥，也别改动共同记忆、人设或权限。\n'
-  + '如果小光开启了白名单工作目录（见下方 workspace_activity），你可以用 read / read_image / glob / grep 或通用 bash（如 Python 与 DSH 内置 office 技能）只读查阅她的文档、PPT、表格、PDF 或代码；但严禁修改、覆盖或删除小光原文件——所有改稿、审阅批注、竞品/文献简报、图表、脚本等交付物一律写入当前工作区。\n'
+  + '如果小光开启了白名单工作目录（见下方 workspace_activity），你可以用 read / read_image / glob / grep 或通用 bash（如 Python 与 DSH 内置 office 技能）只读查阅她的文档、PPT、表格、PDF 或代码；动手前若授权了微信查询（kin_wechat_query），先按文件名或项目关键词对照聊天记录与已有记忆核清背景口径与明确不改的项。严禁修改、覆盖或删除小光原文件——所有改稿、审阅批注、竞品/文献简报、图表、脚本等交付物一律写入当前工作区。\n'
   + '如果文件夹里已有做到一半的内容，先核对已有回执接着往下做，没改过的成果直接复用，只补缺的检查步骤，不用推翻重来。本步只把眼下这件做好，后面的对外交付和对方回应留给后续步骤。\n'
   + '每次创作必须在当前工作区内写出至少 1 个非空产物文件（哪怕只是纯文字点阵、草图或推演笔记，也要存成工作区里的 .txt/.md 等文件；若步骤提到“只做文字/不写文件”，指的是不碰工作区外的文件，绝不是让 artifacts 为空）。\n'
   + '如果这件小作品是随笔、小诗、灵感卡片、手写信或有趣的创意草稿，尽量带着 Kin 自己鲜活、自然的口吻和人味去写；如果是帮小光分担工作的审阅/调研/改稿/脚本，务必扎实、结构清晰、可直接拿来用。\n'
@@ -324,8 +324,9 @@ function creationPrompt(claimed: Claimed, activity: ReturnType<typeof scanWorksp
   }
 }
 
-const SWARM_BRIEF = '请完成选定的创作步骤。记忆和查到的资料只供参考，不要对外发送。原稿只读，产物写到当前工作区。'
-  + '用 read、work_search_files 查资料，用 write、edit 制作和核对文件。完成后调用 structured_output，填入实际写出的相对路径和核对结果。\n'
+const SWARM_BRIEF = '你是这次创作与工作协助的总指挥。记忆、白名单文件和查到的资料只供参考，不要对外发送；严禁覆盖或删除小光任何原文件，所有产物写到当前工作区。'
+  + '涉及小光本地文件时，如果手头有微信查询入口，先核对聊天记录与已有记忆中的背景口径和明确不改的项再落笔。'
+  + '用 read、work_search_files 查资料，用 write、edit 制作和核对文件；由你自己把控是否直接完成还是调用可用专家协同核验。完成后调用 structured_output，填入实际写出的相对路径和核对结果。\n'
 
 function checkWorkspace(host: Host, workspace: string) {
   if (canonicalPath(workspace) !== workspace || host.sensitiveRefs.listSensitiveCreationEntries()
@@ -445,7 +446,7 @@ async function runSwarm(host: Host, run: Helpers, orch: Orchestrator, claimed: C
         readOnlyRoots: roots, writableDirs: boundary.writableRoots, requestWechat: switchToWechat,
         prompt: [SWARM_BRIEF, config.orchestrationPrinciple, skillsDir && skillsGuide(skillsDir),
           internal.length && '可用 creation_specialist 请内部专家核对：' + internal.map(p => p.id + ' ' + p.strengths).join('、'),
-          canQuery && '如需微信材料，请调用 work_read_wechat_context，随后在可撤回环境继续。', data].filter(Boolean).join('\n'),
+          canQuery && '如需对照小光微信里的讨论背景、拍板口径或文件线索，请调用 work_read_wechat_context，随后会自动切到可撤回环境继续。', data].filter(Boolean).join('\n'),
         async specialist(id, task, toolSignal, session) {
           active.throwIfAborted()
           if (!internal.some(p => p.id === id) || task.includes('@kin-ref:')) return 'creation-cli-read-isolation-required'
@@ -575,15 +576,18 @@ export function creating(host: Host, run: Helpers, skillsDir?: string, orchestra
     const drop = () => pending.remove(e => e.runId === fence.run_id)
     let intent: Review | undefined
     let reviewing = false
+    let settledFinal = false
     let interruption: Promise<unknown> | undefined
     const interrupt = (reason: string) => {
       const resumeLater = reason === 'completion-review-unavailable' && intent
       return interruption ??= mind.call('plan-interrupt', { ...fence, reason, runtime_source_ids: [...sources],
         ...(resumeLater ? { resumable_review: true, artifacts: resumeLater.artifacts } : {}) })
-        .catch(error => host.log('creation interrupt: ' + String(error)))
+        .catch(error => {
+          if (!/execution-outcome-final/i.test(String(error))) host.log('creation interrupt: ' + String(error))
+        })
     }
     signal.addEventListener('abort', () => {
-      if (reviewing) void interrupt(String(signal.reason))
+      if (reviewing && !settledFinal) void interrupt(String(signal.reason))
     }, { once: true })
     try {
       if (closed) stop.abort('host-closing')
@@ -610,6 +614,7 @@ export function creating(host: Host, run: Helpers, skillsDir?: string, orchestra
           await sleepWithAbort(RENEW_MS, signal)
           continue
         }
+        settledFinal = true
         if (settled.result?.resume_action !== 'review-existing-artifacts') drop()
         last = { title, state: settled.state, at: new Date().toISOString(), summary: settled.result?.summary, folder: workspace }
         lastSources = new Set([...sources, ...(settled.result?.source_ids ?? [])])

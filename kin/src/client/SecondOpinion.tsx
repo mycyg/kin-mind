@@ -1,14 +1,11 @@
-import { useEffect, useRef, useState, type CSSProperties } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { OpinionSelection } from '../steward/swarm-contracts.js'
 import { api, useApi, type ApprovalMode, type OrchestratorStatusData, type WorkOutput } from './api.js'
 import { RichText } from './RichText.js'
-import { specialistLabel } from './steward/brand-icons.js'
+import { SpecialistLogo, specialistLabel } from './steward/brand-icons.js'
 import { approvals } from './steward/work-helpers.js'
 
 const route = 'api/kin/chat/second-opinion'
-const card: CSSProperties = { margin: '6px 0 6px 36px', maxWidth: 600, minWidth: 0, overflowWrap: 'anywhere',
-  display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 10, fontSize: 13 }
-const actions: CSSProperties = { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }
 
 interface Review {
   requestId: string
@@ -89,18 +86,21 @@ export function SecondOpinion({ selection, choosing, close }: {
   }
 
   return <>
-    {choosing && <section className="kin-card" style={card} aria-label="选择复核专家">
-      <div style={actions}><strong>叫别的 Agent 看看</strong>
-        <button type="button" className="kin-link" onClick={close}>收起</button></div>
-      {error && <div role="alert" className="kin-error">{error} <button type="button" className="kin-link"
+    {choosing && <section className="kin-card kin-so-card kin-so-picker" aria-label="选择复核专家">
+      <div className="kin-so-head">
+        <strong>叫别的 Agent 看看</strong>
+        <button type="button" className="kin-so-ghost" onClick={close}>收起</button>
+      </div>
+      {error && <div role="alert" className="kin-error">{error} <button type="button" className="kin-so-ghost"
         onClick={() => void restore()}>重新读取</button></div>}
-      {status.error ? <button type="button" className="kin-link" onClick={status.reload}>专家列表读取失败，重试</button>
-        : loading || !status.data ? '正在读取…'
-        : !status.data.swarmEnabled ? '请先在「模型与权限」中开启蜂群。'
-        : !experts.length ? '当前没有可用专家。'
-        : <div style={actions}>{experts.map(p => <button type="button" className="kin-chip" key={p.id}
+      {status.error ? <button type="button" className="kin-so-ghost" onClick={status.reload}>专家列表读取失败，重试</button>
+        : loading || !status.data ? <span className="kin-dim">正在读取…</span>
+        : !status.data.swarmEnabled ? <span className="kin-dim">请先在「模型与权限」中开启蜂群。</span>
+        : !experts.length ? <span className="kin-dim">当前没有可用专家。</span>
+        : <div className="kin-so-experts">{experts.map(p => <button type="button" className="kin-chip kin-so-expert" key={p.id}
           disabled={starting || !!error} onClick={() => void start(p.id)}>
-          {[specialistLabel(p.id), p.model, p.approvalMode && approvals[p.approvalMode]].filter(Boolean).join(' · ')}
+          <SpecialistLogo id={p.id} backend={p.backend} model={p.model} size={18} />
+          <span>{[specialistLabel(p.id), p.model, p.approvalMode && approvals[p.approvalMode]].filter(Boolean).join(' · ')}</span>
         </button>)}</div>}
     </section>}
     {reviews.map(r => <ReviewCard key={r.requestId} review={r} sessionId={sessionId}
@@ -164,30 +164,39 @@ function ReviewCard({ review, sessionId, update, restore }: {
     } finally { setBusy(undefined) }
   }
 
-  return <section className="kin-card" style={card} aria-label="复核意见">
-    <div style={actions}>
-      <strong>{specialistLabel(review.specialistId)}</strong>
-      <span role="status">{state === 'completed' ? '复核意见' : state === 'cancelled' ? '已取消'
-        : state === 'failed' ? '复核未完成' : approval ? '等待批准' : '正在复核…'}</span>
-      {state === 'completed' && <button type="button" className="kin-link" aria-expanded={!collapsed}
-        onClick={() => setCollapsed(value => !value)}>{collapsed ? '查看意见' : '收起意见'}</button>}
-      {state === 'running' && <button type="button" className="kin-link" disabled={!!busy} onClick={() => void act('cancel')}>取消</button>}
+  return <section className="kin-card kin-so-card" aria-label="复核意见" data-state={state}>
+    <div className="kin-so-head">
+      <span className="kin-so-who">
+        <SpecialistLogo id={review.specialistId} backend={approval?.backend} model={approval?.model} size={18} />
+        <strong>{specialistLabel(review.specialistId)}</strong>
+        <span className="kin-so-status" role="status">{state === 'completed' ? '复核意见' : state === 'cancelled' ? '已取消'
+          : state === 'failed' ? '复核未完成' : approval ? '等待批准' : '正在复核…'}</span>
+      </span>
+      <span className="kin-so-head-acts">
+        {state === 'completed' && <button type="button" className="kin-so-ghost" aria-expanded={!collapsed}
+          onClick={() => setCollapsed(value => !value)}>{collapsed ? '查看意见' : '收起意见'}</button>}
+        {state === 'running' && <button type="button" className="kin-so-ghost" disabled={!!busy} onClick={() => void act('cancel')}>取消</button>}
+      </span>
     </div>
-    {state === 'running' && approval && <div style={actions}>
+    {state === 'running' && approval && <div className="kin-so-approval">
       <span>{[approval.role, approval.backend, approval.model, approval.approvalMode && approvals[approval.approvalMode]].filter(Boolean).join(' · ')}</span>
-      <button type="button" className="kin-chip" disabled={!!busy} onClick={() => void act('approve', true)}>允许本次复核</button>
-      <button type="button" className="kin-link" disabled={!!busy} onClick={() => void act('approve', false)}>拒绝</button>
+      <span className="kin-so-approval-acts">
+        <button type="button" className="kin-so-ghost" disabled={!!busy} onClick={() => void act('approve', false)}>拒绝</button>
+        <button type="button" className="kin-chip kin-so-tell" disabled={!!busy} onClick={() => void act('approve', true)}>允许本次复核</button>
+      </span>
     </div>}
     {state === 'completed' && !collapsed && <>
-      <div className="kin-list-scroll"><RichText text={output?.text ?? review.summary ?? ''} /></div>
-      <div style={actions}>
-        {review.truncated && <>
-          {(!output || output.nextOffset !== undefined) && <button type="button" className="kin-link" disabled={!!busy}
-            onClick={() => void act('output')}>{output ? '继续读取' : '展开全文'}</button>}
-          {output && <button type="button" className="kin-link" disabled={!!busy} onClick={() => setOutput(undefined)}>收起全文</button>}
-          <span className="kin-dim">共 {review.codePoints} 字符</span>
-        </>}
-        {delivered ? <span role="status">已告诉 Kin</span> : <button type="button" className="kin-chip" disabled={!!busy}
+      <div className="kin-list-scroll kin-so-body"><RichText text={output?.text ?? review.summary ?? ''} /></div>
+      <div className="kin-so-foot">
+        <span className="kin-so-more">
+          {review.truncated && <>
+            {(!output || output.nextOffset !== undefined) && <button type="button" className="kin-so-ghost" disabled={!!busy}
+              onClick={() => void act('output')}>{output ? '继续读取' : '展开全文'}</button>}
+            {output && <button type="button" className="kin-so-ghost" disabled={!!busy} onClick={() => setOutput(undefined)}>收起全文</button>}
+            <span className="kin-dim">共 {review.codePoints} 字符</span>
+          </>}
+        </span>
+        {delivered ? <span className="kin-so-sent" role="status">已告诉 Kin</span> : <button type="button" className="kin-chip kin-so-tell" disabled={!!busy}
           onClick={() => void act('tell')}>{busy === 'tell' ? '等待送达…' : '告诉 Kin'}</button>}
       </div>
     </>}

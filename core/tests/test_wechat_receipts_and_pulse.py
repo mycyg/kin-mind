@@ -347,3 +347,123 @@ def test_ordinary_interaction_even_when_merged_with_idle_review_gets_no_pulse(wo
         assert context["stimulus"] == "interaction-batch"
     assert "wechat_events_pulse" not in context
     assert appraisal.WECHAT_EVENTS_PULSE_PROMPT not in appraisal.inner_life_prompts(context)
+
+
+def test_sync_does_not_block_concurrent_reads_pending_purge_or_mid_sync_purge(tmp_path):
+    import sqlite3
+    import threading
+    import time
+
+    from kin_mind.wechat_archive import service
+    from kin_mind.wechat_archive.store import WeChatArchiveStore
+
+    source_db = tmp_path / "synthetic-source.sqlite3"
+    with sqlite3.connect(source_db) as db:
+        db.executescript("""
+            CREATE TABLE conversations(username TEXT PRIMARY KEY, remark TEXT, type INTEGER);
+            CREATE TABLE messages(msg_svr_id TEXT PRIMARY KEY, local_id INTEGER, talker TEXT,
+                create_time INTEGER, sender TEXT, is_send INTEGER, type INTEGER, content TEXT);
+            INSERT INTO conversations VALUES('chat_syn_group@chatroom', '合成项目群', 2);
+            INSERT INTO messages VALUES('m1', 1, 'chat_syn_group@chatroom', 1700000100, '成员甲', 0, 1, '合成样稿第一轮核对完成');
+        """)
+    cfg = {"enabled": True, "adapter": "wxr_sqlite", "db_path": str(source_db), "backfill_days": 3650}
+    found = service.discover(tmp_path, cfg)["conversations"]
+    conv_id = found[0]["conv_id"]
+    service.set_tier(tmp_path, conv_id, "memory")
+
+    in_propose = threading.Event()
+    release_propose = threading.Event()
+    sync_error = []
+
+    def slow_propose(episodes, _candidates):
+        in_propose.set()
+        release_propose.wait(timeout=10)
+        return {
+            "create_events": [{
+                "episode_ids": [episodes[0]["episode_id"]],
+                "title": "合成样稿核对",
+                "summary": "第一轮核对完成",
+                "status": "ongoing",
+                "progress_note": "首轮核对",
+            }],
+            "update_events": [],
+            "skip_episode_ids": [],
+            "merge_events": [],
+        }
+
+    def run_sync():
+        try:
+            service.sync(tmp_path, cfg, force_eventize=True, propose_fn=slow_propose, now_ts=1700005000)
+        except Exception as exc:  # noqa: BLE001 - inspect in main thread
+            sync_error.append(exc)
+
+    worker = threading.Thread(target=run_sync, daemon=True)
+    worker.start()
+    assert in_propose.wait(timeout=5), "sync never reached propose_fn"
+    try:
+        started = time.monotonic()
+        st = service.status(tmp_path, cfg)
+        pending = service.purge(tmp_path, op="pending")
+        listed = service.query(tmp_path, {"op": "list", "include_off": True})
+        events = service.query(tmp_path, {"op": "events"})
+        elapsed = time.monotonic() - started
+        assert elapsed < 1.5, f"concurrent read/pending-purge stalled for {elapsed:.2f}s"
+        assert st["stats"]["messages_indexed"] == 1
+        assert pending == {"pending": []}
+        assert len(listed["conversations"]) == 1
+        assert events == {"events": []}
+
+        # A purge arriving mid-LLM-proposal must complete immediately without blocking,
+        # and the late LLM proposal must not resurrect any event for the purged chat.
+        purge_started = time.monotonic()
+        purged = service.purge(tmp_path, conv_id=conv_id)
+        assert time.monotonic() - purge_started < 1.5
+        assert purged["purged"] is True
+    finally:
+        release_propose.set()
+        worker.join(timeout=10)
+
+    # Late propose_fn commit must reject the purged episode rather than resurrecting it.
+    assert sync_error and isinstance(sync_error[0], ValueError)
+    assert service.query(tmp_path, {"op": "events"}) == {"events": []}
+    assert WeChatArchiveStore(tmp_path).list_conversations() == []
+
+
+def test_computer_exploration_allows_wechat_only_and_supports_actionable_work(world, tmp_path):
+    mind, source = world
+    caps_default = dsh.exploration_capabilities({"agent_version": "test"})
+    assert caps_default["capabilities"]["computer"]["available"] is False
+    caps_wx = dsh.exploration_capabilities({"agent_version": "test"}, wechat_archive_enabled=True)
+    assert caps_wx["capabilities"]["computer"]["available"] is True
+    assert caps_wx["capabilities"]["computer"]["mode"] == "wechat-read-only"
+    assert caps_wx["capabilities"]["wechat_archive"]["available"] is True
+
+    valid_with_work = Findings.model_validate({
+        **findings(EVENT),
+        "actionable_work": "根据微信口径新建样稿核对表副本",
+    })
+    assert valid_with_work.actionable_work == "根据微信口径新建样稿核对表副本"
+    assert Findings.model_validate(findings(EVENT)).actionable_work is None
+
+    mind.manage_desire(DesireChange(
+        command_id="wish:wx-only", agent_version="test-v1", expected_revision=mind.read()["revision"],
+        evidence_ids=[source("wx-clue")], action="create", kind="explore", topic="核对微信工作线索",
+        content="去授权微信里核对样稿讨论背景", exploration_target="computer", strength=80,
+        expires_at=(datetime.now(timezone.utc) + timedelta(days=1)).isoformat(), completion="核对背景",
+        reason="sample",
+    ))
+    seen = {}
+
+    def runner(_exe, topic, _workdir, **options):
+        seen["topic"] = topic
+        seen["options"] = options
+        return {"state": "complete", "result": {**findings(EVENT), "actionable_work": "生成核对表"},
+                "wechat_observations": [READ]}
+
+    out = Explorations(mind).run(
+        "dsh", tmp_path / "explore", "test-v1", runner=runner,
+        workspace_roots=(), wechat_archive_enabled=True,
+    )
+    assert out["state"] == "complete"
+    assert seen["options"].get("wechat_archive_enabled") is True
+    assert out["result"]["actionable_work"] == "生成核对表"

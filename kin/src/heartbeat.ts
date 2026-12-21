@@ -101,6 +101,7 @@ export class Heartbeat {
     private readonly externalSnapshot?: () => Promise<Record<string, unknown> | null>,
     private readonly wechatPulseSnapshot?: () => Record<string, unknown> | null | Promise<Record<string, unknown> | null>,
     private readonly beforeRecover?: () => Promise<void>,
+    private readonly wechatArchiveEnabled?: () => boolean,
   ) {}
 
   /**
@@ -290,11 +291,13 @@ export class Heartbeat {
           .catch((error: Error) => (this.log(`heartbeat external_context: ${error.message}`), null)) ?? null
         const targets = await this.reviewTargets()
         const wechat = await this.wechatPulseSnapshot?.()
+        const wechatEnabled = this.wechatArchiveEnabled?.() === true
         const answer = await this.mind.run<Answer>('review', {
           unified_targets: targets,
           ...(workspace ? { workspace_activity: workspace } : {}),
           ...(external ? { external_context: external } : {}),
           ...(wechat ? { wechat_events_pulse: wechat } : {}),
+          ...(wechatEnabled ? { wechat_archive_enabled: true } : {}),
         })
         this.note('review', answer)
         if (answer.state !== 'complete') break

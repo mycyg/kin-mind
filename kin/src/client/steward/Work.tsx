@@ -199,11 +199,11 @@ export function Work() {
                 </> : null}
                 {tellStatus[item.id] ? <p className="kin-dim">{tellStatus[item.id]}</p> : null}
               </div>
-              {item.state === 'running' || item.swarm ? (
+              {!item.blind && item.label !== '（内容已撤回）' ? (
                 <div className="kin-work-btns">
-                  {!item.blind && <button type="button" className="kin-link" onClick={() => setTellOpen((now) => ({ ...now, [item.id]: !now[item.id] }))}>
+                  <button type="button" className="kin-link" onClick={() => setTellOpen((now) => ({ ...now, [item.id]: !now[item.id] }))}>
                     {tellOpen[item.id] ? '收起' : '捎句话'}
-                  </button>}
+                  </button>
                   {item.state === 'running' ? <button type="button" className="kin-btn" disabled={stopping === item.id} onClick={() => stop(item)}>
                     {stopping === item.id ? '在叫停…' : '停下'}
                   </button> : null}

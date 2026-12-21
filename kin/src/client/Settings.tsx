@@ -505,7 +505,7 @@ function WorkspaceAccess() {
           <div className="kin-switch-row">
             <div>
               <p>允许后台编辑与新增文件</p>
-              <span className="kin-dim">开启后，她可以在白名单里修改草稿、整理笔记，不能删除文件。</span>
+              <span className="kin-dim">开启后，她可以在白名单里新建带后缀副本或整理笔记，但严格禁止覆盖、编辑或删除已有原文件。</span>
             </div>
             <button type="button" role="switch" aria-checked={Boolean(data.allowWrite)} aria-label="允许后台编辑与新增文件"
               className="kin-switch" disabled={saving || !data.enabled} onClick={() => update({ allowWrite: !data.allowWrite })} />

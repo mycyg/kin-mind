@@ -406,6 +406,36 @@ describe('Wave 3B: BPE LRU cache, fast-path skip, turn IPC reduction & compactio
     assert.ok(capturedRequest.messages.some((m) => m.source?.kind === 'kin-context' && m.source?.rests?.includes('src_keep')),
       'kin-context source metadata must stay intact for erasure redaction')
   })
+
+  it('estimateRequestTokens excludes non-wire message.source metadata such as large rests provenance arrays', () => {
+    const hugeRests = Array.from({ length: 3500 }, (_, i) => `src_${String(i).padStart(6, '0')}_abcdef0123456789`)
+    const text = '刚才心里记的（自己的心绪）：今天天气很舒服，记得提醒喝水。'
+    const baseMsg = { role: 'user', content: [{ type: 'text', text }] }
+    const bloatedMsg = {
+      ...baseMsg,
+      id: 'msg_internal_only_id_0001',
+      source: {
+        kind: 'kin-context',
+        form: 'snapshot',
+        sections: [{ name: 'private-notes', text }],
+        noteIds: ['note:demo:1:1'],
+        rests: hugeRests,
+      },
+    }
+    const baseTokens = modelBudgetMod.estimateRequestTokens({ messages: [baseMsg] })
+    const bloatedTokens = modelBudgetMod.estimateRequestTokens({ messages: [bloatedMsg] })
+    assert.equal(bloatedTokens, baseTokens, 'non-wire message.source and id must not inflate request token estimates')
+    assert.ok(bloatedTokens < 200, `expected small token count for short note, got ${bloatedTokens}`)
+
+    // Tool wire metadata (toolCallId/toolName/isError) stays accounted for, while source is ignored.
+    const toolWire = modelBudgetMod.estimateRequestTokens({
+      messages: [{ role: 'tool', toolCallId: 'call_1', toolName: 'kin_recall', isError: false, content: [{ type: 'text', text: 'ok' }] }],
+    })
+    const toolWithSource = modelBudgetMod.estimateRequestTokens({
+      messages: [{ role: 'tool', toolCallId: 'call_1', toolName: 'kin_recall', isError: false, source: { kind: 'tool', rests: hugeRests }, content: [{ type: 'text', text: 'ok' }] }],
+    })
+    assert.equal(toolWithSource, toolWire)
+  })
 })
 
 describe('Wave 4A: kin_remind tool & Calendar routines + in-place edit APIs', () => {

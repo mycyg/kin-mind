@@ -41,7 +41,7 @@ TEXT_KEYS = frozenset({
     # Free text of the structured models that was missing here (CR5-MM-01): a sharing decision's
     # condition, a next move's alternative, a finding's suggested share, a trait episode's
     # distinction, an expression's stance, a session advice's recheck condition.
-    "reconsider_when", "alternative", "suggested_share", "why_distinct", "stance", "recheckCondition",
+    "reconsider_when", "alternative", "suggested_share", "actionable_work", "why_distinct", "stance", "recheckCondition",
     # An exploration's brief is the wish's words, copied into its run.
     "selected_brief",
     # A contact draft's text as its attempt row keeps it, for a send of unknown outcome (CL6D-MM-01).

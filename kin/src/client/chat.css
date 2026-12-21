@@ -290,3 +290,73 @@ i.kin-picture { display: grid; place-items: center; font-style: normal; font-siz
 @container (max-width: 429.98px) {
   :is(.kin-chat-host, .kin-chat-col)[data-mode="full"] { inset: 6px 0 var(--kin-dock-clearance); width: calc(100% - 12px); }
 }
+
+/* Second Opinion: unified tonal review cards and trigger-originated expert picker */
+.kin-so-card {
+  --kin-r: 18px;
+  margin: 6px 0 6px 36px; max-width: 600px; min-width: 0; overflow-wrap: anywhere;
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 12px 14px; font-size: 13px;
+  background: color-mix(in srgb, var(--kin-card-bg) 86%, transparent);
+  border: 1px solid var(--kin-hairline);
+  box-shadow: 0 8px 22px -16px var(--kin-shadow-small), inset 0 1px 0 var(--kin-rim);
+}
+.kin-so-picker {
+  transform-origin: top left;
+  animation: kin-so-pop 180ms var(--kin-ease-out) both;
+}
+@keyframes kin-so-pop {
+  from { opacity: 0; transform: translateY(-4px) scale(.97); }
+}
+.kin-so-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.kin-so-who { display: inline-flex; align-items: center; gap: 7px; min-width: 0; }
+.kin-so-who strong { font-size: 13px; font-weight: 600; color: var(--kin-ink); }
+.kin-so-status {
+  padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 500;
+  color: var(--kin-ink-2); background: color-mix(in srgb, var(--kin-ink) 6%, transparent);
+}
+.kin-so-head-acts { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; }
+.kin-so-experts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.kin-so-expert {
+  display: inline-flex; align-items: center; gap: 6px; padding: 5px 12px 5px 7px;
+  font-size: 12.5px; background: var(--kin-card-bg);
+  box-shadow: inset 0 0 0 1px var(--kin-hairline), 0 2px 6px -4px var(--kin-shadow-small);
+}
+.kin-so-approval {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  padding: 8px 10px; border-radius: 12px; font-size: 12.5px; color: var(--kin-ink-2);
+  background: var(--kin-accent-soft);
+  border: 1px solid color-mix(in srgb, var(--kin-accent-solid) 20%, transparent);
+}
+.kin-so-approval-acts { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; }
+.kin-so-body { font-size: 13.5px; line-height: 1.65; color: var(--kin-ink); }
+.kin-so-foot {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  padding-top: 8px; border-top: 1px solid var(--kin-hairline);
+}
+.kin-so-more { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.kin-so-ghost {
+  border: 0; background: none; padding: 4px 8px; border-radius: 8px; cursor: pointer;
+  font: inherit; font-size: 12px; color: var(--kin-ink-2); text-decoration: none;
+  transition: background 150ms var(--kin-ease-out), color 150ms var(--kin-ease-out);
+}
+@media (hover: hover) and (pointer: fine) {
+  .kin-so-ghost:hover { background: color-mix(in srgb, var(--kin-ink) 6%, transparent); color: var(--kin-ink); }
+}
+.kin-so-tell {
+  background: var(--kin-accent-solid); color: var(--kin-on-accent); font-weight: 600;
+  padding: 5px 13px; box-shadow: 0 6px 14px -8px var(--kin-shadow-accent);
+}
+@media (hover: hover) and (pointer: fine) {
+  .kin-so-tell:hover { background: var(--kin-focus); }
+}
+.kin-so-tell:disabled { opacity: .5; }
+.kin-so-sent {
+  display: inline-flex; align-items: center; padding: 4px 10px; border-radius: 999px;
+  font-size: 12px; font-weight: 500; color: var(--kin-focus); background: var(--kin-accent-soft);
+}
+@container conversation (max-width: 600px) {
+  .kin-so-card { margin-left: 0; max-width: 100%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .kin-so-picker { animation: none; }
+}

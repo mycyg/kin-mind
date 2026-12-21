@@ -366,6 +366,7 @@ def _dispatch(config, action, request):
     from .dsh_executor import exploration_capabilities
     jobs = Appraisals(mind, exploration_capabilities=exploration_capabilities(
         config, workspace_roots=workspace_roots, workspace_writable=workspace_writable,
+        wechat_archive_enabled=bool(request.get("wechat_archive_enabled") or mind.wechat_events_pulse),
     ),
                       session_context=session_context)
     explorer = Explorations(mind)
@@ -1277,6 +1278,7 @@ def _dispatch(config, action, request):
             workspace_roots=workspace_roots,
             workspace_activity=mind.workspace_activity,
             workspace_writable=workspace_writable,
+            wechat_archive_enabled=bool(request.get("wechat_archive_enabled")),
             **({"wechat_events_pulse": mind.wechat_events_pulse} if mind.wechat_events_pulse else {}),
         )
     if action == "contact-gate":

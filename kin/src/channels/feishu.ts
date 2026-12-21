@@ -218,6 +218,18 @@ export class Feishu implements Transport {
     if (this.catchingUp) return
     this.catchingUp = true
     const failures: string[] = []
+    const isTransient = (error: unknown) =>
+      /fetch failed|econnreset|etimedout|enotfound|eai_again|socket|timeout|aborted|HTTP (?:429|502|503|504)\b/i.test(String((error as Error)?.message ?? error))
+    const fetchPage = async (url: string) => {
+      try {
+        return await this.api('GET', url)
+      } catch (error) {
+        if (this.closed || !isTransient(error)) throw error
+        await new Promise<void>(resolve => { const t = setTimeout(resolve, 1_200); t.unref() })
+        if (this.closed) throw error
+        return await this.api('GET', url)
+      }
+    }
     try {
       for (const [chat, known] of Object.entries(this.store.value.chats)) {
         if (this.closed) return
@@ -226,7 +238,7 @@ export class Feishu implements Transport {
           const from = Math.max(known.covered - OVERLAP, began - LOOKBACK)
           let page = ''
           do {
-            const data = await this.api('GET', `/open-apis/im/v1/messages?container_id_type=chat&container_id=${encodeURIComponent(chat)}`
+            const data = await fetchPage(`/open-apis/im/v1/messages?container_id_type=chat&container_id=${encodeURIComponent(chat)}`
               + `&start_time=${Math.floor(from / 1000)}&sort_type=ByCreateTimeAsc&page_size=50${page && '&page_token=' + encodeURIComponent(page)}`)
             if (this.closed) return
             for (const item of data.items ?? []) {

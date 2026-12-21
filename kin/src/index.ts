@@ -704,7 +704,11 @@ export function apply(ctx: Context, config: Config) {
       return activity?.roots.length ? (activity as unknown as Record<string, unknown>) : null
     },
     async () => ((await ctx.get('kinMcpBridges')?.backgroundSnapshot()) ?? null) as unknown as Record<string, unknown> | null,
-    () => ctx.get('kinWechatArchive')?.pulseSnapshot() ?? null, swarmRecoveryReady)
+    () => ctx.get('kinWechatArchive')?.pulseSnapshot() ?? null, swarmRecoveryReady,
+    () => {
+      const archive = ctx.get('kinWechatArchive')
+      return Boolean(archive?.isEnabled() && archive?.hasAuthorizedConversations())
+    })
   ctx.effect(() => () => heartbeat.close(), 'kin heartbeat')
 
   const RHYTHM_PRESETS = {

@@ -1154,3 +1154,46 @@ it('runs end-to-end across Node host, real Python Mind resident/worker processes
   assert.equal(purged.purged, true)
   assert.equal(purged.deleted_messages, 1)
 })
+
+it('hydrates pulse from status on cold boot, exposes syncing flag, and still invalidates on mutation', async (t) => {
+  const { host, request, file, state, memory } = fixture(t)
+  state.tier = 'memory'
+  writeFileSync(file('wechat-archive.json'), JSON.stringify({ enabled: true, adapter: 'wx4_dir', dbDir: '/synthetic' }), { mode: 0o600 })
+  const origCall = host.mind.call
+  host.mind.call = async (action, args) => {
+    const res = await origCall(action, args)
+    return action === 'wechat-archive-status' ? { ...res, pulse } : res
+  }
+  const origRun = host.mind.run
+  const syncGate = Promise.withResolvers()
+  host.mind.run = async (action, args) => {
+    if (action === 'wechat-archive-sync') {
+      await syncGate.promise
+      return origRun(action, args)
+    }
+    return origRun(action, args)
+  }
+
+  // Fresh boot with enabled config already on disk hydrates pulse from status without waiting for a sync.
+  const cold = archive.wechatArchive(host, memory)
+  await cold.ready()
+  for (let i = 0; i < 6; i++) await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(await cold.pulseSnapshot(), pulse)
+
+  const stIdle = await request('status')
+  assert.equal('pulse' in stIdle.status, false)
+  assert.equal(stIdle.status.syncing, false)
+
+  // While a sync is running, /status reports syncing: true and remains readable.
+  const inFlight = request('sync', {})
+  for (let i = 0; i < 4; i++) await new Promise(resolve => setImmediate(resolve))
+  const stBusy = await request('status')
+  assert.equal(stBusy.status.syncing, true)
+  syncGate.resolve()
+  await inFlight
+  assert.equal((await request('status')).status.syncing, false)
+
+  // Mutations still invalidate pulse even though status returns a pulse payload from Core.
+  await request('tier', { convId: conv, tier: 'query' })
+  assert.equal(await cold.pulseSnapshot(), null)
+})

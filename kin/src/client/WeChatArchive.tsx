@@ -66,6 +66,7 @@ export function WeChatArchive() {
   const organize = useAction()
   const current = status.data?.status
   const stats = current?.stats
+  const isSyncing = sync.busy || current?.syncing === true
   const refresh = () => {
     invalidateApi(`${ROOT}/conversations`)
     invalidateApi(`${ROOT}/events`)
@@ -83,10 +84,10 @@ export function WeChatArchive() {
             </span>
           ) : null}
         </div>
-        <button type="button" className="kin-btn" disabled={sync.busy} onClick={() => void sync.run(async () => {
+        <button type="button" className="kin-btn" disabled={isSyncing} onClick={() => void sync.run(async () => {
           await api(`${ROOT}/sync`, {})
           await refresh()
-        })}>{sync.busy ? '同步中…' : '立即同步'}</button>
+        })}>{isSyncing ? '同步中…' : '立即同步'}</button>
       </div>
       <p className="kin-hint">平常聊天不主动浮现，避免污染 Kin 主记忆底色；工作、探索或你问起时通过专用接口按需查阅，支持增量事件化与历史穿透。</p>
       {current && stats ? (

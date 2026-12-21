@@ -152,6 +152,13 @@ class Findings(Model):
     # Kin's own word on the run and what it sparked (play.after_activity); free strings never fail a result.
     enjoyment: str | None = Field(default=None, description="这一趟你自己觉得好玩写 fun，没意思写 meh，说不上来就 null。")
     new_interests: list[str] = Field(default_factory=list, description="这一趟里冒出来、以后还想再碰的新兴趣，几个字的短词；没有就留空。")
+    actionable_work: str | None = Field(
+        default=None,
+        description=(
+            "可选：如果这趟探索发现了值得顺手帮小光做成完整交付物的工作线索（如审阅批注、核对表、调研简报、修订副本或实用脚本），"
+            "简述建议交付物以及已核对的聊天或文件依据；纯玩、兴趣闲逛或无需动手时写 null。"
+        ),
+    )
     assistance_needed: AssistanceHint | None = None
     # Backward-compatible: claims keyed by their 1-based finding index, mapped to
     # evidence ids from the run's source ledger (read receipts or memory:// ids).
@@ -307,7 +314,8 @@ class Explorations:
     def run(
         self, executable, directory, agent_version, *, canceled=lambda: False,
         model=None, runner, brief=None, budget_seconds=1200, desire_id=None, web=None,
-        workspace_roots=(), workspace_activity=None, workspace_writable=False, wechat_events_pulse=None,
+        workspace_roots=(), workspace_activity=None, workspace_writable=False,
+        wechat_events_pulse=None, wechat_archive_enabled=False,
     ):
         from . import workdirs
         from .actions import ActionEvents
@@ -331,8 +339,12 @@ class Explorations:
         desire_person = desire.get("recipient_person_id", person_a)
         target = desire.get("exploration_target", "knowledge")
         roots = [str(r) for r in (workspace_roots or ()) if str(r).strip()]
-        if target == "computer" and not roots:
-            # Local computer exploration requires owner-whitelisted read-only workspace roots.
+        has_wechat = bool(
+            wechat_archive_enabled
+            or (isinstance(wechat_events_pulse, dict) and wechat_events_pulse.get("active_events"))
+        )
+        if target == "computer" and not roots and not has_wechat:
+            # Local computer exploration requires whitelisted workspace roots or authorized WeChat context.
             return {"state": "waiting", "reason": "computer-exploration-disabled"}
         if desire_id and desire_id != desire["id"]:
             return {"state": "waiting", "reason": "exploration-intent-changed"}
@@ -409,10 +421,13 @@ class Explorations:
                 options["on_started"] = execution_started
             if web:
                 options["web"] = web
-            if roots and target == "computer":
-                options["workspace_roots"] = roots
-                if workspace_writable:
-                    options["workspace_writable"] = True
+            if target == "computer":
+                if roots:
+                    options["workspace_roots"] = roots
+                    if workspace_writable:
+                        options["workspace_writable"] = True
+                if wechat_archive_enabled:
+                    options["wechat_archive_enabled"] = True
             if getattr(runner, "wants_continuation", False):
                 # Explicit checkpoint continuation: a new attempt reads the previous
                 # one's recorded sources, gaps and partial findings. There is no

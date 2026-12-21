@@ -62,12 +62,19 @@ export function exploring(host: Host, run: Helpers, skillsDir?: string): Outing 
   host.ctx.effect(() => host.bridge.serve('/v1/kin/helper', async (body, signal) => {
     const watchCfg = readWatchConfig()
     const isComputer = body.mode === 'computer' && watchCfg.enabled && watchCfg.roots.length > 0
+    const allowCopyInRoots = isComputer && watchCfg.allowWrite === true
     const skillHint = isComputer && skillsDir ? `\n${skillsGuide(skillsDir)}` : ''
+    const writableDirs = [
+      body.cwd,
+      ...(skillsDir ? [skillsDir] : []),
+      ...(allowCopyInRoots ? watchCfg.roots : []),
+    ]
     const helper = await runWithWechat(host, run, {
       label: '出门：' + body.label, prompt: String(body.prompt ?? '') + skillHint, cwd: body.cwd, timeoutMs: body.timeout_ms, signal,
       ...(isComputer ? {
         readOnlyRoots: watchCfg.roots,
-        writableDirs: skillsDir ? [body.cwd, skillsDir] : [body.cwd],
+        writableDirs,
+        ...(allowCopyInRoots ? { noOverwriteRoots: watchCfg.roots } : {}),
         allowBash: true,
       } : {}),
     })
@@ -101,8 +108,11 @@ export function exploring(host: Host, run: Helpers, skillsDir?: string): Outing 
       const workspaceActivity = scanWorkspaceActivity(watchCfg, { blockedDirs: [canonicalPath(host.config.dataDir)] })
       const archive = host.ctx.get?.('kinWechatArchive')
       const wechat = await archive?.pulseSnapshot()
+      const archiveActive = archive === host.ctx.get?.('kinWechatArchive') && archive?.isEnabled()
+      const wechatArchiveEnabled = Boolean(archiveActive && archive?.hasAuthorizedConversations())
       const result = await host.mind.run('explore', {
-        ...(wechat && archive === host.ctx.get?.('kinWechatArchive') && archive?.isEnabled() ? { wechat_events_pulse: wechat } : {}),
+        ...(wechat && archiveActive ? { wechat_events_pulse: wechat } : {}),
+        ...(wechatArchiveEnabled ? { wechat_archive_enabled: true } : {}),
         brief: context.brief, desire_id: context.desire.id, budget_seconds: budgetSeconds,
         ...(workspaceActivity?.roots.length ? {
           workspace_roots: workspaceActivity.roots,

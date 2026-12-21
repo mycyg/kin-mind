@@ -222,6 +222,8 @@ class WeChatArchiveStore:
     def __init__(self, data_dir: Path):
         self.path = Path(data_dir) / "wechat-archive.sqlite3"
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        if self._is_initialized():
+            return
         self.path.touch(mode=0o600, exist_ok=True)
         self.path.chmod(0o600)
         with self._connect() as db:
@@ -232,10 +234,37 @@ class WeChatArchiveStore:
                     CREATE TRIGGER IF NOT EXISTS wx_delete_{name} AFTER DELETE ON wx_{name}
                     BEGIN DELETE FROM wx_{name}_fts WHERE rowid=old.rowid; END""")
 
+    def _is_initialized(self) -> bool:
+        """Avoid write-locking DDL on every read-only open once the schema and FTS tables are in place."""
+        if not self.path.is_file() or self.path.stat().st_size == 0:
+            return False
+        try:
+            with self._connect() as db:
+                if self._meta(db, "schema_version") is None:
+                    return False
+                objects = {
+                    (row[0], row[1])
+                    for row in db.execute(
+                        "SELECT type, name FROM sqlite_master WHERE type IN ('table','trigger')"
+                    )
+                }
+                required = {
+                    ("table", "wx_messages_fts"),
+                    ("table", "wx_episodes_fts"),
+                    ("table", "wx_events_fts"),
+                    ("trigger", "wx_delete_messages"),
+                    ("trigger", "wx_delete_episodes"),
+                    ("trigger", "wx_delete_events"),
+                }
+                return required.issubset(objects)
+        except sqlite3.OperationalError:
+            return False
+
     @contextmanager
     def _connect(self):
-        with closing(sqlite3.connect(self.path)) as db:
+        with closing(sqlite3.connect(self.path, timeout=15.0)) as db:
             db.row_factory = sqlite3.Row
+            db.execute("PRAGMA busy_timeout=15000")
             db.execute("PRAGMA foreign_keys=ON")
             with db:
                 yield db

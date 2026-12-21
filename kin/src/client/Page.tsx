@@ -335,7 +335,9 @@ export function createPage(ctx: Context) {
       <div className="kin" ref={root} data-section={section} data-inactive={active ? undefined : ''} data-hidden={hidden ? '' : undefined}
         data-narrow={narrow ? '' : undefined} data-mode={resolvedMode} data-preset={theme.preset} data-surface={theme.surface}
         data-wallpaper={wpUrl ? '' : undefined} style={themeStyleFor(theme, resolvedMode)}>
-        <Sky warmth={warmth} wallpaperUrl={wpUrl} wallpaperDisplay={theme.wallpaperDisplay} />
+        <Sky warmth={warmth} wallpaperUrl={wpUrl} wallpaperDisplay={theme.wallpaperDisplay}
+          silk={theme.surface === 'glass' && active && !hidden && section !== 'settings' && section !== 'swarm'}
+          themeKey={`${theme.preset}:${resolvedMode}:${theme.customColors?.accent ?? ''}:${theme.customColors?.sky ?? ''}`} />
         <div className="kin-stage">
           <div className="kin-background" ref={node => { if (node) node.inert = drawer }}>
             {shown !== 'chat' && (
@@ -362,7 +364,7 @@ export function createPage(ctx: Context) {
               {section !== 'chat' && <button type="button" className="kin-orb-trigger" title={status}
                 aria-label={unread ? `和 Kin 聊天，${unread} 条未读` : '和 Kin 聊天'} aria-haspopup="dialog"
                 onClick={event => showDrawer(event.currentTarget)}>
-                <Orb size={40} warmth={warmth} speaking={speaking} />
+                <Orb size={40} warmth={warmth} speaking={speaking} busy={!!summary?.summary?.running} />
                 {unread > 0 && <i className="kin-unread" />}
               </button>}
             </div>

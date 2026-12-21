@@ -7,6 +7,7 @@ import logging
 import re
 import shutil
 import time
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from itertools import zip_longest
 from pathlib import Path
@@ -1016,6 +1017,7 @@ def eventize_pending_episodes(
     settle_grace_minutes=30,
     max_batches=1,
     now_ts=None,
+    commit_lock=None,
 ):
     store.ensure_event_schema()
     counts = {"events_created": 0, "events_updated": 0, "events_merged": 0, "warnings": []}
@@ -1037,12 +1039,14 @@ def eventize_pending_episodes(
         if propose_fn is not None:
             raw = propose_fn(episodes, candidates)
             batch = _validated_batch(WeChatEventBatch, raw)
-            merged, consumed = _apply_batch(store, batch, episodes, known, vector_index)
+            with commit_lock() if commit_lock else nullcontext():
+                merged, consumed = _apply_batch(store, batch, episodes, known, vector_index)
         else:
             try:
                 raw = _propose(engine, episodes, candidates)
                 batch = _validated_batch(WeChatEventBatch, raw)
-                merged, consumed = _apply_batch(store, batch, episodes, known, vector_index)
+                with commit_lock() if commit_lock else nullcontext():
+                    merged, consumed = _apply_batch(store, batch, episodes, known, vector_index)
             except Exception as exc:  # noqa: BLE001 - keep evidence pending on provider/proposal failure
                 counts["warnings"].append(f"事件整理暂不可用（{type(exc).__name__}）")
                 break
@@ -1074,7 +1078,7 @@ def _propose_consolidation(engine, events):
     return result
 
 
-def consolidate_events(store, *, engine=None, propose_fn=None, vector_index=None, limit=60):
+def consolidate_events(store, *, engine=None, propose_fn=None, vector_index=None, limit=60, commit_lock=None):
     counts = {"events_merged": 0, "events_closed": 0, "warnings": []}
     active = search_events(store, status="active", limit=limit)
     if len(active) < 2 or (engine is None and propose_fn is None):
@@ -1098,18 +1102,19 @@ def consolidate_events(store, *, engine=None, propose_fn=None, vector_index=None
             counts["warnings"].append(f"事件合并暂不可用（{type(exc).__name__}）")
             return counts
     snapshots = []
-    with store._connect() as db:
-        db.execute("BEGIN IMMEDIATE")
-        for merge in batch.merge_events:
-            snapshots.append(_merge_records(db, merge, [], known=known))
-        for close in batch.close_events:
-            event = _current_event(db, close.event_id, known)
-            patch = {"status": close.status, "change_note": close.progress_note}
-            if close.progress_note:
-                patch["add_progress"] = {"note": close.progress_note}
-            snapshots.append(_edit_event(db, event, patch, source="auto"))
-    if vector_index is None and snapshots:
-        vector_index = WeChatVectorIndex(store.path.parent, engine)
-    _refresh_vectors(vector_index, snapshots, sources)
+    with commit_lock() if commit_lock else nullcontext():
+        with store._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            for merge in batch.merge_events:
+                snapshots.append(_merge_records(db, merge, [], known=known))
+            for close in batch.close_events:
+                event = _current_event(db, close.event_id, known)
+                patch = {"status": close.status, "change_note": close.progress_note}
+                if close.progress_note:
+                    patch["add_progress"] = {"note": close.progress_note}
+                snapshots.append(_edit_event(db, event, patch, source="auto"))
+        if vector_index is None and snapshots:
+            vector_index = WeChatVectorIndex(store.path.parent, engine)
+        _refresh_vectors(vector_index, snapshots, sources)
     counts.update(events_merged=len(sources), events_closed=len(batch.close_events))
     return counts

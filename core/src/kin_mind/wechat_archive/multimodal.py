@@ -9,6 +9,7 @@ import sqlite3
 import tempfile
 import zipfile
 from collections.abc import Sequence
+from contextlib import nullcontext
 from datetime import datetime
 from html.parser import HTMLParser
 from pathlib import Path
@@ -283,11 +284,12 @@ class MultimodalEnricher:
                 raise RuntimeError("Image route unavailable")
             return "\n".join(b["text"] for b in response.json()["content"] if b.get("type") == "text")
 
-    def _voice(self, msg, adapter, config, temp_dir, counts):
+    def _voice(self, msg, adapter, config, temp_dir, counts, *, shadow_lock=None):
         if (msg.duration_sec or 0) > self.duration_limit:
             return False
         try:
-            data = adapter.extract_voice_blob(msg.shard, msg.local_id, msg.media_key or msg.msg_id)
+            with shadow_lock() if shadow_lock else nullcontext():
+                data = adapter.extract_voice_blob(msg.shard, msg.local_id, msg.media_key or msg.msg_id)
         except (OSError, ValueError, sqlite3.DatabaseError) as exc:
             self.warnings.append(f"语音读取失败（{type(exc).__name__}）")
             data = None
@@ -354,7 +356,9 @@ class MultimodalEnricher:
         counts["vision"] += 1
         return True
 
-    def enrich_messages(self, store, adapter, conv_id, messages, *, tier, config, temp_dir):
+    def enrich_messages(
+        self, store, adapter, conv_id, messages, *, tier, config, temp_dir, shadow_lock=None
+    ):
         counts = {"asr": 0, "vision": 0, "files": 0}
         if tier != "memory":
             return list(messages), counts
@@ -365,10 +369,13 @@ class MultimodalEnricher:
             for p in (options.get("media_dir"), *(options.get("workspace_roots") or []))
             if p
         ]
-        messages = store.unpurged(conv_id, messages)
-        missing = store.unpurged(conv_id, messages, new_only=True)
-        if missing:
-            store.upsert_messages(conv_id, missing)
+        try:
+            messages = store.unpurged(conv_id, messages)
+            missing = store.unpurged(conv_id, messages, new_only=True)
+            if missing:
+                store.upsert_messages(conv_id, missing)
+        except PermissionError:
+            return [], counts
         matches = None
 
         def attachment(message):
@@ -410,7 +417,9 @@ class MultimodalEnricher:
                 continue
             try:
                 if msg.kind == "voice" and options.get("voice_asr", True):
-                    done = self._voice(msg, adapter, options, Path(temp_dir), counts)
+                    done = self._voice(
+                        msg, adapter, options, Path(temp_dir), counts, shadow_lock=shadow_lock
+                    )
                 elif msg.kind == "image" and options.get("image_vision", True):
                     hint = "\n".join(m.text[:160] for m in result[-4:-1]) or msg.sender_name
                     done = self._image(msg, attachment(msg), hint, store, options, counts)
@@ -433,8 +442,12 @@ class MultimodalEnricher:
                     detail = re.sub(r"[0-9a-fA-F]{64}", "[已隐藏]", sanitize_platform_ids(str(error).strip()))[:160]
                 self.warnings.append(f"{msg.kind} 处理失败（{detail}）")
                 continue
-            if msg != original:
-                store.upsert_messages(conv_id, [msg])
-            if done:
-                store.cache_media(msg)
+            try:
+                if msg != original:
+                    store.upsert_messages(conv_id, [msg])
+                if done:
+                    store.cache_media(msg)
+            except PermissionError:
+                # Conversation was turned off or purged while multimodal I/O was in flight.
+                break
         return result, counts

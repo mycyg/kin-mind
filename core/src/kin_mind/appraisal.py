@@ -1615,19 +1615,20 @@ def appraisal_input_budget(cap=None, *, model=APPRAISAL_MODEL, catalog=None):
 
 
 WORKSPACE_ACTIVITY_PROMPT = (
-    "\nworkspace_activity 是小光允许你探头看看的白名单文件夹最近变动（最新改过的文件和 git 提交；小光目录只读不改）。"
-    "看到她近期在忙的方案、PPT、文档、表格、代码或微信收到的资料时，既可以起 exploration_target=\"computer\" 的 explore 愿望用通用 bash/办公工具深入读正文并结合联网查证，帮她挑刺、补资料或提实在建议；"
-    "也完全可以直接起自主计划/创作（create），在 Kin 自己的工作区里替她写好审阅批注、竞品/文献简报、数据核对表或修订草案（绝不动她原稿），做好后找合适时机轻巧递给她；"
-    "光看文件名/提交就想调侃两句可以直接起 contact 愿望；没兴趣就不管。")
+    "\nworkspace_activity 是小光允许你探头看看的白名单文件夹最近变动（最新改过的文件和 git 提交；严禁覆盖或删除她的任何原文件）。"
+    "不用每回都盯着工作——你自己的兴趣和瞎逛一样重要。只有真撞见她在忙的方案、PPT、文档、表格、代码或资料且刚好起意时，"
+    "可以起 exploration_target=\"computer\" 的 explore 愿望去深入读正文（记得同时对照聊天记忆与授权微信背景，确认最新口径和不该动的地方），"
+    "也可以直接起自主计划/创作（create），替她写好审阅批注、竞品/文献简报、数据核对表或新建带后缀的修订副本（绝不动她原稿），做好后找合适时机轻巧递给她；"
+    "如果刚才的探索留了值得动手的 actionable_work 线索，也可以顺手排进 create；光看文件名/提交就想调侃两句可以直接起 contact 愿望；没兴趣就不管。")
 
 WORKSPACE_ACTIVITY_WRITABLE_HINT = (
-    "（所有基于小光文件的修改稿、批注、整理笔记或衍生脚本一律写在 Kin 自己的工作区里，绝不覆盖或删除小光原稿；值得长期复用的工作流程可顺手沉淀进技能库。）")
+    "（当前白名单目录允许新建带后缀副本，如 xxx_Kin整理.md，但仍严格禁止覆盖、编辑或删除小光任何已有原文件；复杂修改或衍生脚本优先落进 Kin 自己的工作区，可复用的流程顺手沉淀进技能库。）")
 
 WECHAT_EVENTS_PULSE_PROMPT = (
     "\nwechat_events_pulse 是小光授权你留意的微信工作事件脉络（含标题、最新进展、待办与相关文件）。"
-    "这些不是发给 Kin 的对话，也不会混进日常闲聊主记忆；你可以把其中的 related_files、最新进展和 workspace_activity 里的文件变动对照着看。"
-    "如果发现真能帮小光把关、查证、挑刺或补材料的地方，可以起 exploration_target=\"computer\" 的 explore 愿望去只读细查微信原文和本地文件，"
-    "也可以直接起 create 计划在 Kin 自己的工作区里替她备好有用的简报或核对表；没什么值得插手的就安静跳过，别硬找话聊。")
+    "这些不是发给 Kin 的对话，也不会混进日常闲聊主记忆；你可以把其中的 related_files、最新进展、聊天记忆和 workspace_activity 里的文件变动对照着看。"
+    "如果真发现能帮小光把关、查证、挑刺或提前备料的地方，可以起 exploration_target=\"computer\" 的 explore 愿望把微信原文和本地文件互相核对清楚，"
+    "也可以顺手起 create 计划在 Kin 工作区或新副本里替她备好简报、核对表或草案（绝不覆盖原文件）；没什么值得插手的就安静跳过，继续玩自己的，别硬找话聊或变成纯打工仔。")
 
 
 def compact_wechat_pulse(pulse):

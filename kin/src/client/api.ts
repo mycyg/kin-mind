@@ -159,6 +159,9 @@ export interface WorkRoomApprovalMeta {
 export interface WorkRoomMessage {
   seq: number
   generation: number
+  batchId?: string
+  seatIndex?: number
+  seatTotal?: number
   runId: string
   specialistId: string
   kind: 'speech' | 'relay' | 'status'
@@ -722,6 +725,7 @@ export interface WeChatArchiveStatus {
   enabled: boolean
   adapter: string
   ready: boolean
+  syncing?: boolean
   key_configured: boolean
   last_sync_at: string | null
   last_eventize_at?: string | null

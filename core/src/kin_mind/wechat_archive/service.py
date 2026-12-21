@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+from contextlib import contextmanager
 from functools import wraps
 import re
 import shutil
@@ -35,19 +36,63 @@ from .store import WeChatArchiveStore
 _PRIVATE = {"platform_key", "media_key", "local_id", "shard", "key_hex", "config"}
 
 
+@contextmanager
+def _lock_file(path: Path, *, shared: bool = False):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def _resume_incomplete_purges(directory: Path, engine=None):
+    if (directory / "wechat-archive.sqlite3").is_file():
+        store = _archive(directory)
+        for task in store.pending_purges():
+            if not task["complete"]:
+                _resume(store, engine, task)
+
+
+@contextmanager
+def _archive_lock(data_dir, *, shared: bool = False, engine=None, resume_purges: bool = True):
+    """Short cross-process lock for fast local state mutations, shadow reads, and observation writes."""
+    directory = Path(data_dir)
+    if shared:
+        if resume_purges and (directory / "wechat-archive.sqlite3").is_file():
+            store = _archive(directory)
+            if any(not task["complete"] for task in store.pending_purges()):
+                with _lock_file(directory / "wechat-archive.lock", shared=False):
+                    _resume_incomplete_purges(directory, engine)
+        with _lock_file(directory / "wechat-archive.lock", shared=True):
+            yield
+        return
+    with _lock_file(directory / "wechat-archive.lock", shared=False):
+        if resume_purges:
+            _resume_incomplete_purges(directory, engine)
+        yield
+
+
 def _serialized(operation):
-    """One cross-process lock, held from the first read through the final local commit."""
+    """Short cross-process lock for fast local state mutations (never held across slow network/LLM I/O)."""
     @wraps(operation)
     def locked(data_dir, *args, **kwargs):
-        directory = Path(data_dir)
-        directory.mkdir(parents=True, exist_ok=True)
-        with (directory / "wechat-archive.lock").open("a+b") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            if locked is not purge and (directory / "wechat-archive.sqlite3").is_file():
-                store = _archive(directory)
-                for task in store.pending_purges():
-                    if not task["complete"]:
-                        _resume(store, kwargs.get("engine"), task)
+        with _archive_lock(
+            data_dir,
+            shared=False,
+            engine=kwargs.get("engine"),
+            resume_purges=locked is not purge,
+        ):
+            return operation(data_dir, *args, **kwargs)
+    return locked
+
+
+def _serialized_sync(operation):
+    """Cross-process sync lock: serializes background sync/backfill/eventize without blocking reads or purges."""
+    @wraps(operation)
+    def locked(data_dir, *args, **kwargs):
+        with _lock_file(Path(data_dir) / "wechat-sync.lock", shared=False):
             return operation(data_dir, *args, **kwargs)
     return locked
 
@@ -160,6 +205,7 @@ def status(data_dir, config):
             "last_consolidate_at": store.meta("last_consolidate_at"),
             "last_error": store.meta("last_error") or None,
             "stats": stats,
+            "pulse": build_pulse(store),
         }
     )
 
@@ -223,6 +269,7 @@ def _eventize_archive(
     force,
     conv_id=None,
     consolidate=None,
+    commit_lock=None,
 ):
     minutes = max(0, int(options.get("eventize_minutes", 30)))
     if not options.get("eventize_enabled", True) or (
@@ -248,6 +295,7 @@ def _eventize_archive(
         settle_grace_minutes=minutes,
         max_batches=2,
         now_ts=now,
+        commit_lock=commit_lock,
     )
     result.update(eventize_skipped=False, events_closed=0)
     stamp = _iso(now)
@@ -264,7 +312,13 @@ def _eventize_archive(
         return result
     if len(search_events(store, status="active", limit=2)) < 2:
         return result
-    merged = consolidate_events(store, engine=engine, propose_fn=consolidate_fn, vector_index=vectors)
+    merged = consolidate_events(
+        store,
+        engine=engine,
+        propose_fn=consolidate_fn,
+        vector_index=vectors,
+        commit_lock=commit_lock,
+    )
     result["events_merged"] += merged["events_merged"]
     result["events_closed"] = merged["events_closed"]
     result["warnings"].extend(merged["warnings"])
@@ -288,9 +342,12 @@ def _run(
     consolidate_fn=None,
     now_ts=None,
 ):
-    store = _archive(data_dir)
+    commit_lock = lambda: _archive_lock(data_dir, shared=False, engine=engine)
+    shadow_lock = lambda: _archive_lock(data_dir, shared=True, resume_purges=False)
+    with commit_lock():
+        store = _archive(data_dir)
+        conversations = store.list_conversations()
     now = time.time() if now_ts is None else now_ts
-    conversations = store.list_conversations()
     if conv_id is not None:
         conversations = [c for c in conversations if c.internal_id == conv_id]
         if not conversations:
@@ -302,10 +359,15 @@ def _run(
         adapter = _adapter(data_dir, options)
         for conversation in conversations:
             cid = conversation.internal_id
-            added += _import(store, adapter, cid, options, window, now_ts=now)
-            if conversation.tier != "memory":
-                continue
-            pending = store.pending_media(cid)
+            with commit_lock():
+                try:
+                    added += _import(store, adapter, cid, options, window, now_ts=now)
+                except PermissionError:
+                    # Conversation was turned off or purged between listing and import.
+                    continue
+                if conversation.tier != "memory":
+                    continue
+                pending = store.pending_media(cid)
             enriched, counts = enricher.enrich_messages(
                 store,
                 adapter,
@@ -314,17 +376,19 @@ def _run(
                 tier="memory",
                 config=options,
                 temp_dir=Path(data_dir) / "wechat-tmp",
+                shadow_lock=shadow_lock,
             )
             for key, count in counts.items():
                 processed[key] += count
             changed = [m.msg_id for m, before in zip(enriched, pending) if m != before]
-            episodes += build_episodes_for_conversation(
-                store,
-                cid,
-                now_ts=now,
-                refresh_message_ids=changed,
-                tz=options.get("timezone") or options.get("tz") or "Asia/Shanghai",
-            )
+            with commit_lock():
+                episodes += build_episodes_for_conversation(
+                    store,
+                    cid,
+                    now_ts=now,
+                    refresh_message_ids=changed,
+                    tz=options.get("timezone") or options.get("tz") or "Asia/Shanghai",
+                )
         result = _eventize_archive(
             store,
             options,
@@ -335,20 +399,23 @@ def _run(
             now=now,
             force=force_eventize or window is not None,
             conv_id=conv_id,
+            commit_lock=commit_lock,
         )
     except Exception as exc:
         store.set_meta(last_error=f"微信归档处理失败（{type(exc).__name__}）")
         raise
     stamp = _iso(now)
     warnings = list(dict.fromkeys([*enricher.warnings, *result.pop("warnings")]))
-    store.set_meta(last_sync_at=stamp, last_error="，".join(warnings))
+    with commit_lock():
+        store.set_meta(last_sync_at=stamp, last_error="，".join(warnings))
+        pulse = build_pulse(store)
     report = dict(
         synced_at=stamp,
         conversations_scanned=len(conversations),
         messages_added=added,
         episodes_updated=episodes,
         media_processed=processed,
-        pulse=build_pulse(store),
+        pulse=pulse,
         warnings=warnings,
         **result,
     )
@@ -357,7 +424,7 @@ def _run(
     return _public(report)
 
 
-@_serialized
+@_serialized_sync
 def sync(
     data_dir,
     config,
@@ -385,7 +452,7 @@ def sync(
     )
 
 
-@_serialized
+@_serialized_sync
 def backfill(
     data_dir,
     config,
@@ -420,7 +487,7 @@ def backfill(
     )
 
 
-@_serialized
+@_serialized_sync
 def eventize(
     data_dir,
     config,
@@ -431,7 +498,9 @@ def eventize(
     propose_fn=None,
     consolidate_fn=None,
 ):
-    store = _archive(data_dir)
+    commit_lock = lambda: _archive_lock(data_dir, shared=False, engine=engine)
+    with commit_lock():
+        store = _archive(data_dir)
     result = _eventize_archive(
         store,
         _options(config),
@@ -442,6 +511,7 @@ def eventize(
         now=time.time(),
         force=True,
         consolidate=consolidate,
+        commit_lock=commit_lock,
     )
     return _public({**result, "pulse": build_pulse(store)})
 
@@ -496,39 +566,43 @@ def _lookup(store, data_dir, request, options, start, end, limit):
     else:
         local = store.search_messages(query, conv_ids=conversations.keys(), sender=sender, **bounds)
     found = {(m.conv_id, m.msg_id): m for m in local}
-    adapter = None
+    history_convs = []
     for conv in conversations:
         boundary = _bound(store.history_start(conv), options)
         earlier = any(t is not None and (boundary is None or t < boundary) for t in (start, end))
-        if not (request.get("include_history") or earlier or (around and not local)):
-            continue
-        if adapter is None:
-            if not (options.keys() - {"_scope"}) and (Path(data_dir) / "wechat-shadow/message").is_dir():
-                options = {"adapter": "wx4_dir", "db_dir": str(Path(data_dir) / "wechat-shadow")}
-            adapter = _adapter(data_dir, options)
-        key = store.get_platform_key(conv)
-        with store._connect() as db:
-            erased = db.execute(
-                "SELECT count(*) FROM wx_tombstones WHERE kind='message' AND key GLOB ?", (conv + ":*",)
-            ).fetchone()[0]
-        params = {"start_ts": start, "end_ts": end, "limit": limit + erased}
-        if thread:
-            center = found.get((conv, around))
-            if around and not center:
-                if store.is_tombstoned("message", f"{conv}:{around}"):
-                    continue
-                records = adapter.search_history(key, conv, start_ts=start, end_ts=end, limit=sys.maxsize)
-                center = next((m for m in records if m.msg_id == around), None)
-                if not center:
-                    continue
-                found[(conv, around)] = center
-            history = adapter.read_history_window(
-                key, conv, around_ts=center.create_time if center else None, **params
-            )
-        else:
-            history = adapter.search_history(key, conv, query=query, sender=sender, **params)
-        for msg in store.unpurged(conv, history):
-            found.setdefault((conv, msg.msg_id), msg)
+        if request.get("include_history") or earlier or (around and not local):
+            history_convs.append(conv)
+    adapter = None
+    if history_convs:
+        with _archive_lock(data_dir, shared=True, resume_purges=False):
+            for conv in history_convs:
+                if adapter is None:
+                    if not (options.keys() - {"_scope"}) and (Path(data_dir) / "wechat-shadow/message").is_dir():
+                        options = {"adapter": "wx4_dir", "db_dir": str(Path(data_dir) / "wechat-shadow")}
+                    adapter = _adapter(data_dir, options)
+                key = store.get_platform_key(conv)
+                with store._connect() as db:
+                    erased = db.execute(
+                        "SELECT count(*) FROM wx_tombstones WHERE kind='message' AND key GLOB ?", (conv + ":*",)
+                    ).fetchone()[0]
+                params = {"start_ts": start, "end_ts": end, "limit": limit + erased}
+                if thread:
+                    center = found.get((conv, around))
+                    if around and not center:
+                        if store.is_tombstoned("message", f"{conv}:{around}"):
+                            continue
+                        records = adapter.search_history(key, conv, start_ts=start, end_ts=end, limit=sys.maxsize)
+                        center = next((m for m in records if m.msg_id == around), None)
+                        if not center:
+                            continue
+                        found[(conv, around)] = center
+                    history = adapter.read_history_window(
+                        key, conv, around_ts=center.create_time if center else None, **params
+                    )
+                else:
+                    history = adapter.search_history(key, conv, query=query, sender=sender, **params)
+                for msg in store.unpurged(conv, history):
+                    found.setdefault((conv, msg.msg_id), msg)
     ordered = sorted(
         found.values(), key=lambda m: (m.create_time, m.shard, m.local_id, m.msg_id), reverse=not thread
     )
@@ -549,9 +623,15 @@ def _lookup(store, data_dir, request, options, start, end, limit):
     return {"hits": messages, "history_scanned": adapter is not None}
 
 
-@_serialized
 def query(data_dir, request, *, engine=None):
-    store = _archive(data_dir)
+    directory = Path(data_dir)
+    if (directory / "wechat-archive.sqlite3").is_file():
+        store = _archive(directory)
+        if any(not task["complete"] for task in store.pending_purges()):
+            with _archive_lock(directory, shared=False, engine=engine, resume_purges=True):
+                pass
+    else:
+        store = _archive(directory)
     options = _options(request.get("config"))
     op = request["op"]
     limit = max(0, int(request.get("limit", {"thread": 40, "search": 30, "pulse": 6}.get(op, 20))))
@@ -591,8 +671,9 @@ def query(data_dir, request, *, engine=None):
         raise ValueError("未知微信归档查询")
     result = _public(result)
     if request.get("record_observation") is True:
-        receipt = _observe(engine, Scope.model_validate(options["_scope"]), result,
-                           session=request.get("run_id") or "host")
+        with _archive_lock(directory, shared=True, engine=engine, resume_purges=True):
+            receipt = _observe(engine, Scope.model_validate(options["_scope"]), result,
+                               session=request.get("run_id") or "host")
         return {**result, **receipt}
     return result
 
@@ -729,40 +810,47 @@ def _resume(store, engine, task):
     return _receipt(task)
 
 
-@_serialized
 def purge(data_dir, *, engine=None, scope=None, conv_id=None, event_id=None, all_data=False,
           op=None, op_id=None):
     all_data = all_data is True
-    store = _archive(data_dir)
+    directory = Path(data_dir)
     scope_key = Scope.model_validate(scope).key() if scope is not None else None
-    tasks = [task for task in store.pending_purges() if task["scope"] == scope_key]
-    if op == "ack":
-        if not op_id:
-            raise ValueError("Missing purge operation ID")
-        task = next((task for task in tasks if task["opId"] == op_id), None)
-        if task is not None:
-            if not task["complete"]:
-                raise ValueError("Purge is not complete")
-            store.ack_purge(op_id)
-        return {"opId": op_id, "acked": True}
     if op == "pending":
-        return {"pending": [_resume(store, engine, task) for task in tasks]}
-    for task in tasks:
-        if (task["opId"] == op_id if op_id else
-                (task["conv_id"], task["event_id"], task["all"]) == (conv_id, event_id, all_data)):
-            return _resume(store, engine, task)
-    if op_id or not (conv_id or event_id or all_data):
-        raise ValueError("请选择清除范围")
-    for task in tasks:
-        if not task["complete"]:
-            _resume(store, engine, task)
+        if not (directory / "wechat-archive.sqlite3").is_file():
+            return {"pending": []}
+        store = _archive(directory)
+        if not any(task["scope"] == scope_key for task in store.pending_purges()):
+            return {"pending": []}
+    with _archive_lock(directory, shared=False, engine=engine, resume_purges=False):
+        store = _archive(directory)
+        tasks = [task for task in store.pending_purges() if task["scope"] == scope_key]
+        if op == "ack":
+            if not op_id:
+                raise ValueError("Missing purge operation ID")
+            task = next((task for task in tasks if task["opId"] == op_id), None)
+            if task is not None:
+                if not task["complete"]:
+                    raise ValueError("Purge is not complete")
+                store.ack_purge(op_id)
+            return {"opId": op_id, "acked": True}
+        if op == "pending":
+            return {"pending": [_resume(store, engine, task) for task in tasks]}
+        for task in tasks:
+            if (task["opId"] == op_id if op_id else
+                    (task["conv_id"], task["event_id"], task["all"]) == (conv_id, event_id, all_data)):
+                return _resume(store, engine, task)
+        if op_id or not (conv_id or event_id or all_data):
+            raise ValueError("请选择清除范围")
+        for task in tasks:
+            if not task["complete"]:
+                _resume(store, engine, task)
 
-    def freeze(targets, all_data):
-        if engine is None or scope is None:
-            return []
-        return _observations(engine, scope, targets, all_data)
+        def freeze(targets, all_data):
+            if engine is None or scope is None:
+                return []
+            return _observations(engine, scope, targets, all_data)
 
-    _, report = store.erase_archive(conv_id=conv_id, event_id=event_id, all_data=all_data,
-                                    freeze=freeze, scope=scope_key)
-    task = next(task for task in store.pending_purges() if task["opId"] == report["opId"])
-    return _resume(store, engine, task)
+        _, report = store.erase_archive(conv_id=conv_id, event_id=event_id, all_data=all_data,
+                                        freeze=freeze, scope=scope_key)
+        task = next(task for task in store.pending_purges() if task["opId"] == report["opId"])
+        return _resume(store, engine, task)
