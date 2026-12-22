@@ -313,6 +313,7 @@ export interface CliRequest extends LockOptions {
   silenceMs: number
   stallMs: number
   beforeStart?: () => void
+  onCliEvent?: (event: Record<string, unknown>) => void
   onHealth?: (state: Health) => void
   candidatePaths?: string[]
   agy?: { candidates: string[]; polish: boolean }
@@ -573,7 +574,9 @@ export class HostProcessRunner {
       }
       for (const line of lines) {
         if (!line.trim()) continue
-        const event = line.includes('"event"') && parseCliEvents(line)[0]?.event
+        const parsed = line.trimStart().startsWith('{') ? parseCliEvents(line)[0] : undefined
+        if (parsed) req.onCliEvent?.(parsed)
+        const event = parsed?.event
         if (event !== 'heartbeat' && event !== 'ping') progress = last
       }
     })
@@ -752,11 +755,11 @@ export function cliArguments(req: SpecialistRequest) {
     default: throw Error('unsupported')
   }
 }
-export function cliDiagnostic(host: HostProcessRunner, req: SpecialistRequest, action: 'models' | 'version' | 'auth' | 'clean', id?: string) {
+export function cliDiagnostic(host: HostProcessRunner, req: SpecialistRequest, action: 'models' | 'version' | 'auth' | 'clean' | 'usage', id?: string) {
   assertOnline()
   const { backend, binaryPath } = req.profile
-  if (!backend.endsWith('-cli') || ((action === 'models' || action === 'clean') && backend !== 'agy-cli')) throw Error('unsupported')
-  const args = action === 'models' ? ['models'] : action === 'clean' ? ['conversations', 'clean', '--yes', internalId.parse(id)]
+  if (!backend.endsWith('-cli') || ((action === 'models' || action === 'clean' || action === 'usage') && backend !== 'agy-cli')) throw Error('unsupported')
+  const args = action === 'models' ? ['models'] : action === 'usage' ? ['usage', '--json'] : action === 'clean' ? ['conversations', 'clean', '--yes', internalId.parse(id)]
     : action === 'auth' ? backend === 'codex-cli' ? ['login', 'status']
       : backend === 'agy-cli' ? ['login', '--status'] : ['auth', 'status']
     : ['--version']

@@ -47,6 +47,8 @@ export const OrchestratorConfig = z.strictObject({
   kinApprovalPolicy: z.enum(['off', 'safe-auto', 'commander-full']).default('off'),
   kinMasterMemoryRecall: z.boolean().default(false),
   maxWorktreesPerWork: count.max(6).default(3), applyToCreation: z.boolean().default(false),
+  quotaAwareDispatch: z.boolean().default(true),
+  showSpecialistQuota: z.boolean().default(true),
   externalWorkRoot: z.string().min(1).refine(path => {
     if (!isAbsolute(path) && !path.startsWith('~/')) return false
     const root = canonicalPath(path)

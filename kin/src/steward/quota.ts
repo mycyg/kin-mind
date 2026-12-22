@@ -1,0 +1,791 @@
+/**
+ * Subscription quota tracking for Swarm specialists (`agy-cli`, `codex-cli`, `claude-cli`).
+ *
+ * Design principles:
+ * - Strictly non-blocking: `snapshot()` is pure in-memory lookup; never awaits network or child processes.
+ * - Conservative refresh cadence: active probes use a 30-minute TTL with single-flight dedup & exponential backoff.
+ * - Zero credential leakage: OAuth tokens are read in-memory only for Claude active probes and never logged or returned.
+ * - Passive-first enrichment: every specialist execution can feed live `rate_limit_event` / 429 evidence straight in.
+ */
+import { execFile, spawn } from 'node:child_process'
+import { open, readdir, stat } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { promisify } from 'node:util'
+import type { Backend, SpecialistProfile } from './orchestrator-config.js'
+import type { QuotaSource, QuotaWindow, QuotaWindowKind, SpecialistQuota, SpecialistQuotaState } from './swarm-contracts.js'
+
+const execFileAsync = promisify(execFile)
+
+export const LOW_QUOTA_THRESHOLD = 20
+export const ACTIVE_PROBE_TTL_MS = 30 * 60_000
+export const LOCAL_ROLLOUT_TTL_MS = 3 * 60_000
+export const PASSIVE_FRESH_TTL_MS = 30 * 60_000
+export const MAX_STALE_AGE_MS = 90 * 60_000
+export const MANUAL_DEBOUNCE_MS = 2_000
+export const DEFAULT_RATE_LIMIT_COOLDOWN_MS = 2 * 60_000
+const BACKOFF_MS = [60_000, 120_000, 5 * 60_000, 15 * 60_000]
+const PROBE_TIMEOUT_MS = 30_000
+const CODEX_RPC_TIMEOUT_MS = 10_000
+const CLAUDE_HTTP_TIMEOUT_MS = 10_000
+const ROLLOUT_TAIL_BYTES = 64 * 1024
+
+export type QuotaObservation = {
+  windows: Array<Omit<QuotaWindow, 'stale'>>
+  group?: string
+  warning?: boolean
+  limitedUntil?: string
+  limitReason?: 'rate-limit' | 'quota-exhausted'
+}
+
+export interface QuotaProbes {
+  probeAgy?: (profile: SpecialistProfile, signal: AbortSignal) => Promise<Map<string, QuotaObservation> | undefined>
+  probeCodex?: (profile: SpecialistProfile, signal: AbortSignal) => Promise<QuotaObservation | undefined>
+  probeCodexLocal?: (profile: SpecialistProfile, signal: AbortSignal) => Promise<QuotaObservation | undefined>
+  probeClaude?: (profile: SpecialistProfile, signal: AbortSignal) => Promise<Map<string, QuotaObservation> | undefined>
+  isExternalExecDisabled?: () => boolean
+  resolveBinary?: (profile: SpecialistProfile) => string | undefined
+  log?: (message: string) => void
+  now?: () => number
+}
+
+function clampPercent(value: number): number | undefined {
+  if (!Number.isFinite(value)) return undefined
+  return Math.max(0, Math.min(100, Math.round(value)))
+}
+
+function toIso(value: unknown): string | undefined {
+  if (typeof value === 'string' && value.trim()) {
+    const ms = Date.parse(value)
+    return Number.isFinite(ms) ? new Date(ms).toISOString() : undefined
+  }
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    // Unix seconds (< 1e12) vs milliseconds (>= 1e12)
+    const ms = value < 1e12 ? value * 1000 : value
+    return Number.isFinite(ms) ? new Date(ms).toISOString() : undefined
+  }
+  return undefined
+}
+
+function windowFromMinutes(minutes: unknown): { window: QuotaWindowKind; windowMinutes?: number } {
+  if (typeof minutes !== 'number' || !Number.isFinite(minutes) || minutes <= 0) return { window: 'other' }
+  const mins = Math.round(minutes)
+  if (mins >= 240 && mins <= 360) return { window: '5h', windowMinutes: mins }
+  if (mins >= 9600 && mins <= 10800) return { window: 'weekly', windowMinutes: mins }
+  return { window: 'other', windowMinutes: mins }
+}
+
+/** Map an AGY model identifier to its official quota group name without guessing unknown aliases. */
+export function agyGroupForModel(model: string): string | undefined {
+  const m = model.trim().toLowerCase()
+  if (!m) return undefined
+  if (/^(?:gemini|models\/gemini|orchestrator)/.test(m) || /\b(?:neon|carbon|helium|hydrogen)\b/.test(m)) {
+    return 'Gemini Models'
+  }
+  if (/^(?:claude|gpt|o[134])/.test(m) || /\b(?:opus|sonnet|haiku|astra|codex)\b/.test(m)) {
+    return 'Claude and GPT models'
+  }
+  return undefined
+}
+
+/** Parse `agy usage --json` stdout into per-group QuotaObservations. */
+export function parseAgyUsageJson(stdout: string, observedAt: string): Map<string, QuotaObservation> {
+  const groups = new Map<string, QuotaObservation>()
+  const text = stdout.trim()
+  if (!text) return groups
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    // Some CLI builds emit trailing/leading lines around JSON; try last JSON object line.
+    const line = text.split(/\r?\n/).findLast(l => l.trimStart().startsWith('{'))
+    if (!line) return groups
+    try { parsed = JSON.parse(line) } catch { return groups }
+  }
+  const root = parsed as { command?: { name?: string; data?: { groups?: unknown[] } }; data?: { groups?: unknown[] } }
+  const rawGroups = root?.command?.data?.groups ?? root?.data?.groups
+  if (!Array.isArray(rawGroups)) return groups
+  for (const item of rawGroups) {
+    const g = item as { name?: unknown; buckets?: unknown[] }
+    if (typeof g?.name !== 'string' || !g.name.trim() || !Array.isArray(g.buckets)) continue
+    const windows: Array<Omit<QuotaWindow, 'stale'>> = []
+    for (const bucket of g.buckets) {
+      const b = bucket as { window?: unknown; remaining_fraction?: unknown; reset_time?: unknown }
+      if (typeof b?.remaining_fraction !== 'number' || !Number.isFinite(b.remaining_fraction)) continue
+      const remainingPercent = clampPercent(b.remaining_fraction * 100)
+      if (remainingPercent === undefined) continue
+      const wRaw = typeof b.window === 'string' ? b.window.toLowerCase() : ''
+      const window: QuotaWindowKind = wRaw === '5h' ? '5h' : wRaw === 'weekly' ? 'weekly' : 'other'
+      windows.push({
+        window,
+        ...(window === '5h' ? { windowMinutes: 300 } : window === 'weekly' ? { windowMinutes: 10080 } : {}),
+        remainingPercent,
+        resetAt: toIso(b.reset_time),
+        observedAt,
+        source: 'live-probe',
+      })
+    }
+    if (windows.length) {
+      groups.set(g.name.trim(), { group: g.name.trim(), windows })
+    }
+  }
+  return groups
+}
+
+function parseCodexLimitObject(obj: unknown, observedAt: string, source: QuotaSource): QuotaObservation | undefined {
+  if (!obj || typeof obj !== 'object') return undefined
+  const rl = obj as Record<string, unknown>
+  const windows: Array<Omit<QuotaWindow, 'stale'>> = []
+  for (const slot of ['primary', 'secondary'] as const) {
+    const raw = rl[slot]
+    if (!raw || typeof raw !== 'object') continue
+    const w = raw as Record<string, unknown>
+    const used = typeof w.usedPercent === 'number' ? w.usedPercent
+      : typeof w.used_percent === 'number' ? w.used_percent : undefined
+    if (used === undefined || !Number.isFinite(used)) continue
+    const remainingPercent = clampPercent(100 - used)
+    if (remainingPercent === undefined) continue
+    const mins = w.windowDurationMins ?? w.window_minutes
+    const { window, windowMinutes } = windowFromMinutes(mins)
+    const resetAt = toIso(w.resetsAt ?? w.resets_at)
+    windows.push({ window, windowMinutes, remainingPercent, resetAt, observedAt, source })
+  }
+  if (!windows.length) return undefined
+  const reached = rl.rateLimitReachedType ?? rl.rate_limit_reached_type
+  const exhausted = windows.some(w => w.remainingPercent === 0) || (typeof reached === 'string' && reached.trim().length > 0)
+  const earliestReset = windows.filter(w => w.remainingPercent === 0 && w.resetAt).map(w => w.resetAt!).sort()[0]
+  return {
+    group: typeof rl.limitId === 'string' ? rl.limitId : typeof rl.limit_id === 'string' ? rl.limit_id : 'codex',
+    windows,
+    ...(exhausted ? { limitedUntil: earliestReset, limitReason: 'quota-exhausted' as const } : {}),
+  }
+}
+
+/** Parse `codex app-server` `account/rateLimits/read` JSON-RPC result. */
+export function parseCodexRateLimitsResult(result: unknown, observedAt: string): QuotaObservation | undefined {
+  if (!result || typeof result !== 'object') return undefined
+  const res = result as Record<string, unknown>
+  const byId = res.rateLimitsByLimitId as Record<string, unknown> | undefined
+  const chosen = (byId && typeof byId === 'object' ? byId.codex : undefined) ?? res.rateLimits
+  return parseCodexLimitObject(chosen, observedAt, 'live-probe')
+}
+
+/** Parse a Codex rollout JSONL chunk (tail) for the newest `token_count` `rate_limits` record. */
+export function parseCodexRolloutTail(chunk: string, fallbackObservedAt: string): QuotaObservation | undefined {
+  const lines = chunk.split(/\r?\n/)
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]?.trim()
+    if (!line || !line.startsWith('{') || !line.includes('rate_limits')) continue
+    try {
+      const rec = JSON.parse(line) as { timestamp?: unknown; payload?: { type?: unknown; rate_limits?: unknown } }
+      if (rec?.payload?.type !== 'token_count' || !rec.payload.rate_limits) continue
+      const observedAt = toIso(rec.timestamp) ?? fallbackObservedAt
+      const parsed = parseCodexLimitObject(rec.payload.rate_limits, observedAt, 'local-session')
+      if (parsed) return parsed
+    } catch { /* ignore partial first line from tail slice */ }
+  }
+  return undefined
+}
+
+/**
+ * Parse Anthropic OAuth `/api/oauth/usage` JSON body.
+ * Note: Anthropic's `/api/oauth/usage` returns `utilization` on a 0..100 percentage-used scale.
+ */
+export function parseClaudeOAuthUsage(body: unknown, observedAt: string): Map<string, QuotaObservation> {
+  const out = new Map<string, QuotaObservation>()
+  if (!body || typeof body !== 'object') return out
+  const data = body as Record<string, unknown>
+
+  const extractBucket = (raw: unknown, window: QuotaWindowKind, windowMinutes: number): Omit<QuotaWindow, 'stale'> | undefined => {
+    if (!raw || typeof raw !== 'object') return undefined
+    const b = raw as Record<string, unknown>
+    const util = typeof b.utilization_precise === 'number' ? b.utilization_precise
+      : typeof b.utilization === 'number' ? b.utilization : undefined
+    if (util === undefined || !Number.isFinite(util)) return undefined
+    const remainingPercent = clampPercent(100 - util)
+    if (remainingPercent === undefined) return undefined
+    return { window, windowMinutes, remainingPercent, resetAt: toIso(b.resets_at), observedAt, source: 'live-probe' }
+  }
+
+  const fiveHour = extractBucket(data.five_hour, '5h', 300)
+  const sevenDay = extractBucket(data.seven_day, 'weekly', 10080)
+  const sevenDayOpus = extractBucket(data.seven_day_opus, 'weekly', 10080)
+  const sevenDaySonnet = extractBucket(data.seven_day_sonnet, 'weekly', 10080)
+
+  const makeObs = (group: string, weekly?: Omit<QuotaWindow, 'stale'>): QuotaObservation | undefined => {
+    const windows = [fiveHour, weekly].filter((w): w is Omit<QuotaWindow, 'stale'> => !!w)
+    if (!windows.length) return undefined
+    const exhausted = windows.some(w => w.remainingPercent === 0)
+    const earliestReset = windows.filter(w => w.remainingPercent === 0 && w.resetAt).map(w => w.resetAt!).sort()[0]
+    return { group, windows, ...(exhausted ? { limitedUntil: earliestReset, limitReason: 'quota-exhausted' as const } : {}) }
+  }
+
+  const def = makeObs('claude', sevenDay)
+  if (def) out.set('default', def)
+  const opus = makeObs('claude-opus', sevenDayOpus ?? sevenDay)
+  if (opus) out.set('opus', opus)
+  const sonnet = makeObs('claude-sonnet', sevenDaySonnet ?? sevenDay)
+  if (sonnet) out.set('sonnet', sonnet)
+  return out
+}
+
+/**
+ * Parse a passive Claude Code `stream-json` `rate_limit_event`.
+ * Note: Claude SDK `rate_limit_info.utilization` is documented as a 0..1 fraction (handles >1 defensively).
+ */
+export function parseClaudeRateLimitEvent(event: Record<string, unknown>, observedAt: string): QuotaObservation | undefined {
+  if (event.type !== 'rate_limit_event') return undefined
+  const info = (event.rate_limit_info ?? event.rateLimitInfo) as Record<string, unknown> | undefined
+  if (!info || typeof info !== 'object') return undefined
+  const rawType = String(info.rateLimitType ?? info.rate_limit_type ?? '').toLowerCase()
+  const window: QuotaWindowKind = rawType.includes('five_hour') || rawType === '5h' ? '5h'
+    : rawType.includes('seven_day') || rawType.includes('weekly') ? 'weekly' : 'other'
+  const windowMinutes = window === '5h' ? 300 : window === 'weekly' ? 10080 : undefined
+  const resetAt = toIso(info.resetsAt ?? info.resets_at)
+  const status = String(info.status ?? '').toLowerCase()
+  const rawUtil = typeof info.utilization === 'number' && Number.isFinite(info.utilization) ? info.utilization : undefined
+  const remainingPercent = rawUtil !== undefined
+    ? clampPercent(rawUtil <= 1 ? (1 - rawUtil) * 100 : 100 - rawUtil)
+    : status === 'rejected' ? 0 : undefined
+
+  const windows: Array<Omit<QuotaWindow, 'stale'>> = []
+  if (remainingPercent !== undefined || resetAt) {
+    windows.push({ window, windowMinutes, remainingPercent, resetAt, observedAt, source: 'stream-passive' })
+  }
+  return {
+    group: rawType.includes('opus') ? 'claude-opus' : rawType.includes('sonnet') ? 'claude-sonnet' : 'claude',
+    windows,
+    ...(status === 'allowed_warning' ? { warning: true } : {}),
+    ...(status === 'rejected' ? { limitedUntil: resetAt, limitReason: 'quota-exhausted' as const } : {}),
+  }
+}
+
+export function claudeBucketKeyForModel(model: string): 'opus' | 'sonnet' | 'default' {
+  const m = model.trim().toLowerCase()
+  if (m.includes('opus')) return 'opus'
+  if (m.includes('sonnet')) return 'sonnet'
+  return 'default'
+}
+
+/** Probe `codex app-server` via short-lived JSON-RPC over stdio. */
+export async function probeCodexAppServer(binaryPath: string, signal: AbortSignal): Promise<QuotaObservation | undefined> {
+  return new Promise<QuotaObservation | undefined>((resolve) => {
+    let settled = false
+    let buffer = ''
+    const child = spawn(binaryPath, ['app-server'], { stdio: ['pipe', 'pipe', 'ignore'] })
+    const done = (value?: QuotaObservation) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal.removeEventListener('abort', onAbort)
+      try { child.kill('SIGTERM') } catch {}
+      setTimeout(() => { try { if (child.exitCode === null) child.kill('SIGKILL') } catch {} }, 800).unref()
+      resolve(value)
+    }
+    const onAbort = () => done(undefined)
+    const timer = setTimeout(() => done(undefined), CODEX_RPC_TIMEOUT_MS)
+    timer.unref?.()
+    if (signal.aborted) { done(undefined); return }
+    signal.addEventListener('abort', onAbort, { once: true })
+    child.once('error', () => done(undefined))
+    child.once('exit', () => done(undefined))
+    child.stdin.on('error', () => {})
+    child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+      buffer += chunk
+      const lines = buffer.split(/\r?\n/)
+      buffer = lines.pop() ?? ''
+      for (const line of lines) {
+        const trimmed = line.trim()
+        if (!trimmed.startsWith('{')) continue
+        try {
+          const msg = JSON.parse(trimmed) as { id?: number; result?: unknown }
+          if (msg.id === 2) {
+            done(parseCodexRateLimitsResult(msg.result, new Date().toISOString()))
+            return
+          }
+        } catch {}
+      }
+    })
+    try {
+      child.stdin.write(
+        JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { clientInfo: { name: 'kin-quota', version: '0.1.0' } } }) + '\n' +
+        JSON.stringify({ jsonrpc: '2.0', method: 'initialized', params: {} }) + '\n' +
+        JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'account/rateLimits/read', params: {} }) + '\n',
+      )
+    } catch {
+      done(undefined)
+    }
+  })
+}
+
+/** Read tail of recent `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` files for fallback `rate_limits`. */
+export async function probeCodexLocalSessions(codexHome = join(homedir(), '.codex'), nowMs = Date.now()): Promise<QuotaObservation | undefined> {
+  const root = join(codexHome, 'sessions')
+  const candidates: Array<{ path: string; mtimeMs: number }> = []
+  const cutoff = nowMs - 24 * 60 * 60_000
+
+  // Check today and yesterday's YYYY/MM/DD folders first (fast O(1) directory hops).
+  for (const offsetDays of [0, 1]) {
+    const d = new Date(nowMs - offsetDays * 86_400_000)
+    for (const tzUtc of [false, true]) {
+      const yyyy = String(tzUtc ? d.getUTCFullYear() : d.getFullYear())
+      const mm = String((tzUtc ? d.getUTCMonth() : d.getMonth()) + 1).padStart(2, '0')
+      const dd = String(tzUtc ? d.getUTCDate() : d.getDate()).padStart(2, '0')
+      const dir = join(root, yyyy, mm, dd)
+      let entries: string[]
+      try { entries = await readdir(dir) } catch { continue }
+      for (const name of entries) {
+        if (!name.startsWith('rollout-') || !name.endsWith('.jsonl')) continue
+        const full = join(dir, name)
+        if (candidates.some(c => c.path === full)) continue
+        try {
+          const st = await stat(full)
+          if (st.isFile() && st.mtimeMs >= cutoff) candidates.push({ path: full, mtimeMs: st.mtimeMs })
+        } catch {}
+      }
+    }
+  }
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs)
+  for (const cand of candidates.slice(0, 3)) {
+    let fh: Awaited<ReturnType<typeof open>> | undefined
+    try {
+      fh = await open(cand.path, 'r')
+      const st = await fh.stat()
+      const size = Math.min(st.size, ROLLOUT_TAIL_BYTES)
+      if (size <= 0) continue
+      const buf = Buffer.alloc(size)
+      await fh.read(buf, 0, size, st.size - size)
+      const parsed = parseCodexRolloutTail(buf.toString('utf8'), new Date(st.mtimeMs).toISOString())
+      if (parsed) return parsed
+    } catch { /* skip unreadable file */ }
+    finally { await fh?.close().catch(() => {}) }
+  }
+  return undefined
+}
+
+async function readClaudeOAuthToken(): Promise<string | undefined> {
+  const extract = (raw: string): string | undefined => {
+    try {
+      const data = JSON.parse(raw) as { claudeAiOauth?: { accessToken?: unknown }; accessToken?: unknown }
+      const tok = data?.claudeAiOauth?.accessToken ?? data?.accessToken
+      return typeof tok === 'string' && tok.trim() ? tok.trim() : undefined
+    } catch { return undefined }
+  }
+  if (process.platform === 'darwin') {
+    try {
+      const { stdout } = await execFileAsync('security', ['find-generic-password', '-s', 'Claude Code-credentials', '-w'], { timeout: 3000 })
+      const tok = extract(stdout.trim())
+      if (tok) return tok
+    } catch { /* fall through to credentials file */ }
+  }
+  try {
+    const file = join(homedir(), '.claude', '.credentials.json')
+    const fh = await open(file, 'r')
+    try {
+      const raw = await fh.readFile('utf8')
+      return extract(raw)
+    } finally { await fh.close() }
+  } catch { return undefined }
+}
+
+/** Active OAuth usage probe for Claude Code (`GET /api/oauth/usage`). Token stays strictly in memory. */
+export async function probeClaudeOAuthUsage(signal: AbortSignal): Promise<Map<string, QuotaObservation> | undefined> {
+  const token = await readClaudeOAuthToken()
+  if (!token) return undefined
+  const timeout = AbortSignal.timeout(CLAUDE_HTTP_TIMEOUT_MS)
+  const combined = AbortSignal.any([signal, timeout])
+  try {
+    const res = await fetch('https://api.anthropic.com/api/oauth/usage', {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'anthropic-beta': 'oauth-2025-04-20',
+        Accept: 'application/json',
+        'User-Agent': 'claude-code/2.0',
+      },
+      signal: combined,
+    })
+    if (!res.ok) return undefined
+    const body = await res.json()
+    const parsed = parseClaudeOAuthUsage(body, new Date().toISOString())
+    return parsed.size ? parsed : undefined
+  } catch {
+    return undefined
+  }
+}
+
+interface StoredBucket {
+  group?: string
+  windows: Map<string, Omit<QuotaWindow, 'stale'>>
+  warning?: boolean
+  limitedUntil?: string
+  limitReason?: 'rate-limit' | 'quota-exhausted'
+  lastObservedMs?: number
+}
+
+interface ProbeMeta {
+  lastSuccessMs?: number
+  lastAttemptMs?: number
+  failures: number
+  nextRetryMs: number
+  inFlight?: Promise<void>
+}
+
+export interface QuotaTracker {
+  snapshot(profiles: readonly SpecialistProfile[]): SpecialistQuota[]
+  refresh(profiles: readonly SpecialistProfile[], opts?: { force?: boolean; specialistId?: string; signal?: AbortSignal }): Promise<boolean>
+  isRefreshing(): boolean
+  observe(profile: SpecialistProfile, event: Record<string, unknown>): void
+  observeCompleted(profile: SpecialistProfile): void
+  markLimited(profile: SpecialistProfile, evidence: { stderr?: string; retryAfterMs?: number; limitedUntil?: string; reason?: 'rate-limit' | 'quota-exhausted' }): void
+  invalidate(): void
+  dispose(): void
+}
+
+function windowKey(w: Pick<QuotaWindow, 'window' | 'windowMinutes'>): string {
+  return w.window === 'other' && w.windowMinutes ? `other:${w.windowMinutes}` : w.window
+}
+
+function ttlFor(source: QuotaSource): number {
+  if (source === 'live-probe') return ACTIVE_PROBE_TTL_MS
+  if (source === 'local-session') return LOCAL_ROLLOUT_TTL_MS
+  return PASSIVE_FRESH_TTL_MS
+}
+
+function parseRetryAfterMs(stderr: string): number | undefined {
+  const sec = /retry[-_ ]?after[:\s=]+(\d+(?:\.\d+)?)\s*(?:s|sec|seconds)?/i.exec(stderr)
+  if (sec) {
+    const n = Number(sec[1])
+    if (Number.isFinite(n) && n > 0 && n <= 3600) return Math.round(n * 1000)
+  }
+  const min = /try again in\s+(\d+)\s*(?:m|min|minutes)/i.exec(stderr)
+  if (min) {
+    const n = Number(min[1])
+    if (Number.isFinite(n) && n > 0 && n <= 180) return n * 60_000
+  }
+  return undefined
+}
+
+export function createQuotaTracker(probes: QuotaProbes = {}): QuotaTracker {
+  const now = () => probes.now?.() ?? Date.now()
+  const buckets = new Map<string, StoredBucket>()
+  const meta = new Map<string, ProbeMeta>()
+  const abortController = new AbortController()
+  let disposed = false
+
+  const binKey = (p: SpecialistProfile) => probes.resolveBinary?.(p) ?? p.binaryPath ?? p.backend
+  const sourceKey = (p: SpecialistProfile) => `${p.backend}::${binKey(p)}`
+
+  const bucketKeysFor = (p: SpecialistProfile): string[] => {
+    const base = sourceKey(p)
+    if (p.backend === 'agy-cli') {
+      const group = agyGroupForModel(p.model)
+      return group ? [`${base}::${group}`] : []
+    }
+    if (p.backend === 'claude-cli') {
+      const bk = claudeBucketKeyForModel(p.model)
+      return bk === 'default' ? [`${base}::default`] : [`${base}::${bk}`, `${base}::default`]
+    }
+    if (p.backend === 'codex-cli') return [`${base}::codex`]
+    return []
+  }
+
+  const getOrCreateBucket = (key: string): StoredBucket => {
+    let b = buckets.get(key)
+    if (!b) {
+      b = { windows: new Map() }
+      buckets.set(key, b)
+    }
+    return b
+  }
+
+  const getOrCreateMeta = (key: string): ProbeMeta => {
+    let m = meta.get(key)
+    if (!m) {
+      m = { failures: 0, nextRetryMs: 0 }
+      meta.set(key, m)
+    }
+    return m
+  }
+
+  const mergeObservation = (key: string, obs: QuotaObservation) => {
+    const b = getOrCreateBucket(key)
+    if (obs.group) b.group = obs.group
+    let maxMs = b.lastObservedMs ?? 0
+    for (const w of obs.windows) {
+      const k = windowKey(w)
+      const prev = b.windows.get(k)
+      const nextMs = Date.parse(w.observedAt)
+      const prevMs = prev ? Date.parse(prev.observedAt) : 0
+      // Never let an older delayed probe overwrite a fresher execution observation.
+      if (prev && Number.isFinite(prevMs) && Number.isFinite(nextMs) && nextMs < prevMs) continue
+      b.windows.set(k, { ...w })
+      if (Number.isFinite(nextMs) && nextMs > maxMs) maxMs = nextMs
+    }
+    if (maxMs > 0) b.lastObservedMs = maxMs
+    if (obs.warning !== undefined) b.warning = obs.warning
+    if (obs.limitReason) {
+      b.limitReason = obs.limitReason
+      b.limitedUntil = obs.limitedUntil ?? b.limitedUntil
+    } else if (obs.windows.length && obs.windows.every(w => w.remainingPercent === undefined || w.remainingPercent > 0)) {
+      if (b.limitReason === 'quota-exhausted') {
+        delete b.limitReason
+        delete b.limitedUntil
+      }
+    }
+  }
+
+  const evaluateBucket = (p: SpecialistProfile, b: StoredBucket | undefined, currentMs: number): SpecialistQuota => {
+    if (p.backend === 'dsh-route' || p.backend === 'kin-ephemeral') {
+      return { specialistId: p.id, backend: p.backend, state: 'not-applicable', windows: [], stale: false }
+    }
+    if (!b) {
+      return { specialistId: p.id, backend: p.backend, state: 'unknown', windows: [], stale: false }
+    }
+
+    const windows: QuotaWindow[] = []
+    for (const w of b.windows.values()) {
+      const obsMs = Date.parse(w.observedAt)
+      const resetMs = w.resetAt ? Date.parse(w.resetAt) : undefined
+      const pastReset = resetMs !== undefined && Number.isFinite(resetMs) && currentMs >= resetMs
+      const age = Number.isFinite(obsMs) ? currentMs - obsMs : Infinity
+      const stale = pastReset || age > MAX_STALE_AGE_MS
+      windows.push({ ...w, stale })
+    }
+    windows.sort((a, c) => (a.window === '5h' ? -1 : c.window === '5h' ? 1 : a.window.localeCompare(c.window)))
+
+    const activeWindows = windows.filter(w => !w.stale)
+    const percents = activeWindows.map(w => w.remainingPercent).filter((v): v is number => v !== undefined)
+    const remainingPercent = percents.length ? Math.min(...percents) : undefined
+
+    const limMs = b.limitedUntil ? Date.parse(b.limitedUntil) : undefined
+    const activeLimit = !!b.limitReason && (limMs === undefined || !Number.isFinite(limMs) || currentMs < limMs)
+
+    let state: SpecialistQuotaState = 'unknown'
+    if (activeLimit || remainingPercent === 0) state = 'limited'
+    else if (remainingPercent !== undefined) state = remainingPercent < LOW_QUOTA_THRESHOLD ? 'low' : 'available'
+    else if (b.warning && activeWindows.length) state = 'low'
+
+    const allStale = windows.length > 0 && activeWindows.length === 0 && !activeLimit
+    const observedAt = b.lastObservedMs ? new Date(b.lastObservedMs).toISOString() : undefined
+    return {
+      specialistId: p.id,
+      backend: p.backend,
+      state: allStale ? 'unknown' : state,
+      group: b.group,
+      windows,
+      remainingPercent,
+      observedAt,
+      stale: allStale,
+      ...(activeLimit ? { limitedUntil: b.limitedUntil, limitReason: b.limitReason } : {}),
+    }
+  }
+
+  const runProbeForSource = (p: SpecialistProfile, force: boolean, parentSignal?: AbortSignal): Promise<void> | undefined => {
+    if (disposed || probes.isExternalExecDisabled?.()) return undefined
+    if (p.backend !== 'agy-cli' && p.backend !== 'codex-cli' && p.backend !== 'claude-cli') return undefined
+    const sKey = sourceKey(p)
+    const m = getOrCreateMeta(sKey)
+    if (m.inFlight) return m.inFlight
+
+    const currentMs = now()
+    if (force) {
+      if (m.lastAttemptMs && currentMs - m.lastAttemptMs < MANUAL_DEBOUNCE_MS) return undefined
+    } else {
+      if (m.lastSuccessMs && currentMs - m.lastSuccessMs < ACTIVE_PROBE_TTL_MS) return undefined
+      if (m.nextRetryMs && currentMs < m.nextRetryMs) return undefined
+    }
+
+    m.lastAttemptMs = currentMs
+    let task!: Promise<void>
+    task = (async () => {
+      const timeout = AbortSignal.timeout(PROBE_TIMEOUT_MS)
+      const signal = parentSignal
+        ? AbortSignal.any([abortController.signal, parentSignal, timeout])
+        : AbortSignal.any([abortController.signal, timeout])
+      let succeeded = false
+      try {
+        if (p.backend === 'agy-cli') {
+          const result = await probes.probeAgy?.(p, signal)
+          if (result && result.size > 0) {
+            for (const [group, obs] of result) mergeObservation(`${sKey}::${group}`, obs)
+            succeeded = true
+          }
+        } else if (p.backend === 'codex-cli') {
+          const live = probes.probeCodex
+            ? await probes.probeCodex(p, signal)
+            : await probeCodexAppServer(probes.resolveBinary?.(p) ?? p.binaryPath ?? 'codex', signal)
+          if (live && live.windows.length) {
+            mergeObservation(`${sKey}::codex`, live)
+            succeeded = true
+          } else {
+            const local = probes.probeCodexLocal
+              ? await probes.probeCodexLocal(p, signal)
+              : await probeCodexLocalSessions(undefined, now())
+            if (local && local.windows.length) {
+              mergeObservation(`${sKey}::codex`, local)
+              succeeded = true
+            }
+          }
+        } else if (p.backend === 'claude-cli') {
+          const result = probes.probeClaude
+            ? await probes.probeClaude(p, signal)
+            : await probeClaudeOAuthUsage(signal)
+          if (result && result.size > 0) {
+            for (const [bucket, obs] of result) mergeObservation(`${sKey}::${bucket}`, obs)
+            succeeded = true
+          }
+        }
+      } catch (error) {
+        probes.log?.(`swarm quota probe (${p.backend}): ${(error as Error).message}`)
+      } finally {
+        const doneMs = now()
+        if (succeeded) {
+          m.lastSuccessMs = doneMs
+          m.failures = 0
+          m.nextRetryMs = 0
+        } else if (!disposed) {
+          const backoff = BACKOFF_MS[Math.min(m.failures, BACKOFF_MS.length - 1)]!
+          m.failures++
+          m.nextRetryMs = doneMs + backoff
+        }
+        if (m.inFlight === task) m.inFlight = undefined
+      }
+    })()
+    m.inFlight = task
+    return task
+  }
+
+  return {
+    snapshot(profiles) {
+      const currentMs = now()
+      return profiles.map(p => {
+        if (p.backend === 'dsh-route' || p.backend === 'kin-ephemeral') {
+          return { specialistId: p.id, backend: p.backend, state: 'not-applicable', windows: [], stale: false }
+        }
+        const keys = bucketKeysFor(p)
+        const bucket = keys.map(k => buckets.get(k)).find(b => b && (b.windows.size > 0 || b.limitReason || b.warning))
+        return evaluateBucket(p, bucket, currentMs)
+      })
+    },
+    async refresh(profiles, opts = {}) {
+      if (disposed || probes.isExternalExecDisabled?.()) return false
+      const targets = profiles.filter(p => p.enabled && (!opts.specialistId || p.id === opts.specialistId))
+      const seenSources = new Set<string>()
+      const tasks: Promise<void>[] = []
+      for (const p of targets) {
+        const sKey = sourceKey(p)
+        if (seenSources.has(sKey)) continue
+        seenSources.add(sKey)
+        const task = runProbeForSource(p, !!opts.force, opts.signal)
+        if (task) tasks.push(task)
+      }
+      if (!tasks.length) return false
+      await Promise.allSettled(tasks)
+      return true
+    },
+    isRefreshing() {
+      for (const m of meta.values()) if (m.inFlight) return true
+      return false
+    },
+    observe(profile, event) {
+      if (disposed) return
+      const observedAt = new Date(now()).toISOString()
+      if (profile.backend === 'claude-cli') {
+        const obs = parseClaudeRateLimitEvent(event, observedAt)
+        if (!obs) return
+        const sKey = sourceKey(profile)
+        const target = obs.group === 'claude-opus' ? 'opus' : obs.group === 'claude-sonnet' ? 'sonnet' : 'default'
+        mergeObservation(`${sKey}::${target}`, obs)
+        if (target !== 'default') mergeObservation(`${sKey}::default`, obs)
+      } else if (profile.backend === 'codex-cli') {
+        const payload = event.payload as Record<string, unknown> | undefined
+        const rl = payload?.rate_limits ?? event.rate_limits ?? event.rateLimits
+        if (!rl) return
+        const obs = parseCodexLimitObject(rl, observedAt, 'stream-passive')
+        if (obs) mergeObservation(`${sourceKey(profile)}::codex`, obs)
+      }
+    },
+    observeCompleted(profile) {
+      if (disposed) return
+      for (const k of bucketKeysFor(profile)) {
+        const b = buckets.get(k)
+        if (b && b.limitReason === 'rate-limit') {
+          delete b.limitReason
+          delete b.limitedUntil
+        }
+      }
+    },
+    markLimited(profile, evidence) {
+      if (disposed) return
+      const keys = bucketKeysFor(profile)
+      if (!keys.length) return
+      const currentMs = now()
+      const delayMs = evidence.retryAfterMs ?? (evidence.stderr ? parseRetryAfterMs(evidence.stderr) : undefined) ?? DEFAULT_RATE_LIMIT_COOLDOWN_MS
+      const until = evidence.limitedUntil ?? new Date(currentMs + delayMs).toISOString()
+      const reason = evidence.reason ?? 'rate-limit'
+      mergeObservation(keys[0]!, { windows: [], limitedUntil: until, limitReason: reason })
+    },
+    invalidate() {
+      for (const m of meta.values()) {
+        m.lastSuccessMs = undefined
+        m.nextRetryMs = 0
+      }
+    },
+    dispose() {
+      disposed = true
+      abortController.abort(new Error('disposed'))
+    },
+  }
+}
+
+/** Format a UTC reset timestamp into stable local phrasing so prompt context doesn't churn every minute. */
+export function formatResetClock(resetAt: string | undefined, nowMs = Date.now()): string {
+  if (!resetAt) return ''
+  const ms = Date.parse(resetAt)
+  if (!Number.isFinite(ms) || ms <= nowMs) return ''
+  const target = new Date(ms)
+  const cur = new Date(nowMs)
+  const hh = String(target.getHours()).padStart(2, '0')
+  const mm = String(target.getMinutes()).padStart(2, '0')
+  const sameDay = target.getFullYear() === cur.getFullYear() && target.getMonth() === cur.getMonth() && target.getDate() === cur.getDate()
+  if (sameDay) return `${hh}:${mm}`
+  const tomorrow = new Date(cur.getFullYear(), cur.getMonth(), cur.getDate() + 1)
+  if (target.getFullYear() === tomorrow.getFullYear() && target.getMonth() === tomorrow.getMonth() && target.getDate() === tomorrow.getDate()) {
+    return `明天 ${hh}:${mm}`
+  }
+  const daysDiff = Math.floor((new Date(target.getFullYear(), target.getMonth(), target.getDate()).getTime() - new Date(cur.getFullYear(), cur.getMonth(), cur.getDate()).getTime()) / 86_400_000)
+  if (daysDiff > 0 && daysDiff < 7) {
+    const weekdays = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
+    return `${weekdays[target.getDay()]} ${hh}:${mm}`
+  }
+  return `${target.getMonth() + 1}月${target.getDate()}日 ${hh}:${mm}`
+}
+
+/** Concise dynamic context block injected into Kin's Swarm commander prompt before each model step. */
+export function formatQuotaForKin(quotas: readonly SpecialistQuota[], nowMs = Date.now()): string {
+  const lines: string[] = []
+  for (const q of quotas) {
+    if (q.state === 'not-applicable' || q.state === 'unknown' || q.stale) continue
+    const parts: string[] = []
+    for (const w of q.windows) {
+      if (w.stale || w.remainingPercent === undefined) continue
+      const label = w.window === '5h' ? '5 小时' : w.window === 'weekly' ? '本周' : w.windowMinutes ? `${Math.round(w.windowMinutes / 60)} 小时` : '当前窗口'
+      const reset = formatResetClock(w.resetAt, nowMs)
+      parts.push(`${label}剩 ${w.remainingPercent}%${reset ? `（${reset} 恢复）` : ''}`)
+    }
+    if (q.state === 'limited') {
+      const reset = formatResetClock(q.limitedUntil, nowMs)
+      const tag = q.limitReason === 'quota-exhausted' ? '额度已用尽' : '暂时限流'
+      parts.push(`${tag}${reset ? `（预计 ${reset} 恢复）` : ''}`)
+    }
+    if (parts.length) lines.push(`${q.specialistId}：${parts.join('；')}。`)
+  }
+  if (!lines.length) return ''
+  return '当前订阅余量（本地时间）：\n' + lines.join('\n')
+}
+
+export function shouldWarmBackend(m: ProbeMeta | undefined, nowMs: number, source: QuotaSource = 'live-probe'): boolean {
+  if (!m?.lastSuccessMs) return true
+  return nowMs - m.lastSuccessMs >= ttlFor(source)
+}

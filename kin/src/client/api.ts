@@ -131,6 +131,8 @@ export interface OrchestratorConfigData {
   maxWorktreesPerWork: number
   externalWorkRoot: string
   applyToCreation: boolean
+  quotaAwareDispatch?: boolean
+  showSpecialistQuota?: boolean
   maxGlobalSlots: number
   maxSlotsPerWork: number
   backendSlots: Record<SpecialistProfile['backend'], number>
@@ -157,6 +159,33 @@ export interface SpecialistTestResult {
   backend: SpecialistProfile['backend']
   health: string
   detail?: string
+}
+export type QuotaSource = 'live-probe' | 'stream-passive' | 'local-session' | 'rate-limit-fallback'
+export interface QuotaWindow {
+  window: '5h' | 'weekly' | 'other'
+  windowMinutes?: number
+  remainingPercent?: number
+  resetAt?: string
+  observedAt: string
+  source: QuotaSource
+  stale: boolean
+}
+export interface SpecialistQuota {
+  specialistId: string
+  backend: SpecialistProfile['backend']
+  state: 'available' | 'low' | 'limited' | 'unknown' | 'not-applicable'
+  group?: string
+  windows: QuotaWindow[]
+  remainingPercent?: number
+  observedAt?: string
+  stale: boolean
+  limitedUntil?: string
+  limitReason?: 'rate-limit' | 'quota-exhausted'
+}
+export interface QuotaResponse {
+  configVersion: number
+  refreshing: boolean
+  quotas: SpecialistQuota[]
 }
 export interface WorkRoomApprovalMeta {
   reviewer: 'kin-approver' | 'human'

@@ -1,8 +1,8 @@
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import {
   api, extractClientKinRefs, useApi, useSensitiveRefs, type FsListData, type OrchestratorConfigData,
-  type SpecialistProfile, type WorkRoomMessage, type WorkRoomResponse, type WorkSummary,
-  type ApprovalMode, type SeatState, type WorkOutput, type OwnerReply,
+  type QuotaResponse, type SpecialistProfile, type SpecialistQuota, type WorkRoomMessage, type WorkRoomResponse,
+  type WorkSummary, type ApprovalMode, type SeatState, type WorkOutput, type OwnerReply,
 } from '../api.js'
 import { Close, Helper, Swarm } from '../icons.js'
 import { detectBrand, SpecialistLogo, specialistLabel } from './brand-icons.js'
@@ -10,8 +10,8 @@ import { Orb } from '../Orb.js'
 import { PathPicker, truncateMiddle } from '../PathPicker.js'
 import { copyText, RichText } from '../RichText.js'
 import {
-  ago, clock, day, folderName, formatSize, hasEmbeddedAgyEffort, needsAttention, workFileName, workFileUrl, workFolder,
-  approvals, seatOf, tellAttempt, type TellAttempt, type WorkFile, type WorkItem,
+  ago, clock, day, folderName, formatSize, hasEmbeddedAgyEffort, needsAttention, quotaBadge, quotaInline, quotaTooltip,
+  workFileName, workFileUrl, workFolder, approvals, seatOf, tellAttempt, type TellAttempt, type WorkFile, type WorkItem,
 } from './work-helpers.js'
 
 const filters = { all: '全部', running: '进行中', attention: '待处理', done: '已完成' }
@@ -92,6 +92,9 @@ function Standalone(props: StudioProps) {
 
 function Studio({ session, onSelect, onOpenSettings, onRefresh, warmth = .5 }: StudioProps & { session: StudioSession }) {
   const config = useApi<OrchestratorConfigData>('api/kin/orchestrator/config', 30_000)
+  const showQuota = !!(config.data?.swarmEnabled && (config.data?.showSpecialistQuota ?? true))
+  const quota = useApi<QuotaResponse>(showQuota ? 'api/kin/orchestrator/quota' : undefined, 60_000)
+  const quotaMap = new Map<string, SpecialistQuota>((showQuota ? quota.data?.quotas : [])?.map(q => [q.specialistId, q]) ?? [])
   const { filter: [filter, setFilter], limit: [limit, setLimit], positions, railTop } = session
   const [filterInstant, setFilterInstant] = useState(false)
   // Refetch the whole visible prefix. Changes in server priority cannot strand duplicates between pages.
@@ -166,11 +169,14 @@ function Studio({ session, onSelect, onOpenSettings, onRefresh, warmth = .5 }: S
       void outside.reload()
       void priorityView.reload()
       void activePage.reload()
-      if (includeConfig) void config.reload()
+      if (includeConfig) {
+        void config.reload()
+        if (showQuota) void quota.reload()
+      }
       onRefresh?.()
     }
     return () => { session.refresh.current = undefined }
-  }, [list.reload, outside.reload, priorityView.reload, activePage.reload, config.reload, onRefresh])
+  }, [list.reload, outside.reload, priorityView.reload, activePage.reload, config.reload, quota.reload, showQuota, onRefresh])
   const refresh = () => session.refresh.current?.()
   const error = list.error || outside.error || priorityView.error || activePage.error
   return (
@@ -218,7 +224,7 @@ function Studio({ session, onSelect, onOpenSettings, onRefresh, warmth = .5 }: S
       </aside>
       <section className="ks-space" aria-label="蜂群工作台">
         <button className="ks-btn ks-back" onClick={() => setDetail(false)}>← 返回任务列表</button>
-        <Launch warmth={warmth} session={session} hidden={!!selected} config={config.data} recent={projects} openSettings={onOpenSettings}
+        <Launch warmth={warmth} session={session} hidden={!!selected} config={config.data} quotas={quotaMap} recent={projects} openSettings={onOpenSettings}
           onLaunch={next => {
             // A pruned launch can return just its original ID.
             setCreated(next.folder || next.scratch ? next : undefined)
@@ -227,7 +233,7 @@ function Studio({ session, onSelect, onOpenSettings, onRefresh, warmth = .5 }: S
             select(next.id)
             refresh()
           }} />
-        {item ? <Room key={JSON.stringify([item.id, item.generation])} item={item} config={config.data} warmth={warmth} positions={positions.current}
+        {item ? <Room key={JSON.stringify([item.id, item.generation])} item={item} config={config.data} quotas={quotaMap} warmth={warmth} positions={positions.current}
           session={session} error={error} />
           : selected && <p className="ks-muted">{error ? '暂时无法读取任务' : loading ? '正在读取任务…' : '任务已不在列表中'}</p>}
       </section>
@@ -350,8 +356,8 @@ function effort(p: SpecialistProfile) {
   return p.reasoningEffort || '默认强度'
 }
 
-function Launch({ session, config, hidden, recent, onLaunch, openSettings, warmth }: {
-  session: StudioSession; warmth: number
+function Launch({ session, config, quotas, hidden, recent, onLaunch, openSettings, warmth }: {
+  session: StudioSession; warmth: number; quotas?: Map<string, SpecialistQuota>
   config?: OrchestratorConfigData; hidden: boolean; recent: string[]; onLaunch: (item: WorkItem) => void; openSettings?: () => void
 }) {
   const {
@@ -423,10 +429,16 @@ function Launch({ session, config, hidden, recent, onLaunch, openSettings, warmt
       <div className="ks-roster" role="group" aria-label="任务成员">
         <span className="ks-commander"><Orb size={24} warmth={warmth} /> Kin · 总指挥</span>
         {!sensitive && <>
-          {selected.map(p => <button key={p.id} className="ks-btn" onClick={() => setChoosing(true)}>
-            <SpecialistLogo {...p} size={22} />
-            {expertName(p.id, enabled)}
-          </button>)}
+          {selected.map(p => {
+            const labelText = expertName(p.id, enabled)
+            const q = quotas?.get(p.id)
+            const badge = quotaBadge(q)
+            return <button key={p.id} className="ks-btn" title={badge ? quotaTooltip(labelText, q) : undefined} onClick={() => setChoosing(true)}>
+              <SpecialistLogo {...p} size={22} />
+              {labelText}
+              {badge && <span className="ks-quota" data-low={badge.low ? '' : undefined} aria-label={'订阅剩余 ' + badge.text}>{badge.text}</span>}
+            </button>
+          })}
           <button className="ks-btn" onClick={() => setChoosing(true)} aria-haspopup="dialog">
             <Helper /> {selected.length} 位专家
           </button>
@@ -490,15 +502,18 @@ function Launch({ session, config, hidden, recent, onLaunch, openSettings, warmt
       <div className="ks-row"><strong>{memberLabel}</strong>
         {members && <button className="ks-btn" onClick={() => setMembers(undefined)}>跟随全局设置</button>}
       </div>
-      {enabled.map(p => <label key={p.id} className="ks-member">
-        <input type="checkbox" checked={selected.includes(p)} onChange={e => {
-          const ids = selected.map(member => member.id)
-          setMembers(e.target.checked ? [...ids, p.id] : ids.filter(id => id !== p.id))
-        }} />
-        <SpecialistLogo {...p} />
-        <span><strong>{expertName(p.id, enabled)}</strong> · {approvals[p.approvalMode ?? 'auto']}
-          <small>{p.model || p.backend} · {effort(p)}</small></span>
-      </label>)}
+      {enabled.map(p => {
+        const inline = quotaInline(quotas?.get(p.id))
+        return <label key={p.id} className="ks-member">
+          <input type="checkbox" checked={selected.includes(p)} onChange={e => {
+            const ids = selected.map(member => member.id)
+            setMembers(e.target.checked ? [...ids, p.id] : ids.filter(id => id !== p.id))
+          }} />
+          <SpecialistLogo {...p} />
+          <span><strong>{expertName(p.id, enabled)}</strong> · {approvals[p.approvalMode ?? 'auto']}
+            <small>{p.model || p.backend} · {effort(p)}{inline ? ' · ' + inline : ''}</small></span>
+        </label>
+      })}
       {!enabled.length && <p>暂无已启用的专家</p>}
       {selected.length === 1 && selected[0].backend === 'kin-ephemeral' && <p>不支持自动独立终审</p>}
       <button className="ks-btn ks-primary" disabled={!selected.length} onClick={() => setChoosing(false)}>完成</button>
@@ -506,8 +521,8 @@ function Launch({ session, config, hidden, recent, onLaunch, openSettings, warmt
   </div>
 }
 
-function Room({ item, config, warmth, positions, session, error }: {
-  item: WorkItem; config?: OrchestratorConfigData; warmth: number; positions: Map<string, Position>
+function Room({ item, config, quotas, warmth, positions, session, error }: {
+  item: WorkItem; config?: OrchestratorConfigData; quotas?: Map<string, SpecialistQuota>; warmth: number; positions: Map<string, Position>
   session: StudioSession; error?: string
 }) {
   const { id, generation = 1, files = [], stagedInputs = [] } = item
@@ -571,9 +586,13 @@ function Room({ item, config, warmth, positions, session, error }: {
       <div className="ks-row">
         {item.swarm && !concealed && <div className="ks-room-roster" role="group" aria-label="群成员">
           <span className="ks-room-lead" title="Kin · 总指挥"><Orb size={20} warmth={warmth} /><em>Kin · 总指挥</em></span>
-          {allowed.map(p => <span key={p.id} title={expertName(p.id, allowed)}>
-            <SpecialistLogo {...p} size={22} />
-          </span>)}
+          {allowed.map(p => {
+            const labelText = expertName(p.id, allowed)
+            const q = quotas?.get(p.id)
+            return <span key={p.id} title={quotaTooltip(labelText, q)}>
+              <SpecialistLogo {...p} size={22} />
+            </span>
+          })}
         </div>}
         <span className="ks-cut">{folder} · 第 {generation} 轮{active.length ? ' · ' + active.map(a => a.title).join('、') : ''}
           {!concealed && stagedInputs.length > 0 && ` · 已投喂 ${stagedInputs.length} 份资料`}</span>
@@ -591,7 +610,7 @@ function Room({ item, config, warmth, positions, session, error }: {
         <p>正在执行 · {active.map(a => a.title).join('、') || '暂无'}</p>
         <p>已发言 · {item.spokenSpecialists?.map(nameOf).join('、') || '暂无'}</p>
         {!item.tainted && item.seatStates?.map(seat => <Seat key={seat.specialistId}
-          item={item} seat={seat} session={session} refresh={reload} />)}
+          item={item} seat={seat} quota={quotas?.get(seat.specialistId)} session={session} refresh={reload} />)}
         <Timeline item={item} messages={messages} resolve={resolve} />
         {stagedInputs.length > 0 && <section>
           <strong>已投喂只读材料 · {stagedInputs.length} 个</strong>
@@ -657,8 +676,8 @@ const seatTiers: { value: ApprovalMode; short: string }[] = [
   { value: 'human-approve', short: '人工' },
 ]
 
-function Seat({ item, seat, session, refresh }: {
-  item: WorkItem; seat: SeatState; session: StudioSession; refresh: (includeConfig?: boolean) => void
+function Seat({ item, seat, quota, session, refresh }: {
+  item: WorkItem; seat: SeatState; quota?: SpecialistQuota; session: StudioSession; refresh: (includeConfig?: boolean) => void
 }) {
   const { id, generation = 1, configVersion } = item
   const { specialistId, seatRev } = seat
@@ -685,9 +704,11 @@ function Seat({ item, seat, session, refresh }: {
         error: conflict ? '席位设置有变，已保留你的选择。请刷新核对后重新确认。' : failure(error) })
     } finally { refresh(true) }
   }
+  const inlineQuota = quotaInline(quota)
+  const lowQuota = quota?.state === 'low' || quota?.state === 'limited' || (quota?.remainingPercent !== undefined && quota.remainingPercent < 20)
   return <section className="ks-seat">
     <strong>{nameOf(specialistId)} · {rolesHere?.join('、') || '未派发'}</strong>
-    <span>当前 · {approvals[seat.mode]}</span>
+    <span>当前 · {approvals[seat.mode]}{inlineQuota ? <> · <span className="ks-quota" data-low={lowQuota ? '' : undefined}>{inlineQuota}</span></> : null}</span>
     {item.state === 'running' && configVersion !== undefined && <>
       <div className="ks-row ks-seat-controls">
         <div className="ks-seat-tiers" role="group" aria-label={nameOf(specialistId) + ' 权限档位'}>

@@ -1,6 +1,36 @@
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { SpecialistArgs, SpecialistCallResult, WorkMasterBinding } from './orchestrator.js'
-import type { ApprovalMode } from './orchestrator-config.js'
+import type { ApprovalMode, Backend } from './orchestrator-config.js'
+
+export type QuotaSource = 'live-probe' | 'stream-passive' | 'local-session' | 'rate-limit-fallback'
+export type QuotaWindowKind = '5h' | 'weekly' | 'other'
+export type SpecialistQuotaState = 'available' | 'low' | 'limited' | 'unknown' | 'not-applicable'
+export interface QuotaWindow {
+  window: QuotaWindowKind
+  windowMinutes?: number
+  remainingPercent?: number
+  resetAt?: string
+  observedAt: string
+  source: QuotaSource
+  stale: boolean
+}
+export interface SpecialistQuota {
+  specialistId: string
+  backend: Backend
+  state: SpecialistQuotaState
+  group?: string
+  windows: QuotaWindow[]
+  remainingPercent?: number
+  observedAt?: string
+  stale: boolean
+  limitedUntil?: string
+  limitReason?: 'rate-limit' | 'quota-exhausted'
+}
+export interface QuotaResponse {
+  configVersion: number
+  refreshing: boolean
+  quotas: SpecialistQuota[]
+}
 
 export type RunState = 'preflight' | 'queued' | 'starting' | 'running' | 'parked' | 'ending' | 'ended'
 export type AskPayload = { idempotencyKey: string; waitId?: string } & (

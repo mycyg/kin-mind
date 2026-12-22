@@ -93,6 +93,13 @@
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--kin-accent-solid) 26%, transparent), inset 0 1px var(--kin-rim);
 }
 .kin-studio .ks-roster .ks-btn[aria-haspopup] { padding-inline: 10px; color: var(--kin-ink-2); background: transparent; }
+.kin-studio .ks-quota {
+  font-size: 11.5px; font-weight: 400; line-height: 1; font-variant-numeric: tabular-nums;
+  color: var(--kin-ink-muted); opacity: .82; white-space: nowrap;
+}
+.kin-studio .ks-quota[data-low] {
+  color: color-mix(in srgb, var(--kin-warning) 74%, var(--kin-ink-muted)); opacity: 1;
+}
 .ks-room-roster { gap: 4px; padding: 2px 4px 2px 0; margin-right: 4px; max-width: 52%; overflow-x: auto; scrollbar-width: none; }
 .ks-room-roster > span { display: inline-flex; align-items: center; flex: none; }
 .ks-room-lead {

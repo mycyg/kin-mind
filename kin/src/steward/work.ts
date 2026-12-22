@@ -1943,6 +1943,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
     }
     bindings.set(item.id, binding)
     route(item)
+    if (!item.tainted) orchestrator.warmQuota?.()
   }
   const writes = new WeakMap<object | symbol, { item: Work; generation: number; changes: () => string[] }>()
   ctx.on('tools/execute', async (exec, next) => {

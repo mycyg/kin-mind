@@ -2,12 +2,12 @@ import { useEffect, useRef, useState } from 'react'
 import {
   api, invalidateApi, useApi, type OrchestratorConfigData as Config, type OrchestratorStatusData,
   type OrchestratorModelsData as Directory, type SpecialistModelOption as Model,
-  type ApprovalMode, type Route, type SpecialistProfile, type SpecialistTestResult,
+  type ApprovalMode, type QuotaResponse, type Route, type SpecialistProfile, type SpecialistQuota, type SpecialistTestResult,
 } from '../api.js'
 import { PathPicker } from '../PathPicker.js'
 import { StaleBanner } from '../StaleBanner.js'
 import { SpecialistLogo, specialistLabel } from './brand-icons.js'
-import { hasEmbeddedAgyEffort } from './work-helpers.js'
+import { hasEmbeddedAgyEffort, quotaDetailLine } from './work-helpers.js'
 
 const CONFIG = 'api/kin/orchestrator/config'
 const STATUS = 'api/kin/orchestrator/status'
@@ -141,8 +141,8 @@ function sameConnection(a: SpecialistProfile, b?: SpecialistProfile) {
     a.binaryPath === b.binaryPath && a.reasoningEffort === b.reasoningEffort
 }
 
-function Specialist({ profile, saved, change, remove, directory }: {
-  profile: SpecialistProfile; saved?: SpecialistProfile; change: (patch: Partial<SpecialistProfile>) => void
+function Specialist({ profile, saved, quota, change, remove, directory }: {
+  profile: SpecialistProfile; saved?: SpecialistProfile; quota?: SpecialistQuota; change: (patch: Partial<SpecialistProfile>) => void
   remove: () => void; directory?: Directory
 }) {
   const [probe, setProbe] = useState<{ profile: SpecialistProfile; result?: SpecialistTestResult; error?: string }>()
@@ -209,6 +209,12 @@ function Specialist({ profile, saved, change, remove, directory }: {
       {ready && !testing && !result?.ok && (error || result) && detail && !brief && (
         <p role="status" className="kin-swarm-err-detail">{detail.slice(0, 240)}</p>
       )}
+      {ready && cli && enabled && (() => {
+        const line = quotaDetailLine(quota)
+        if (!line) return null
+        const low = quota?.state === 'low' || quota?.state === 'limited' || (quota?.remainingPercent !== undefined && quota.remainingPercent < 20)
+        return <p className="kin-dim" style={{ margin: '2px 0 6px', fontSize: 12, color: low ? 'color-mix(in srgb, var(--kin-warning) 78%, var(--kin-ink-muted))' : undefined }}>{line}</p>
+      })()}
       <div className="kin-specialist-main kin-swarm-grid">
         <Choice key={backend} label="模型" value={model} options={options} change={next => switchModel(next)} />
         <Effort option={option} value={reasoningEffort} hint={effortHint(backend, model, option)}
@@ -300,6 +306,7 @@ function validate(config: Config) {
 const defaults = {
   specialistMcp: false, specialistPeerAsk: 'off', swarmSentinel: false,
   kinHostReadAccess: 'off', wechatBrokerMode: 'strict', kinApprovalPolicy: 'off', kinMasterMemoryRecall: false,
+  quotaAwareDispatch: true, showSpecialistQuota: true,
 } as const
 
 function validReceipt(updated: Config, requested: Config, baseline?: number) {
@@ -311,6 +318,7 @@ function validReceipt(updated: Config, requested: Config, baseline?: number) {
   // Only absent legacy fields receive defaults. Explicit null is a malformed receipt.
   const actual = { ...defaults, ...updated }
   if (typeof actual.specialistMcp !== 'boolean' || typeof actual.swarmSentinel !== 'boolean' ||
+      typeof actual.quotaAwareDispatch !== 'boolean' || typeof actual.showSpecialistQuota !== 'boolean' ||
       !['off', 'via-kin'].includes(actual.specialistPeerAsk)) return false
   const expected = { ...defaults, ...requested }
   for (const key of Object.keys(expected) as (keyof Config)[]) {
@@ -396,6 +404,27 @@ export function OrchestratorSettings({ editor, draft: controlled, onDraftChange 
   const live = status.data
   const saved = committed ?? config.data
   const data = draft ?? saved
+  const quota = useApi<QuotaResponse>(saved?.swarmEnabled ? 'api/kin/orchestrator/quota' : undefined, 60_000)
+  const quotaMap = new Map<string, SpecialistQuota>(quota.data?.quotas?.map(q => [q.specialistId, q]) ?? [])
+  const [refreshingQuota, setRefreshingQuota] = useState(false)
+  const alive = useRef(true)
+  useEffect(() => { alive.current = true; return () => { alive.current = false } }, [])
+  const refreshQuota = async () => {
+    if (refreshingQuota || !saved?.swarmEnabled) return
+    setRefreshingQuota(true)
+    try {
+      await api<{ accepted: boolean; refreshing: boolean }>('api/kin/orchestrator/quota/refresh', {})
+      for (let i = 0; i < 15 && alive.current; i++) {
+        await new Promise(r => setTimeout(r, 2000))
+        if (!alive.current) break
+        const snap = await api<QuotaResponse>('api/kin/orchestrator/quota')
+        invalidateApi('api/kin/orchestrator/quota')
+        void quota.reload()
+        if (!snap?.refreshing) break
+      }
+    } catch { /* non-fatal */ }
+    finally { if (alive.current) setRefreshingQuota(false) }
+  }
   const change = (patch: Partial<Config>) => {
     if (!draft && saved) {
       setBaseline(JSON.stringify(saved))
@@ -498,6 +527,12 @@ export function OrchestratorSettings({ editor, draft: controlled, onDraftChange 
             <Switch label="零 Token 桌面哨兵通知" checked={data.swarmSentinel ?? false}
               change={swarmSentinel => change({ swarmSentinel })} hint="需要你决定、任务卡住或完成时，在桌面提醒你。" />
             <Switch label="自主创作接入蜂群" checked={data.applyToCreation} change={applyToCreation => change({ applyToCreation })} />
+            <Switch label="让 Kin 参考订阅余量" checked={data.quotaAwareDispatch ?? true}
+              change={quotaAwareDispatch => change({ quotaAwareDispatch })}
+              hint="分配任务与自主创作时兼顾专家特长和订阅剩余额度（约每 30 分钟异步更新一次）。" />
+            <Switch label="显示专家订阅余量" checked={data.showSpecialistQuota ?? true}
+              change={showSpecialistQuota => change({ showSpecialistQuota })}
+              hint="在蜂群成员胶囊与席位详情中低调展示已知订阅余量。" />
             <Switch label="多路并发写代码（Git Worktree）" checked={data.enableGitWorktrees}
               change={enableGitWorktrees => change({ enableGitWorktrees })} />
             <div className="kin-swarm-grid">
@@ -567,14 +602,22 @@ export function OrchestratorSettings({ editor, draft: controlled, onDraftChange 
             <div className="kin-swarm-section">
               <div className="kin-swarm-bar">
                 <strong>专家 · {data.specialists.filter(p => p.enabled).length} 已启用</strong>
-                <button type="button" className="kin-btn" onClick={() => change({
-                  specialists: [...data.specialists, { id: '', enabled: true, backend: 'codex-cli', model: '', approvalMode: 'auto',
-                    strengths: '', weaknesses: '', notes: '' }],
-                })}>添加专家</button>
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                  {saved?.swarmEnabled && !live?.externalExecDisabled && (
+                    <button type="button" className="kin-link" disabled={refreshingQuota || !!quota.data?.refreshing} onClick={() => void refreshQuota()}>
+                      {refreshingQuota || quota.data?.refreshing ? '刷新余量中…' : '刷新余量'}
+                    </button>
+                  )}
+                  <button type="button" className="kin-btn" onClick={() => change({
+                    specialists: [...data.specialists, { id: '', enabled: true, backend: 'codex-cli', model: '', approvalMode: 'auto',
+                      strengths: '', weaknesses: '', notes: '' }],
+                  })}>添加专家</button>
+                </div>
               </div>
               <p className="kin-dim">全权执行使用外部专家的原生权限，可在工作区外操作。其余三档在工作区内执行，审批在派发前进行，人工审批遵循你选择的代理策略。</p>
               {data.specialists.map((profile, i) => <Specialist key={i} profile={profile} directory={directory}
                 saved={saved?.specialists.find(p => p.id === profile.id)}
+                quota={quotaMap.get(profile.id)}
                 change={patch => change({ specialists: data.specialists.map((p, j) => i === j ? { ...p, ...patch } : p) })}
                 remove={() => change({ specialists: data.specialists.filter((_, j) => i !== j) })} />)}
             </div>

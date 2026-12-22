@@ -564,9 +564,10 @@ async function runSwarm(host: Host, run: Helpers, orch: Orchestrator, claimed: C
   }
 }
 
-const liveSwarmCreationBriefFor = (owner: string) => `请作为总指挥完成下面选定的自主创作、工作协助或计算步骤。附带的记忆背景与白名单工作目录只供参考，不要往外发消息，也严禁修改、覆盖或删除${owner}任何原文件——所有产物一律写入当前工作区。\n`
+const liveSwarmCreationBriefFor = (owner: string, quotaAware = false) => `请作为总指挥完成下面选定的自主创作、工作协助或计算步骤。附带的记忆背景与白名单工作目录只供参考，不要往外发消息，也严禁修改、覆盖或删除${owner}任何原文件——所有产物一律写入当前工作区。\n`
   + '如果工作区里已有上次未做完的产物（见 existing_workspace_files 或目录内现有文件），先读取核对已有进度，直接在原稿上接着完成或补齐，不要推翻重做，也别无故另建子目录复制一整套。\n'
   + `你可以根据任务需要直接动笔，也可以用 work_call_specialist / work_each 调度可用的专家协同完成与核验；开工、分工、拿到阶段进展或收尾时，顺手用 work_room_post 在群里说一两句自然进展，让房间里看得见动静。涉及${owner}本地文件时，可用 work_host_find / work_host_read / work_stage_file 准备材料，需要查微信讨论背景时可用 work_read_wechat_context 核对口径。\n`
+  + (quotaAware ? '自己玩的时候，余量紧张的专家可以留给更需要它的事情。碰到真正难做、重要或拿不准的部分，照样可以请最合适的专家帮忙。\n' : '')
   + '关于复核：复杂工程、重要交付或拿不准时再调 work_run_gate（buildCommand 仅用轻量脚本/命令如 node、python3 校验，不要在受限沙箱里拉起桌面浏览器进程）；如果是日常自己玩的小玩具、随笔、小诗、涂鸦或轻巧手作，你自己验过满意就能直接收尾，不必强跑正式复核。\n'
   + `本次创作必须在当前工作区内写出至少 1 个非空产物文件（哪怕只是随笔、小诗、草图或推演笔记，也要存成工作区里的 .md / .txt 等文件）。如果是随笔、小诗、灵感卡片、手写信或创意草稿，保持 Kin 自己鲜活自然的口吻；如果是帮${owner}分担工作的审阅/调研/改稿/脚本，务必扎实、结构清晰、可直接拿来用。\n`
   + '收尾时简要写明完成了什么、产物文件在工作区里的相对路径，以及已核对或遗留的事项。\n'
@@ -909,7 +910,7 @@ export function creating(host: Host, run: Helpers, skillsDir?: string, orchestra
           const made = await runCreation!({
             label: '创作：' + plan.goal,
             folder: workspace,
-            prompt: liveSwarmCreationBriefFor(targetName) + JSON.stringify(payload),
+            prompt: liveSwarmCreationBriefFor(targetName, !!swarm?.config().quotaAwareDispatch) + JSON.stringify(payload),
             signal: budget,
             onStarted,
           })

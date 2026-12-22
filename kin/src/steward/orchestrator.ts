@@ -3,7 +3,8 @@ import { RunPool, type Running, newChain, maxNeedLoops, type Chain } from './liv
 import { SwarmMcpServer, swarmMcpScriptPath } from './mcp-server.js'
 import { createOutputStore, projectOutputPrefix } from './outputs.js'
 import { freezeMaterials, stageRunInputs, removeManagedInputsDir, type StageContext, type ManagedInputsDir } from './host-staging.js'
-import type { AttachResult, DeliveryEvent, OwnerQuestion, PrivateDispatch, SeatState } from './swarm-contracts.js'
+import type { AttachResult, DeliveryEvent, OwnerQuestion, PrivateDispatch, QuotaResponse, SeatState, SpecialistQuota } from './swarm-contracts.js'
+import { createQuotaTracker, formatQuotaForKin, parseAgyUsageJson, type QuotaProbes } from './quota.js'
 import { approvalMode } from './orchestrator-config.js'
 import { writeCommitBackups, cleanupCommitBackups, directJournal } from './worktree.js'
 import { createHash, randomUUID } from 'node:crypto'
@@ -12,6 +13,7 @@ import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join, relative, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import type { Context } from '@deepseek-ai/cordis'
+import type {} from '@deepseek-ai/dsh-system-prompt'
 import { admitEncodedImages } from '@deepseek-ai/dsh-attachment'
 import { ReasoningEffortId, type ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -89,6 +91,7 @@ export interface OrchestratorDeps {
   ephemeral?: EphemeralSwarmRunner
   startIsolated?: BackendServices['startIsolated']
   synthetic?: BackendServices['synthetic']
+  quotaProbes?: QuotaProbes
 }
 interface WorkOptions {
   seatModes?: Record<string, ApprovalMode>
@@ -162,6 +165,7 @@ export function projectResult(r: SpecialistCallResult, resolveRef?: (ref: string
   const needs = r.needsFromKin && Object.fromEntries(Object.entries(r.needsFromKin).map(([key, list]) => [key, list.map(prefix)]))
   return { runId: r.runId, specialistId: r.specialistId, backend: r.backend, health: r.health,
     ...(p && { response: p.summary, truncated: p.truncated, codePoints: p.codePoints }),
+    ...(r.quota && { quota: r.quota }),
     needsFromKin: needs, continuation: r.continuation, needLoopLimitReached: r.needLoopLimitReached,
     changedPaths: r.changedPaths, worktreeRunId: r.worktreeRunId, triedTargets: r.triedTargets,
     reason: r.health !== 'completed' && /^(?:worktree[-_][a-z_-]+|config-changed|specialist-not-allowed|workspace-parked.*)$/.test(r.stderr) ? r.stderr : undefined }
@@ -193,6 +197,7 @@ export interface SpecialistCallResult {
   worktreeRunId?: string
   resultRef?: string
   structured?: Record<string, unknown>
+  quota?: Pick<SpecialistQuota, 'state' | 'remainingPercent' | 'limitedUntil' | 'limitReason'>
 }
 export interface GateRunResult {
   auditMode?: AuditMode
@@ -299,6 +304,9 @@ export interface Orchestrator {
   forgot(erasedIds: readonly string[]): Promise<void>
   registerMasterTools(ctx: Context, lookupWork: (sessionId: string) => WorkMasterBinding | undefined): () => void
   registerRoutes(host: Host): void
+  quotaSnapshot(): QuotaResponse
+  warmQuota(opts?: { force?: boolean; specialistId?: string }): void
+  refreshQuota(opts?: { force?: boolean; specialistId?: string; signal?: AbortSignal }): Promise<{ accepted: boolean; refreshing: boolean }>
   clearWork(workId: string): void
   purgeWork(workId: string, materialRoot?: string): void
 }
@@ -318,7 +326,7 @@ function healthOf(error: unknown, signal: AbortSignal): Health {
   switch (reason) {
     case 'user-stopped': case 'work-stopped': case 'generation-changed': case 'permission-denied':
     case 'budget-exhausted': case 'creation-lease-aborted': case 'recovery-conflict': case 'unsupported':
-    case 'auth-required': case 'interactive': return reason
+    case 'auth-required': case 'rate-limited': case 'interactive': return reason
     case 'config-changed': case 'workspace-changed': return 'permission-denied'
     case 'work-budget-expired': case 'launch-limit': case 'relay-limit': return 'budget-exhausted'
     case 'external-exec-disabled': case 'worktree-slot-sandbox-required': return 'unsupported'
@@ -561,6 +569,38 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
   const worktrees = deps.worktrees ?? new WorktreeManager(cfg, runner)
   const ephemeral = deps.ephemeral ?? new EphemeralSwarmRunner(data, host.model, refs)
   const slots = new BackendSlots(cfg)
+  const quota = createQuotaTracker({
+    isExternalExecDisabled: () => isExternalExecDisabled(),
+    resolveBinary: p => p.binaryPath ?? (p.backend.endsWith('-cli') ? listCliCandidates(p.backend as 'claude-cli' | 'codex-cli' | 'agy-cli')[0]?.path : undefined),
+    probeAgy: async (profile, signal) => {
+      const binaryPath = profile.binaryPath ?? listCliCandidates('agy-cli')[0]?.path
+      if (!binaryPath) return undefined
+      const result = await withDiagBoundary(data, boundary => cliDiagnostic(runner, {
+        workId: runId(), runId: runId(), boundary, profile: { ...profile, enabled: true, binaryPath },
+        signal, prompt: '', write: false, ...limits,
+      }, 'usage'))
+      if (result.code !== 0 || result.health !== 'completed') return undefined
+      const parsed = parseAgyUsageJson(result.stdout, new Date().toISOString())
+      return parsed.size ? parsed : undefined
+    },
+    log: msg => host.log(msg),
+    ...deps.quotaProbes,
+  })
+  const quotaEnabled = () => cfg.swarmEnabled && (cfg.quotaAwareDispatch || cfg.showSpecialistQuota)
+  const recordSpecialistOutcome = (profile: SpecialistProfile, r: Pick<ProcessResult, 'health' | 'code' | 'stderr'>) => {
+    const health = r.health === 'completed' && r.code !== 0 ? 'failed' : r.health
+    if (health === 'rate-limited') {
+      quota.markLimited(profile, { stderr: r.stderr })
+      if (quotaEnabled()) void quota.refresh([profile]).catch(() => {})
+      const snap = quota.snapshot([profile])[0]
+      if (snap && snap.state !== 'not-applicable') {
+        return { state: snap.state, remainingPercent: snap.remainingPercent, limitedUntil: snap.limitedUntil, limitReason: snap.limitReason }
+      }
+    } else if (health === 'completed') {
+      quota.observeCompleted(profile)
+    }
+    return undefined
+  }
   let recoveryState: OrchestratorStatus['recoveryState'] = 'pending'
   let recoveryError: string | undefined
   const rooms = new Map<string, { generation: number; room: WorkRoom; erasable: boolean }>()
@@ -972,9 +1012,11 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
         const copy = stageRunInputs(materials, rid, cfg.externalWorkRoot, data, d => { owner = d; input.onManagedDir?.(d) })
         const r = await runSpecialist(services, { ...limits, workId, generation, runId: rid, signal, profile, beforeStart,
           onHealth: h => { if (h === 'running') t.started() }, approvedMode: mode, purpose: dispatch.kind,
+          onCliEvent: event => quota.observe(profile, event),
           prompt: prompt + (backend === 'claude-cli' ? '\nMaterials: ' : '\n材料清单 ') + JSON.stringify(copy.files), write: false, ephemeral: true,
           boundary: { workspaceRoot: copy.workspaceRoot, readableRoots: copy.readableRoots, writableRoots: [],
             dataDir: data, network: true, allowShell: false, allowExternalEffects: true, writeScope: 'workspace-sandbox', strictIsolation: false } })
+        recordSpecialistOutcome(profile, r)
         if (r.code !== 0 || r.health !== 'completed') throw Error(r.health === 'completed' ? 'failed' : r.health)
         response = r.response ?? answer(r.stdout) ?? ''
         if (backend === 'agy-cli' && r.nativeId && !deps.synthetic) await cleanAgy(workId, profile, r.nativeId)
@@ -1233,6 +1275,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
           }
           const req: SpecialistRequest = { ...limits, workId, generation, runId: rid,
             approvedMode: profile.approvalMode, onHealth: h => { if (h === 'running') started() },
+            onCliEvent: event => quota.observe(profile, event),
             onLockControl: run && (lock => { if (run.key.runId === rid) run.onLockControl(lock) }),
             onParkControl: run && (clock => { if (run.key.runId === rid) run.onParkControl(clock) }),
             ...(run && cfg.specialistMcp && { prepareLaunch: collaboration(b, run, rid, id, signal) }), boundary: write ? boundary : { ...boundary, writableRoots: [] },
@@ -1261,7 +1304,8 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
             await cleanAgy(workId, profile, r.nativeId)
           }
           const health = r.health === 'completed' && r.code !== 0 ? 'failed' : r.health
-          result = { ...result, health, stdout: r.stdout, stderr: r.stderr, nativeId: r.nativeId, response: r.response ?? answer(r.stdout) }
+          const quotaNote = recordSpecialistOutcome(profile, r)
+          result = { ...result, health, stdout: r.stdout, stderr: r.stderr, nativeId: r.nativeId, response: r.response ?? answer(r.stdout), ...(quotaNote ? { quota: quotaNote } : {}) }
           if (result.response) outputs.writeRunOutput({ scope: b, runId: rid, text: result.response, sourceIds: ids })
           const nativeId = r.nativeId ?? prior?.nativeId
           if (!audit && args.purpose !== 'polish' && result.health === 'completed' && result.response) {
@@ -2030,7 +2074,30 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
         receipts.delete(r)
       }
     }
+    const stopQuotaContext = (() => {
+      const attach = (promptSvc?: Context['systemPrompt']) => promptSvc?.context?.({
+        name: 'kin-swarm-quota',
+        order: 600,
+        interpolate: false,
+        text: ({ session }) => {
+          if (!session || !cfg.swarmEnabled || !cfg.quotaAwareDispatch) return ''
+          if (children.has(session.id)) return ''
+          const b = lookupWork(session.id)
+          if (!b || !b.isCurrent() || sensitive(b.boundary)) return ''
+          return formatQuotaForKin(quota.snapshot(eligibleSpecialists(b)))
+        },
+      })
+      if (typeof (context as { inject?: unknown }).inject === 'function') {
+        const fork = context.inject(['systemPrompt'], injected => {
+          const dispose = attach(injected.systemPrompt)
+          if (dispose) injected.effect(() => dispose, 'kin swarm quota context')
+        })
+        return () => { void fork.dispose() }
+      }
+      return attach(cordisService(context, 'systemPrompt')) ?? (() => {})
+    })()
     const disposers = [
+      stopQuotaContext,
       context.on('session/event', (session, event) => {
         if (session.isOwnSeq?.(event.seq) === false) return
         if (event.type === 'tool/result') {
@@ -2289,6 +2356,8 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
         if (!Object.hasOwn(obj, 'specialistMcp')) obj.specialistMcp = cfg.specialistMcp
         if (!Object.hasOwn(obj, 'specialistPeerAsk')) obj.specialistPeerAsk = cfg.specialistPeerAsk
         if (!Object.hasOwn(obj, 'swarmSentinel')) obj.swarmSentinel = cfg.swarmSentinel
+        if (!Object.hasOwn(obj, 'quotaAwareDispatch')) obj.quotaAwareDispatch = cfg.quotaAwareDispatch
+        if (!Object.hasOwn(obj, 'showSpecialistQuota')) obj.showSpecialistQuota = cfg.showSpecialistQuota
         delete obj.configVersion
         delete obj.expectedConfigVersion
         clean = obj
@@ -2313,8 +2382,14 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
       conflictingIds.clear()
       if (!isDeepStrictEqual(parsed.masterRoute, cfg.masterRoute))
         snapshot = parsed.masterRoute.length ? newMasterRouteSnapshot(parsed.masterRoute) : undefined
+      const connectionsChanged = cfg.specialists.length !== parsed.specialists.length ||
+        parsed.specialists.some((p, i) => {
+          const prev = cfg.specialists[i]
+          return !prev || prev.id !== p.id || prev.backend !== p.backend || prev.model !== p.model || prev.binaryPath !== p.binaryPath
+        })
       Object.assign(cfg, parsed)
       configVersion = nextVersion
+      if (connectionsChanged) quota.invalidate()
       refreshSeats()
       for (const c of collaborations.values()) {
         if (!cfg.specialistMcp || !cfg.swarmEnabled) c.revoke()
@@ -2400,7 +2475,10 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
       const profiles = eligible.map(({ id, backend, model, reasoningEffort, approvalMode, strengths, weaknesses, notes }) =>
         [id, backend, model, reasoningEffort, '审批:' + approvalMode, '擅长' + strengths, '短板' + weaknesses, notes].filter(Boolean).join(' · '))
       const owners = ownersLabelOf(host)
-      return [task, '你是任务 ' + opts.workId + ' 的总指挥 Kin。工作目录为 ' + opts.folder, cfg.orchestrationPrinciple,
+      const quotaGuidance = cfg.quotaAwareDispatch
+        ? '分工时先看谁最适合。自己玩、随手试试或简单的活，能自己完成就自己来，几位专家都合适时，可以多用余量宽裕的。复杂实现、重要创作和独立终审，优先保证质量。留意短时和每周余量的恢复时间，暂时受限时可以换人。余量未知时按原有特长判断。'
+        : ''
+      return [task, '你是任务 ' + opts.workId + ' 的总指挥 Kin。工作目录为 ' + opts.folder, cfg.orchestrationPrinciple, quotaGuidance,
         `你可按授权使用原生工具、本机文件、记忆和微信。专家 yolo 全权执行，auto 在工作区自动编辑，kin-approve 由 Kin 审核派发，human-approve 需要${owners}决定。不要转发微信原文，按需整理成摘要。`,
         claudeIds.length && '对 ' + claudeIds.join('、') + '（claude-cli）的专项脱敏规则：凡发给它们的提示词、盲评问题、传话、回复与只读材料，一律不要暴露中国身份、中国内地地区/城市/机构/中文平台或个人关联线索，派发与供料前必须先脱敏改写为中性或国际化占位表述（供料时优先用 work_stage_note 给脱敏摘要，不要直接丢含敏感线索的原文件）；其他非 claude-cli 专家无需这条额外脱敏。',
         opts.inputsDir && '阶段 0：先检查工作区，调用专家前用 work_host_find、work_host_read 查找缺失材料，用 work_stage_file 或 work_stage_note 放入只读目录 ' + opts.inputsDir,
@@ -2472,10 +2550,35 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
       runner.clearWork?.(workId)
       for (const [id, value] of resumes) if (value.workId === workId) resumes.delete(id)
     },
+    quotaSnapshot() {
+      return { configVersion, refreshing: quota.isRefreshing(), quotas: quota.snapshot(cfg.specialists) }
+    },
+    warmQuota(opts = {}) {
+      if (!quotaEnabled()) return
+      void quota.refresh(cfg.specialists, opts).catch(() => {})
+    },
+    async refreshQuota(opts = {}) {
+      if (!cfg.swarmEnabled || isExternalExecDisabled()) return { accepted: false, refreshing: false }
+      void quota.refresh(cfg.specialists, { ...opts, force: opts.force ?? true }).catch(() => {})
+      return { accepted: true, refreshing: quota.isRefreshing() }
+    },
     registerRoutes(h) {
       h.route('/api/kin/orchestrator/models', { GET: async () => modelDirectory() }, { allowBeforeReady: true })
       h.route('/api/kin/orchestrator/models/refresh', {
         POST: request => refreshing ??= refreshModels(request?.signal).finally(() => { refreshing = undefined }),
+      })
+      h.route('/api/kin/orchestrator/quota', {
+        GET: async () => {
+          if (quotaEnabled()) void quota.refresh(cfg.specialists).catch(() => {})
+          return api.quotaSnapshot()
+        },
+      })
+      h.route('/api/kin/orchestrator/quota/refresh', {
+        POST: async request => {
+          const body = await h.body<{ specialistId?: string }>(request).catch(() => ({} as { specialistId?: string }))
+          const specialistId = typeof body?.specialistId === 'string' && body.specialistId.trim() ? body.specialistId.trim() : undefined
+          return api.refreshQuota({ force: true, specialistId })
+        },
       })
       h.route('/api/kin/orchestrator/config', {
         GET: async () => ({ ...api.config(), configVersion }),
