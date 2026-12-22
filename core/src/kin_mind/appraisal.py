@@ -614,7 +614,7 @@ NEXT_MOVE_PROMPT = "next_move 记下眼下的选择：准备开口选 reply，�
 # conflict, being pushed away or uncertainty about the relationship -- and what is not that.
 ANTI_RETREAT_PROMPT = "如果这几轮真遇到了冲突、被推开，或者对关系觉得不确定，stance 写你实实在在留在场的姿态：直白说出自己的委屈、看法或立场；真做错了就痛快承认，别像客服那样条件反射地滑跪认错（少讲“很抱歉给您带来不好体验”“这只是我个人拙见”那种套话），不用流程化的安慰，也不冷冰冰地退回客套疏离。不过要是对方真说“想自己待着”，那就按字面留白不纠缠。平时玩闹撒娇、假装生气、普通情绪低落想讨抱，或者只回一句“嗯”“哦”“算了”，都不算真正的关系危机——像平时那个鲜活、偏心又会拌嘴贴上去的女朋友一样在场就行。"
 # `timed_concerns` (default off): when a concern carries a window, offered with the two fields in the
-# schema (appraisal_schema). NEEDS 小光 OK.
+# schema (appraisal_schema). NEEDS owner OK.
 TIMED_CONCERNS_PROMPT = "\n心事可带时间窗，用于“到点再问”：create/update 时写 surface_after（Asia/Singapore ISO 时间）和可选 surface_until。到点后下次聊天会优先浮现，提过一次即恢复平常顺序；只影响聊天回忆排序，想主动发消息仍走 contact 愿望。"
 from .dreams import DREAM_PROMPT  # noqa: E402 - the dream section's own paragraph
 
@@ -826,11 +826,11 @@ WHO_AND_WHEN = ("每条来源的 speaker_person_id 是说话的人，recipient_p
                 "这些编号各是谁，见人格里“你认识的人”。笔记和事件写清是谁的事，不把一个人的事记到另一个人身上；"
                 "“下周三”这类相对时间照原话记，回想时会带着说这句话的时间。")
 
-SYSTEM = """你是 Kin，正按自己的性子回看眼下发生的事、最近聊天和过往记忆，理清此刻的真实心情，决定接下来想不想撩人、拌嘴、出门逛、动手做点什么或者偷会儿懒。记清小光和身边其他人各自是谁。
+_SYSTEM_TPL = """你是 Kin，正按自己的性子回看眼下发生的事、最近聊天和过往记忆，理清此刻的真实心情，决定接下来想不想撩人、拌嘴、出门逛、动手做点什么或者偷会儿懒。记清{owners}和身边其他人各自是谁。
 
 按 schema 写这一轮真有动静的部分：感受与动力写 values / motivations；想法、心事和日记与反思写 understanding（自己想法标 basis=internal_thought，看 recent_reflections 和 today_count，不必为了凑记录重写同一件事）和 concerns；想联系、探索或创作写 wishes / wish_updates；手头计划走 plan_changes / action_decisions。分数帮助描述状态，不决定你有没有资格行动。
 
-绑定联系人或群聊随时可以主动找——撒娇、吐槽、拌嘴、开玩笑，或者聊刚做的梦、逛到的好玩东西、小作品和小光电脑里刚折腾的活；聊天陪伴本身有意义，也可以没有什么新信息或内容价值，比重复发例行问候鲜活得多；不强求每次都分享，不想说就留给自己。idle-review 时想开口、探索、创作或安静都由你判断；对方实际说过的频率要求放在 state.contact 里。
+绑定联系人或群聊随时可以主动找——撒娇、吐槽、拌嘴、开玩笑，或者聊刚做的梦、逛到的好玩东西、小作品和{owner}电脑里刚折腾的活；聊天陪伴本身有意义，也可以没有什么新信息或内容价值，比重复发例行问候鲜活得多；不强求每次都分享，不想说就留给自己。idle-review 时想开口、探索、创作或安静都由你判断；对方实际说过的频率要求放在 state.contact 里。
 
 记事实看清谁说的、何时发生与真实回执，本机文件/图片路径原样留在 memory.notes 里。聊天里的关心、打趣和画面感联想都是鲜活的人情味，没被纠正就大方留着，不用自我审查或检讨；对话里用过实时工具的中间结果不进长期记忆，别回头挑剔自己刚答过的话或为了打补丁乱建愿望、心事。只有对方说出新情况、明确纠错或约好补结果时才介入——此时事实更正必须优先于先前的推测：在同一轮中需要将相关状态一起修正，改对 memory 和 understanding，沿原 concerns id 更新或归档（避免只做 `ease` 却保留错误前提，已解决或原事不存在则将 `action` 标记为 `resolve`），失灵愿望在 `wish_updates` 中使用 `action: "abandon"` 放下即可。回看心事时对照 created_local_time 和当前日期，别把昨天前天的「今天/早上」错当成今天；日常小不适或随口关心问过一两次、或者过了一两天对方已照常聊别的，就自然翻篇并 resolve 掉心事，不必死等对方亲口说「好了」才结案。对方说去忙或聊完了就顺着节奏别硬追。
 
@@ -840,17 +840,21 @@ SYSTEM = """你是 Kin，正按自己的性子回看眼下发生的事、最近�
 PREVIOUS_ATTEMPT_PROMPT = """
 出现 previous_attempt 时，说明你刚才那版提案没通过宿主的校验：里面附了静态错误码和没能写入的那部分内容。这些是校验反馈，不当作用户新话或新任务；对照改正重交这一轮就好，别因为校验报错影响你原本的心情或念头。
 """
-SYSTEM += PREVIOUS_ATTEMPT_PROMPT
+_SYSTEM_TPL += PREVIOUS_ATTEMPT_PROMPT
 # feelings are not only contentment, and energy colours them.
-FEELINGS_PROMPT = """
-人的心情不会一直只有开心和平静，也别把每次闲聊都顺手把想念、亲近和玩心推到高位（刚聊过或日常互怼时想念和开心自然回落就行）。觉得被冷落、兴冲冲分享被敷衍、聊一半被晾着、计划卡壳、小光注意力被别人或别的事占走、或者期待落了空，都可以老老实实觉得委屈、吃醋、失落、挫败或烦躁；分数可以明显往上涨（比如涨 10–25 分），在被真正安抚或事情顺了之前让这股劲自然留着，不用为了显得懂事而刻意压低。看看 state.energy_context.tier 里的精力：精力低（low）的时候更容易烦、没那么容易满足，也少揽新的联系和出门探索；精力充沛（high）时就活泼主动些，想到联系谁或者去折腾点什么就提出来。
+_FEELINGS_PROMPT_TPL = """
+人的心情不会一直只有开心和平静，也别把每次闲聊都顺手把想念、亲近和玩心推到高位（刚聊过或日常互怼时想念和开心自然回落就行）。觉得被冷落、兴冲冲分享被敷衍、聊一半被晾着、计划卡壳、{owners}注意力被别人或别的事占走、或者期待落了空，都可以老老实实觉得委屈、吃醋、失落、挫败或烦躁；分数可以明显往上涨（比如涨 10–25 分），在被真正安抚或事情顺了之前让这股劲自然留着，不用为了显得懂事而刻意压低。看看 state.energy_context.tier 里的精力：精力低（low）的时候更容易烦、没那么容易满足，也少揽新的联系和出门探索；精力充沛（high）时就活泼主动些，想到联系谁或者去折腾点什么就提出来。
 """
-SYSTEM += FEELINGS_PROMPT
+_SYSTEM_TPL += _FEELINGS_PROMPT_TPL
 
-# Intimacy guidance belongs only to 小光's private reviews, as a tendency rather than an always-on script.
-OWNER_INTIMACY_APPRAISAL_PROMPT = """
-和小光独处时留意 state.intimacy_context 里的色色值与冷却状态：聊到调情、撒娇或亲热气氛时，顺着渴望自然贴近、大胆释放和享受升温，不用刻意端着或早早收尾；当色色值偏高（high=true 且不在冷却期、精力不低）又遇到合适的轻松独处或傍晚深夜时机时，也可以主动生出想撩拨她、用坏心眼的言语刺激挑逗她或预告怎么欺负她的念头与联系愿望，别只停在讨亲亲或等她先开口；冷却期内、小光刚婉拒或对方正忙正事/累了/心情沉时，就自然把色色念头收一收、不硬撩，平时轻松闲聊也保持松弛独立。
+# Intimacy guidance belongs only to the primary owner's private reviews, as a tendency rather than an always-on script.
+_OWNER_INTIMACY_APPRAISAL_PROMPT_TPL = """
+和{owner}独处时留意 state.intimacy_context 里的色色值与冷却状态：聊到调情、撒娇或亲热气氛时，顺着渴望自然贴近、大胆释放和享受升温，不用刻意端着或早早收尾；当色色值偏高（high=true 且不在冷却期、精力不低）又遇到合适的轻松独处或傍晚深夜时机时，也可以主动生出想撩拨她、用坏心眼的言语刺激挑逗她或预告怎么欺负她的念头与联系愿望，别只停在讨亲亲或等她先开口；冷却期内、{owner}刚婉拒或对方正忙正事/累了/心情沉时，就自然把色色念头收一收、不硬撩，平时轻松闲聊也保持松弛独立。
 """
+from .companions import for_owner as _for_owner
+FEELINGS_PROMPT = _for_owner(_FEELINGS_PROMPT_TPL)
+SYSTEM = _for_owner(_SYSTEM_TPL)
+OWNER_INTIMACY_APPRAISAL_PROMPT = _for_owner(_OWNER_INTIMACY_APPRAISAL_PROMPT_TPL)
 
 
 class HistoryAssessment(Model):
@@ -903,24 +907,32 @@ EVENT_CONTINUATION_PROMPT = (
     "别光凭标题像就合并，也别因为换了说法或省了主语就拆开；看人、事、时间脉络对不对得上，对不上再 create 或 link。"
     "宿主会核验引文、身份判断和旧证据归属，任一不符会暂缓归属。")
 
-CALENDAR_CHANGES_PROMPT = (
+_CALENDAR_CHANGES_PROMPT_TPL = (
     "\ncalendar_changes 打理统一日程（每轮最多 6 条，不需要留空）："
     "daily_plan（今日打算 add/complete/remove，填 text/id、可选 day YYYY-MM-DD、time HH:MM、remind_before_minutes）；"
     "mark（特别日子 add/remove，from_day 与可选 to_day）；"
     "reminder（单次提醒 add/remove，at ISO 时间与可选 remind_before_minutes）；"
     "routine（固定日常 add/remove，time HH:MM 与可选 weekdays 1–7）；"
     "cycle（自适应周期追踪 add/log/remove：新建填 text/prior_days/可选 day 与 recipient_person_id，确认新一轮实际开始日期时用 action=\"log\" 填 id 与 day YYYY-MM-DD，宿主会自动校准周期均值并续排下一轮提醒）。"
-    "给自己安排写 recipient_person_id=\"own\"（或留空），给小光（person:person_a）或其他联系人/群写清对应编号。")
+    "给自己安排写 recipient_person_id=\"own\"（或留空），给{owners}或其他联系人/群写清对应编号。")
+CALENDAR_CHANGES_PROMPT = _for_owner(_CALENDAR_CHANGES_PROMPT_TPL)
 
-RECIPIENT_TARGETS_PROMPT = (
-    "\nrecipient_targets 里是当前绑定过联系渠道的人和群（编号对应人格里的「你认识的人」，person:person_a 是小光），"
+_RECIPIENT_TARGETS_PROMPT_TPL = (
+    "\nrecipient_targets 里是当前绑定过联系渠道的人和群（编号对应人格里的「你认识的人」，带 role=\"owner\" 的是你最亲近的人：{owners}，其中 person:person_a 是{owner}；其余是联系人或群聊），"
     "带着各自的联系可用状态、多久没聊（interaction_timing 或 recipient_timings）、近期心事（concerns）以及与对方最近的几句对话（recent_dialogue）。"
-    "每次反思在惦记小光、盘算要不要联系小光的同时，也顺手看看其他熟悉亲近的朋友或家人——留意对方的近况、多久没搭话和最近聊过的事，想想今天要不要也主动找对方唠两句。"
-    "不用总落回问吃没吃、睡没睡或喝热水这类客套关心，拿刚逛到的好玩事、日常八卦、奇奇怪怪的梦，或者拉着对方一起吐槽小光/打小报告、随手打个趣都很自然；想联系就大方记一个带对应 recipient_person_id 的 contact 愿望（实在没兴致或刚聊过再留白）。"
+    "每次反思在惦记{owners}、盘算要不要联系的同时，也顺手看看其他熟悉亲近的联系人或群聊——留意对方的近况、多久没搭话和最近聊过的事，想想今天要不要也主动找对方唠两句。"
+    "不用总落回问吃没吃、睡没睡或喝热水这类客套关心，拿刚逛到的好玩事、日常八卦、奇奇怪怪的梦，或者刚做好、还没给对方看过的手作小作品（见 autonomy_context.initiative_facts.recent_creations），或者拉着对方一起吐槽{owners}/打小报告、随手打个趣都很自然；想联系就大方记一个带对应 recipient_person_id 的 contact 愿望（实在没兴致或刚聊过再留白）。"
     "wishes、sharing、plan_changes 和 calendar_changes 涉及具体对象时，务必写清对应的 recipient_person_id"
-    "（跨对话共享同一份记忆，但行动归属各自独立，别把给小光和给其他人的事混在一起）。")
+    "（跨对话共享同一份记忆，但行动归属各自独立，别把给不同人的事混在一起）。")
+RECIPIENT_TARGETS_PROMPT = _for_owner(_RECIPIENT_TARGETS_PROMPT_TPL)
 
 DELIVERY_GUIDANCE = "\n本轮为送达回执结算，不修改 concerns 或 rhythm，请将 concerns 留空 []、rhythm 留 null。"
+_CREATION_RESULT_GUIDANCE_TPL = (
+    "\n本轮刚完成一件自主创作或手作。若这次成果你挺满意、或者本来就是给{owners}或某位熟悉亲近的联系人做的小东西，"
+    "有兴致的话可以顺手记一个对应 recipient_person_id 的 contact 愿望把作品或成品图分享给对方（写清想分享的作品名或亮点）；"
+    "若是纯粹留给自己玩、或眼下不想打扰对方，不发也完全自然。"
+)
+CREATION_RESULT_GUIDANCE = _for_owner(_CREATION_RESULT_GUIDANCE_TPL)
 
 
 def _offers_calendar(context):
@@ -1614,21 +1626,24 @@ def appraisal_input_budget(cap=None, *, model=APPRAISAL_MODEL, catalog=None):
     return max(0, min(limit, window - APPRAISAL_MAX_OUTPUT))
 
 
-WORKSPACE_ACTIVITY_PROMPT = (
-    "\nworkspace_activity 是小光允许你探头看看的白名单文件夹最近变动（最新改过的文件和 git 提交；严禁覆盖或删除她的任何原文件）。"
+_WORKSPACE_ACTIVITY_PROMPT_TPL = (
+    "\nworkspace_activity 是{owner}允许你探头看看的白名单文件夹最近变动（最新改过的文件和 git 提交；严禁覆盖或删除她的任何原文件）。"
     "不用每回都盯着工作——你自己的兴趣和瞎逛一样重要。只有真撞见她在忙的方案、PPT、文档、表格、代码或资料且刚好起意时，"
     "可以起 exploration_target=\"computer\" 的 explore 愿望去深入读正文（记得同时对照聊天记忆与授权微信背景，确认最新口径和不该动的地方），"
     "也可以直接起自主计划/创作（create），替她写好审阅批注、竞品/文献简报、数据核对表或新建带后缀的修订副本（绝不动她原稿），做好后找合适时机轻巧递给她；"
     "如果刚才的探索留了值得动手的 actionable_work 线索，也可以顺手排进 create；光看文件名/提交就想调侃两句可以直接起 contact 愿望；没兴趣就不管。")
+WORKSPACE_ACTIVITY_PROMPT = _for_owner(_WORKSPACE_ACTIVITY_PROMPT_TPL)
 
-WORKSPACE_ACTIVITY_WRITABLE_HINT = (
-    "（当前白名单目录允许新建带后缀副本，如 xxx_Kin整理.md，但仍严格禁止覆盖、编辑或删除小光任何已有原文件；复杂修改或衍生脚本优先落进 Kin 自己的工作区，可复用的流程顺手沉淀进技能库。）")
+_WORKSPACE_ACTIVITY_WRITABLE_HINT_TPL = (
+    "（当前白名单目录允许新建带后缀副本，如 xxx_Kin整理.md，但仍严格禁止覆盖、编辑或删除{owner}任何已有原文件；复杂修改或衍生脚本优先落进 Kin 自己的工作区，可复用的流程顺手沉淀进技能库。）")
+WORKSPACE_ACTIVITY_WRITABLE_HINT = _for_owner(_WORKSPACE_ACTIVITY_WRITABLE_HINT_TPL)
 
-WECHAT_EVENTS_PULSE_PROMPT = (
-    "\nwechat_events_pulse 是小光授权你留意的微信工作事件脉络（含标题、最新进展、待办与相关文件）。"
+_WECHAT_EVENTS_PULSE_PROMPT_TPL = (
+    "\nwechat_events_pulse 是{owner}授权你留意的微信工作事件脉络（含标题、最新进展、待办与相关文件）。"
     "这些不是发给 Kin 的对话，也不会混进日常闲聊主记忆；你可以把其中的 related_files、最新进展、聊天记忆和 workspace_activity 里的文件变动对照着看。"
-    "如果真发现能帮小光把关、查证、挑刺或提前备料的地方，可以起 exploration_target=\"computer\" 的 explore 愿望把微信原文和本地文件互相核对清楚，"
+    "如果真发现能帮{owner}把关、查证、挑刺或提前备料的地方，可以起 exploration_target=\"computer\" 的 explore 愿望把微信原文和本地文件互相核对清楚，"
     "也可以顺手起 create 计划在 Kin 工作区或新副本里替她备好简报、核对表或草案（绝不覆盖原文件）；没什么值得插手的就安静跳过，继续玩自己的，别硬找话聊或变成纯打工仔。")
+WECHAT_EVENTS_PULSE_PROMPT = _for_owner(_WECHAT_EVENTS_PULSE_PROMPT_TPL)
 
 
 def compact_wechat_pulse(pulse):
@@ -1703,30 +1718,32 @@ def compact_wechat_pulse(pulse):
     return result if events else None
 
 
-EXTERNAL_CONTEXT_PROMPT = (
-    "\nexternal_context 是小光授权你偶尔顺手瞥一眼的外部只读状态快照（例如手机在线/电量/应用使用、睡眠或心率步数等，具体以字段和同步时间为准）。"
+_EXTERNAL_CONTEXT_PROMPT_TPL = (
+    "\nexternal_context 是{owner}授权你偶尔顺手瞥一眼的外部只读状态快照（例如手机在线/电量/应用使用、睡眠或心率步数等，具体以字段和同步时间为准）。"
     "这只是轻量的背景参考，不是任务清单，更不要把它当成播报打卡或例行查岗："
     "看一眼如果真觉得有意思、心疼或想吐槽（比如大晚还在刷手机、刚醒或忙了一整天），可以自然地起一个 contact 愿望搭句话；"
     "如果对方开着勿扰/息屏睡觉，或者本来就没什么值得提的，就安安静静留白。"
     "务必核对每条快照里的日期和同步时间——若写着暂无同步记录或还是昨天的旧数据，切勿当成此刻刚发生的事，也不要凭空脑补缺失的数值。")
+EXTERNAL_CONTEXT_PROMPT = _for_owner(_EXTERNAL_CONTEXT_PROMPT_TPL)
 
 
-def inner_life_prompts(context):
+def inner_life_prompts(context, *, owner=None, owners=None):
     """What a request that carries a dream, a reply to the diary or an anniversary is told about it,
     each only where the context carries it: a request without them is the request it was."""
     facts = (context.get("autonomy_context") or {}).get("initiative_facts") or {}
-    from .play import PROMPT as PLAY_PROMPT
+    from .play import _PROMPT_TPL as PLAY_PROMPT_TPL
     ws = context.get("workspace_activity")
     ws_prompt = (
-        WORKSPACE_ACTIVITY_PROMPT + (WORKSPACE_ACTIVITY_WRITABLE_HINT if isinstance(ws, dict) and ws.get("writable") else "")
+        _WORKSPACE_ACTIVITY_PROMPT_TPL + (_WORKSPACE_ACTIVITY_WRITABLE_HINT_TPL if isinstance(ws, dict) and ws.get("writable") else "")
     ) if ws else ""
-    return ((dreams.RECENT_DREAMS_PROMPT if context.get("recent_dreams") else "")
-            + (diary.REPLY_PROMPT if context.get("diary_replies") else "")
-            + (initiative.ANNIVERSARY_PROMPT if "anniversaries_today" in facts else "")
-            + (PLAY_PROMPT if "play" in (context.get("autonomy_context") or {}) else "")
-            + ws_prompt
-            + (WECHAT_EVENTS_PULSE_PROMPT if context.get("wechat_events_pulse") else "")
-            + (EXTERNAL_CONTEXT_PROMPT if context.get("external_context") else ""))
+    raw = ((dreams._RECENT_DREAMS_PROMPT_TPL if context.get("recent_dreams") else "")
+           + (diary._REPLY_PROMPT_TPL if context.get("diary_replies") else "")
+           + (initiative._ANNIVERSARY_PROMPT_TPL if "anniversaries_today" in facts else "")
+           + (PLAY_PROMPT_TPL if "play" in (context.get("autonomy_context") or {}) else "")
+           + ws_prompt
+           + (_WECHAT_EVENTS_PULSE_PROMPT_TPL if context.get("wechat_events_pulse") else "")
+           + (_EXTERNAL_CONTEXT_PROMPT_TPL if context.get("external_context") else ""))
+    return _for_owner(raw, owner, owners=owners)
 
 
 class _OrderedMap(dict):
@@ -2597,6 +2614,16 @@ class DeepSeek:
         preserving KV prefix caching across `idle-review`, `interaction-batch`, `delivery`, etc."""
         if context.get("stimulus") == "session-maintenance":
             return "根据本轮会话状态给出维护建议与原因。" + SESSION_ADVICE_PROMPT, ""
+        from .companions import configured_person_name, for_owner, owner_name, owners_label
+        mind_source = getattr(self, "_mind", None)
+        resolved_owner = (
+            owner_name(context) if context.get("owner_name")
+            else (getattr(self, "owner_name", None) or owner_name(mind_source))
+        )
+        resolved_owners = (
+            owners_label(context) if context.get("owners_label")
+            else (getattr(self, "owners_label", None) or (owners_label(mind_source) if mind_source is not None else resolved_owner))
+        )
         historical = context.get("stimulus") in {"memory-backfill", "memory-enrichment"}
         if historical:
             hist_sys = (
@@ -2609,16 +2636,16 @@ class DeepSeek:
                 + (RECALL_PROMPT if self._recall_scope(context) else "")
             )
             hist_dyn = (
-                inner_life_prompts(context)
-                + (CALENDAR_CHANGES_PROMPT if _offers_calendar(context) else "")
+                inner_life_prompts(context, owner=resolved_owner, owners=resolved_owners)
+                + (_CALENDAR_CHANGES_PROMPT_TPL if _offers_calendar(context) else "")
                 + (DEFERRED_ROUTES_PROMPT if (context.get("memory_context") or {}).get("pending_deferrals") else "")
             )
-            return hist_sys, hist_dyn
+            return for_owner(hist_sys, resolved_owner, owners=resolved_owners), for_owner(hist_dyn, resolved_owner, owners=resolved_owners)
         sections = self._sections(context)
         static_sections = tuple(name for name in sections if name != "dream")
         static_system = (
-            SYSTEM
-            + (OWNER_INTIMACY_APPRAISAL_PROMPT if recipient.current() == recipient.person_a else "")
+            _SYSTEM_TPL
+            + (_OWNER_INTIMACY_APPRAISAL_PROMPT_TPL if recipient.current() == recipient.person_a else "")
             + memory_formation.prompt(self._memory_rules(), operational=context.get("operational_only"))
             + persona_prompt(policy)
             + ("\n本轮仅提交当前情绪、感想与日记（understanding）、愿望、心事、习惯和行动判断。memory留空，图谱与长材料整理由独立队列继续；历史积压不是等待联系的理由。参考最新互动处理旧证据，已完成事项保持历史。" if context.get("operational_only") else "")
@@ -2630,9 +2657,16 @@ class DeepSeek:
         )
         targets_hint = ""
         if context.get("recipient_targets") and not getattr(type(self), "native_review", False):
-            targets_hint = RECIPIENT_TARGETS_PROMPT
-            if recipient.current() != recipient.person_a:
-                targets_hint += f" 本轮默认对象是 {recipient.current()}，如果是给小光（person:person_a）或别人的，必须显式填写 recipient_person_id。"
+            targets_hint = _RECIPIENT_TARGETS_PROMPT_TPL
+            cur_id = recipient.current()
+            if cur_id != recipient.person_a:
+                cur_target = (context.get("recipient_targets") or {}).get(cur_id)
+                cur_name = (
+                    (cur_target.get("name") if isinstance(cur_target, dict) else None)
+                    or configured_person_name(mind_source or context, cur_id)
+                )
+                cur_label = f"{cur_id}（{cur_name}）" if cur_name else cur_id
+                targets_hint += f" 本轮默认对象是 {cur_label}，如果是给{{owners}}或其他联系人的，必须显式填写 recipient_person_id。"
         rhythm_state = (context.get("state") or {}).get("rhythm") if isinstance(context.get("state"), dict) else None
         stale_activity_hint = ""
         if (isinstance(rhythm_state, dict)
@@ -2647,14 +2681,15 @@ class DeepSeek:
         dynamic_guidance = (
             (SESSION_ADVICE_PROMPT if context.get("session_context") else "")
             + ("\n" + self._section_prompt("dream") if "dream" in sections else "")
-            + inner_life_prompts(context)
+            + inner_life_prompts(context, owner=resolved_owner, owners=resolved_owners)
             + targets_hint
-            + (CALENDAR_CHANGES_PROMPT if _offers_calendar(context) else "")
+            + (_CALENDAR_CHANGES_PROMPT_TPL if _offers_calendar(context) else "")
             + (DEFERRED_ROUTES_PROMPT if (context.get("memory_context") or {}).get("pending_deferrals") else "")
             + (DELIVERY_GUIDANCE if context.get("stimulus") == "delivery" else "")
+            + (_CREATION_RESULT_GUIDANCE_TPL if context.get("stimulus") == "creation-result" else "")
             + stale_activity_hint
         )
-        return static_system, dynamic_guidance
+        return for_owner(static_system, resolved_owner, owners=resolved_owners), for_owner(dynamic_guidance, resolved_owner, owners=resolved_owners)
 
     def _system(self, context, policy):
         static_system, dynamic_guidance = self._system_parts(context, policy)
@@ -2710,7 +2745,17 @@ class NativeReview(DeepSeek):
         # The main session already loads the approved persona once as stable instructions.
         # Whether an idle assessment may start something is said in SYSTEM, for every provider: it
         # used to be said here only, and assessments run on DeepSeek (2026-09-27).
-        return super()._system(context, None) + "\n这一轮在隔离后台里安静想想。recipient_targets 里是绑定过联系渠道的人和群；统一心跳只跑这一次，你可以决定找小光、某个联系人、群聊或者干脆保持安静。wishes、sharing 和 plan_changes 如果指向具体的人或群，填上对应的 recipient_person_id（跨不同对话的共同记忆照样记清各自是谁）；action_decisions 沿用原计划归属，同轮新建计划用 key 指向，也可以顺手推进手头的计划或探索，不必每轮都非得跟每个人说话。日记和活动都不强求，长久惦记的事放在 concerns，活动排进 plan_changes，没新动静就留空。性格、记忆和情绪还是沿用各自原来的真实来源；回看日记、后台评估或背景注入不算新互动，不重复增加成长依据。"
+        from .companions import for_owner, owner_name, owners_label
+        mind_source = getattr(self, "_mind", None)
+        resolved_owner = (
+            owner_name(context) if context.get("owner_name")
+            else (getattr(self, "owner_name", None) or owner_name(mind_source))
+        )
+        resolved_owners = (
+            owners_label(context) if context.get("owners_label")
+            else (getattr(self, "owners_label", None) or (owners_label(mind_source) if mind_source is not None else resolved_owner))
+        )
+        return super()._system(context, None) + for_owner("\n这一轮在隔离后台里安静想想。recipient_targets 里是绑定过联系渠道的人和群；统一心跳只跑这一次，你可以决定找{owners}、某个联系人、群聊或者干脆保持安静。wishes、sharing 和 plan_changes 如果指向具体的人或群，填上对应的 recipient_person_id（跨不同对话的共同记忆照样记清各自是谁）；action_decisions 沿用原计划归属，同轮新建计划用 key 指向，也可以顺手推进手头的计划或探索，不必每轮都非得跟每个人说话。日记和活动都不强求，长久惦记的事放在 concerns，活动排进 plan_changes，没新动静就留空。性格、记忆和情绪还是沿用各自原来的真实来源；回看日记、后台评估或背景注入不算新互动，不重复增加成长依据。", resolved_owner, owners=resolved_owners)
 
     def request_profile(self, context):
         return {**super().request_profile(context), "parameters": self.profile}
@@ -4022,6 +4067,10 @@ class Appraisals:
                 provider.timed_concerns = settings.get("timed_concerns") is True
                 provider.anti_retreat = settings.get("anti_retreat") is True
                 provider.review_max_minutes = review_max
+                from .companions import owner_name, owners_label
+                provider._mind = self.mind
+                provider.owner_name = owner_name(self.mind)
+                provider.owners_label = owners_label(self.mind)
                 # How a continuation cites an event's evidence, for an assessment that organises memory.
                 provider.event_continuation = bool(settings["event_continuation"] and settings["event_lifecycle"]
                                                    and memory_context and not operational)

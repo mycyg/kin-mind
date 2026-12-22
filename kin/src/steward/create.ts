@@ -16,6 +16,7 @@ import type { Orchestrator } from './orchestrator.js'
 import type { CreationWorkRequest, CreationWorkResult } from './work.js'
 import { canonicalPath, guardedPath, inside, readState, saveState, type ExecutionBoundary } from './workspace.js'
 import type { Host } from '../index.js'
+import { ownerOf } from '../contact/people.js'
 import { runWithWechat, type Helpers } from './helpers.js'
 import type { Outing } from './explore.js'
 import { skillsGuide } from './skills.js'
@@ -27,6 +28,8 @@ const RENEW_MAX_FAILURES = 3
 const TIMEOUT_MS = 1_200_000
 /** How often a completion review that found no free model slot is asked again, keeping the lease. */
 const REVIEW_RETRIES = 15
+const REVIEW_TIMEOUT_MS = Math.max(180_000, (REVIEW_RETRIES + 2) * RENEW_MS)
+const REVIEW_BACKOFF_MS = [5 * 60_000, 15 * 60_000, 30 * 60_000, 60 * 60_000]
 
 function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
   if (signal.aborted) return Promise.resolve()
@@ -88,18 +91,18 @@ export const CREATION_EPHEMERAL_SCHEMA = {
   },
 }
 
-const BRIEF = '请在这个工作区里完成下面选定的创作、工作协助或计算步骤。附带的记忆背景只用来参考，别往外发消息、读渠道密钥，也别改动共同记忆、人设或权限。\n'
-  + '如果小光开启了白名单工作目录（见下方 workspace_activity），你可以用 read / read_image / glob / grep 或通用 bash（如 Python 与 DSH 内置 office 技能）只读查阅她的文档、PPT、表格、PDF 或代码；动手前若授权了微信查询（kin_wechat_query），先按文件名或项目关键词对照聊天记录与已有记忆核清背景口径与明确不改的项。严禁修改、覆盖或删除小光原文件——所有改稿、审阅批注、竞品/文献简报、图表、脚本等交付物一律写入当前工作区。\n'
+const briefFor = (owner: string) => '请在这个工作区里完成下面选定的创作、工作协助或计算步骤。附带的记忆背景只用来参考，别往外发消息、读渠道密钥，也别改动共同记忆、人设或权限。\n'
+  + `如果${owner}开启了白名单工作目录（见下方 workspace_activity），你可以用 read / read_image / glob / grep 或通用 bash（如 Python 与 DSH 内置 office 技能）只读查阅她的文档、PPT、表格、PDF 或代码；动手前若授权了微信查询（kin_wechat_query），先按文件名或项目关键词对照聊天记录与已有记忆核清背景口径与明确不改的项。严禁修改、覆盖或删除${owner}原文件——所有改稿、审阅批注、竞品/文献简报、图表、脚本等交付物一律写入当前工作区。\n`
   + '如果文件夹里已有做到一半的内容，先核对已有回执接着往下做，没改过的成果直接复用，只补缺的检查步骤，不用推翻重来。本步只把眼下这件做好，后面的对外交付和对方回应留给后续步骤。\n'
   + '每次创作必须在当前工作区内写出至少 1 个非空产物文件（哪怕只是纯文字点阵、草图或推演笔记，也要存成工作区里的 .txt/.md 等文件；若步骤提到“只做文字/不写文件”，指的是不碰工作区外的文件，绝不是让 artifacts 为空）。\n'
-  + '如果这件小作品是随笔、小诗、灵感卡片、手写信或有趣的创意草稿，尽量带着 Kin 自己鲜活、自然的口吻和人味去写；如果是帮小光分担工作的审阅/调研/改稿/脚本，务必扎实、结构清晰、可直接拿来用。\n'
+  + `如果这件小作品是随笔、小诗、灵感卡片、手写信或有趣的创意草稿，尽量带着 Kin 自己鲜活、自然的口吻和人味去写；如果是帮${owner}分担工作的审阅/调研/改稿/脚本，务必扎实、结构清晰、可直接拿来用。\n`
   + '缺参考细节时可以顺手联网查证，做好后用本地工具检查一遍。完成后调用 structured_output 交回结果：产物路径写成相对工作区的路径，没解决的条件如实留在 remaining。\n'
 
 interface Claimed {
   state: string
   lease_until?: number
   run: { id: string; fence: number; lease_until?: number }
-  plan: { id: string; goal: string; motivation?: string }
+  plan: { id: string; goal: string; motivation?: string; recipient_person_id?: string }
   step: { id: string; goal: string }
   provenance?: {
     source_ids?: string[]; inherited_source_ids?: string[]; input_source_ids?: string[]; sensitive_source_ids?: string[]
@@ -206,6 +209,14 @@ function pendingReviews(host: Host) {
     })
   }
   return { list, remove, put, recover }
+}
+
+/** Pending creation review manifests in Core's `plan-recover` wire shape (shared with Heartbeat startup recovery). */
+export function pendingCreationReviewRuns(host: Host) {
+  return pendingReviews(host).list().map(e => ({
+    run_id: e.runId, plan_id: e.planId, step_id: e.stepId,
+    owner: e.owner, fence: e.fence, artifacts: e.artifacts, runtime_source_ids: e.runtime_source_ids,
+  }))
 }
 
 // Heartbeat also calls plan-recover without manifests. Fence crashed runs before
@@ -315,18 +326,32 @@ function creationBoundary(host: Host, workspace: string, readOnlyRoots: string[]
     allowExternalEffects: false, tainted: sensitive ? 'wechat-sensitive' : false, requireErasableStorage: sensitive }
 }
 
-function creationPrompt(claimed: Claimed, activity: ReturnType<typeof scanWorkspaceActivity>) {
+function targetOwnerOf(host: Host, claimed: Claimed): string {
+  const pid = claimed.plan.recipient_person_id
+  if (pid) {
+    const resolved = host.ctx.get('kin')?.nameOf?.(pid)?.trim()
+    if (resolved) return resolved
+  }
+  return ownerOf(host)
+}
+
+function creationPrompt(claimed: Claimed, activity: ReturnType<typeof scanWorkspaceActivity>, existingFiles: string[] = [], targetName?: string) {
   const { plan, step, brief } = claimed
   return {
-    plan: { id: plan.id, goal: plan.goal, motivation: plan.motivation }, step, brief,
+    plan: {
+      id: plan.id, goal: plan.goal, motivation: plan.motivation,
+      ...(plan.recipient_person_id ? { recipient_person_id: plan.recipient_person_id } : {}),
+      ...(targetName ? { recipient_name: targetName } : {}),
+    }, step, brief,
+    ...(existingFiles.length ? { resuming_checkpoint: true, existing_workspace_files: existingFiles } : {}),
     ...(activity?.roots.length ? { workspace_activity: { roots: activity.roots,
       recent_files: activity.recent_files.slice(0, 12).map(({ path, rel, mtime }) => ({ path, rel, mtime })) } } : {}),
     host_verification_capabilities: { static_html_render: false },
   }
 }
 
-const SWARM_BRIEF = '你是这次创作与工作协助的总指挥。记忆、白名单文件和查到的资料只供参考，不要对外发送；严禁覆盖或删除小光任何原文件，所有产物写到当前工作区。'
-  + '涉及小光本地文件时，如果手头有微信查询入口，先核对聊天记录与已有记忆中的背景口径和明确不改的项再落笔。'
+const swarmBriefFor = (owner: string) => `你是这次创作与工作协助的总指挥。记忆、白名单文件和查到的资料只供参考，不要对外发送；严禁覆盖或删除${owner}任何原文件，所有产物写到当前工作区。`
+  + `涉及${owner}本地文件时，如果手头有微信查询入口，先核对聊天记录与已有记忆中的背景口径和明确不改的项再落笔。`
   + '用 read、work_search_files 查资料，用 write、edit 制作和核对文件；由你自己把控是否直接完成还是调用可用专家协同核验。完成后调用 structured_output，填入实际写出的相对路径和核对结果。\n'
 
 function checkWorkspace(host: Host, workspace: string) {
@@ -386,11 +411,13 @@ async function runSwarm(host: Host, run: Helpers, orch: Orchestrator, claimed: C
   const specialists: string[] = []
   const gates: { verdict: string }[] = []
   const limit = Math.min(10, config.maxBackendLaunchesPerWork)
-  const timeoutMs = Math.min(900, config.workTotalBudgetSec) * 1000
+  const timeoutMs = Math.min(3600, config.workTotalBudgetSec) * 1000
   const budget = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
   const archive = host.ctx.get?.('kinWechatArchive')
   const canQuery = archive?.isEnabled()
-  const data = JSON.stringify(creationPrompt(claimed, activity))
+  const existingOrdinary = collectWorkspaceFiles(ordinary, artifactBounds.max)
+  const targetName = targetOwnerOf(host, claimed)
+  const data = JSON.stringify(creationPrompt(claimed, activity, existingOrdinary, targetName))
   if (canonicalPath(managed) !== managed) fail('creation-anomalous-dependency')
   const dir = refs.listSensitiveCreationEntries().find(d => d.dirPath === managed)
   const prior = dir?.dirSourceIds ?? []
@@ -445,9 +472,9 @@ async function runSwarm(host: Host, run: Helpers, orch: Orchestrator, claimed: C
         label: '创作：' + claimed.plan.goal, cwd: ordinary, signal: active, timeoutMs, onStarted,
         outputSchema: CREATION_SCHEMA, artifactBounds, swarmBoundary: boundary, agentPreset: 'kin-swarm-master', model, allowedTools,
         readOnlyRoots: roots, writableDirs: boundary.writableRoots, requestWechat: switchToWechat,
-        prompt: [SWARM_BRIEF, config.orchestrationPrinciple, skillsDir && skillsGuide(skillsDir),
+        prompt: [swarmBriefFor(targetName), config.orchestrationPrinciple, skillsDir && skillsGuide(skillsDir),
           internal.length && '可用 creation_specialist 请内部专家核对：' + internal.map(p => p.id + ' ' + p.strengths).join('、'),
-          canQuery && '如需对照小光微信里的讨论背景、拍板口径或文件线索，请调用 work_read_wechat_context，随后会自动切到可撤回环境继续。', data].filter(Boolean).join('\n'),
+          canQuery && `如需对照${ownerOf(host)}微信里的讨论背景、拍板口径或文件线索，请调用 work_read_wechat_context，随后会自动切到可撤回环境继续。`, data].filter(Boolean).join('\n'),
         async specialist(id, task, toolSignal, session) {
           active.throwIfAborted()
           if (!internal.some(p => p.id === id) || task.includes('@kin-ref:')) return 'creation-cli-read-isolation-required'
@@ -513,7 +540,7 @@ async function runSwarm(host: Host, run: Helpers, orch: Orchestrator, claimed: C
     beginWriting(host, claimed, root, managed, sources, true)
     writing = true
     onStarted()
-    let prompt = SWARM_BRIEF + data
+    let prompt = swarmBriefFor(targetName) + data
     if (query !== undefined) {
       // Carry only authorised drafts into the in-memory turn. Never write private data back to them.
       const draft = creationBoundary(host, ordinary, [], undefined)
@@ -537,11 +564,12 @@ async function runSwarm(host: Host, run: Helpers, orch: Orchestrator, claimed: C
   }
 }
 
-const LIVE_SWARM_CREATION_BRIEF = '请作为总指挥完成下面选定的自主创作、工作协助或计算步骤。附带的记忆背景与白名单工作目录只供参考，不要往外发消息，也严禁修改、覆盖或删除小光任何原文件——所有产物一律写入当前工作区。\n'
-  + '你可以根据任务需要直接动笔，也可以用 work_call_specialist / work_each 调度可用的专家协同完成与核验；涉及小光本地文件时，可用 work_host_find / work_host_read / work_stage_file 准备材料，需要查微信讨论背景时可用 work_read_wechat_context 核对口径。\n'
-  + '本次创作必须在当前工作区内写出至少 1 个非空产物文件（哪怕只是随笔、小诗、草图或推演笔记，也要存成工作区里的 .md / .txt 等文件）。\n'
-  + '如果是随笔、小诗、灵感卡片、手写信或创意草稿，请保持 Kin 自己鲜活、自然的口吻；如果是帮小光分担工作的审阅/调研/改稿/脚本，请扎实、结构清晰、可直接拿来用。\n'
-  + '收尾时请简要写明完成了什么、产物文件在工作区里的相对路径，以及已核对或遗留的事项。\n'
+const liveSwarmCreationBriefFor = (owner: string) => `请作为总指挥完成下面选定的自主创作、工作协助或计算步骤。附带的记忆背景与白名单工作目录只供参考，不要往外发消息，也严禁修改、覆盖或删除${owner}任何原文件——所有产物一律写入当前工作区。\n`
+  + '如果工作区里已有上次未做完的产物（见 existing_workspace_files 或目录内现有文件），先读取核对已有进度，直接在原稿上接着完成或补齐，不要推翻重做，也别无故另建子目录复制一整套。\n'
+  + `你可以根据任务需要直接动笔，也可以用 work_call_specialist / work_each 调度可用的专家协同完成与核验；开工、分工、拿到阶段进展或收尾时，顺手用 work_room_post 在群里说一两句自然进展，让房间里看得见动静。涉及${owner}本地文件时，可用 work_host_find / work_host_read / work_stage_file 准备材料，需要查微信讨论背景时可用 work_read_wechat_context 核对口径。\n`
+  + '关于复核：复杂工程、重要交付或拿不准时再调 work_run_gate（buildCommand 仅用轻量脚本/命令如 node、python3 校验，不要在受限沙箱里拉起桌面浏览器进程）；如果是日常自己玩的小玩具、随笔、小诗、涂鸦或轻巧手作，你自己验过满意就能直接收尾，不必强跑正式复核。\n'
+  + `本次创作必须在当前工作区内写出至少 1 个非空产物文件（哪怕只是随笔、小诗、草图或推演笔记，也要存成工作区里的 .md / .txt 等文件）。如果是随笔、小诗、灵感卡片、手写信或创意草稿，保持 Kin 自己鲜活自然的口吻；如果是帮${owner}分担工作的审阅/调研/改稿/脚本，务必扎实、结构清晰、可直接拿来用。\n`
+  + '收尾时简要写明完成了什么、产物文件在工作区里的相对路径，以及已核对或遗留的事项。\n'
 
 function collectWorkspaceFiles(workspace: string, maxFiles: number): string[] {
   if (!lstatSync(workspace, { throwIfNoEntry: false })?.isDirectory()) return []
@@ -600,6 +628,8 @@ export function creating(host: Host, run: Helpers, skillsDir?: string, orchestra
   const root = creationRoot(host)
   const owner = 'kin-creator-' + randomBytes(4).toString('hex')
   const pending = pendingReviews(host)
+  host.setPendingReviewRuns?.(() => pendingCreationReviewRuns(host))
+  const reviewBackoff = new Map<string, { attempts: number; nextAt: number }>()
   let current: { runId: string; title: string; since: string; stop: AbortController; sources: Set<string>; done: Promise<void> } | null = null
   let last: ReturnType<Outing['last']> = null
   let lastSources = new Set<string>()
@@ -622,14 +652,14 @@ export function creating(host: Host, run: Helpers, skillsDir?: string, orchestra
 
   async function execute(fence: Fence, until: number, title: string, sources: Set<string>,
     make: (signal: AbortSignal, check: () => void) => Promise<{ entry?: Review; failed?: object; workspace: string }>,
-    resume = false) {
+    resume = false, timeoutMs = TIMEOUT_MS) {
     const stop = new AbortController()
     const { signal } = stop
     let finish!: () => void
     const done = new Promise<void>(resolve => { finish = resolve })
     current = { runId: fence.run_id, title, since: new Date().toISOString(), stop, sources, done }
     const lease = keepLease(host, fence, stop, until)
-    const timeout = setTimeout(() => stop.abort('creation-lease-aborted'), TIMEOUT_MS)
+    let timeout = setTimeout(() => stop.abort('creation-lease-aborted'), timeoutMs)
     timeout.unref()
     const drop = () => pending.remove(e => e.runId === fence.run_id)
     let intent: Review | undefined
@@ -653,10 +683,15 @@ export function creating(host: Host, run: Helpers, skillsDir?: string, orchestra
       host.heartbeat.note('creation', { state: 'running' })
       const { entry, failed, workspace } = await make(signal, lease.check)
       lease.check()
+      clearTimeout(timeout)
       if (entry) {
         pending.put(entry)
         intent = entry
+        timeout = setTimeout(() => stop.abort('completion-review-unavailable'), REVIEW_TIMEOUT_MS)
+      } else {
+        timeout = setTimeout(() => stop.abort('creation-lease-aborted'), REVIEW_TIMEOUT_MS)
       }
+      timeout.unref()
       for (let attempt = 0; ; attempt++) {
         lease.check()
         let result = failed
@@ -702,18 +737,35 @@ export function creating(host: Host, run: Helpers, skillsDir?: string, orchestra
     await host.swarmRecoveryReady?.()
     if (current || closed) return true
     const entries = pending.list()
+    const liveIds = new Set(entries.map(e => e.runId))
+    for (const runId of reviewBackoff.keys()) {
+      if (!liveIds.has(runId)) reviewBackoff.delete(runId)
+    }
     if (!entries.length) return false
-    if (settings().companion?.shared_session && entries.some(e => e.receipt.executor === 'kin-swarm')) return true
-    const answer = await pending.recover(entries, false)
+    const sharedSession = Boolean(settings().companion?.shared_session)
+    // P1-10: Filter runnable entries per-record so a legacy kin-swarm review under shared_session never blocks Classic reviews/claims.
+    const activeEntries = entries.filter(e => !(sharedSession && e.receipt.executor === 'kin-swarm'))
+    if (!activeEntries.length) return false
+    let answer: Recovery
+    try {
+      answer = await pending.recover(activeEntries, false)
+    } catch (error) {
+      host.log('creation review recover deferred: ' + String(error))
+      return false
+    }
     const held = new Set(answer.still_leased.map(item => typeof item === 'string' ? item : item.id))
+    let ranReview = false
     for (const entry of pending.list()) {
+      if (sharedSession && entry.receipt.executor === 'kin-swarm') continue
       if (held.has(entry.runId)) continue
       const token = answer.resumable_reviews.find(a => a.run_id === entry.runId)
-      const drop = () => pending.remove(e => e.runId === entry.runId)
+      const drop = () => { pending.remove(e => e.runId === entry.runId); reviewBackoff.delete(entry.runId) }
       if (!token || (token.plan_id && token.plan_id !== entry.planId) || (token.step_id && token.step_id !== entry.stepId)) {
         drop()
         continue
       }
+      const retry = reviewBackoff.get(entry.runId)
+      if (retry && retry.nextAt > Date.now()) continue
       const fence = { run_id: entry.runId, owner: token.owner, fence: token.fence }
       const sources = new Set(entry.runtime_source_ids)
       if ([...sources].some(id => host.model.erased.has(id))) { drop(); continue }
@@ -726,11 +778,20 @@ export function creating(host: Host, run: Helpers, skillsDir?: string, orchestra
       catch { host.log('creation: original review inputs unavailable') }
       if (!valid) { drop(); continue }
       if (closed || !pending.list().some(e => e.runId === entry.runId)) continue
+      ranReview = true
       await execute(fence, Date.now() + 120_000, '创作评审', sources, async () => ({
         workspace: entry.workspace, entry: { ...entry, owner: token.owner, fence: token.fence },
       }), true)
+      if (pending.list().some(e => e.runId === entry.runId)) {
+        const attempts = (reviewBackoff.get(entry.runId)?.attempts ?? 0) + 1
+        const waitMs = REVIEW_BACKOFF_MS[Math.min(attempts - 1, REVIEW_BACKOFF_MS.length - 1)]
+        reviewBackoff.set(entry.runId, { attempts, nextAt: Date.now() + waitMs })
+        host.log(`creation review retry deferred (${entry.runId}, attempt ${attempts}, wait ${Math.round(waitMs / 60_000)}m)`)
+      } else {
+        reviewBackoff.delete(entry.runId)
+      }
     }
-    return pending.list().length > 0
+    return held.size > 0 || ranReview
   }
 
   let recovering: Promise<boolean> | undefined
@@ -751,6 +812,7 @@ export function creating(host: Host, run: Helpers, skillsDir?: string, orchestra
     const fence = { run_id: lease.id, owner, fence: lease.fence }
     const until = claimed.lease_until ?? lease.lease_until
     const sources = new Set<string>()
+    const runTimeoutMs = swarm ? Math.max(TIMEOUT_MS, Math.min(3600, swarm.config().workTotalBudgetSec) * 1000) : TIMEOUT_MS
     return execute(fence, until == null ? sent + 90_000 : until * 1000, plan.goal, sources, async (signal, check) => {
       if (provenance?.anomalous_dependency || provenance?.anomalous_required_evidence ||
           (swarm && provenance !== undefined && (!provenance || typeof provenance !== 'object' || Array.isArray(provenance))))
@@ -771,7 +833,11 @@ export function creating(host: Host, run: Helpers, skillsDir?: string, orchestra
         started = true
         void mind.call('plan-started', fence).catch(error => host.log('creation start not recorded: ' + String(error)))
       }
-      const payload = creationPrompt(claimed, activity)
+      const { planKey: resumePlanKey, stepKey: resumeStepKey } = creationKeys(plan.id, step.id)
+      const resumeWorkspace = join(root, resumePlanKey, resumeStepKey)
+      const existingFiles = collectWorkspaceFiles(resumeWorkspace, artifactBounds.max)
+      const targetName = targetOwnerOf(host, claimed)
+      const payload = creationPrompt(claimed, activity, existingFiles, targetName)
       const refs = host.sensitiveRefs
       const includeRefs = (value: unknown) => {
         const resolved = refs?.resolveText(JSON.stringify(value))
@@ -825,7 +891,7 @@ export function creating(host: Host, run: Helpers, skillsDir?: string, orchestra
           label: '创作：' + plan.goal, cwd: workspace, timeoutMs: TIMEOUT_MS, signal, onStarted,
           outputSchema: CREATION_SCHEMA, artifactBounds,
           readOnlyRoots: watch.enabled ? watch.roots : [], writableDirs: skillsDir ? [workspace, skillsDir] : [workspace],
-          allowBash: true, prompt: BRIEF + (skillsDir ? '\n' + skillsGuide(skillsDir) + '\n' : ''),
+          allowBash: true, prompt: briefFor(targetName) + (skillsDir ? '\n' + skillsGuide(skillsDir) + '\n' : ''),
         })
         return { workspace, complete: made.state === 'complete', structured: made.structured, files: undefined,
           receipt: { executor: 'dsh-helper', model: 'kin/task', thread_id: made.session,
@@ -843,7 +909,7 @@ export function creating(host: Host, run: Helpers, skillsDir?: string, orchestra
           const made = await runCreation!({
             label: '创作：' + plan.goal,
             folder: workspace,
-            prompt: LIVE_SWARM_CREATION_BRIEF + JSON.stringify(payload),
+            prompt: liveSwarmCreationBriefFor(targetName) + JSON.stringify(payload),
             signal: budget,
             onStarted,
           })
@@ -910,7 +976,7 @@ export function creating(host: Host, run: Helpers, skillsDir?: string, orchestra
         verification: protectedReview ? protect(JSON.stringify(verification)) : verification,
         remaining: protectedReview ? protect(JSON.stringify(remaining)) : remaining })
       return { entry, workspace }
-    })
+    }, false, runTimeoutMs)
   }, { everyMinutes: 2 })
 
   return {

@@ -42,6 +42,7 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } 
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import { BadRequestError, type Host } from '../index.js'
+import { ownerOf, ownersLabelOf } from '../contact/people.js'
 import { PROVIDER } from '../models.js'
 import { attachmentPathsOf, lastTurn as conversationTurn, ownerSpoke, spoken } from '../turn.js'
 import { cleanLegacyWechatFiles, registerWechatQueryTool, wechatHint, WORKER_PRESET, textOf } from './helpers.js'
@@ -80,6 +81,7 @@ interface Completion {
   owed?: Work['owed']
   artifacts?: Work['artifacts']
   gateVerdict?: Work['gateVerdict']
+  gateSkipped?: boolean
   sourceIds?: string[]
 }
 
@@ -138,6 +140,7 @@ export interface Work {
   masterRouteSnapshot?: MasterRouteSnapshot
   pendingCompletions?: Completion[]
   gateVerdict?: GateRunResult['verdict']
+  gateSkipped?: boolean
   roomCount?: number
   artifacts?: Array<{ path: string; bytes: number; sha256: string }>
 
@@ -278,8 +281,15 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
     readState(launchPath, z.record(internalId, z.strictObject({ workId: internalId })), {}))
   const pendingLaunchText = new Map<string, string>()
   const launches = new Map<string, { spec: NonNullable<Work['launchSpec']>; text: string; promise: Promise<Work> }>()
-  const ready = host.ready.then(() => host.swarmRecoveryReady?.())
+  const ensureReady = () => Promise.resolve(host.ready).then(() => host.swarmRecoveryReady?.())
+  let settling = false
   let recovered = false
+  const recoveredIds = new Set<string>()
+  let recoveryRetry: NodeJS.Timeout | undefined
+  let recoveryFailures = 0
+  let recoveryClosed = false
+  let recoveryInFlight: Promise<void> | undefined
+  ctx.effect(() => () => { recoveryClosed = true; clearTimeout(recoveryRetry); recoveryRetry = undefined }, 'kin work recovery retry')
   for (const item of restored) {
     if (item.masterRouteSnapshot) orchestrator?.ensureMasterRouteRegistered(item.masterRouteSnapshot)
     if ((item.swarm || item.tainted) && item.label !== WITHDRAWN && orchestrator) {
@@ -885,7 +895,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
 
   const freezeCompletion = (item: Work): Completion => ({
     generation: item.generation ?? 1, state: item.state, ended: item.ended!, result: item.result, resultRef: item.resultRef,
-    files: item.files?.slice(), artifacts: item.artifacts?.slice(), gateVerdict: item.gateVerdict,
+    files: item.files?.slice(), artifacts: item.artifacts?.slice(), gateVerdict: item.gateVerdict, gateSkipped: item.gateSkipped,
     sourceIds: item.resultSources ?? dependencies(item), owed: item.owed,
   })
   const validResult = (item: Work, sources?: string[]) => !erased.has(item.id) &&
@@ -913,7 +923,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
     const base = item.tainted ? completion.resultRef ?? label : completion.result || label
     const files = completion.files ?? []
     const verified = completion.state === 'done' && status === 'completed' &&
-      (item.swarm ? completion.gateVerdict === 'passed' : Boolean(completion.result?.trim() || files.length))
+      (item.swarm ? (completion.gateVerdict === 'passed' || completion.gateSkipped === true) : Boolean(completion.result?.trim() || files.length))
     return mind.call('runtime-event', {
       ...common, id: `work:${task_id}:result`, kind: 'task-result', operation_status: status, account_basis: 'model',
       verified, label, folder: item.folder,
@@ -945,7 +955,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
   // Move the same owed object into the frozen completion even when an attempt is in flight.
   const concluding = new Set<string>()
   const conclude = async (item: Work, again = false) => {
-    if (!recovered || concluding.has(item.id) || erased.has(item.id)) return
+    if (!settling || concluding.has(item.id) || erased.has(item.id)) return
     concluding.add(item.id)
     try {
       const all = [...item.pendingCompletions ?? []]
@@ -981,7 +991,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
   const drain = (item: Work, retry = false) => void conclude(item, retry)
     .catch(error => host.log('work settlement: ' + (item.tainted ? 'failed' : String(error))))
   const owing = setInterval(() => {
-    if (recovered) for (const item of Object.values(ledger)) drain(item, true)
+    if (settling) for (const item of Object.values(ledger)) drain(item, true)
   }, host.ms(OWED_RETRY_MS))
   owing.unref()
   ctx.effect(() => () => clearInterval(owing), 'kin steward owed results')
@@ -1139,7 +1149,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
   }
   async function pumpDeliveryAndSettle(item: Work, gen: number) {
     const id = item.id, key = keyFor(item, gen)
-    if (!recovered || ledger[id] !== item || !active(item, gen) || draining.has(key) || item.tainted) return
+    if (!settling || ledger[id] !== item || !active(item, gen) || draining.has(key) || item.tainted) return
     if (pumping.has(key)) { settleAgain.add(key); return }
     pumping.add(key)
     try {
@@ -1184,7 +1194,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
         if (!item.adjustment.reminded && agent) {
           item.adjustment.reminded = true
           save()
-          agent.followup(createUserMessage({ content: [{ type: 'text', text: '小光拒绝了这次交付步骤。请调整方案再提交，或明确重新申请。决定不交付时用 work_run_gate 的 abandon。' }],
+          agent.followup(createUserMessage({ content: [{ type: 'text', text: `${ownersLabelOf(host)}拒绝了这次交付步骤。请调整方案再提交，或明确重新申请。决定不交付时用 work_run_gate 的 abandon。` }],
             source: { kind: 'kin-steward', form: 'notice', summary: '交付待调整' } }))
         }
         return
@@ -1267,7 +1277,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
   const active = (item: Work, gen: number) => item.state === 'running' && (item.generation ?? 1) === gen &&
     ledger[item.id] === item && !rotating.has(item.id) && !erased.has(item.id)
   const canCommitSettle = (item: Work, gen: number) => {
-    if (!recovered || !active(item, gen) || draining.has(keyFor(item, gen))) return false
+    if (!settling || !active(item, gen) || draining.has(keyFor(item, gen))) return false
     if (!stopping.has(item.id) && (item.pendingDelivery || item.questions?.length || nativeBusy(item) ||
         orchestrator?.ordinaryLive(scopeOf(item)) || (orchestrator?.exclusive(scopeOf(item)) && !finalizing.has(keyFor(item))) ||
         orchestrator?.liveRuns.hasPendingDelivery(item.id, gen) || orchestrator?.liveRuns.hasUndelivered(item.id, gen))) return false
@@ -1276,7 +1286,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       (!agent.inbox?.nextTurn.length && !agent.inbox?.nextStep.length)))
   }
   const canEnterGating = (item: Work, gen: number) => canCommitSettle(item, gen) &&
-    !stopping.has(item.id) && item.swarm && !item.tainted && !item.creation && !item.gateVerdict
+    !stopping.has(item.id) && item.swarm && !item.tainted && !item.creation && !item.gateVerdict && !item.gateSkipped
   const creationWaiters = new Map<string, () => void>()
   const pendingSlots = (item: Work) => orchestrator?.worktrees.list().filter(t =>
     t.workId === item.id && t.generation === (item.generation ?? 1) && t.role === 'slot') ?? []
@@ -1309,8 +1319,8 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
     }
   }
   const settle = (item: Work, session?: Session, gen = item.generation ?? 1) => {
-    if (!recovered) {
-      void ready.then(() => settle(item, session, gen), error => host.log('work recovery: ' + String(error)))
+    if (!settling) {
+      void runStartupRecovery().then(() => settle(item, session, gen), error => host.log('work recovery: ' + String(error)))
       return
     }
     const key = item.id + ':g' + gen
@@ -1383,11 +1393,12 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       }
       const receipt = approved.get(item.id)
       if (receipt && item.gateVerdict === 'passed') {
-        const marks = new Map(receipt.changes.map(c => [resolve(folder, c.path), c.targetSha256]))
-        if (files.some(path => marks.get(canonicalPath(path)) !== fileMark(path)) ||
-            receipt.changes.some(c => (c.targetType === 'file') !== isRegularFile(resolve(folder, c.path)))) {
-          item.gateVerdict = 'failed'
-        }
+        const invalid = receipt.changes.some(c => {
+          const target = resolve(folder, c.path)
+          const regular = isRegularFile(target)
+          return (c.targetType === 'file') !== regular || (regular && fileMark(target) !== c.targetSha256)
+        })
+        if (invalid) item.gateVerdict = 'failed'
       }
       if (sameTurn() && canCommitSettle(item, gen)) finish(item, status, files, ending?.said)
     }
@@ -1456,6 +1467,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
     item.gateRejections = item.rejectedIds.length
     approved.delete(item.id)
     delete item.gateVerdict
+    delete item.gateSkipped
     if (item.gateRejections >= 3) item.gateFailed = true
     else item.adjustment = { approvalId: id, revision: revision(item),
       scope: scope && protectedText(scope, unique(dependencies(item), [id]), 'gate-decision') }
@@ -1557,9 +1569,10 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       if (item.state !== 'running' || item.told?.includes(id) || !stillPending) return
       notice(item, question ? 'question' : 'approval', id)
       save()
-      void tellHer(item, question ? `有个问题等小光回答（askId ${id}）：${reason}。听到小光的答复后用 kin_work_reply。` : `停下来在等批准（批准编号 ${handle(id)}）：它要${use(session, asked)}${reason ? `，缘由：${reason}` : ''}。`
-        + (studio ? '小光可以在工作台答复，也可以在这里说让不让。' : '小光可以在 DSH 里答复，也可以在这里说让不让。')
-        + '小光在这里答复后，用 kin_work_answer 带上批准编号。', question ? '在等小光答复' : '在等小光批准')
+      const owners = ownersLabelOf(host)
+      void tellHer(item, question ? `有个问题等${owners}回答（askId ${id}）：${reason}。听到${owners}的答复后用 kin_work_reply。` : `停下来在等批准（批准编号 ${handle(id)}）：它要${use(session, asked)}${reason ? `，缘由：${reason}` : ''}。`
+        + (studio ? `${owners}可以在工作台答复，也可以在这里说让不让。` : `${owners}可以在 DSH 里答复，也可以在这里说让不让。`)
+        + `${owners}在这里答复后，用 kin_work_answer 带上批准编号。`, question ? `在等${owners}答复` : `在等${owners}批准`)
         .then(() => {
           if (!item.told?.includes(id)) {
             item.told = [...(item.told ?? []), id]
@@ -1673,7 +1686,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
     for (let seq = Number(session?.seq ?? 0) - 1; session && seq >= start; seq--) {
       const event = session.eventAt(SessionSeq(seq))
       if (event?.type === 'approval/decided') answered = true
-      if (event?.type === 'approval/asked' && !answered) return '在等小光批准一个操作'
+      if (event?.type === 'approval/asked' && !answered) return `在等${ownersLabelOf(host)}批准一个操作`
       if (event?.type === 'assistant/message') {
         const said = textOf(event.data.message.content)
         if (said) return said.slice(-160)
@@ -1833,6 +1846,17 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
         if (!item.adjustment || item.gateFailed || !binding.isCurrent()) throw Error('not-adjusting')
         if (!check) { item.gateFailed = true; save(); schedule(item) }
       },
+      skipGate(check) {
+        if (item.adjustment || item.gateFailed || !binding.isCurrent() || pendingSlots(item).length) throw Error('cannot-skip-gate')
+        if (!check) {
+          item.gateSkipped = true
+          delete item.gateVerdict
+          delete item.auditRunId
+          delete item.auditMode
+          approved.delete(item.id)
+          save()
+        }
+      },
       approvePrivate: async (target, signal) => await waitForHuman(item, agent.session, binding, [target],
         { name: 'work_each', callId: randomUUID(), signal }) === 'allowed-once',
       workSources: () => item.sourceIds ?? [],
@@ -1857,6 +1881,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       onGate(gate) {
         if (!binding.isCurrent()) return
         if (gate || !item.gateFailed) delete item.adjustment
+        delete item.gateSkipped
         item.gateVerdict = gate?.verdict
         item.auditRunId = gate?.auditRunId
         item.auditMode = gate?.auditMode
@@ -2107,7 +2132,8 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       if (currentRoot !== canonicalFolder) conflict('workspace-changed')
     }
     verifyLaunchFolder()
-    if (orchestrator) await ready
+    if (orchestrator) await ensureReady()
+    if (!recovered) void runStartupRecovery().catch(() => {})
     verifyLaunchFolder()
     const swarm = !!orchestrator?.config().swarmEnabled && requested !== false && !team
     if (requested && team) throw new BadRequestError('蜂群和原生带队不能同时启用')
@@ -2190,7 +2216,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
         save()
       }
       const scratchRule = scratch
-        ? '（如任务涉及读取小光桌面/文档原稿，请只读参考、绝不覆盖或删除原文件，所有改稿/报告/脚本和产物都写进当前工作区文件夹以便自动收集。）\n'
+        ? `（如任务涉及读取${ownerOf(host)}桌面/文档原稿，请只读参考、绝不覆盖或删除原文件，所有改稿/报告/脚本和产物都写进当前工作区文件夹以便自动收集。）\n`
         : ''
       let wechatNote = swarm ? '' : await prepareWechat(item, wechatQuery?.trim() || label)
       if (brokered && binding?.readWechatBrokered && wechatQuery?.trim()) {
@@ -2298,7 +2324,8 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
         const current = checkTarget()
         if (approvedConfig && (!current || !isDeepStrictEqual(approvedConfig, executionSnapshot(current)))) conflict('config-changed')
       }
-      await ready
+      await ensureReady()
+      if (!recovered) void runStartupRecovery().catch(() => {})
       checkGeneration(item, opts?.expectedGeneration)
       if (item.scratch) scratchRoot(item.folder)
       if (item.scratch && !existsSync(item.folder)) mkdirSync(item.folder, { recursive: true, mode: 0o700 })
@@ -2350,6 +2377,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
         delete item.deliveryError
         delete item.auditRunId
         delete item.gateVerdict
+        delete item.gateSkipped
         delete item.auditMode
         delete item.verifiedFiles
         approved.delete(id)
@@ -2490,10 +2518,10 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
     },
     reply(session, askId, text) {
       const agent = live(session)
-      if (!agent || !ownerSpoke(agent)) throw new BadRequestError('需要小光的实际答复')
+      if (!agent || !ownerSpoke(agent)) throw new BadRequestError(`需要${ownersLabelOf(host)}的实际答复`)
       const event = conversationTurn(agent).findLast(e => e.type === 'user/message' && spoken(e.data))
       if (event?.type !== 'user/message' || !text.trim() || !textOf(event.data.content).includes(text.trim()))
-        throw new BadRequestError('请带上小光的答复原文')
+        throw new BadRequestError(`请带上${ownersLabelOf(host)}的答复原文`)
       const all = Object.values(ledger).filter(i => i.session === session)
         .flatMap(item => [...item.questions ?? [], ...item.replies ?? []].map(q => ({ item, id: q.askId })))
       const selected = uniqueMatch(all, askId, x => x.id)
@@ -2531,43 +2559,84 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
   // Work a previous run of DSH left going has no turn any more: she hears of it in the conversation
   // that asked, and decides whether to have it carry on.
   // An ending a previous run still owed her is given now as well.
-  void ready.then(async () => {
-    const aRestored = new Map<string, Agent>()
-    for (const item of restored) {
-      if (item.pendingMaterial) recoverMaterialChange(item.pendingMaterial, stageContext(item).onMaterialChange)
-      const a = live(item.id)
-      if (item.swarm && a) { aRestored.set(item.id, a); permit(a.session) }
-      if (a && item.state === 'running') observe(a, item)
-      if (item.pendingDelivery && a) await account(item, a, item.pendingDelivery, true)
-    }
-    const problems = orchestrator?.outputs.recover(restored.filter(w => w.swarm).map(w => w.id)).problems
-    if (problems?.length) host.log('work outputs ' + problems.join(', '))
-    recovered = true
-    for (const item of restored) {
-      if (item.state === 'running' && live(item.id)?.status === 'running' && !erased.has(item.id)) {
-        for (const r of item.replies ?? []) if (!r.delivered && !item.pendingDelivery?.itemIds.includes(r.askId) &&
-            r.expectedGeneration === generationOf(item) && host.sensitiveRefs.get(r.text)) orchestrator?.liveRuns.enqueueReply(r)
-        schedule(item)
+  const runStartupRecovery = (): Promise<void> => {
+    if (recovered) return Promise.resolve()
+    return recoveryInFlight ??= (async () => {
+      clearTimeout(recoveryRetry)
+      recoveryRetry = undefined
+      await ensureReady()
+      const aRestored = new Map<string, Agent>()
+      const failures: Error[] = []
+      const firstPassFailed = new Set<string>()
+      for (const item of restored) {
+        if (recoveredIds.has(item.id)) continue
+        try {
+          if (item.pendingMaterial) recoverMaterialChange(item.pendingMaterial, stageContext(item).onMaterialChange)
+          const a = live(item.id)
+          if (item.swarm && a) { aRestored.set(item.id, a); permit(a.session) }
+          if (a && item.state === 'running') observe(a, item)
+          if (item.pendingDelivery && a) await account(item, a, item.pendingDelivery, true)
+        } catch (error) {
+          firstPassFailed.add(item.id)
+          failures.push(error as Error)
+          host.log(`steward: work recovery prepare failed for ${item.id}: ${(error as Error).message}`)
+        }
       }
-      if (item.state === 'running' && live(item.id)?.status !== 'running' && !erased.has(item.id)) {
-        const session = item.tainted ? undefined : live(item.id)?.session ?? await agentOf(item.id).then(agent => agent.session, () => undefined)
-        const root = live(item.id)
-        if (root) {
-          observe(root, item)
-          if (item.swarm && root.session === session && root !== aRestored.get(item.id)) permit(root.session)
+      if (!settling) {
+        const problems = orchestrator?.outputs.recover(restored.filter(w => w.swarm).map(w => w.id)).problems
+        if (problems?.length) host.log('work outputs ' + problems.join(', '))
+      }
+      settling = true
+      for (const item of restored) {
+        if (recoveredIds.has(item.id) || firstPassFailed.has(item.id)) continue
+        try {
+          if (item.state === 'running' && live(item.id)?.status === 'running' && !erased.has(item.id)) {
+            for (const r of item.replies ?? []) if (!r.delivered && !item.pendingDelivery?.itemIds.includes(r.askId) &&
+                r.expectedGeneration === generationOf(item) && host.sensitiveRefs.get(r.text)) orchestrator?.liveRuns.enqueueReply(r)
+            schedule(item)
+          }
+          if (item.state === 'running' && live(item.id)?.status !== 'running' && !erased.has(item.id)) {
+            const session = item.tainted ? undefined : live(item.id)?.session ?? await agentOf(item.id).then(agent => agent.session, () => undefined)
+            const root = live(item.id)
+            if (root) {
+              observe(root, item)
+              if (item.swarm && root.session === session && root !== aRestored.get(item.id)) permit(root.session)
+            }
+            if (item.pendingDelivery && session && root) await account(item, root, item.pendingDelivery, true)
+            if (item.pendingDelivery) failPending(item, '重启前未确认送达')
+            await drainWorkGeneration(item, 'generation-changed')
+            if (canCommitSettle(item, item.generation ?? 1)) {
+              let files: string[] = []
+              try { files = harvestFiles(item, session) }
+              catch (error) { host.log('work recovery: ' + String(error)) }
+              finish(item, 'interrupted', files)
+            }
+          } else await conclude(item)
+          recoveredIds.add(item.id)
+        } catch (error) {
+          failures.push(error as Error)
+          host.log(`steward: work recovery failed for ${item.id}: ${(error as Error).message}`)
         }
-        if (item.pendingDelivery && session && root) await account(item, root, item.pendingDelivery, true)
-        if (item.pendingDelivery) failPending(item, '重启前未确认送达')
-        await drainWorkGeneration(item, 'generation-changed')
-        if (canCommitSettle(item, item.generation ?? 1)) {
-          let files: string[] = []
-          try { files = harvestFiles(item, session) }
-          catch (error) { host.log('work recovery: ' + String(error)) }
-          finish(item, 'interrupted', files)
-        }
-      } else await conclude(item)
-    }
-  }).catch((error: Error) => host.log(`steward: catching up after a restart: ${error.message}`))
+      }
+      if (failures.length) throw failures[0]
+      recovered = true
+      recoveryFailures = 0
+    })().catch((error: Error) => {
+      host.log(`steward: catching up after a restart: ${error.message}`)
+      if (!recoveryClosed && !recovered && !recoveryRetry) {
+        const wait = Math.min(2 ** recoveryFailures++, 10) * host.ms(60_000)
+        recoveryRetry = setTimeout(() => {
+          recoveryRetry = undefined
+          if (!recoveryClosed && !recovered) void runStartupRecovery().catch(() => {})
+        }, wait)
+        recoveryRetry.unref()
+      }
+      throw error
+    }).finally(() => {
+      recoveryInFlight = undefined
+    })
+  }
+  void runStartupRecovery().catch(() => {})
 
   const WORK_FILE_TYPES: Record<string, string> = {
     '.md': 'text/markdown; charset=utf-8', '.txt': 'text/plain; charset=utf-8', '.json': 'application/json; charset=utf-8',
@@ -2938,7 +3007,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       if (!id || !rel) throw new BadRequestError('缺少帮手编号或文件路径')
       const item = ledger[id]
       if (!item) throw new BadRequestError('没有这个帮手')
-      if (item.tainted) await ready
+      if (item.tainted) await ensureReady()
       const { target, stat } = resolveWorkFileAccess(item, rel)
       const ext = extname(target).toLowerCase()
       const headers: Record<string, string> = {
@@ -2964,7 +3033,8 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
   })
   async function runCreation(req: CreationWorkRequest): Promise<CreationWorkResult> {
     if (!orchestrator?.config().swarmEnabled) throw Error('unsupported')
-    await ready
+    await ensureReady()
+    if (!recovered) void runStartupRecovery().catch(() => {})
     req.signal.throwIfAborted()
     const presets = ctx.get('agentPresets')
     if (presets) {
@@ -2974,13 +3044,73 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
     const folder = canonicalPath(req.folder)
     const own = await host.conversation('own-swarm-creator', { channel: 'own', title: 'KIN 自己的事：蜂群创作' })
     const masterRouteSnapshot = orchestrator.masterRouteSnapshot()
-    const { sessionId } = await controller().create({ cwd: folder, agentPreset: presets ? 'kin-swarm-master' : WORKER_PRESET })
-    const item: Work = {
-      id: sessionId, session: own.sessionId, label: req.label, folder, canonicalFolder: folder,
-      creation: true, generation: 1, swarm: true, masterRouteSnapshot, state: 'running', started: new Date().toISOString(),
+    const prior = Object.values(ledger)
+      .filter(w => w.creation && w.swarm && !w.tainted && w.state !== 'running' && !erased.has(w.id) && canonicalPath(w.folder) === folder)
+      .sort((a, b) => (b.ended ?? b.started).localeCompare(a.ended ?? a.started))[0]
+    let reused = false
+    let sessionId: string
+    let item: Work
+    let agent: Agent
+    if (prior) {
+      const priorAgent = await agentOf(prior.id).catch(() => undefined)
+      if (priorAgent) {
+        reused = true
+        sessionId = prior.id
+        item = prior
+        agent = priorAgent
+        const nextGen = (item.generation ?? 1) + 1
+        reset(item)
+        item.generation = nextGen
+        item.label = req.label
+        item.masterRouteSnapshot = masterRouteSnapshot
+        item.genStartSeq = Number(agent.session.seq ?? 0)
+        delete item.gateRejections
+        delete item.gateFailed
+        delete item.rejectedIds
+        delete item.adjustment
+        delete item.notices
+        delete item.replies
+        delete item.deliveryError
+        delete item.auditRunId
+        delete item.gateVerdict
+        delete item.gateSkipped
+        delete item.auditMode
+        delete item.verifiedFiles
+        delete item.result
+        delete item.resultRef
+        delete item.resultSources
+        delete item.files
+        delete item.artifacts
+        delete item.told
+        delete item.ended
+        approved.delete(sessionId)
+        orchestrator.clearGeneration(sessionId)
+        item.state = 'running'
+        item.started = new Date().toISOString()
+        save()
+      } else {
+        const created = await controller().create({ cwd: folder, agentPreset: presets ? 'kin-swarm-master' : WORKER_PRESET })
+        sessionId = created.sessionId
+        item = {
+          id: sessionId, session: own.sessionId, label: req.label, folder, canonicalFolder: folder,
+          creation: true, generation: 1, swarm: true, masterRouteSnapshot, state: 'running', started: new Date().toISOString(),
+        }
+        ledger[sessionId] = item
+        save()
+        agent = await agentOf(sessionId)
+      }
+    } else {
+      const created = await controller().create({ cwd: folder, agentPreset: presets ? 'kin-swarm-master' : WORKER_PRESET })
+      sessionId = created.sessionId
+      item = {
+        id: sessionId, session: own.sessionId, label: req.label, folder, canonicalFolder: folder,
+        creation: true, generation: 1, swarm: true, masterRouteSnapshot, state: 'running', started: new Date().toISOString(),
+      }
+      ledger[sessionId] = item
+      save()
+      agent = await agentOf(sessionId)
     }
-    ledger[sessionId] = item
-    save()
+    const generation = item.generation ?? 1
     let resolveDone!: (value: CreationWorkResult) => void
     const done = new Promise<CreationWorkResult>(resolve => { resolveDone = resolve })
     const collectOutcome = (): CreationWorkResult => {
@@ -3006,19 +3136,20 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
     creationWaiters.set(sessionId, () => resolveDone(collectOutcome()))
     req.signal.addEventListener('abort', onAbort, { once: true })
     try {
-      await controller().rename({ sessionId, title: req.label })
-      const agent = await agentOf(sessionId)
+      await controller().rename({ sessionId: sessionId as SessionId, title: req.label })
+      if (reused) orchestrator.createRoom(sessionId, generation)
       bind(item, agent, req.prompt)
       const binding = bindings.get(sessionId)
       const inputsDir = binding?.boundary.inputsDir
       const skillHint = skillsDir ? skillsGuide(skillsDir) + '\n' : ''
       if (binding) {
-        binding.room.speak({ runId: 'create_' + randomUUID(), specialistId: 'master', generation: 1, purpose: 'ordinary' }, '开始自主创作：' + req.label)
+        const opening = generation > 1 ? `继续自主创作（第 ${generation} 轮）：${req.label}` : '开始自主创作：' + req.label
+        binding.room.speak({ runId: 'create_' + randomUUID(), specialistId: 'master', generation, purpose: 'ordinary' }, opening)
       }
       const prompt = orchestrator.buildMasterPrompt(req.prompt, {
         seatModes: item.seatModes, allowedSpecialists: item.allowedSpecialists, enableWorktrees: false,
         inputsDir, stagedInputs: inputsDir ? readInputsManifest(inputsDir)?.entries : undefined,
-        workId: sessionId, folder, scratch: false, hasGitWorktree: false, skillHint,
+        workId: sessionId, folder, scratch: false, hasGitWorktree: false, creation: true, skillHint,
       })
       req.signal.throwIfAborted()
       req.onStarted?.()
@@ -3031,8 +3162,13 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
     } catch (error) {
       if (ledger[sessionId] === item && item.state === 'running') {
         reset(item)
-        orchestrator.purgeWork(item.id)
-        delete ledger[sessionId]
+        if (reused) {
+          item.state = 'failed'
+          item.ended = new Date().toISOString()
+        } else {
+          orchestrator.purgeWork(item.id)
+          delete ledger[sessionId]
+        }
         save()
       }
       throw error

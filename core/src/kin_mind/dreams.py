@@ -65,8 +65,11 @@ DREAM_PROMPT = ("dream 在休息或慢下来的空闲、节奏评估里可选：
                 "像刚醒过来脑海里还留着的画面，逻辑乱一点、场景人物串在一起也没关系。"
                 "不用讲道理、分析象征，也别写成日记总结，记下自己做过的梦和刚醒时的感受就好。")
 # Said once beside the latest dream, which the next idle reviews are shown.
-RECENT_DREAMS_PROMPT = ("\nrecent_dreams 是你最近做的梦。可以自己留在心里，也不用每个梦都讲；"
-                        "要是醒来还觉得好玩、奇特或惦记着，随手提个 contact 愿望、带上对应的 activity_ref，拿一两句跟小光聊起这个梦，常常比又发一句例行问候更有意思。")
+from .companions import for_owner as _for_owner
+
+_RECENT_DREAMS_PROMPT_TPL = ("\nrecent_dreams 是你最近做的梦。可以自己留在心里，也不用每个梦都讲；"
+                        "要是醒来还觉得好玩、奇特或惦记着，随手提个 contact 愿望、带上对应的 activity_ref，拿一两句跟{owners}或想聊的人聊起这个梦，常常比又发一句例行问候更有意思。")
+RECENT_DREAMS_PROMPT = _for_owner(_RECENT_DREAMS_PROMPT_TPL)
 
 
 def night_start(at, *, zone=None, conn=None, scope=None):

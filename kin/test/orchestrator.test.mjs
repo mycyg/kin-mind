@@ -1471,7 +1471,7 @@ function creation(t, opts = {}) {
   host.save('mind-config.json', { creation_directory: folder, companion: { shared_session: !!opts.shared } })
   host.heartbeat = { beats: {}, every(name, fn) { jobs[name] = fn }, note() {}, nudge() {} }
   host.bridge = { serve() { return () => {} } }
-  host.setSwarmRecoveryReady = promise => { host.swarmRecoveryReady = () => promise }
+  host.setSwarmRecoveryReady = task => { host.swarmRecoveryReady = typeof task === 'function' ? task : () => task }
   host.forgot = f.forgot
   const core = async (name, args, _, signal) => {
     calls.push({ name, args })
@@ -1886,7 +1886,7 @@ const approvalLabels = {
   yolo: '全权执行',
   auto: 'Auto（工作区自动编辑）',
   'kin-approve': 'Kin 审批（派发前由 Kin 把关）',
-  'human-approve': '人工审批（每次需小光点头）',
+  'human-approve': '人工审批（每次需确认）',
 }
 
 test('#37a exact CLI arguments and actual execution of both roles at all four approval levels', async t => {
@@ -4628,4 +4628,167 @@ test('Swarm group chat posts owner prompt, Kin @specialist dispatch, and avoids 
   await f.post('tell', { expectedGeneration: 2, text: '最后整理成清单', requestId: randomUUID() })
   const gen3 = f.lookup().room.watch().filter(m => m.generation === 3)
   assert.equal(gen3.filter(m => m.specialistId === 'owner' && m.message === '最后整理成清单').length, 1)
+})
+
+test('post-gate receipt verification keeps passed verdict when extra un-gated workspace files exist, and fails on approved-file tampering', async t => {
+  const f = swarmHost(t)
+  await f.launch(projectJob(f))
+  const b = f.lookup()
+  const use = masterTools(t, f, b)
+  put(join(f.ws, 'draft.txt'), 'approved-body')
+  put(join(f.ws, 'extra-notes.md'), 'side-notes-outside-candidate-paths')
+  const passed = JSON.parse(await use('work_run_gate', { candidatePaths: ['draft.txt'] }).run())
+  assert.equal(passed.verdict, 'passed', passed.reason)
+  // Simulate extra un-gated files harvested alongside approved files (e.g. creation folder scan or screenshots).
+  f.ledger().worker.files = [...(f.ledger().worker.files ?? []), join(f.ws, 'extra-notes.md')]
+  f.complete()
+  await until(() => f.ledger().worker.state !== 'running')
+  assert.equal(f.ledger().worker.state, 'done')
+  assert.equal(f.ledger().worker.gateVerdict, 'passed')
+
+  // Modifying an approved file after work_run_gate still fails closed at settlement.
+  const f2 = swarmHost(t)
+  await f2.launch(projectJob(f2))
+  const b2 = f2.lookup()
+  const use2 = masterTools(t, f2, b2)
+  put(join(f2.ws, 'draft.txt'), 'approved-v1')
+  const passed2 = JSON.parse(await use2('work_run_gate', { candidatePaths: ['draft.txt'] }).run())
+  assert.equal(passed2.verdict, 'passed', passed2.reason)
+  put(join(f2.ws, 'draft.txt'), 'tampered-after-gate')
+  f2.complete()
+  await until(() => f2.ledger().worker.state !== 'running')
+  assert.equal(f2.ledger().worker.state, 'failed')
+  assert.equal(f2.ledger().worker.gateVerdict, 'failed')
+})
+
+test('work_run_gate action="skip" skips automatic gating for lightweight tasks without pending worktree slots', async t => {
+  const f = swarmHost(t)
+  await f.launch(projectJob(f))
+  const b = f.lookup()
+  const use = masterTools(t, f, b)
+  assert.equal((await f.api.runSpecialistTool(b, writeDraft())).health, 'completed')
+  // Reject invalid extra args alongside action="skip".
+  assert.equal((await use('work_run_gate', { action: 'skip', candidatePaths }).preflight()).kind, 'deny')
+  const skip = use('work_run_gate', { action: 'skip', reason: '轻量自玩' })
+  assert.equal((await skip.preflight()).kind, 'allow')
+  assert.deepEqual(JSON.parse(await skip.run()), { skipped: true })
+  assert.equal(f.calls.length, 1)
+  assert.ok(b.room.watch().some(e => e.kind === 'status' && e.message.includes('跳过正式复核')))
+  f.complete()
+  await until(() => f.ledger().worker.state !== 'running')
+  assert.equal(f.ledger().worker.state, 'done')
+  assert.equal(f.ledger().worker.gateSkipped, true)
+  assert.equal(f.ledger().worker.gateVerdict, undefined)
+  // No automatic gate specialist audit ran.
+  assert.equal(f.calls.length, 1)
+})
+
+test('Seatbelt workExecCommand provides an isolated readable/writable TMPDIR without exposing sibling temp files', async t => {
+  if (!native) return
+  const prevDisable = process.env.KIN_SWARM_DISABLE_EXTERNAL_EXEC
+  delete process.env.KIN_SWARM_DISABLE_EXTERNAL_EXEC
+  t.after(() => {
+    if (prevDisable === undefined) delete process.env.KIN_SWARM_DISABLE_EXTERNAL_EXEC
+    else process.env.KIN_SWARM_DISABLE_EXTERNAL_EXEC = prevDisable
+  })
+  const { data, boundary, ws } = fixture(t)
+  const siblingSecret = put(join(tmpdir(), 'kin-sibling-secret-' + randomUUID() + '.txt'), 'do-not-read')
+  t.after(() => rmSync(siblingSecret, { force: true }))
+  const runner = new kin.HostProcessRunner(data, sandbox())
+  const b = { ...boundary, workspaceRoot: ws, writableRoots: [ws], readableRoots: [ws] }
+  const res = await kin.workExecCommand(runner, {
+    workId: 'w_tmp', runId: 'run_' + randomUUID(), boundary: b,
+    signal: AbortSignal.timeout(15_000), silenceMs: 10_000, stallMs: 10_000,
+  }, 'python3 -c "import os, tempfile; p=os.path.join(os.environ[\'TMPDIR\'], \'ok.txt\'); open(p, \'w\').write(\'hi\'); print(os.environ[\'TMPDIR\'], open(p).read())"')
+  assert.equal(res.code, 0, res.stderr)
+  assert.match(res.stdout, /kin-cmd-tmp-/)
+  assert.match(res.stdout, /\bhi\b/)
+  const usedTmp = res.stdout.trim().split(/\s+/)[0]
+  assert.equal(existsSync(usedTmp), false, 'isolated command TMPDIR must be cleaned up after exit')
+  const blocked = await kin.workExecCommand(runner, {
+    workId: 'w_tmp', runId: 'run_' + randomUUID(), boundary: b,
+    signal: AbortSignal.timeout(15_000), silenceMs: 10_000, stallMs: 10_000,
+  }, 'cat ' + JSON.stringify(siblingSecret))
+  assert.notEqual(blocked.code, 0)
+})
+
+test('brokered creation resume reuses the existing Swarm Studio room in generation 2 with checkpoint files', async t => {
+  const f = creation(t, { config: { applyToCreation: true, wechatBrokerMode: 'brokered' } })
+  const agents = new Map()
+  const presets = new Map()
+  const statusHandlers = []
+  const prevOn = f.ctx.on
+  f.ctx.on = (name, fn) => {
+    if (name === 'agent/status') statusHandlers.push(fn)
+    return prevOn?.(name, fn)
+  }
+  f.ctx.provide('agents', agents)
+  f.ctx.provide('permissionPresets', { names: ['workspace-write', 'auto', 'danger-full-access'], set(s, p) { presets.set(s.id, p) } })
+  f.ctx.provide('agentPresets', { resolve: async id => ({ id, broken: false }), composedPreset: () => 'kin-swarm-master', serviceFor: () => undefined })
+  f.host.conversation = async key => ({ sessionId: key, channel: 'own' })
+  let round = 0
+  let createdCount = 0
+  let sessionAgent
+  const prompts = []
+  f.ctx.provide('sessionController', {
+    async create({ cwd, agentPreset }) {
+      createdCount++
+      const id = 'creation_resume_' + randomUUID().slice(0, 8)
+      const events = []
+      const session = {
+        id, cwd, header: { agentPreset },
+        get seq() { return events.length },
+        eventAt: i => events[i],
+      }
+      const agent = {
+        id, session, status: 'idle', inbox: { nextTurn: [], nextStep: [] },
+        model: { select() {} },
+        followup(msg) {
+          round++
+          prompts.push(msg.content[0].text)
+          agent.status = 'running'
+          events.push({ type: 'turn/start', data: {} })
+          if (round === 1) {
+            put(join(cwd, 'draft-toy.html'), '<html><body>v1-draft</body></html>')
+            events.push({ type: 'turn/end', data: { reason: { kind: 'aborted' } } })
+          } else {
+            put(join(cwd, 'draft-toy.html'), '<html><body>v2-complete</body></html>')
+            events.push({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '续做完成了 draft-toy.html。' }] } } })
+            events.push({ type: 'turn/end', data: { reason: { kind: 'completed' } } })
+          }
+        },
+        cancel() {},
+      }
+      agents.set(id, agent)
+      sessionAgent = agent
+      return { sessionId: id }
+    },
+    async rename() {},
+    async resolveAgent(id) { return { agent: agents.get(id) } },
+  })
+  f.host.swarmRecoveryReady = () => Promise.resolve()
+  const permit = (session, preset = 'danger-full-access') => presets.set(session.id, preset)
+  const works = kin.work(f.host, permit, f.skills, f.api)
+  kin.creating(f.host, assert.fail, f.skills, f.api, works.runCreation)
+
+  // Round 1 ends aborted after leaving draft-toy.html in workspace.
+  const firstBeat = f.beat()
+  await until(() => round === 1)
+  sessionAgent.status = 'idle'
+  for (const fn of statusHandlers) fn({ agent: sessionAgent, status: 'idle' })
+  await firstBeat
+  assert.equal(createdCount, 1)
+
+  // Round 2 claims the same (plan, step) again: must reuse the same Swarm room in generation 2 with checkpoint info.
+  const secondBeat = f.beat()
+  await until(() => round === 2)
+  sessionAgent.status = 'idle'
+  for (const fn of statusHandlers) fn({ agent: sessionAgent, status: 'idle' })
+  const secondOutcome = await secondBeat
+  assert.equal(secondOutcome.state, 'complete', secondOutcome.reason)
+  assert.equal(createdCount, 1, 'resumed creation must reuse existing Swarm room session')
+  assert.match(prompts[1], /"resuming_checkpoint":true/)
+  assert.match(prompts[1], /draft-toy\.html/)
+  const roomEvents = f.api.room(sessionAgent.session.id)?.watch() ?? []
+  assert.ok(roomEvents.some(e => e.generation === 2 && e.message.includes('继续自主创作（第 2 轮）')))
 })

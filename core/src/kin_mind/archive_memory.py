@@ -241,6 +241,22 @@ def due(mind, *, waited=0):
                             (mind.scope.key(), _now(mind) - max(0, waited))).fetchone()[0]
 
 
+def oldest_wait(mind) -> float:
+    """Seconds the oldest due pending archive-memory item has waited (0.0 if none)."""
+    from .autonomy_schema import optimized
+    with mind.engine.db.connect() as conn:
+        if not installed(conn) or not optimized(conn, mind.scope.key(), FLAG):
+            return 0.0
+        now = _now(mind)
+        row = conn.execute(
+            "SELECT MIN(next_at) FROM mind_archive_memory WHERE scope=? AND state='pending' AND next_at<=?",
+            (mind.scope.key(), now),
+        ).fetchone()
+        if not row or row[0] is None:
+            return 0.0
+        return max(0.0, now - float(row[0]))
+
+
 def status(mind):
     """Counts only: by state and kind, what is due, and the codes of the latest failures."""
     from .autonomy_schema import optimized

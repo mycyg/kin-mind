@@ -62,19 +62,33 @@ export function exploring(host: Host, run: Helpers, skillsDir?: string): Outing 
   host.ctx.effect(() => host.bridge.serve('/v1/kin/helper', async (body, signal) => {
     const watchCfg = readWatchConfig()
     const isComputer = body.mode === 'computer' && watchCfg.enabled && watchCfg.roots.length > 0
+    const isPlay = body.mode === 'play'
+    const configuredCreations = typeof host.load === 'function'
+      ? host.load<{ creation_directory?: string }>('mind-config.json', {}).creation_directory?.trim()
+      : undefined
+    const creationsRoot = isPlay ? canonicalPath(configuredCreations || join(host.config.dataDir, 'KIN', 'creations')) : undefined
+    const hasPlayCreations = Boolean(creationsRoot && existsSync(creationsRoot))
     const allowCopyInRoots = isComputer && watchCfg.allowWrite === true
     const skillHint = isComputer && skillsDir ? `\n${skillsGuide(skillsDir)}` : ''
+    const playCreationsHint = hasPlayCreations
+      ? `\n你的手作匣只读目录：${creationsRoot}（可翻看或用轻量只读脚本试玩自己已完成的非敏感手作，不要改动原文件）。`
+      : ''
     const writableDirs = [
       body.cwd,
       ...(skillsDir ? [skillsDir] : []),
       ...(allowCopyInRoots ? watchCfg.roots : []),
     ]
     const helper = await runWithWechat(host, run, {
-      label: '出门：' + body.label, prompt: String(body.prompt ?? '') + skillHint, cwd: body.cwd, timeoutMs: body.timeout_ms, signal,
+      label: '出门：' + body.label, prompt: String(body.prompt ?? '') + skillHint + playCreationsHint, cwd: body.cwd, timeoutMs: body.timeout_ms, signal,
       ...(isComputer ? {
         readOnlyRoots: watchCfg.roots,
         writableDirs,
         ...(allowCopyInRoots ? { noOverwriteRoots: watchCfg.roots } : {}),
+        allowBash: true,
+      } : hasPlayCreations ? {
+        readOnlyRoots: [creationsRoot!],
+        exemptReadOnlyRoots: [creationsRoot!],
+        writableDirs: [body.cwd],
         allowBash: true,
       } : {}),
     })
@@ -91,8 +105,17 @@ export function exploring(host: Host, run: Helpers, skillsDir?: string): Outing 
     if (!wakes.length) return
     rmSync(stopFile, { force: true })
     const begun = Date.now()
+    const watchCfg = readWatchConfig()
+    const workspaceActivity = scanWorkspaceActivity(watchCfg, { blockedDirs: [canonicalPath(host.config.dataDir)] })
+    const archive = host.ctx.get?.('kinWechatArchive')
+    const wechat = await archive?.pulseSnapshot()
+    const archiveActive = archive === host.ctx.get?.('kinWechatArchive') && archive?.isEnabled()
+    const wechatArchiveEnabled = Boolean(archiveActive && archive?.hasAuthorizedConversations())
+    const computerAvailable = Boolean(
+      workspaceActivity?.roots.length || wechatArchiveEnabled || (wechat && archiveActive && (wechat as { active_events?: unknown[] }).active_events?.length),
+    )
     // Nothing ready to explore after all (a wake can outlive the question it was for): an idle minute.
-    const context = await host.mind.run('prepare-exploration')
+    const context = await host.mind.run('prepare-exploration', { computer_available: computerAvailable })
     for (const wake of wakes) rmSync(wake, { force: true })
     if (context.state !== 'ready') return
     current = { title: context.desire?.topic || context.brief, since: new Date().toISOString() }
@@ -104,12 +127,6 @@ export function exploring(host: Host, run: Helpers, skillsDir?: string): Outing 
         last = { title: current.title, state: 'interrupted', at: new Date().toISOString() }
         return { state: 'interrupted', reason: 'budget-elapsed' }
       }
-      const watchCfg = readWatchConfig()
-      const workspaceActivity = scanWorkspaceActivity(watchCfg, { blockedDirs: [canonicalPath(host.config.dataDir)] })
-      const archive = host.ctx.get?.('kinWechatArchive')
-      const wechat = await archive?.pulseSnapshot()
-      const archiveActive = archive === host.ctx.get?.('kinWechatArchive') && archive?.isEnabled()
-      const wechatArchiveEnabled = Boolean(archiveActive && archive?.hasAuthorizedConversations())
       const result = await host.mind.run('explore', {
         ...(wechat && archiveActive ? { wechat_events_pulse: wechat } : {}),
         ...(wechatArchiveEnabled ? { wechat_archive_enabled: true } : {}),

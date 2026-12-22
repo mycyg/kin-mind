@@ -177,7 +177,7 @@ class SourceGraph:
                 continue
             visited.add(key)
             if key not in self.edges:
-                if len(self.edges) >= 16384:
+                if len(self.edges) >= 65536:
                     return None
                 self.edges[key] = self._edges(key)
             if self.edges[key] is None:

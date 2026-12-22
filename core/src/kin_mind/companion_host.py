@@ -9,9 +9,17 @@ def dispatch_companion(engine, config, action, request):
     scope=Scope.model_validate(config['scope']);memory=Companions(engine,scope)
     policies=config.get('companion_policy_ids') or ['kin-wechat-reminders']
     if action=='companion-targets':
-        return {person:{"route":route,**dispatch_companion(engine,config,'companion-context',
-            {'person_id':person,'conversation_key':route['conversation_key'],'agenda_only':True})}
-            for person,route in request['routes'].items()}
+        from .companions import configured_person_name, is_owner
+        out = {}
+        for person, route in request['routes'].items():
+            entry = {"route": route, **dispatch_companion(engine, config, 'companion-context',
+                {'person_id': person, 'conversation_key': route['conversation_key'], 'agenda_only': True})}
+            label = configured_person_name(engine, person, scope=scope)
+            if label:
+                entry["name"] = label
+            entry["role"] = "group" if is_group(person) else ("owner" if is_owner(engine, person, scope=scope) else "contact")
+            out[person] = entry
+        return out
     if action=='companion-host-call':
         from .companion_view import CompanionView
         from .host import _dispatch

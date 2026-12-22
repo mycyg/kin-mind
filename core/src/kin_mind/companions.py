@@ -14,6 +14,147 @@ from typing import Annotated
 
 person_a, person_b = 'person:person_a', 'person:person_b'
 FAMILY = 'group:family'
+DEFAULT_OWNER_NAME = '用户'
+MAX_OWNERS = 3
+
+
+def _read_people_config(source, scope=None) -> dict:
+    if source is None or isinstance(source, (str, dict)):
+        return {}
+    conn = None
+    close_after = False
+    scope_key = scope.key() if hasattr(scope, 'key') else scope
+    try:
+        if hasattr(source, 'engine') and hasattr(source, 'scope'):
+            scope_key = scope_key or source.scope.key()
+            ctx = source.engine.db.connect()
+            conn = ctx.__enter__()
+            close_after = ctx
+        elif hasattr(source, 'db'):
+            ctx = source.db.connect()
+            conn = ctx.__enter__()
+            close_after = ctx
+        elif hasattr(source, 'execute'):
+            conn = source
+        if conn is not None:
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mind_memory_config'").fetchone():
+                return {}
+            row = (
+                conn.execute("SELECT data FROM mind_memory_config WHERE scope=?", (scope_key,)).fetchone()
+                if scope_key
+                else conn.execute("SELECT data FROM mind_memory_config LIMIT 1").fetchone()
+            )
+            if row and row[0]:
+                return json.loads(row[0]) or {}
+    except Exception:
+        return {}
+    finally:
+        if close_after:
+            close_after.__exit__(None, None, None)
+    return {}
+
+
+def owner_ids(source=None, *, scope=None) -> list[str]:
+    """Configured owner person IDs (1..MAX_OWNERS), always starting with primary host owner `person:person_a`."""
+    raw = None
+    if isinstance(source, dict):
+        raw = source.get('owner_ids')
+    elif source is not None and not isinstance(source, str):
+        raw = _read_people_config(source, scope=scope).get('owner_ids')
+    out = [person_a]
+    if isinstance(raw, list):
+        for pid in raw:
+            if isinstance(pid, str) and is_person(pid) and pid not in out:
+                out.append(pid)
+                if len(out) >= MAX_OWNERS:
+                    break
+    return out
+
+
+def is_owner(source, person_id: str, *, scope=None) -> bool:
+    """Whether `person_id` is one of Kin's configured owners (primary or co-owner)."""
+    if person_id == person_a:
+        return True
+    return person_id in owner_ids(source, scope=scope)
+
+
+def configured_person_name(source=None, person_id=person_a, *, scope=None) -> str | None:
+    """Configured display name for any `person:*` or `group:*` from People settings, or None if unset."""
+    if isinstance(source, str):
+        return source.strip() or None
+    if isinstance(source, dict):
+        if person_id == person_a and isinstance(source.get('owner_name'), str) and source['owner_name'].strip():
+            return source['owner_name'].strip()
+        names = source.get('known_people_names')
+        if isinstance(names, dict) and isinstance(names.get(person_id), str) and names[person_id].strip():
+            return names[person_id].strip()
+        return None
+    cfg = _read_people_config(source, scope=scope)
+    if not cfg:
+        return None
+    names = cfg.get('known_people_names')
+    if isinstance(names, dict) and isinstance(names.get(person_id), str) and names[person_id].strip():
+        return names[person_id].strip()
+    aliases_map = cfg.get('known_people_aliases')
+    if isinstance(aliases_map, dict) and isinstance(aliases_map.get(person_id), list):
+        for alias in aliases_map[person_id]:
+            if isinstance(alias, str) and alias.strip():
+                return alias.strip()
+    if person_id == person_a:
+        owner_aliases = cfg.get('recall_owner_aliases')
+        if isinstance(owner_aliases, list):
+            for alias in owner_aliases:
+                if isinstance(alias, str) and alias.strip():
+                    return alias.strip()
+    return None
+
+
+def person_name(source=None, person_id=person_a, *, scope=None, default=None) -> str:
+    """Resolve any person/group display name from People settings with a clean neutral fallback."""
+    found = configured_person_name(source, person_id, scope=scope)
+    if found:
+        return found
+    if default is not None:
+        return default
+    if person_id == person_a:
+        return DEFAULT_OWNER_NAME
+    return '群聊' if isinstance(person_id, str) and person_id.startswith('group:') else '对方'
+
+
+def owner_name(source=None, *, scope=None, default=DEFAULT_OWNER_NAME) -> str:
+    """Resolve the primary host owner's (`person:person_a`) configured display name, falling back to 用户."""
+    return person_name(source, person_a, scope=scope, default=default)
+
+
+def owners_names(source=None, *, scope=None) -> list[str]:
+    """Display names of all configured owners (1..MAX_OWNERS), primary first."""
+    if isinstance(source, dict) and isinstance(source.get('owners_label'), str) and source['owners_label'].strip():
+        return [part.strip() for part in source['owners_label'].split('、') if part.strip()]
+    ids = owner_ids(source, scope=scope)
+    out: list[str] = []
+    for pid in ids:
+        label = owner_name(source, scope=scope) if pid == person_a else person_name(source, pid, scope=scope)
+        if label and label not in out:
+            out.append(label)
+    return out or [DEFAULT_OWNER_NAME]
+
+
+def owners_label(source=None, *, scope=None, sep: str = '、') -> str:
+    """Natural display label joining all configured owners (e.g. '林星、周扬' or '林星' or '用户')."""
+    if isinstance(source, str):
+        return source.strip() or DEFAULT_OWNER_NAME
+    if isinstance(source, dict) and isinstance(source.get('owners_label'), str) and source['owners_label'].strip():
+        return source['owners_label'].strip()
+    return sep.join(owners_names(source, scope=scope))
+
+
+def for_owner(text: str, name: str | None = None, *, owners: str | None = None) -> str:
+    """Substitute `{owner}` (primary host owner) and `{owners}` (all configured owners) placeholders."""
+    resolved_owner = name.strip() if isinstance(name, str) and name.strip() else DEFAULT_OWNER_NAME
+    resolved_owners = owners.strip() if isinstance(owners, str) and owners.strip() else resolved_owner
+    if not text:
+        return text
+    return text.replace('{owners}', resolved_owners).replace('{owner}', resolved_owner)
 # Who Kin talks with is the host's configuration: `person:<id>` for a person, `group:<id>` for a group.
 # person_a is the owner, whom every unattributed record belongs to; the others are whoever the owner set up.
 # Only these well-formed identities ever reach SQL (recipient.predicate).

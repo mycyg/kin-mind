@@ -11,11 +11,13 @@ import { StaleBanner } from './StaleBanner.js'
 import { ago } from './time.js'
 
 export const OWNER = 'person:person_a'
+export const MAX_OWNERS = 3
 export const PLATFORMS: Record<string, string> = { wechat: '微信', feishu: '飞书' }
 
 interface Person {
   id?: string
   name: string
+  role?: 'owner' | 'contact'
   proactive: boolean
   accounts: Record<string, string>
   nicknames?: string[]
@@ -134,71 +136,103 @@ export function People() {
     void impressions.reload()
   }
 
+  const isOwnerRow = (entry: PersonDraft) => entry.id === OWNER || entry.role === 'owner'
+  const indexedPeople = draft.people.map((entry, index) => ({ entry, index }))
+  const ownerRows = indexedPeople.filter(({ entry }) => isOwnerRow(entry))
+  const contactRows = indexedPeople.filter(({ entry }) => !isOwnerRow(entry))
+  const ownersFull = ownerRows.length >= MAX_OWNERS
+
+  const renderPerson = ({ entry, index }: { entry: PersonDraft; index: number }) => {
+    const isPrimary = entry.id === OWNER
+    const isCoOwner = !isPrimary && isOwnerRow(entry)
+    return (
+      <li key={entry.rowKey ?? entry.id} className="kin-person">
+        <div className="kin-person-head">
+          <input className="kin-field" value={entry.name} placeholder={isPrimary ? '你的名字（她这样叫你）' : isCoOwner ? '共同主人的名字' : '名字'}
+            aria-label="名字" onChange={(event) => person(index, { name: event.target.value })} />
+          {isPrimary ? <span className="kin-tag">你 · 主主人</span> : (
+            <>
+              {isCoOwner ? (
+                <>
+                  <span className="kin-tag">共同主人</span>
+                  <button type="button" className="kin-link" onClick={() => person(index, { role: 'contact' })}>改为联系人</button>
+                </>
+              ) : (
+                <button type="button" className="kin-link" disabled={ownersFull}
+                  title={ownersFull ? `主人最多 ${MAX_OWNERS} 位` : '设为共同主人'}
+                  onClick={() => person(index, { role: 'owner' })}>设为主人</button>
+              )}
+              <button type="button" className="kin-icon-btn" aria-label="不再认识这个人"
+                onClick={() => edit((now) => ({ ...now, people: now.people.filter((_, i) => i !== index) }))}><Close size={14} /></button>
+            </>
+          )}
+        </div>
+        <div className="kin-accounts">
+          {platforms.map((platform) => (
+            <label key={platform}><span>{PLATFORMS[platform] ?? platform}</span>
+              <input className="kin-field" value={entry.accounts[platform] ?? ''} placeholder="账号 id" spellCheck={false}
+                onChange={(event) => person(index, { accounts: { ...entry.accounts, [platform]: event.target.value } })} /></label>
+          ))}
+        </div>
+        <div className="kin-accounts">
+          <label><span>外号/称号</span>
+            <input className="kin-field" value={entry.nicknameText ?? entry.nicknames?.join('、') ?? ''} placeholder="顿号或逗号分隔，如：外号1、外号2"
+              onChange={(event) => person(index, { nicknameText: event.target.value })}
+              onBlur={() => {
+                if (entry.nicknameText === undefined) return
+                const normalized = splitNicknames(entry.nicknameText).join('、')
+                if (normalized !== entry.nicknameText) person(index, { nicknameText: normalized })
+              }} /></label>
+          {draft.people
+            .filter((other) => other.id && other.id !== entry.id)
+            .map((other) => {
+              const otherId = other.id!
+              const otherLabel = other.name.trim() || (otherId === OWNER ? '用户' : otherId)
+              return (
+                <label key={otherId}><span>在{otherLabel}面前叫</span>
+                  <input className="kin-field" value={entry.calledAs?.[otherId] ?? ''} placeholder={`提起${entry.name || 'TA'}时的称呼`}
+                    onChange={(event) => {
+                      const nextCalled = { ...(entry.calledAs ?? {}) }
+                      const val = event.target.value.trim()
+                      if (val) nextCalled[otherId] = val
+                      else delete nextCalled[otherId]
+                      person(index, { calledAs: Object.keys(nextCalled).length ? nextCalled : undefined })
+                    }} /></label>
+              )
+            })}
+        </div>
+        <Toggle label="她可以主动找" checked={entry.proactive} onChange={(proactive) => person(index, { proactive })} />
+        {entry.id ? (
+          <PersonImpressionDrawer
+            personId={entry.id}
+            name={entry.name || entry.id}
+            card={impressionByPerson.get(entry.id)}
+            enabled={impressionsEnabled}
+            budget={impressionsBudget}
+            loading={!impressions.data && !impressions.error}
+            error={impressions.error}
+            onChanged={reloadImpressions}
+          />
+        ) : null}
+      </li>
+    )
+  }
+
   return (
     <section className="kin-card kin-people">
       <h3 className="kin-card-title">她认识的人</h3>
       {error ? <StaleBanner error={error} retry={reload} label="联系人暂时没刷新出来" /> : null}
-      <p className="kin-hint">填上每个人在各个平台上的账号，她就认得是谁在说话。群里只有 @ 她时她才回话，除非你让她可以插话。微信群暂时认不出 @ 她，只能靠插话。</p>
+      <p className="kin-hint">填上每个人在各个平台上的账号，她就认得是谁在说话。主人最多可设 {MAX_OWNERS} 位：第一位是当前设备主主人（含本地文件、微信归档与专属亲密互动），其余共同主人可一起审批帮手、委派任务，并在画像与心跳中作为共同主人。群里只有 @ 她时她才回话，除非你让她可以插话。微信群暂时认不出 @ 她，只能靠插话。</p>
+      <h4 className="kin-sub-title">主人（{ownerRows.length}/{MAX_OWNERS}）</h4>
       <ul className="kin-list">
-        {draft.people.map((entry, index) => (
-          <li key={entry.rowKey ?? entry.id} className="kin-person">
-            <div className="kin-person-head">
-              <input className="kin-field" value={entry.name} placeholder={entry.id === OWNER ? '你的名字（她这样叫你）' : '名字'}
-                aria-label="名字" onChange={(event) => person(index, { name: event.target.value })} />
-              {entry.id === OWNER ? <span className="kin-tag">你</span> : (
-                <button type="button" className="kin-icon-btn" aria-label="不再认识这个人"
-                  onClick={() => edit((now) => ({ ...now, people: now.people.filter((_, i) => i !== index) }))}><Close size={14} /></button>
-              )}
-            </div>
-            <div className="kin-accounts">
-              {platforms.map((platform) => (
-                <label key={platform}><span>{PLATFORMS[platform] ?? platform}</span>
-                  <input className="kin-field" value={entry.accounts[platform] ?? ''} placeholder="账号 id" spellCheck={false}
-                    onChange={(event) => person(index, { accounts: { ...entry.accounts, [platform]: event.target.value } })} /></label>
-              ))}
-            </div>
-            <div className="kin-accounts">
-              <label><span>外号/称号</span>
-                <input className="kin-field" value={entry.nicknameText ?? entry.nicknames?.join('、') ?? ''} placeholder="顿号或逗号分隔，如：外号1、外号2"
-                  onChange={(event) => person(index, { nicknameText: event.target.value })}
-                  onBlur={() => {
-                    if (entry.nicknameText === undefined) return
-                    const normalized = splitNicknames(entry.nicknameText).join('、')
-                    if (normalized !== entry.nicknameText) person(index, { nicknameText: normalized })
-                  }} /></label>
-              {draft.people
-                .filter((other) => other.id && other.id !== entry.id)
-                .map((other) => {
-                  const otherId = other.id!
-                  const otherLabel = other.name.trim() || (otherId === OWNER ? '小光' : otherId)
-                  return (
-                    <label key={otherId}><span>在{otherLabel}面前叫</span>
-                      <input className="kin-field" value={entry.calledAs?.[otherId] ?? ''} placeholder={`提起${entry.name || 'TA'}时的称呼`}
-                        onChange={(event) => {
-                          const nextCalled = { ...(entry.calledAs ?? {}) }
-                          const val = event.target.value.trim()
-                          if (val) nextCalled[otherId] = val
-                          else delete nextCalled[otherId]
-                          person(index, { calledAs: Object.keys(nextCalled).length ? nextCalled : undefined })
-                        }} /></label>
-                  )
-                })}
-            </div>
-            <Toggle label="她可以主动找" checked={entry.proactive} onChange={(proactive) => person(index, { proactive })} />
-            {entry.id ? (
-              <PersonImpressionDrawer
-                personId={entry.id}
-                name={entry.name || entry.id}
-                card={impressionByPerson.get(entry.id)}
-                enabled={impressionsEnabled}
-                budget={impressionsBudget}
-                loading={!impressions.data && !impressions.error}
-                error={impressions.error}
-                onChanged={reloadImpressions}
-              />
-            ) : null}
-          </li>
-        ))}
+        {ownerRows.map(renderPerson)}
+      </ul>
+      <h4 className="kin-sub-title">联系人（{contactRows.length}）</h4>
+      <ul className="kin-list">
+        {contactRows.map(renderPerson)}
+      </ul>
+      <h4 className="kin-sub-title">群聊（{draft.groups.length}）</h4>
+      <ul className="kin-list">
         {draft.groups.map((entry, index) => (
           <li key={entry.rowKey ?? entry.id} className="kin-person">
             <div className="kin-person-head">
@@ -236,7 +270,10 @@ export function People() {
         </div>
       ) : null}
       <div className="kin-row-end">
-        <button type="button" className="kin-link" onClick={() => edit((now) => ({ ...now, people: [...now.people, { rowKey: crypto.randomUUID(), name: '', proactive: false, accounts: {} }] }))}>加一个人</button>
+        <button type="button" className="kin-link" disabled={ownersFull}
+          title={ownersFull ? `主人最多 ${MAX_OWNERS} 位` : '添加一位共同主人'}
+          onClick={() => edit((now) => ({ ...now, people: [...now.people, { rowKey: crypto.randomUUID(), name: '', role: 'owner', proactive: true, accounts: {} }] }))}>加一位主人</button>
+        <button type="button" className="kin-link" onClick={() => edit((now) => ({ ...now, people: [...now.people, { rowKey: crypto.randomUUID(), name: '', role: 'contact', proactive: false, accounts: {} }] }))}>加一个人</button>
         <button type="button" className="kin-link" onClick={() => edit((now) => ({ ...now, groups: [...now.groups, { rowKey: crypto.randomUUID(), name: '', chime: false, chats: {} }] }))}>加一个群</button>
         <span className={isError ? 'kin-error' : 'kin-dim'}>{saving ? '保存中…' : state === 'saved' ? '记住啦' : state ?? ''}</span>
         <button type="button" className="kin-btn" data-primary="" disabled={saving} onClick={save}>{saving ? '保存中…' : '保存'}</button>

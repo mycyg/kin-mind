@@ -259,7 +259,10 @@ DEFAULTS = {"native_window_context": False, "records": False, "semantic": False,
             # faithful-note lines in the memory instructions; a disposition for every conversation source
             # (`memory.skipped`, one follow-up, the ledger); the main session's marks (`mark_memorable`).
             "entity_name_check": False, "faithful_notes": False, "memory_disposition": False,
-            "memorable_marks": False}
+            "memorable_marks": False,
+            # Canonical display names synced from People settings (person:* / group:* -> name), and configured owner IDs (max 3, primary person:person_a first).
+            "known_people_names": {},
+            "owner_ids": ["person:person_a"]}
 
 
 MEMORY_LINK_HELP = "about_ids 连接记忆：填已有 mem_/src_/graph_ ID 或本轮 note/graph 的 key；没有链接填 []。人物主体直接写入 content，person:person_a 这类身份 ID 不作记忆链接。"
@@ -525,13 +528,33 @@ class MemoryContinuity:
                     or any(type(a) is not str or not a.strip() or len(a) > 40 for a in aliases)):
                 raise ValueError("Owner aliases are up to eight short names")
             people_aliases = config["known_people_aliases"]
-            if type(people_aliases) is not dict or len(people_aliases) > 64:
-                raise ValueError("Known people aliases must be a mapping of up to 64 people")
+            if type(people_aliases) is not dict or len(people_aliases) > 128:
+                raise ValueError("Known people aliases must be a mapping of up to 128 people")
             for pid, names in people_aliases.items():
                 if (type(pid) is not str or not pid.startswith("person:") or len(pid) > 64
                         or type(names) is not list or len(names) > 16
                         or any(type(n) is not str or not n.strip() or len(n) > 40 for n in names)):
                     raise ValueError("Known people aliases must map person:* ids to up to 16 short names")
+            people_names = config["known_people_names"]
+            if type(people_names) is not dict or len(people_names) > 128:
+                raise ValueError("Known people names must be a mapping of up to 128 people/groups")
+            for pid, label in people_names.items():
+                if (type(pid) is not str or not (pid.startswith("person:") or pid.startswith("group:")) or len(pid) > 64
+                        or type(label) is not str or not label.strip() or len(label) > 40):
+                    raise ValueError("Known people names must map person:*/group:* ids to short display names")
+            raw_owners = config["owner_ids"]
+            from .companions import MAX_OWNERS, is_person as _is_person, person_a as _person_a
+            if type(raw_owners) is not list or not raw_owners or len(raw_owners) > MAX_OWNERS:
+                raise ValueError(f"owner_ids must list 1..{MAX_OWNERS} person:* ids")
+            norm_owners = [_person_a]
+            for pid in raw_owners:
+                if type(pid) is not str or not _is_person(pid):
+                    raise ValueError("owner_ids entries must be valid person:* ids")
+                if pid not in norm_owners:
+                    norm_owners.append(pid)
+            if len(norm_owners) > MAX_OWNERS:
+                raise ValueError(f"At most {MAX_OWNERS} owners are allowed")
+            config["owner_ids"] = norm_owners
             if type(config["max_charged_attempts"]) is not int or not 1 <= config["max_charged_attempts"] <= 20:
                 raise ValueError("Charged appraisal attempts must be between 1 and 20")
             from .settling import SETTING, SETTLE_RANGE

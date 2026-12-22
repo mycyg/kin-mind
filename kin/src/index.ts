@@ -17,7 +17,7 @@ import { calendar } from './calendar.js'
 import { channels } from './channels/index.js'
 import type { Address } from './channels/transport.js'
 import { contact } from './contact/index.js'
-import { callOf, EMPTY, nameOf as personNameOf, OWNER, ownerAliasesOf, peopleAliasesOf, rosterOf, type People } from './contact/people.js'
+import { callOf, EMPTY, isOwner, nameOf as personNameOf, OWNER, ownerAliasesOf, ownerIdsOf, ownersPhraseOf, peopleAliasesOf, peopleNamesOf, primaryOwnerNameOf, rosterOf, type People } from './contact/people.js'
 import { registerFsPickerRoutes, sanitizeExploreRoots, validateExploreWorkspaceRoot } from './fs-picker.js'
 import { health } from './health/index.js'
 import { SensitiveRefStore, isKinRef } from './sensitive-refs.js'
@@ -33,6 +33,7 @@ import { steward } from './steward/index.js'
 import { canonicalPath } from './steward/workspace.js'
 import { DEFAULT_WORKSPACE_WATCH, normalizeWorkspaceConfig, rootStatus, scanWorkspaceActivity, WORKSPACE_WATCH_FILE, type WorkspaceWatchConfig } from './steward/workspace-watch.js'
 import { talk } from './talk/index.js'
+import { setOwnerIds } from './turn.js'
 import { Timeline } from './timeline.js'
 import { wechatArchive } from './wechat-archive/index.js'
 
@@ -54,6 +55,12 @@ export interface Kin {
   persona(): string
   /** What she calls whoever an id in her memories names (contact/people.ts `callOf`); herself is 你. */
   nameOf(id: string): string
+  /** Display phrase joining all configured owners (1..3, e.g. `林星、周扬`), or primary owner / `用户`. */
+  ownersLabel?(): string
+  /** Configured owner IDs (1..3, always starting with `person:person_a`). */
+  ownerIds?(): string[]
+  /** Whether `id` is a configured owner (primary or co-owner). */
+  isOwner?(id: string): boolean
   dimensions(): Record<string, Dimension>
   /** Which channel a session speaks on; sessions KIN did not open are desktop chats. */
   channelOf(sessionId: string): string
@@ -123,8 +130,11 @@ export interface Host {
   readonly sensitiveRefs: SensitiveRefStore
   forgot(ids: readonly string[]): Promise<void>
   onForgot(handler: (ids: string[]) => Promise<void> | void): () => void
-  setSwarmRecoveryReady(promise: Promise<void>): void
+  setSwarmRecoveryReady(recovery: Promise<void> | (() => Promise<void>)): void
   swarmRecoveryReady(): Promise<void>
+  /** Register a provider returning pending creation review manifests for startup `plan-recover`. */
+  setPendingReviewRuns?(provider: () => unknown[]): void
+  pendingReviewRuns?(): unknown[]
   readonly ctx: Context
   readonly config: Config
   readonly mind: Mind
@@ -153,6 +163,14 @@ export interface Host {
   savePersona(text: string): Promise<void>
   /** The people and groups the owner set up (contact/): her persona names them, Core's copy included. */
   introduce(people: People): void
+  /** Live primary host owner display name (`person:person_a`), falling back to `用户`. */
+  ownerName?(): string
+  /** Live all-owners display phrase (1..3 owners joined with `、`). */
+  ownersLabel?(): string
+  /** Live owner IDs (1..3, primary first). */
+  ownerIds?(): string[]
+  /** Whether `id` is a configured owner (primary or co-owner). */
+  isOwner?(id: string): boolean
   route(path: string, handlers: Partial<Record<'GET' | 'POST', Handler>>, options?: { allowBeforeReady?: boolean; requestBody?: 'buffered' | 'streaming' }): void
   /** Read-only snapshot of the DSH model catalog cache (never triggers upstream probes). */
   getCachedCatalog?(): ModelCatalog | null
@@ -674,14 +692,15 @@ export function apply(ctx: Context, config: Config) {
     inputs: businesses.flatMap(service => service.ownerInputIds?.() ?? []),
   }))
   const { onForgot, forgot, linkMessage } = sources
-  let recovery = Promise.resolve()
+  let runSwarmRecovery: () => Promise<void> = () => Promise.resolve()
+  let getPendingReviewRuns: () => unknown[] = () => []
   const recoverTombstones = createRetryable(() => sources.recover(true))
   const swarmRecoveryReady = async () => {
     let current
     do {
-      current = recovery
-      await current
-    } while (current !== recovery)
+      current = runSwarmRecovery
+      await current()
+    } while (current !== runSwarmRecovery)
     await recoverTombstones()
   }
   // Deletions learned in an earlier run still hold: when each was learned says which summaries were written before it.
@@ -697,7 +716,7 @@ export function apply(ctx: Context, config: Config) {
   let seen = 0
   const heartbeat = new Heartbeat(mind, () => replying.size > 0, log, config.pace,
     async () => ctx.get('kinContact')?.reviewTargets() ?? {},
-    async (eventId, changes) => { await ctx.get('kinCalendar')?.applyChanges(eventId, changes) },
+    async (eventId, changes) => ctx.get('kinCalendar')?.applyChanges(eventId, changes),
     () => {
       const watchCfg = normalizeWorkspaceConfig(load<WorkspaceWatchConfig>(WORKSPACE_WATCH_FILE, DEFAULT_WORKSPACE_WATCH))
       const activity = scanExploreWorkspace(watchCfg, config.dataDir)
@@ -708,7 +727,9 @@ export function apply(ctx: Context, config: Config) {
     () => {
       const archive = ctx.get('kinWechatArchive')
       return Boolean(archive?.isEnabled() && archive?.hasAuthorizedConversations())
-    })
+    },
+    () => getPendingReviewRuns(),
+    () => ctx.get('kinCalendar')?.retryPendingChanges?.() ?? Promise.resolve())
   ctx.effect(() => () => heartbeat.close(), 'kin heartbeat')
 
   const RHYTHM_PRESETS = {
@@ -728,19 +749,39 @@ export function apply(ctx: Context, config: Config) {
 
   // Who she knows goes with her persona, so each of her models -- her replies, her reviews -- reads the ids
   // her memories carry (who said it, in whose conversation) as the people they are.
-  let people: People = EMPTY
+  let people: People = load<People>('people.json', EMPTY)
+  setOwnerIds(ownerIdsOf(people))
   const knowing = () => personaText(persona) + '\n\n' + rosterOf(people)
   let syncedAliasesKey: string | undefined
+  let aliasesRetry: NodeJS.Timeout | undefined
+  let aliasesFailures = 0
+  ctx.effect(() => () => { clearTimeout(aliasesRetry); aliasesRetry = undefined }, 'kin aliases sync retry')
+  const scheduleAliasesRetry = () => {
+    if (hostClosed || aliasesRetry) return
+    const wait = Math.min(2 ** aliasesFailures++, 10) * 60_000 * config.pace
+    aliasesRetry = setTimeout(() => {
+      aliasesRetry = undefined
+      if (!hostClosed) void ensureReady().then(() => Promise.all([syncPersona(), syncOwnerAliases()])).catch(() => scheduleAliasesRetry())
+    }, wait)
+    aliasesRetry.unref()
+  }
   const syncOwnerAliases = async () => {
     const aliases = ownerAliasesOf(people)
     const peopleAliases = peopleAliasesOf(people)
-    const key = JSON.stringify({ aliases, peopleAliases })
+    const knownPeopleNames = peopleNamesOf(people)
+    const ownerIds = ownerIdsOf(people)
+    const key = JSON.stringify({ aliases, peopleAliases, knownPeopleNames, ownerIds })
     if (syncedAliasesKey === key) return
     await mind.call('configure-memory', {
       recall_owner_aliases: aliases,
       known_people_aliases: peopleAliases,
+      known_people_names: knownPeopleNames,
+      owner_ids: ownerIds,
     })
     syncedAliasesKey = key
+    aliasesFailures = 0
+    clearTimeout(aliasesRetry)
+    aliasesRetry = undefined
   }
 
   // Core's reviews, diary pages and dreams are written in her voice: Core reads the persona from its own store.
@@ -817,6 +858,10 @@ export function apply(ctx: Context, config: Config) {
     }
   }, (error) => logWarn('mind is not ready: ' + error.message))
   // Steward recovery can await the resident mind while the heartbeat waits for Steward.
+  let readyRetry: NodeJS.Timeout | undefined
+  let readyFailures = 0
+  let hostClosed = false
+  ctx.effect(() => () => { hostClosed = true; clearTimeout(readyRetry); readyRetry = undefined }, 'kin ready retry')
   const ensureReady = createRetryable(async () => {
     await mindReady()
     await swarmRecoveryReady()
@@ -830,8 +875,21 @@ export function apply(ctx: Context, config: Config) {
     await heartbeat.start(async () => { await loadDimensions(); loadedDimensions = true })
       .catch((error: Error) => logWarn('heartbeat did not start: ' + error.message))
     if (!loadedDimensions) await loadDimensions()
+    clearTimeout(readyRetry)
+    readyRetry = undefined
+    readyFailures = 0
     void getCatalog().catch(() => {})
-  }, (error) => logWarn('mind is not ready: ' + error.message))
+  }, (error) => {
+    logWarn('mind is not ready: ' + error.message)
+    if (!hostClosed && !readyRetry) {
+      const wait = Math.min(2 ** readyFailures++, 10) * 60_000 * config.pace
+      readyRetry = setTimeout(() => {
+        readyRetry = undefined
+        if (!hostClosed) void ensureReady().catch(() => {})
+      }, wait)
+      readyRetry.unref()
+    }
+  })
   void ensureReady().catch(() => {})
 
   // What each session's context blocks rest on (memories and their sources), scanned incrementally from
@@ -900,6 +958,9 @@ export function apply(ctx: Context, config: Config) {
     mind,
     persona: knowing,
     nameOf: (id) => (id === KIN ? '你' : callOf(people, id)),
+    ownersLabel: () => ownersPhraseOf(people),
+    ownerIds: () => ownerIdsOf(people),
+    isOwner: (id) => isOwner(id, people),
     dimensions: () => dimensions,
     channelOf: (sessionId) => Object.values(sessions).find((entry) => entry.sessionId === sessionId)?.channel ?? 'app',
     scopeOf(sessionId) {
@@ -1600,7 +1661,7 @@ export function apply(ctx: Context, config: Config) {
           name: 'mark_memorable',
           arguments: {
             evidence_ids: [cleanId],
-            reason: note || '小光想把这条记在心上',
+            reason: note || `${primaryOwnerNameOf(people)}想把这条记在心上`,
           },
           ...scope,
         })
@@ -1997,10 +2058,20 @@ export function apply(ctx: Context, config: Config) {
 
   const host: Host = {
     sensitiveRefs, forgot, onForgot, swarmRecoveryReady,
-    setSwarmRecoveryReady(promise) {
-      recovery = promise
-      void promise.catch(error => logWarn('swarm recovery failed: ' + String(error)))
+    setSwarmRecoveryReady(task) {
+      if (typeof task === 'function') {
+        const retryable = createRetryable(task, error => logWarn('swarm recovery failed: ' + String(error)))
+        runSwarmRecovery = retryable
+        void retryable().catch(() => {})
+      } else {
+        runSwarmRecovery = () => task
+        void task.catch(error => logWarn('swarm recovery failed: ' + String(error)))
+      }
     },
+    setPendingReviewRuns(provider) {
+      getPendingReviewRuns = provider
+    },
+    pendingReviewRuns: () => getPendingReviewRuns(),
     ctx, config, mind, heartbeat, model, bridge, get ready() { return mindReady() }, replying: () => replying.size > 0, timeline, conversation, conversations: () => sessions,
     leave(key) {
       if (!sessions[key]?.address) return
@@ -2010,11 +2081,19 @@ export function apply(ctx: Context, config: Config) {
     },
     persona: () => personaText(persona), savePersona, route, body, file, load, save, log, ms: (duration) => duration * config.pace,
     getCachedCatalog, refreshCatalog,
+    ownerName: () => primaryOwnerNameOf(people),
+    ownersLabel: () => ownersPhraseOf(people),
+    ownerIds: () => ownerIdsOf(people),
+    isOwner: (id) => isOwner(id, people),
     introduce(next) {
       people = next
+      setOwnerIds(ownerIdsOf(people))
       void ensureReady()
         .then(() => Promise.all([syncPersona(), syncOwnerAliases()]))
-        .catch((error: Error) => log('persona sync failed: ' + error.message))
+        .catch((error: Error) => {
+          log('persona sync failed: ' + error.message)
+          scheduleAliasesRetry()
+        })
     },
   }
   for (const module of MODULES) {

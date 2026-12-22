@@ -234,7 +234,7 @@ def report(mind, request):
             or not isinstance(request["input_id"], str) or not request["input_id"].strip()):
         raise ValueError("A report needs input_id and outcome satisfied or declined")
     if not owner_private():
-        raise PermissionError("Only available in 小光's private conversation")
+        raise PermissionError("Only available in the owner's private conversation")
     from .companion_view import ACTIVE_VIEW
     from .habits import ConversationHabits
     ConversationHabits(mind)  # the received-input table
@@ -246,7 +246,7 @@ def report(mind, request):
         meta = json.loads(row[1]).get("metadata", {}) if row else None
         if (meta is None or (meta.get("speaker_person_id") or OWNER) != OWNER or (meta.get("recipient_person_id") or OWNER) != OWNER
                 or meta.get("conversation_key", conversation) != conversation):
-            raise PermissionError("The input is not 小光's own private message in this conversation")
+            raise PermissionError("The input is not the owner's own private message in this conversation")
         canonical_input_id = row[0]
         revision, data = _load(conn, scope)
         if not data or not data["config"]["enabled"]:

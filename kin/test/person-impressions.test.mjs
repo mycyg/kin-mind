@@ -421,7 +421,7 @@ describe('HTTP APIs: /api/kin/impressions*, settings feature flag, and world sum
     mkdirSync(dataDir, { recursive: true })
     writeFileSync(join(dataDir, 'people.json'), JSON.stringify({
       people: [
-        { id: 'person:person_a', name: '', proactive: true, accounts: {} },
+        { id: 'person:person_a', name: '小光', proactive: true, accounts: {} },
         { id: 'person:person_b', name: '小美', proactive: true, accounts: {} },
       ],
       groups: [],

@@ -46,7 +46,7 @@ const LEGEND: [Tint, string][] = [['rose', '提醒和要说的话'], ['peach', '
 const OPEN_ORDER: Kind[] = ['cycle', 'work', 'plan', 'promise', 'wish']
 const WEEK = ['一', '二', '三', '四', '五', '六', '日']
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December']
-const DEFAULT_RECIPIENTS: RecipientOption[] = [{ id: 'own', name: 'Kin 自己' }, { id: 'person:person_a', name: '小光' }]
+const DEFAULT_RECIPIENTS: RecipientOption[] = [{ id: 'own', name: 'Kin 自己' }, { id: 'person:person_a', name: '用户' }]
 
 const pad = (n: number) => String(n).padStart(2, '0')
 /** YYYY-MM-DD of a date, in local time. */

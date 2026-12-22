@@ -333,12 +333,14 @@ class AutonomousPlans:
         if not evidence:
             # The owner's input may not have reached memory yet: it passes with time.
             return {"state": "retry", "reason": "owner-source-unavailable"}
+        from .companions import person_name
+        requester = person_name(self.mind, recipient.current())
         try:
             plan = self.manage({
                 "command_id": "defer-task:" + task_id, "action": "create", "key": "deferred-task:" + task_id,
-                "goal": goal, "motivation": "小光交给我的事，我决定晚点再做", "reason": reason,
+                "goal": goal, "motivation": f"{requester}交给我的事，我决定晚点再做", "reason": reason,
                 "evidence_ids": evidence, "next_review_at": not_before if future else None,
-                "steps": [{"id": "return", "actor": "contact", "goal": "回到小光交给我的事：" + goal,
+                "steps": [{"id": "return", "actor": "contact", "goal": f"回到{requester}交给我的事：" + goal,
                            "completion": "我已回到这件事，并如实说明做到哪一步",
                            **({"not_before": not_before} if future else {}), "owner_request_id": task_id}]})
         except Conflict as error:
@@ -403,8 +405,12 @@ class AutonomousPlans:
             review_at = (now + timedelta(minutes=20)).isoformat()
         if rebased and plan.get("next_review_at") and timestamp(plan["next_review_at"]) < timestamp(review_at):
             # This decision never saw the intervening revision; it cannot postpone that revision's
-            # review. Where that review was asked for at once, ask at once again, as a time of its own.
-            review_at = plan["next_review_at"] if timestamp(plan["next_review_at"]) > now else self.mind.clock()
+            # review. For an execute decision whose step and basis are proven unchanged, do not clamp
+            # back to <= now, or waiting_reason() immediately blocks claim() with "review-due".
+            if timestamp(plan["next_review_at"]) > now:
+                review_at = plan["next_review_at"]
+            elif d.action != "execute":
+                review_at = self.mind.clock()
         if record_only:
             # The same wait again is a review, not a new plan revision: nothing another
             # evaluation holds is invalidated, and the stored decision stays current.
@@ -1114,7 +1120,7 @@ class AutonomousPlans:
                     continue
                 intent = intents.get(row["id"])
                 review = None
-                if (row["actor"] == "create" and workers_stopped and intent and intent.get("artifacts")
+                if (row["actor"] == "create" and (workers_stopped or evidence) and intent and intent.get("artifacts")
                         and all(intent.get(k, row[k]) == row[k] for k in ("plan_id", "step_id", "owner"))
                         and not intent.get("stopped") and not intent.get("cancelled")
                         and intent.get("reason") not in STOP_REASONS):

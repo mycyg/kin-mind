@@ -3,14 +3,24 @@
  * each platform. Core knows them by these ids alone (`person:<id>`, `group:<id>`); the owner is
  * always `person:person_a`, whom everything unattributed in her mind belongs to.
  */
-import { randomBytes } from 'node:crypto'
 import type { Inbound } from '../channels/transport.js'
 
+function randomHex(bytes: number): string {
+  const buf = new Uint8Array(bytes)
+  globalThis.crypto.getRandomValues(buf)
+  return Array.from(buf, (b) => b.toString(16).padStart(2, '0')).join('')
+}
+
 export const OWNER = 'person:person_a'
+export const MAX_OWNERS = 3
+export const DEFAULT_OWNER_NAME = '用户'
+export type PersonRole = 'owner' | 'contact'
 
 export interface Person {
   id: string
   name: string
+  /** Role in Kin's life: `'owner'` (primary `person:person_a` + up to 2 co-owners) or `'contact'`. */
+  role?: PersonRole
   /** Whether she may reach out to them on her own. */
   proactive: boolean
   /** Their user id on each platform, e.g. `{ wechat: 'wxid_…', feishu: 'ou_…' }`. */
@@ -47,7 +57,37 @@ export interface People {
   groups: Group[]
 }
 
-export const EMPTY: People = { people: [{ id: OWNER, name: '', proactive: true, accounts: {} }], groups: [] }
+export const EMPTY: People = { people: [{ id: OWNER, name: '', role: 'owner', proactive: true, accounts: {} }], groups: [] }
+
+/** Whether a person entry or id is one of Kin's configured owners (primary `person:person_a` or co-owner). */
+export function isOwner(entryOrId: Person | Group | string | undefined, directory?: People): boolean {
+  if (!entryOrId) return false
+  if (typeof entryOrId === 'string') {
+    if (entryOrId === OWNER) return true
+    return Boolean(directory?.people.some((p) => p.id === entryOrId && p.role === 'owner'))
+  }
+  if ('chats' in entryOrId) return false
+  return entryOrId.id === OWNER || entryOrId.role === 'owner'
+}
+
+/** Configured owners in canonical order: primary host owner (`person:person_a`) first, then co-owners (max 3 total). */
+export function ownersOf(directory: People): Person[] {
+  const primary = directory.people.find((p) => p.id === OWNER)
+  const rest = directory.people.filter((p) => p.id !== OWNER && p.role === 'owner')
+  const out = [...(primary ? [primary] : []), ...rest]
+  return out.slice(0, MAX_OWNERS)
+}
+
+/** Configured owner person IDs (1..3), always starting with primary `person:person_a`. */
+export function ownerIdsOf(directory: People): string[] {
+  const ids = ownersOf(directory).map((p) => p.id)
+  return ids.includes(OWNER) ? ids : [OWNER, ...ids].slice(0, MAX_OWNERS)
+}
+
+/** Configured regular contacts (everyone in `directory.people` who is not an owner). */
+export function contactsOf(directory: People): Person[] {
+  return directory.people.filter((p) => !isOwner(p))
+}
 
 /** What an arrival is: whose conversation it belongs to and who said it. Unknown chats and strangers are not hers. */
 export function placeOf(directory: People, message: Inbound): { recipient: Person | Group; speaker?: Person } | undefined {
@@ -60,7 +100,7 @@ export function placeOf(directory: People, message: Inbound): { recipient: Perso
 }
 
 /** How she calls someone in her notes to herself. */
-export const nameOf = (entry: Person | Group | undefined) => entry?.name.trim() || (entry?.id === OWNER ? '小光' : '对方')
+export const nameOf = (entry: Person | Group | undefined) => entry?.name.trim() || (entry?.id === OWNER ? DEFAULT_OWNER_NAME : '对方')
 
 export const isGroup = (id: string) => id.startsWith('group:')
 
@@ -68,14 +108,62 @@ export const isGroup = (id: string) => id.startsWith('group:')
 export function callOf(directory: People, id: string): string {
   const entry = [...directory.people, ...directory.groups].find((e) => e.id === id)
   if (entry) return nameOf(entry)
-  if (id === OWNER) return '小光'
+  if (id === OWNER) return DEFAULT_OWNER_NAME
   return isGroup(id) ? '一个群' : '有人'
+}
+
+/** Primary host owner's (`person:person_a`) configured name, or neutral `用户` when unset. */
+export function primaryOwnerNameOf(directory: People): string {
+  return callOf(directory, OWNER)
+}
+
+/** Display phrase joining all configured owners (e.g. `林星、周扬`, `林星`, or `用户`). */
+export function ownersPhraseOf(directory: People, sep = '、'): string {
+  const names = ownersOf(directory).map((p) => nameOf(p)).filter(Boolean)
+  const unique = [...new Set(names)]
+  return unique.length ? unique.join(sep) : DEFAULT_OWNER_NAME
+}
+
+/** Live primary owner name from a Host/Kin-like object, falling back to `用户`. */
+export function ownerOf(source?: { ownerName?: () => string; ctx?: { get?: (k: any) => any }; nameOf?: (id: string) => string } | null): string {
+  const direct = source?.ownerName?.()?.trim()
+  if (direct) return direct
+  const fromKin = source?.ctx?.get?.('kin')?.nameOf?.(OWNER)?.trim() ?? source?.nameOf?.(OWNER)?.trim()
+  return fromKin || DEFAULT_OWNER_NAME
+}
+
+/** Live all-owners phrase from a Host/Kin-like object (e.g. `林星、周扬`), falling back to primary owner / `用户`. */
+export function ownersLabelOf(source?: { ownersLabel?: () => string; ownerName?: () => string; ctx?: { get?: (k: any) => any }; nameOf?: (id: string) => string } | null): string {
+  const direct = source?.ownersLabel?.()?.trim()
+  if (direct) return direct
+  const fromKin = source?.ctx?.get?.('kin')?.ownersLabel?.()?.trim()
+  if (fromKin) return fromKin
+  return ownerOf(source)
+}
+
+/** Configured canonical names for every named person and group (`person:*` / `group:*`), capped at 128 with owners first. */
+export function peopleNamesOf(directory: People): Record<string, string> {
+  const out: Record<string, string> = {}
+  const ownerSet = new Set(ownerIdsOf(directory))
+  const ordered = [
+    ...directory.people.filter((p) => ownerSet.has(p.id)),
+    ...directory.people.filter((p) => !ownerSet.has(p.id)),
+    ...directory.groups,
+  ]
+  for (const entry of ordered) {
+    if (Object.keys(out).length >= 128) break
+    const clean = entry.name.trim()
+    if (!clean || clean.length > 40) continue
+    if (entry.id.startsWith('person:') || entry.id.startsWith('group:')) out[entry.id] = clean
+  }
+  return out
 }
 
 /** Owner's primary name + nicknames (max 8), synced into Core `recall_owner_aliases`. */
 export function ownerAliasesOf(directory: People): string[] {
   const owner = directory.people.find((p) => p.id === OWNER)
-  const raw = [owner ? nameOf(owner) : '小光', ...(owner?.nicknames ?? [])]
+  const primary = owner?.name.trim()
+  const raw = [...(primary ? [primary] : []), ...(owner?.nicknames ?? [])]
   const out: string[] = []
   for (const item of raw) {
     const clean = String(item ?? '').trim()
@@ -86,12 +174,19 @@ export function ownerAliasesOf(directory: People): string[] {
   return out
 }
 
-/** Per-person canonical name + nicknames + calledAs labels (>=2 chars), synced into Core `known_people_aliases`. */
+/** Per-person canonical name + nicknames + calledAs labels (>=2 chars), capped at 128 with owners first. */
 export function peopleAliasesOf(directory: People): Record<string, string[]> {
   const out: Record<string, string[]> = {}
-  for (const person of directory.people) {
+  const ownerSet = new Set(ownerIdsOf(directory))
+  const ordered = [
+    ...directory.people.filter((p) => ownerSet.has(p.id)),
+    ...directory.people.filter((p) => !ownerSet.has(p.id)),
+  ]
+  for (const person of ordered) {
+    if (Object.keys(out).length >= 128) break
     if (!person.id.startsWith('person:')) continue
-    const raw = [nameOf(person), ...(person.nicknames ?? []), ...Object.values(person.calledAs ?? {})]
+    const primary = person.name.trim()
+    const raw = [...(primary ? [primary] : []), ...(person.nicknames ?? []), ...Object.values(person.calledAs ?? {})]
     const list: string[] = []
     for (const item of raw) {
       const clean = String(item ?? '').trim()
@@ -217,8 +312,16 @@ export function rosterOf(directory: People): string {
     callnameBudget = Math.max(0, callnameBudget - suffix.length)
     return suffix
   }
+  const owners = ownersOf(directory)
+  const multiOwner = owners.length > 1
+  const roleTag = (person: Person): string => {
+    if (person.id === OWNER) return multiOwner ? '（主要绑定/共同主人）' : ''
+    if (person.role === 'owner') return '（共同主人）'
+    return ''
+  }
+  const orderedPeople = [...owners, ...contactsOf(directory)]
   const lines = [
-    ...directory.people.map((person) => `${person.id}：${nameOf(person)}${formatExtras(person)}`),
+    ...orderedPeople.map((person) => `${person.id}：${nameOf(person)}${roleTag(person)}${formatExtras(person)}`),
     ...directory.groups.map((group) => `${group.id}：${nameOf(group)}（群）`),
   ]
   return '你认识的人（记忆里用这些编号记是谁说的、在和谁的对话里说的；agent:kin 是你自己）：\n' + lines.join('\n')
@@ -229,34 +332,44 @@ export function revise(next: Partial<People>): People {
   const accounts = (value: unknown) => Object.fromEntries(Object.entries(value && typeof value === 'object' ? value : {})
     .flatMap(([platform, id]) => (typeof id === 'string' && id.trim() ? [[platform, id.trim()]] : [])))
   const idOf = (kind: 'person' | 'group', id: unknown) => (typeof id === 'string' && new RegExp(`^${kind}:[A-Za-z0-9_-]{1,40}$`).test(id)
-    ? id : `${kind}:${randomBytes(5).toString('hex')}`)
-  const rawPeople = (next.people ?? []).map((person) => ({
-    id: idOf('person', person.id),
-    name: String(person.name ?? '').trim(),
-    proactive: person.proactive === true,
-    accounts: accounts(person.accounts),
-    rawNicknames: person.nicknames,
-    rawCalledAs: person.calledAs,
-  }))
+    ? id : `${kind}:${randomHex(5)}`)
+  const rawPeople = (next.people ?? []).map((person) => {
+    const id = idOf('person', person.id)
+    const role: PersonRole = id === OWNER ? 'owner' : (person.role === 'owner' ? 'owner' : 'contact')
+    return {
+      id,
+      name: String(person.name ?? '').trim(),
+      role,
+      proactive: person.proactive === true,
+      accounts: accounts(person.accounts),
+      rawNicknames: person.nicknames,
+      rawCalledAs: person.calledAs,
+    }
+  })
   if (!rawPeople.some((person) => person.id === OWNER)) {
-    rawPeople.unshift({ ...EMPTY.people[0]!, rawNicknames: undefined, rawCalledAs: undefined })
+    rawPeople.unshift({ ...EMPTY.people[0]!, role: 'owner', rawNicknames: undefined, rawCalledAs: undefined })
+  }
+  const ownerCount = rawPeople.filter((person) => person.id === OWNER || person.role === 'owner').length
+  if (ownerCount > MAX_OWNERS) {
+    throw new Error(`主人最多只能设置 ${MAX_OWNERS} 位`)
   }
   const groups: Group[] = (next.groups ?? []).map((group) => ({
     id: idOf('group', group.id), name: String(group.name ?? '').trim(), chats: accounts(group.chats), chime: group.chime === true,
   }))
   const validIds = new Set([...rawPeople.map((p) => p.id), ...groups.map((g) => g.id)])
-  const people: Person[] = rawPeople.map(({ rawNicknames, rawCalledAs, ...base }) => {
+  const people: Person[] = rawPeople.map(({ rawNicknames, rawCalledAs, role, ...base }) => {
     const nicknames = normalizeNicknames(rawNicknames)
     const calledAs = normalizeCalledAs(rawCalledAs, validIds)
     if (calledAs) delete calledAs[base.id]
     return {
       ...base,
+      ...(role === 'owner' ? { role: 'owner' as const } : {}),
       ...(nicknames ? { nicknames } : {}),
       ...(calledAs && Object.keys(calledAs).length ? { calledAs } : {}),
     }
   })
   for (const person of people) {
-    if (person.id !== OWNER && !person.name) throw new Error('联系人名字不能为空')
+    if (person.id !== OWNER && !person.name) throw new Error(person.role === 'owner' ? '主人名字不能为空' : '联系人名字不能为空')
   }
   for (const group of groups) {
     if (!group.name) throw new Error('群名不能为空')

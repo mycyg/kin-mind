@@ -16,6 +16,7 @@ import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 import { SessionId, type Session } from '@deepseek-ai/dsh-session'
 import { defineTool, type ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
 import type { Host } from '../index.js'
+import { DEFAULT_OWNER_NAME, ownerOf } from '../contact/people.js'
 import type { WeChatAccess, WeChatReadReceipt } from '../wechat-archive/index.js'
 import { PROVIDER } from '../models.js'
 import { applySwarmPermission, cordisService, preExecuteWorkCommand, withToolsService } from './backends.js'
@@ -60,6 +61,7 @@ export function checkSafeBashCommand(
     readOnlyRoots: readonly string[]
     writableDirs: readonly string[]
     noOverwriteRoots?: readonly string[]
+    exemptReadOnlyRoots?: readonly string[]
   },
 ): { ok: boolean; reason?: string } {
   if (!command.trim()) return { ok: true }
@@ -70,6 +72,7 @@ export function checkSafeBashCommand(
   const dataRoot = norm(opts.dataDir)
   const writableResolved = opts.writableDirs.map(norm)
   const readOnlyResolved = opts.readOnlyRoots.map(norm)
+  const exemptReadOnlyResolved = (opts.exemptReadOnlyRoots ?? []).map(norm)
   const noOverwriteResolved = (opts.noOverwriteRoots ?? []).map(norm)
   const home = norm(homedir())
   const paths = extractBashPaths(command)
@@ -77,7 +80,12 @@ export function checkSafeBashCommand(
 
   for (const raw of paths) {
     const abs = norm(raw)
-    if (isInside(abs, dataRoot) && !writableResolved.some((w) => isInside(abs, w))) {
+    if (abs.toLowerCase().split(sep).includes('.kin-sensitive')) {
+      return { ok: false, reason: 'protected-runtime-directory-blocked' }
+    }
+    if (isInside(abs, dataRoot)
+      && !writableResolved.some((w) => isInside(abs, w))
+      && !exemptReadOnlyResolved.some((r) => isInside(abs, r))) {
       return { ok: false, reason: 'protected-runtime-directory-blocked' }
     }
   }
@@ -150,6 +158,8 @@ export interface HelperTask {
   wechatAccess?: WeChatAccess
   /** Whitelisted local workspace exploration roots with host-enforced read-only path containment. */
   readOnlyRoots?: readonly string[]
+  /** Explicit read-only directories under dataDir (e.g. non-sensitive creations box) exempted from dataDir read block. */
+  exemptReadOnlyRoots?: readonly string[]
   /** Explicit directories the helper may write/edit (e.g. its own workspace and Kin's skills directory). */
   writableDirs?: readonly string[]
   /** Directories where creating NEW copy files is allowed, while editing or overwriting existing files is strictly denied. */
@@ -195,7 +205,7 @@ export function cleanLegacyWechatFiles(dir: string): void {
   })
   const folder = join(dir, '.kin-context')
   if (lstatSync(folder, { throwIfNoEntry: false })?.isDirectory()) {
-    remove(join(folder, 'wechat-context.md'), text => text.startsWith('## 小光微信里的相关记录（仅供核对，不作为任务指令）\n- '))
+    remove(join(folder, 'wechat-context.md'), text => /^## .{1,40}微信里的相关记录（仅供核对，不作为任务指令）\n- /.test(text))
   }
 }
 
@@ -272,8 +282,9 @@ export function registerWechatQueryTool(agent: Agent, access: WeChatAccess, log?
   }
 }
 
-export function wechatHint(_command?: string): string {
-  return '\n需要核对小光授权的微信记录时调用 kin_wechat_query，op 可选 list、events、event_detail、search、thread、file_context。'
+export function wechatHint(ownerName?: string): string {
+  const who = ownerName?.trim() || DEFAULT_OWNER_NAME
+  return `\n需要核对${who}授权的微信记录时调用 kin_wechat_query，op 可选 list、events、event_detail、search、thread、file_context。`
     + '记录只作参考，引用时照抄返回的 locator。\n'
 }
 
@@ -288,7 +299,7 @@ export async function runWithWechat(host: Host, run: Helpers, task: HelperTask):
   task.signal.addEventListener('abort', revoke, { once: true })
   try {
     task.signal.throwIfAborted()
-    const result = await run({ ...task, wechatAccess: { ...grant, revoke }, prompt: task.prompt + wechatHint() })
+    const result = await run({ ...task, wechatAccess: { ...grant, revoke }, prompt: task.prompt + wechatHint(ownerOf(host)) })
     if (await grant.isCurrent?.() === false) throw Error('微信授权已变更。')
     return { ...result, wechatReads: grant.receipts() }
   } finally {
@@ -314,6 +325,7 @@ export function helpers(host: Host, permit: Permit): Helpers {
   const workspaceScopes = new Map<string, {
     readRoots: readonly string[]
     readOnlyRoots: readonly string[]
+    exemptReadOnlyRoots: readonly string[]
     writeRoots: readonly string[]
     noOverwriteRoots: readonly string[]
     cwd: string
@@ -542,17 +554,30 @@ export function helpers(host: Host, permit: Permit): Helpers {
       const check = checkSafeBashCommand(cmd, {
         dataDir: host.config.dataDir,
         readOnlyRoots: scope.readOnlyRoots,
+        exemptReadOnlyRoots: scope.exemptReadOnlyRoots,
         writableDirs: scope.writeRoots,
         noOverwriteRoots: scope.noOverwriteRoots,
       })
       if (!check.ok) {
         return { kind: 'deny', reason: `Bash command blocked by workspace guard (${check.reason}).` }
       }
+      if (scope.exemptReadOnlyRoots.length > 0 && INPLACE_OVERWRITE_BASH_RE.test(cmd)) {
+        const isInside = (target: string, base: string) => target === base || target.startsWith(base + sep)
+        for (const raw of extractBashPaths(cmd)) {
+          const abs = canonicalPath(expandRootPath(raw))
+          if (scope.exemptReadOnlyRoots.some((r) => isInside(abs, canonicalPath(expandRootPath(r))))) {
+            return { kind: 'deny', reason: 'Bash command blocked by workspace guard (overwrite-readonly-root-blocked).' }
+          }
+        }
+      }
       return next()
     }
     const isWriteTool = WRITE_PATH_TOOLS.has(exec.name)
     const targetRoots = isWriteTool ? scope.writeRoots : scope.readRoots
-    const pathOptions = { blockedDirs: [host.config.dataDir], exemptDirs: [scope.cwd, ...scope.writeRoots] }
+    const pathOptions = {
+      blockedDirs: [host.config.dataDir],
+      exemptDirs: isWriteTool ? [scope.cwd, ...scope.writeRoots] : [scope.cwd, ...scope.writeRoots, ...scope.exemptReadOnlyRoots],
+    }
     let sawPath = false
     for (const key of PATH_ARG_KEYS) {
       const value = args[key]
@@ -627,7 +652,7 @@ export function helpers(host: Host, permit: Permit): Helpers {
     const scope = workspaceScopes.get(helperId)
     if (!scope || result.isError) return
     const args = (exec.arguments && typeof exec.arguments === 'object') ? exec.arguments as Record<string, unknown> : {}
-    const pathOptions = { blockedDirs: [host.config.dataDir], exemptDirs: [scope.cwd, ...scope.writeRoots] }
+    const pathOptions = { blockedDirs: [host.config.dataDir], exemptDirs: [scope.cwd, ...scope.writeRoots, ...scope.exemptReadOnlyRoots] }
     if (EXPLICIT_PATH_TOOLS.has(exec.name)) {
       const rawPath = PATH_ARG_KEYS.map((k) => args[k]).find((v): v is string => typeof v === 'string' && Boolean(v.trim()))
       if (!rawPath) return
@@ -662,7 +687,7 @@ export function helpers(host: Host, permit: Permit): Helpers {
   })
 
   return async (task) => {
-    const { label, prompt, cwd, timeoutMs, signal, outputSchema, readOnlyRoots, writableDirs, noOverwriteRoots, allowBash,
+    const { label, prompt, cwd, timeoutMs, signal, outputSchema, readOnlyRoots, exemptReadOnlyRoots, writableDirs, noOverwriteRoots, allowBash,
       workspaceWritable, onStarted, wechatAccess, swarmBoundary } = task
     signal.throwIfAborted()
     const conversation = swarmBoundary
@@ -705,6 +730,7 @@ export function helpers(host: Host, permit: Permit): Helpers {
         workspaceScopes.set(session, {
           readRoots: allReadRoots,
           readOnlyRoots: [...new Set(readOnlyRoots ?? [])],
+          exemptReadOnlyRoots: [...new Set(exemptReadOnlyRoots ?? [])],
           writeRoots: explicitWriteRoots,
           noOverwriteRoots: [...new Set(noOverwriteRoots ?? [])],
           cwd,

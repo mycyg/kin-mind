@@ -7,7 +7,7 @@
 import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs'
 import { extname, join, resolve, sep } from 'node:path'
 import { BadRequestError, type Host } from '../index.js'
-import { creating, recoverCreationManifests } from './create.js'
+import { creating, pendingCreationReviewRuns, recoverCreationManifests } from './create.js'
 import { exploring } from './explore.js'
 import { helpers } from './helpers.js'
 import { createOrchestrator } from './orchestrator.js'
@@ -28,7 +28,11 @@ export function steward(host: Host) {
   const skillLib = skills(host)
   const orch = createOrchestrator(host)
   orch.registerRoutes(host)
-  host.setSwarmRecoveryReady(orch.recover().then(() => recoverCreationManifests(host)))
+  host.setPendingReviewRuns?.(() => pendingCreationReviewRuns(host))
+  host.setSwarmRecoveryReady(async () => {
+    await orch.recover()
+    await recoverCreationManifests(host)
+  })
   const works = work(host, permit, skillLib.dir, orch)
   const opinions = secondOpinion(host, orch)
   const run = helpers(host, permit)

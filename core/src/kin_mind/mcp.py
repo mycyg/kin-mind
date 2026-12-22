@@ -29,7 +29,7 @@ def register_mind_tools(server, engine):
 
     @server.tool()
     def update_conversation_habits(scope: Scope, request: dict) -> dict:
-        """小光在聊天里明确提到相处或探索偏好时，用这个工具记下来（用平时说话的自然短句写，不要写成公文或系统注释）。需要 command_id、expected_revision、evidence_ids、reason、preferences。expected_revision 用 read_affective_state 返回的 conversation_habits.revision。支持 exploration_frequency、exploration_directions、exploration_min_interval_minutes、exploration_paused、reply_choice（always/autonomous）。"""
+        """用户在聊天里明确提到相处或探索偏好时，用这个工具记下来（用平时说话的自然短句写，不要写成公文或系统注释）。需要 command_id、expected_revision、evidence_ids、reason、preferences。expected_revision 用 read_affective_state 返回的 conversation_habits.revision。支持 exploration_frequency、exploration_directions、exploration_min_interval_minutes、exploration_paused、reply_choice（always/autonomous）。"""
         from .habits import ConversationHabits
         return ConversationHabits(Mind(engine, scope)).update(request)
 
@@ -41,7 +41,7 @@ def register_mind_tools(server, engine):
 
     @server.tool()
     def report_private_moment(scope: Scope, input_id: str, outcome: Literal["satisfied", "declined"]) -> dict:
-        """记录和小光私聊里的亲密互动结果：outcome 填 satisfied 或 declined，input_id 可省略（由宿主自动补本轮消息）。仅在小光私聊回合有效。"""
+        """记录和 person:person_a 私聊里的亲密互动结果：outcome 填 satisfied 或 declined，input_id 可省略（由宿主自动补本轮消息）。仅在 person:person_a 私聊回合有效。"""
         from .drives import report
         return report(Mind(engine, scope), {"input_id": input_id, "outcome": outcome})
 
@@ -113,7 +113,7 @@ def register_mind_tools(server, engine):
 
     @server.tool()
     def read_private_notes(scope: Scope, query: str = "", identifier: str | None = None, input_id: str | None = None, group_id: str | None = None, since: str | None = None, until: str | None = None, cursor: int = 0, limit: int = 5) -> dict:
-        """翻翻自己某次回复前留下的私密心情札记，按话题、消息/回复组编号或时间范围都能查。里面记的是你当时的真实感受、欲望和心声；小光问起时自然聊就行。"""
+        """翻翻自己某次回复前留下的私密心情札记，按话题、消息/回复组编号或时间范围都能查。里面记的是你当时的真实感受、欲望和心声；对方问起时自然聊就行。"""
         from .private_notes import PrivateNotes
         return PrivateNotes(Mind(engine, scope)).read(query=query, identifier=identifier, input_id=input_id, group_id=group_id, since=since, until=until, cursor=cursor, limit=limit)
 
@@ -126,13 +126,13 @@ def register_mind_tools(server, engine):
 
     @server.tool()
     def read_diary(scope: Scope, cursor: int = 0, limit: int = 10) -> dict:
-        """翻翻自己写过的日记（最新的在前）和小光在下面的回复。里面记的是你当时的心绪和想法，要不要提都随你。"""
+        """翻翻自己写过的日记（最新的在前）和对方在下面的回复。里面记的是你当时的心绪和想法，要不要提都随你。"""
         from . import diary
         return diary.read(Mind(engine, scope), cursor=max(0, cursor), limit=min(max(1, limit), 50))
 
     @server.tool()
     def read_letters(scope: Scope) -> dict:
-        """看看时光信（小光写给你、到日子才能拆的信）和暗房日记（你自己封存到某天的日记）：哪天封的、哪天能拆、拆没拆。没到日子的看不了正文；已经拆开的变成记忆，用 read_memory 按 record_id 读。"""
+        """看看时光信（对方写给你、到日子才能拆的信）和暗房日记（你自己封存到某天的日记）：哪天封的、哪天能拆、拆没拆。没到日子的看不了正文；已经拆开的变成记忆，用 read_memory 按 record_id 读。"""
         from . import sealed
         mind = Mind(engine, scope)
         sealed.open_due(mind)

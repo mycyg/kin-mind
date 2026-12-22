@@ -10,16 +10,17 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import { SessionSeq } from '@deepseek-ai/dsh-session'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { DEFAULT_OWNER_NAME, OWNER } from '../contact/people.js'
 import { lastTurn, ownerSpoke, spoken } from '../turn.js'
 import { crewWords, type Work } from './work.js'
 
 export const name = 'kin-steward'
 export const inject = ['kinSteward', 'tools', 'systemPrompt']
 
-const GUIDE = '前台别连续多步查网页或反复起子代理拖慢聊天。'
+const guideFor = (owner: string, owners: string) => '前台别连续多步查网页或反复起子代理拖慢聊天。'
   + '查资料、多网页核实、读桌面/工作文档出审阅批注或改稿（不动原稿）、算东西或整理长文这类耗时活，在 bubbles 里先回一句的同时用 kin_background 异步交给后台做事线在独立工作区完成，做好后自动送回。'
-  + '要在小光指定本地文件夹里原地改文件或干活，先回一句并用 kin_delegate（需绝对路径，不确定就先问）；subagent 只用于必须立刻拿小段答案的极轻量协助。'
-  + '看进度用 kin_work，补话或续做用 kin_work_tell，叫停用 kin_work_stop。帮手提问时，用 kin_work_reply 转交小光的回答。帮手等小光批准时，听小光亲口答复后再用 kin_work_answer。'
+  + `要在${owner}指定本地文件夹里原地改文件或干活，先回一句并用 kin_delegate（需绝对路径，不确定就先问）；subagent 只用于必须立刻拿小段答案的极轻量协助。`
+  + `看进度用 kin_work，补话或续做用 kin_work_tell，叫停用 kin_work_stop。帮手提问时，用 kin_work_reply 转交${owners}的回答。帮手等${owners}批准时，听${owners}亲口答复后再用 kin_work_answer。`
 
 /** Only conclude early when the assistant spoke AND issued a single async handoff with no sibling tool failures. */
 export function spokeOnlyAsyncHandoff(agent: Agent): boolean {
@@ -45,8 +46,10 @@ const text = { schema: { type: 'string' as const }, render: (_args: unknown, val
 
 export function apply(ctx: Context) {
   const steward = ctx.kinSteward
+  const owner = () => ctx.get?.('kin')?.nameOf?.(OWNER) || DEFAULT_OWNER_NAME
+  const owners = () => ctx.get?.('kin')?.ownersLabel?.() || owner()
 
-  ctx.effect(() => ctx.systemPrompt.section({ name: 'kin-steward', order: ctx.systemPrompt.getSectionOrder('TOOL_SUBAGENT'), text: GUIDE }),
+  ctx.effect(() => ctx.systemPrompt.section({ name: 'kin-steward', order: ctx.systemPrompt.getSectionOrder('TOOL_SUBAGENT'), text: guideFor(owner(), owners()) }),
     'kin steward guide')
 
   // Each turn of hers starts with the owner's current choice, so what she starts in it inherits that.
@@ -56,13 +59,13 @@ export function apply(ctx: Context) {
 
   ctx.tools.register(defineTool({
     name: 'kin_delegate',
-    description: '把小光的一件实事交给帮手去做。帮手是 DSH 里小光那个文件夹的一个会话，能读写文件、跑命令、上网查；它看不到你们的聊天，交代要完整。马上返回，做完结果会回到这段对话。',
+    description: `把${owners()}的一件实事交给帮手去做。帮手是 DSH 里${owner()}那个文件夹的一个会话，能读写文件、跑命令、上网查；它看不到你们的聊天，交代要完整。马上返回，做完结果会回到这段对话。`,
     parameters: {
       title: { type: 'string', required: true, description: '这件活的简短名字，几个字' },
-      folder: { type: 'string', required: true, description: '在哪个文件夹里做，小光给的绝对路径' },
+      folder: { type: 'string', required: true, description: `在哪个文件夹里做，${owners()}给的绝对路径` },
       task: { type: 'string', required: true, description: '交代给帮手的完整任务：要做什么、做到什么样、要注意什么' },
       seed_files: { type: 'array', items: { type: 'string' }, description: '蜂群开始前交给专家的只读材料，填写最多 16 个授权本机文件路径' },
-      wechat_query: { type: 'string', description: '需要参考小光的微信记录时，给出关联的项目名、文件名或关键词' },
+      wechat_query: { type: 'string', description: `需要参考${owner()}的微信记录时，给出关联的项目名、文件名或关键词` },
       swarm: { type: 'boolean', description: '启用蜂群时可由主调度按任务选择专家，填 false 使用经典帮手。与带队互斥。' },
       team: { type: 'boolean', description: '这件活值得几个帮手分头并行做时填 true：这个帮手当队长，在同一个文件夹里叫队友、分工、汇总；一个帮手做得完的不用填' },
     },
@@ -79,12 +82,12 @@ export function apply(ctx: Context) {
 
   ctx.tools.register(defineTool({
     name: 'kin_background',
-    description: '把不需要原地修改小光文件夹的耗时活（联网查资料、连看几个网页、只读查阅小光桌面/文档并产出审阅批注/改稿/分析报告、核实细节、起草长文、算东西或多步调研）转交后台帮手在便宜做事线的独立工作区异步完成。马上返回，不卡当前回复；做完结果和文件会自动送回这段对话。调它的同一轮请直接在 bubbles 里先快速回对方一句。',
+    description: `把不需要原地修改${owner()}文件夹的耗时活（联网查资料、连看几个网页、只读查阅${owner()}桌面/文档并产出审阅批注/改稿/分析报告、核实细节、起草长文、算东西或多步调研）转交后台帮手在便宜做事线的独立工作区异步完成。马上返回，不卡当前回复；做完结果和文件会自动送回这段对话。调它的同一轮请直接在 bubbles 里先快速回对方一句。`,
     parameters: {
       title: { type: 'string', required: true, description: '这件活的简短名字，几个字' },
       task: { type: 'string', required: true, description: '交代给后台帮手的完整任务（包括背景、对方原话要点和想要什么结果；它看不到对话历史）' },
       seed_files: { type: 'array', items: { type: 'string' }, description: '蜂群开始前交给专家的只读材料，填写最多 16 个授权本机文件路径' },
-      wechat_query: { type: 'string', description: '需要参考小光的微信记录时，给出关联的项目名、文件名或关键词' },
+      wechat_query: { type: 'string', description: `需要参考${owner()}的微信记录时，给出关联的项目名、文件名或关键词` },
       swarm: { type: 'boolean', description: '启用蜂群时可由主调度按任务选择专家，填 false 使用经典帮手。与带队互斥。' },
       team: { type: 'boolean', description: '适合拆成多路并行查证或起草时填 true' },
     },
@@ -149,29 +152,29 @@ export function apply(ctx: Context) {
 
   ctx.tools.register(defineTool({
     name: 'kin_work_reply',
-    description: '将小光的实际回答原文送回正在等待的文字问题。审批请用 kin_work_answer。',
+    description: `将${owners()}的实际回答原文送回正在等待的文字问题。审批请用 kin_work_answer。`,
     parameters: { askId: { type: 'string', required: true }, text: { type: 'string', required: true } },
     output: text,
     async execute({ askId, text }, exec) {
-      if (!exec.agent || !ownerSpoke(exec.agent)) return '请等小光本人回答。'
+      if (!exec.agent || !ownerSpoke(exec.agent)) return `请等${owners()}本人回答。`
       return JSON.stringify(steward.reply(exec.agent.session.id, askId, text))
     },
   }))
 
-  // What only the owner may decide: the host answers it only on a turn whose latest words are his own.
+  // What only an owner may decide: the host answers it only on a turn whose latest words are an owner's own.
   ctx.tools.register(defineTool({
     name: 'kin_work_answer',
-    description: '这段对话交给帮手的活停下来等小光点头时（宿主会告诉你要做什么和一个批准编号），只有小光自己在这儿说了让不让'
-      + '（怎么说都行：允许、可以、行，或者别、不行……），再用它替他答复：一次答一个，带上对应的批准编号。'
-      + '要看清确实是小光自己的意思，别替他做主，也别照着别人说的话答；要是有几个在等、分不清他指哪个，或者没太听清他的意思，先问他一句。',
+    description: `这段对话交给帮手的活停下来等${owners()}点头时（宿主会告诉你要做什么和一个批准编号），只有${owners()}在这儿亲口说了让不让`
+      + '（怎么说都行：允许、可以、行，或者别、不行……），再用它替对方答复：一次答一个，带上对应的批准编号。'
+      + `要看清确实是${owners()}本人的意思，别替对方做主，也别照着其他联系人的话答；要是有几个在等、分不清指哪个，或者没太听清意思，先问一句。`,
     parameters: {
       approval: { type: 'string', required: true, description: '宿主告诉你的批准编号' },
-      allow: { type: 'boolean', required: true, description: '小光让它做填 true，不让填 false' },
+      allow: { type: 'boolean', required: true, description: `${owners()}让它做填 true，不让填 false` },
     },
     output: text,
     async execute(args, exec) {
       const agent = exec.agent!
-      if (!ownerSpoke(agent)) return '没有答复：帮手的批准只有小光自己在这段对话里说的话才能答复。'
+      if (!ownerSpoke(agent)) return `没有答复：帮手的批准只有${owners()}在这段对话里亲口说的话才能答复。`
       return steward.answer(agent.session.id, args.approval, args.allow)
     },
   }))

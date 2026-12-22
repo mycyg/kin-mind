@@ -5,15 +5,28 @@
  * was said there. A send of unknown outcome or a message under way is finished by its delivery, never
  * drafted again. Technical failures in a row hold new drafts, up to two hours apart.
  */
+import { existsSync, realpathSync, statSync } from 'node:fs'
+import { basename, extname, join, sep } from 'node:path'
+import type { Part } from '../channels/transport.js'
 import type { Answer } from '../heartbeat.js'
 import type { Host } from '../index.js'
 import type { Deliveries, Delivery } from './deliveries.js'
-import { draft, type Decision } from './draft.js'
+import { draft, type AttachableFile, type Decision } from './draft.js'
+import { isDesktopServableFile, validateSendFile } from './index.js'
 import { isGroup, nameOf, OWNER, type Group, type People, type Person } from './people.js'
 import { asked, budget, day, hold, quiet, type Activity, type Hold, type Rules } from './rules.js'
-import type { Conversations } from './conversations.js'
+import { fileOf, type Conversations } from './conversations.js'
 
 const PAUSE_MAX_MINUTES = 120
+const CREATION_SHARE_WINDOW_MS = 7 * 24 * 60 * 60_000
+const HELPER_SCRIPT_RE = /^(?:check|test|verify|probe|render)[._-].*\.(?:m?js|cjs|ts|py|sh)$/i
+const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif)$/i
+const VIDEO_EXT_RE = /\.(?:mp4|mov|m4v|webm)$/i
+
+interface CandidateFile {
+  file: AttachableFile
+  sourceIds: string[]
+}
 
 /** Why she did or did not reach someone this minute, for her page. */
 export interface Reach extends Answer {
@@ -29,6 +42,10 @@ export interface Place {
 export class Reaching {
   readonly status: Record<string, Reach> = {}
   private readonly lastGate = new Map<string, string>()
+  /** Round-robin cursor across secondary contacts/co-owners/groups in `othersReview()`. */
+  private reviewCursor = 0
+  /** Targets with an active in-process `reach()` drafting session, distinguishing live drafts from orphans. */
+  private readonly activeDrafts = new Set<string>()
 
   constructor(
     private readonly host: Host,
@@ -145,12 +162,13 @@ export class Reaching {
   }
 
   private async reach(target: Person | Group): Promise<Answer> {
-    if (isGroup(target.id)) return this.chime(target as Group)
+    const group = isGroup(target.id)
     const place = this.placeOf(target.id)
+    if (group && !place) return this.chime(target as Group)
     const call = <T = any>(action: string, args: object = {}) =>
       this.host.mind.call<T>(action, { ...args, recipient_person_id: target.id, conversation_key: place?.key ?? 'app' })
     // The rules hold what is new; a message under way or of unknown outcome is its delivery's to finish.
-    const held = this.held(target)
+    const held = this.held(target, group)
     // Record even a pre-draft hold, skipping redundant identical reports on quiet idle minutes.
     const gateBudget = budget(this.rules(), this.activity(target.id))
     const gateSig = `${held ?? ''}|${gateBudget.sent_today}|${gateBudget.max_per_day}`
@@ -162,112 +180,267 @@ export class Reaching {
     const epoch = this.activity(target.id).heard ?? ''
     // Waits she set herself (a time, their reply) come round.
     await call('reconsider', { owner_epoch: epoch })
-    const candidate = await call('candidate')
-    if (!candidate.eligible) return { state: candidate.state === 'pending' ? 'pending' : 'idle', reason: candidate.reason }
-    const attempt = await call('claim', { owner_epoch: epoch })
-    if (attempt.state !== 'drafting') return { state: attempt.state, reason: attempt.reason }
-    const cancel = (reason: string, extra: object = {}) =>
-      call('settle', { attempt_id: attempt.id, state: 'canceled', reason, ...extra }).then(() => ({ state: 'idle', reason }))
-
-    let decision: Decision, shown: string[]
+    let candidate = await call('candidate')
+    // P0-03: Reconcile an orphaned Core `pending` attempt whose local Host delivery no longer exists.
+    if (!candidate.eligible && candidate.state === 'pending' && candidate.outbound?.id && !this.deliveries.get(candidate.outbound.id)) {
+      this.host.log(`contact: reconciling orphaned Core pending attempt ${candidate.outbound.id} for ${target.id}`)
+      await call('settle', {
+        attempt_id: candidate.outbound.id, state: 'canceled', aborted_before_send: true,
+        reason: 'Host has no local delivery for pending attempt',
+      }).catch((error: Error) => this.host.log(`contact: orphan pending cancel failed: ${error.message}`))
+      await this.host.mind.call('share-cancel', { draft_id: candidate.outbound.id }).catch(() => {})
+      candidate = await call('candidate')
+    }
+    // P0-03-A: Reconcile an orphaned Core `drafting` attempt with no active drafter in this process.
+    if (!candidate.eligible && candidate.state === 'drafting' && candidate.attempt_id && !this.activeDrafts.has(target.id)) {
+      this.host.log(`contact: reconciling orphaned Core drafting attempt ${candidate.attempt_id} for ${target.id}`)
+      await call('settle', {
+        attempt_id: candidate.attempt_id, state: 'canceled', aborted_before_send: true,
+        reason: 'Host has no active drafter for drafting attempt',
+      }).catch((error: Error) => this.host.log(`contact: orphan drafting cancel failed: ${error.message}`))
+      await this.host.mind.call('share-cancel', { draft_id: candidate.attempt_id }).catch(() => {})
+      candidate = await call('candidate')
+    }
+    if (!candidate.eligible) {
+      if (group) return this.chime(target as Group)
+      return { state: candidate.state === 'pending' ? 'pending' : 'idle', reason: candidate.reason }
+    }
+    this.activeDrafts.add(target.id)
+    let attempt: any
     try {
-      ({ decision, shown } = await draft(this.host, {
-        who: this.who(target), scope: { channel: place?.channel ?? 'app', recipient_person_id: target.id, conversation_key: place?.key ?? 'app' },
-        wishes: offered(attempt), unknown: attempt.unconfirmed,
-      }))
+      attempt = await call('claim', { owner_epoch: epoch })
     } catch (error) {
-      this.failed(target.id)
-      return cancel('draft-failed', { failure: { category: 'model-unavailable', stage: 'contact-draft', code: 'contact-draft-failed', retry_condition: 'backoff' } })
+      this.activeDrafts.delete(target.id)
+      throw error
     }
-    this.note(target.id, { failures: undefined })
-    if (decision.action === 'send') {
-      const today = day(this.rules(), new Date())
-      const priors = this.deliveries.list().filter(row => row.kind === 'contact' && row.recipient === target.id
-        && (row.acceptedAt ?? row.at) > epoch
-        && day(this.rules(), new Date(row.acceptedAt ?? row.at)) === today
-        && row.sent.some(sent => sent.state === 'accepted'))
-      const acceptedTexts = new Set<string>()
-      for (const row of priors) {
-        const acceptedCount = row.sent.filter(sent => sent.state === 'accepted').length
-        for (const part of row.parts.slice(0, acceptedCount)) {
-          if ('text' in part && part.text.trim()) acceptedTexts.add(part.text.trim())
-        }
-      }
-      // Two separate wishes can produce the same opening or repeat earlier accepted bubbles before the person replies.
-      let remaining = [...decision.bubbles]
-      for (const row of priors) {
-        const acceptedCount = row.sent.filter(sent => sent.state === 'accepted').length
-        let matched = 0
-        for (const part of row.parts.slice(0, acceptedCount)) {
-          if (!('text' in part) || part.text.trim() !== remaining[matched]) break
-          matched++
-        }
-        if (matched) remaining = remaining.slice(matched)
-      }
-      remaining = remaining.filter(bubble => !acceptedTexts.has(bubble.trim()))
-      decision.bubbles = remaining
-      if (!decision.bubbles.length) decision = { ...decision, action: 'wait', condition: 'new_evidence', reason: '这些话已经发给对方了。' }
+    if (attempt.state !== 'drafting') {
+      this.activeDrafts.delete(target.id)
+      if (group) return this.chime(target as Group)
+      return { state: attempt.state, reason: attempt.reason }
     }
-    const chosen = decision.desire_ids ? { desire_ids: decision.desire_ids } : {}
-    const text = decision.bubbles.join('\n\n')
-    const checked = await call('check', { attempt_id: attempt.id, owner_epoch: epoch, ...chosen, ...(text ? { text } : {}) })
-    const read = { shown_ids: shown }
-    if (checked.reason === 'desire-not-offered') {
-      return cancel('draft-failed', { ...read, failure: { category: 'model-output', stage: 'contact-draft-output', code: 'contact-draft-unknown-desire', retry_condition: 'deepseek-decision' } })
+    let attemptClosed = false
+    const cancel = async (reason: string, extra: object = {}) => {
+      await call('settle', { attempt_id: attempt.id, state: 'canceled', reason, ...extra })
+      attemptClosed = true
+      return { state: 'idle', reason }
     }
-    if (!checked.eligible || epoch !== (this.activity(target.id).heard ?? '')) return cancel('Draft or delivery conditions changed', read)
-    if (decision.action !== 'send') {
-      const { action, reason, condition, retry_after_seconds } = decision
-      return cancel('draft-decision', { ...read, ...chosen, decision: { action, reason, ...(condition ? { condition } : {}), ...(retry_after_seconds ? { retry_after_seconds } : {}) } })
+    const cancelShare = async () => {
+      shareReserved = false
+      await this.host.mind.call('share-cancel', { draft_id: attempt.id })
+        .catch((error: Error) => this.host.log(`contact: share-cancel failed for ${attempt.id}: ${error.message}`))
     }
-    if (!text) return cancel('draft-failed', { ...read, failure: { category: 'model-output', stage: 'contact-draft-output', code: 'contact-draft-empty-output', retry_condition: 'deepseek-decision' } })
-    if (!place || this.held(target)) return cancel('Delivery conditions changed before sending', read)
-    const cancelShare = () => this.host.mind.call('share-cancel', { draft_id: attempt.id })
-      .catch((error: Error) => this.host.log(`contact: share-cancel failed for ${attempt.id}: ${error.message}`))
-    // What she shares from what she found out is kept per person, so the same thing is not told twice.
+
     let shareReserved = false
-    if (decision.references?.length) {
+    let read: { shown_ids?: string[] } = {}
+    let settlingPending = false
+    try {
+      const candidates = place ? await this.collectAttachableFiles(target.id, place, attempt) : new Map<string, CandidateFile>()
+      const offeredFiles = [...candidates.values()].map((entry) => entry.file)
+      const offeredSourceIds = [...new Set([...candidates.values()].flatMap((entry) => entry.sourceIds))]
+
+      let decision: Decision, shown: string[]
       try {
-        await call('sharing-preflight', { draft_id: attempt.id, recipient: target.id, references: decision.references })
-        shareReserved = true
+        ({ decision, shown } = await draft(this.host, {
+          who: group ? `群「${nameOf(target)}」里的人` : this.who(target),
+          scope: { channel: place?.channel ?? 'app', recipient_person_id: target.id, conversation_key: place?.key ?? 'app' },
+          wishes: offered(attempt), unknown: attempt.unconfirmed,
+          ...(offeredFiles.length ? { files: offeredFiles } : {}),
+        }))
       } catch (error) {
-        await cancelShare()
-        throw error
+        this.failed(target.id)
+        return cancel('draft-failed', { failure: { category: 'model-unavailable', stage: 'contact-draft', code: 'contact-draft-failed', retry_condition: 'backoff' } })
       }
-    }
-    // Kept before Core hears of it, so a restart finishes it; the minute that keeps deliveries waits for Core's answer.
-    const transports = this.host.ctx.get('kinTransports')
-    const pickedSticker = decision.sticker
-      ? ((await transports?.stickersAsync?.(decision.sticker))?.[0] ?? transports?.stickers(decision.sticker)[0])
-      : undefined
-    const stickerFile = pickedSticker
-      ? (place.channel !== 'app' ? (await transports?.prepareSticker?.(pickedSticker.file)) ?? pickedSticker.file : pickedSticker.file)
-      : undefined
-    const [delivery, pending] = await this.deliveries.prepare(attempt.id, async () => {
-      let delivery: Delivery | undefined
-      try {
-        delivery = this.deliveries.open({
-          id: attempt.id, kind: 'contact', key: place.key, recipient: target.id, transport: place.channel,
-          to: place.address, parts: [
-            ...decision.bubbles.map((bubble) => ({ text: bubble })),
-            ...(pickedSticker && stickerFile ? [{ file: stickerFile, kind: 'image' as const, stickerId: pickedSticker.id, label: pickedSticker.description }] : []),
-          ],
-        })
-        const pending = await call('settle', { attempt_id: attempt.id, state: 'pending', ...chosen, ...read, text, outbound: { id: attempt.id, text, bubbles: decision.bubbles } })
-        if (pending.state === 'canceled') {
-          this.deliveries.mark(delivery.id, { state: 'cancelled', remembered: true, reason: pending.reason })
-          if (shareReserved) await cancelShare()
+      this.note(target.id, { failures: undefined })
+      if (decision.action === 'send') {
+        const today = day(this.rules(), new Date())
+        const priors = this.deliveries.list().filter(row => row.kind === 'contact' && row.recipient === target.id
+          && (row.acceptedAt ?? row.at) > epoch
+          && day(this.rules(), new Date(row.acceptedAt ?? row.at)) === today
+          && row.sent.some(sent => sent.state === 'accepted'))
+        const acceptedTexts = new Set<string>()
+        for (const row of priors) {
+          row.parts.forEach((part, idx) => {
+            if (row.sent[idx]?.state === 'accepted' && 'text' in part && part.text.trim()) acceptedTexts.add(part.text.trim())
+          })
         }
-        return [delivery, pending] as const
-      } catch (error) {
-        if (delivery) this.deliveries.discard(delivery.id)
-        if (shareReserved) await cancelShare()
-        throw error
+        // Two separate wishes can produce the same opening or repeat earlier accepted bubbles before the person replies.
+        let remaining = [...decision.bubbles]
+        for (const row of priors) {
+          const acceptedParts = row.parts.filter((_, idx) => row.sent[idx]?.state === 'accepted')
+          let matched = 0
+          for (const part of acceptedParts) {
+            if (!('text' in part) || part.text.trim() !== remaining[matched]) break
+            matched++
+          }
+          if (matched) remaining = remaining.slice(matched)
+        }
+        remaining = remaining.filter(bubble => !acceptedTexts.has(bubble.trim()))
+        decision.bubbles = remaining
+        if (!decision.bubbles.length) decision = { ...decision, action: 'wait', condition: 'new_evidence', reason: '这些话已经发给对方了。' }
       }
-    })
-    if (pending.state === 'canceled') return { state: 'idle', reason: pending.reason }
-    const sent = await this.conversations.queue(place.key, () => this.deliveries.send(delivery.id, () => this.may(delivery)), { propagate: true })
-    return { state: sent.state === 'accepted' ? 'complete' : sent.state, reason: sent.reason }
+      const chosen = decision.desire_ids ? { desire_ids: decision.desire_ids } : {}
+      const text = decision.bubbles.join('\n\n')
+      const checked = await call('check', { attempt_id: attempt.id, owner_epoch: epoch, ...chosen, ...(text ? { text } : {}) })
+      read = { shown_ids: [...new Set([...shown, ...offeredSourceIds])] }
+      if (checked.reason === 'desire-not-offered') {
+        return cancel('draft-failed', { ...read, failure: { category: 'model-output', stage: 'contact-draft-output', code: 'contact-draft-unknown-desire', retry_condition: 'deepseek-decision' } })
+      }
+      if (!checked.eligible || epoch !== (this.activity(target.id).heard ?? '')) return cancel('Draft or delivery conditions changed', read)
+      if (decision.action !== 'send') {
+        const { action, reason, condition, retry_after_seconds } = decision
+        return cancel('draft-decision', { ...read, ...chosen, decision: { action, reason, ...(condition ? { condition } : {}), ...(retry_after_seconds ? { retry_after_seconds } : {}) } })
+      }
+      if (!text) return cancel('draft-failed', { ...read, failure: { category: 'model-output', stage: 'contact-draft-output', code: 'contact-draft-empty-output', retry_condition: 'deepseek-decision' } })
+      if (!place || this.held(target, group)) return cancel('Delivery conditions changed before sending', read)
+      // What she shares from what she found out is kept per person, so the same thing is not told twice.
+      if (decision.references?.length) {
+        shareReserved = true
+        await call('sharing-preflight', { draft_id: attempt.id, recipient: target.id, references: decision.references })
+      }
+      // Kept before Core hears of it, so a restart finishes it; the minute that keeps deliveries waits for Core's answer.
+      const transports = this.host.ctx.get('kinTransports')
+      const pickedSticker = decision.sticker
+        ? ((await transports?.stickersAsync?.(decision.sticker))?.[0] ?? transports?.stickers(decision.sticker)[0])
+        : undefined
+      const stickerFile = pickedSticker
+        ? (place.channel !== 'app' ? (await transports?.prepareSticker?.(pickedSticker.file)) ?? pickedSticker.file : pickedSticker.file)
+        : undefined
+      const offeredWishes = (attempt.desires ?? [attempt.desire]).filter(Boolean) as Record<string, unknown>[]
+      const chosenWishes = decision.desire_ids?.length
+        ? offeredWishes.filter((w) => typeof w.id === 'string' && decision.desire_ids!.includes(w.id))
+        : offeredWishes
+      // R2-02: Identify explicit plan-required delivery_artifacts on chosen wishes so they are never silently dropped.
+      const requiredSpecs: Array<{ rawPath: string; canonicalPath?: string; name?: string; sourceIds: string[] }> = []
+      const seenReq = new Set<string>()
+      for (const wish of chosenWishes) {
+        const arts = Array.isArray(wish.delivery_artifacts) ? wish.delivery_artifacts as Record<string, unknown>[] : []
+        for (const art of arts) {
+          if (typeof art?.path !== 'string' || !art.path.trim() || art.sensitive === true) continue
+          const rawPath = art.path.trim()
+          let canon: string | undefined
+          try { canon = validateSendFile(rawPath, this.host.config.dataDir) } catch {}
+          const keyPath = canon ?? rawPath
+          if (seenReq.has(keyPath)) continue
+          seenReq.add(keyPath)
+          const sids = [
+            ...(Array.isArray(art.source_ids) ? art.source_ids.filter((x): x is string => typeof x === 'string') : []),
+            ...(typeof art.artifact_source_id === 'string' ? [art.artifact_source_id] : []),
+          ]
+          requiredSpecs.push({ rawPath, canonicalPath: canon, name: typeof art.name === 'string' ? art.name : undefined, sourceIds: sids })
+        }
+      }
+      // If a required artifact for the owner cannot travel on WeChat (e.g. PDF/HTML), fail over to Desktop `app`.
+      let deliveryPlace = place
+      if (target.id === OWNER && deliveryPlace.channel === 'wechat' && requiredSpecs.some((spec) =>
+        spec.canonicalPath && !IMAGE_EXT_RE.test(extname(spec.canonicalPath).toLowerCase()) && isDesktopServableFile(spec.canonicalPath),
+      )) {
+        deliveryPlace = { key: 'app', channel: 'app', address: { chat: 'app', kind: 'direct' } }
+      }
+      const chosenFiles: Array<{ part: Part; sourceIds: string[] }> = []
+      const chosenPathSet = new Set<string>()
+      const attachmentSources = new Set<string>()
+      const attachFile = async (rawPath: string, sourceIds: string[], label?: string) => {
+        if (sourceIds.length && this.deliveries.erased(sourceIds)) return
+        try {
+          const safePath = validateSendFile(rawPath, this.host.config.dataDir)
+          if (chosenPathSet.has(safePath)) return
+          if (deliveryPlace.channel === 'app' && !isDesktopServableFile(safePath)) return
+          const part = await fileOf(safePath, false)
+          if (!('file' in part)) return
+          if (deliveryPlace.channel === 'wechat' && part.kind !== 'image') return
+          part.label = label?.trim() || basename(safePath)
+          chosenPathSet.add(safePath)
+          chosenFiles.push({ part, sourceIds })
+          for (const sid of sourceIds) attachmentSources.add(sid)
+        } catch (error) {
+          this.host.log(`contact: skipped proactive attachment ${rawPath}: ${(error as Error).message}`)
+        }
+      }
+      // Always auto-attach every eligible plan-required delivery artifact (not clipped by the 3-file optional cap).
+      for (const spec of requiredSpecs) {
+        if (spec.canonicalPath) await attachFile(spec.canonicalPath, spec.sourceIds, spec.name)
+      }
+      for (const chosenPath of (decision.files ?? []).slice(0, 3)) {
+        const candidate = candidates.get(chosenPath)
+        if (!candidate) continue
+        await attachFile(candidate.file.path, candidate.sourceIds, candidate.file.name)
+      }
+      const requiredFiles = requiredSpecs.map((spec) => spec.canonicalPath ?? spec.rawPath)
+      const desktopSessionId = deliveryPlace.channel === 'app' && chosenFiles.length
+        ? (await this.host.conversation('app', { channel: 'app', title: '和 KIN 的聊天' })).sessionId
+        : undefined
+      const [delivery, pending] = await this.deliveries.prepare(attempt.id, async () => {
+        let delivery: Delivery | undefined
+        try {
+          const parts: Part[] = decision.bubbles.map((bubble) => ({ text: bubble }))
+          if (pickedSticker && stickerFile) {
+            parts.push({ file: stickerFile, kind: 'image' as const, stickerId: pickedSticker.id, label: pickedSticker.description })
+          }
+          for (const item of chosenFiles) {
+            const part = { ...item.part }
+            if (deliveryPlace.channel === 'app' && desktopSessionId && 'file' in part) {
+              const staged = this.deliveries.stage(attempt.id, parts.length, desktopSessionId, part.file, item.sourceIds, true, false)
+              if (staged) part.file = this.host.file(staged.file)
+            }
+            parts.push(part)
+          }
+          const sourceIds = [...attachmentSources]
+          const pendingCore = { ...chosen, ...read, text, bubbles: decision.bubbles }
+          delivery = this.deliveries.open({
+            id: attempt.id, kind: 'contact', key: deliveryPlace.key, recipient: target.id, transport: deliveryPlace.channel,
+            to: deliveryPlace.address, parts, pendingCore,
+            ...(sourceIds.length ? { sourceIds } : {}),
+            ...(requiredFiles.length ? { requiredFiles } : {}),
+            ...(decision.references?.length ? { references: decision.references } : {}),
+          })
+          settlingPending = true
+          const pending = await call('settle', { attempt_id: attempt.id, state: 'pending', ...chosen, ...read, text, outbound: { id: attempt.id, text, bubbles: decision.bubbles } })
+          attemptClosed = true
+          if (pending.state === 'canceled') {
+            this.deliveries.mark(delivery.id, { pendingCore: undefined, state: 'cancelled', remembered: true, reason: pending.reason })
+            this.deliveries.discardMedia(delivery.id)
+            if (shareReserved) await cancelShare()
+          } else {
+            this.deliveries.mark(delivery.id, { pendingCore: undefined })
+          }
+          return [delivery, pending] as const
+        } catch (error) {
+          if (settlingPending && delivery) {
+            // Reconcile whether Core already committed `pending` before discarding our local delivery!
+            const probe = await call('candidate').catch(() => undefined)
+            if (probe?.state === 'pending' && probe.outbound?.id === attempt.id) {
+              this.deliveries.mark(delivery.id, { pendingCore: undefined })
+              attemptClosed = true
+              return [delivery, { state: 'pending' }] as const
+            }
+            if (!probe) {
+              // Core unreachable: keep local delivery WITH `pendingCore` so Deliveries confirms with Core before sending.
+              attemptClosed = true
+              throw error
+            }
+            this.deliveries.discard(delivery.id)
+          } else {
+            if (delivery) this.deliveries.discard(delivery.id)
+            else this.deliveries.discardMedia(attempt.id)
+          }
+          if (shareReserved) await cancelShare()
+          throw error
+        }
+      })
+      if (pending.state === 'canceled') return { state: 'idle', reason: pending.reason }
+      const sent = await this.conversations.queue(deliveryPlace.key, () => this.deliveries.send(delivery.id, () => this.may(delivery)), { propagate: true })
+      return { state: sent.state === 'accepted' ? 'complete' : sent.state, reason: sent.reason }
+    } catch (error) {
+      if (!attemptClosed) {
+        this.deliveries.discardMedia(attempt.id)
+        if (shareReserved) await cancelShare()
+        await cancel('prepare-failed', { ...read, aborted_before_send: true })
+          .catch((cancelError: Error) => this.host.log(`contact: cancel after failure failed for ${attempt.id}: ${cancelError.message}`))
+      }
+      throw error
+    } finally {
+      this.activeDrafts.delete(target.id)
+    }
   }
 
   /** A group she may chime into: what was said there since she last thought about it, and whether to say something. */
@@ -310,29 +483,151 @@ export class Reaching {
     return { state: sent.state === 'accepted' ? 'complete' : sent.state }
   }
 
-  /** Review one other person’s pending evidence in its origin, with the same bound agendas as the main heartbeat. */
+  /** Review other people's and bound groups' pending evidence with round-robin fairness so later targets never starve. */
   async othersReview() {
-    for (const person of this.directory().people) {
-      const key = this.activity(person.id).via
-      if (person.id === OWNER || !key) continue
-      const scope = { recipient_person_id: person.id, conversation_key: key }
-      const due = await this.host.mind.call('review-due', scope)
-      if (due.action !== true) continue
-      const answer = await this.host.mind.run<Answer>('review', { ...scope, unified_targets: await this.reviewTargets() })
-      const changes = answer.state === 'complete' ? answer.result?.calendar_changes : undefined
-      if (Array.isArray(changes) && changes.length) {
-        const eventId = answer.result?.event_id ?? answer.id ?? `review:${person.id}:${new Date().toISOString()}`
-        await this.host.ctx.get('kinCalendar')?.applyChanges(eventId, changes)
-          .catch((error: Error) => this.host.log(`contact: others review calendar_changes: ${error.message}`))
+    const dir = this.directory()
+    const entries: Array<Person | Group> = [
+      ...dir.people.filter((person) => person.id !== OWNER),
+      ...dir.groups,
+    ]
+    if (!entries.length) return
+    const total = entries.length
+    const start = this.reviewCursor % total
+    let fallback: Answer | undefined
+    for (let offset = 0; offset < total; offset++) {
+      const idx = (start + offset) % total
+      const entry = entries[idx]!
+      const key = this.activity(entry.id).via ?? this.placeOf(entry.id)?.key
+      if (!key) continue
+      const scope = { recipient_person_id: entry.id, conversation_key: key }
+      // Advance cursor before remote calls and isolate per-target failures so one failing contact never stalls the rest.
+      this.reviewCursor = (idx + 1) % total
+      try {
+        const due = await this.host.mind.call('review-due', scope)
+        if (due.action !== true) continue
+        const answer = await this.host.mind.run<Answer>('review', { ...scope, unified_targets: await this.reviewTargets() })
+        const changes = answer.state === 'complete' ? answer.result?.calendar_changes : undefined
+        if (Array.isArray(changes) && changes.length) {
+          const eventId = answer.result?.event_id ?? answer.id ?? `review:${entry.id}:${new Date().toISOString()}`
+          const applied = await this.host.ctx.get('kinCalendar')?.applyChanges(eventId, changes)
+            .catch((error: Error) => (this.host.log(`contact: others review calendar_changes: ${error.message}`), undefined))
+          if (applied?.errors?.length) {
+            this.host.log(`contact: others review calendar_changes partial errors (${eventId}): ${applied.errors.join('; ')}`)
+          }
+        }
+        this.status['review:' + entry.id] = { ...answer, at: new Date().toISOString() }
+        if (answer.state === 'busy' || answer.state === 'waiting' || answer.state === 'idle') {
+          fallback ??= answer
+          continue
+        }
+        return answer
+      } catch (error) {
+        this.host.log(`contact: othersReview failed for ${entry.id}: ${(error as Error).message}`)
+        this.status['review:' + entry.id] = { state: 'failed', reason: (error as Error).message, at: new Date().toISOString() }
+        continue
       }
-      this.status['review:' + person.id] = { ...answer, at: new Date().toISOString() }
-      return answer
     }
+    return fallback
   }
 
   private failed(id: string) {
     const failures = this.activity(id).failures
     this.note(id, { failures: { count: (failures?.count ?? 0) + 1, at: new Date().toISOString() } })
+  }
+
+  private async collectAttachableFiles(recipientId: string, place: Place, attempt: { desires?: Record<string, unknown>[]; desire?: Record<string, unknown> }) {
+    const found = new Map<string, CandidateFile>()
+    const configuredRoot = this.host.load<{ creation_directory?: string }>('mind-config.json', {}).creation_directory?.trim()
+    const rawRoot = configuredRoot || join(this.host.config.dataDir, 'KIN', 'creations')
+    let creationRoot: string | undefined
+    try { if (existsSync(rawRoot)) creationRoot = realpathSync(rawRoot) } catch {}
+    // P1-06: Only count parts whose individual receipt is `accepted`, matched by canonical path (never bare basename!).
+    const sentPaths = new Set<string>()
+    for (const row of this.deliveries.list()) {
+      if (row.recipient !== recipientId || row.erased) continue
+      row.parts.forEach((part, idx) => {
+        if (row.sent[idx]?.state !== 'accepted') return
+        if ('file' in part && !part.stickerId) {
+          sentPaths.add(part.file)
+          const media = this.deliveries.mediaFor?.(row.id, idx)
+          if (media?.originPath) sentPaths.add(media.originPath)
+        }
+      })
+    }
+    const addCandidate = (rawPath: string, meta: { name?: string; title?: string; finishedAt?: string; sourceIds?: string[]; explicit?: boolean }) => {
+      if (found.size >= 6 || !rawPath || rawPath.includes('.kin-sensitive')) return
+      const sourceIds = [...new Set((meta.sourceIds ?? []).filter((id): id is string => typeof id === 'string' && Boolean(id)))]
+      if (sourceIds.length && this.deliveries.erased(sourceIds)) return
+      let realPath: string
+      try {
+        realPath = validateSendFile(rawPath, this.host.config.dataDir)
+      } catch {
+        return
+      }
+      if (creationRoot && !meta.explicit && realPath !== creationRoot && !realPath.startsWith(creationRoot + sep)) return
+      const name = meta.name?.trim() || basename(realPath)
+      if (!meta.explicit && HELPER_SCRIPT_RE.test(name)) return
+      if (!meta.explicit && sentPaths.has(realPath)) return
+      const ext = extname(realPath).toLowerCase()
+      const kind: AttachableFile['kind'] = IMAGE_EXT_RE.test(ext) ? 'image' : VIDEO_EXT_RE.test(ext) ? 'video' : 'file'
+      if (place.channel === 'wechat' && kind !== 'image') return
+      try {
+        const st = statSync(realPath)
+        if (!st.isFile() || st.size === 0) return
+        if (place.channel === 'app' && !isDesktopServableFile(realPath, st.size)) return
+      } catch {
+        return
+      }
+      if (!found.has(realPath)) {
+        found.set(realPath, {
+          file: {
+            path: realPath,
+            name,
+            kind,
+            ...(meta.title ? { creation_title: meta.title } : {}),
+            ...(meta.finishedAt ? { finished_at: meta.finishedAt } : {}),
+          },
+          sourceIds,
+        })
+      }
+    }
+    for (const wish of (attempt.desires ?? [attempt.desire]).filter(Boolean)) {
+      const arts = Array.isArray(wish!.delivery_artifacts) ? wish!.delivery_artifacts as Record<string, unknown>[] : []
+      for (const art of arts) {
+        if (typeof art?.path !== 'string' || art.sensitive === true) continue
+        const sids = [
+          ...(Array.isArray(art.source_ids) ? art.source_ids.filter((x): x is string => typeof x === 'string') : []),
+          ...(typeof art.artifact_source_id === 'string' ? [art.artifact_source_id] : []),
+        ]
+        addCandidate(art.path, { name: typeof art.name === 'string' ? art.name : undefined, title: typeof wish!.topic === 'string' ? wish!.topic : undefined, sourceIds: sids, explicit: true })
+      }
+    }
+    const creationsRes = await this.host.mind.call<{ creations?: Array<{
+      id?: string; title?: string; finished_at?: string; source_ids?: string[]
+      artifacts?: Array<{ path?: string; abs_path?: string; name?: string; source_ids?: string[] }>
+    }> }>('creations', { limit: 8, include_provenance: true }).catch(() => undefined)
+    const now = Date.now()
+    for (const item of creationsRes?.creations ?? []) {
+      const finishedMs = item.finished_at ? Date.parse(item.finished_at) : NaN
+      if (Number.isFinite(finishedMs) && now - finishedMs > CREATION_SHARE_WINDOW_MS) continue
+      const itemSources = Array.isArray(item.source_ids) ? item.source_ids : []
+      const sorted = [...(item.artifacts ?? [])].sort((a, b) => Number(IMAGE_EXT_RE.test(b.name ?? '')) - Number(IMAGE_EXT_RE.test(a.name ?? '')))
+      let perCreation = 0
+      for (const art of sorted) {
+        if (perCreation >= 2 || found.size >= 6) break
+        const candidatePath = art.abs_path || (creationRoot && art.path ? join(creationRoot, art.path) : '')
+        if (!candidatePath) continue
+        const before = found.size
+        addCandidate(candidatePath, {
+          name: art.name,
+          title: item.title,
+          finishedAt: item.finished_at,
+          sourceIds: [...itemSources, ...(art.source_ids ?? [])],
+        })
+        if (found.size > before) perCreation++
+      }
+    }
+    return found
   }
 
   private who(target: Person | Group) {
@@ -343,6 +638,6 @@ export class Reaching {
 /** The ready wishes a claim offers her, as a draft reads them. */
 function offered(attempt: { desires?: Record<string, unknown>[]; desire?: Record<string, unknown> }) {
   return (attempt.desires ?? [attempt.desire]).filter(Boolean).map((wish) => Object.fromEntries(
-    ['id', 'topic', 'content', 'completion', 'strength', 'expires_at', 'exploration_id', 'activity_ref'].flatMap((key) => (wish![key] !== undefined ? [[key, wish![key]]] : [])),
+    ['id', 'topic', 'content', 'completion', 'strength', 'expires_at', 'exploration_id', 'activity_ref', 'delivery_artifacts'].flatMap((key) => (wish![key] !== undefined ? [[key, wish![key]]] : [])),
   ))
 }

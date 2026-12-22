@@ -260,7 +260,7 @@ function standingKey(block: string): string {
   if (/^平时和.+的相处习惯：/.test(first)) return 'conversation-habits'
   if (first.startsWith('你眼中的自己：')) return 'self-traits:established'
   if (first.startsWith('最近刚冒头的小倾向：')) return 'self-traits:candidate'
-  if (first.startsWith('小光提醒过你的：')) return 'trait-corrections'
+  if (/^.{1,64}提醒过你的：/.test(first)) return 'trait-corrections'
   if (first.startsWith('你想这样在场：')) return 'expression'
   const colon = first.indexOf('：')
   return colon > 0 && colon <= 24 ? first.slice(0, colon) : first
@@ -347,7 +347,7 @@ export function extractLegacyContextHints(blockText: string): {
     } else if (line.startsWith('你眼中的自己：') || line.startsWith('最近刚冒头的小倾向：')) {
       standingBlocks.push(line)
       mode = 'bullets'
-    } else if (/^平时和.+的相处习惯：/.test(line) || line.startsWith('小光提醒过你的：') || line.startsWith('你想这样在场：')) {
+    } else if (/^平时和.+的相处习惯：/.test(line) || /^.{1,64}提醒过你的：/.test(line) || line.startsWith('你想这样在场：')) {
       standingBlocks.push(line)
       mode = 'none'
     } else if (line === '想起来的事：' || line.startsWith('想起来的事（')) {
@@ -369,7 +369,7 @@ export function extractLegacyContextHints(blockText: string): {
 }
 
 /** Her standing state besides her mood, one logical block each: the owner's habits with her, her traits, what the owner set right. 你 is Kin. */
-function standingBlocks(items: ContextItem[], affect: Affect | undefined): StandingBlock[] {
+function standingBlocks(items: ContextItem[], affect: Affect | undefined, ownerLabel: string): StandingBlock[] {
   const push = (item: ContextItem, lines: string[]): StandingBlock[] =>
     lines.filter(Boolean).map((text) => ({ key: standingKey(text), text, item }))
   return items.flatMap((item) => {
@@ -389,7 +389,7 @@ function standingBlocks(items: ContextItem[], affect: Affect | undefined): Stand
           exploration_min_interval_minutes ? `两次出门至少隔 ${exploration_min_interval_minutes} 分钟` : '',
           ...Object.entries(rest).map(([key, entry]) => `${key}：${typeof entry === 'string' ? clean(entry) : JSON.stringify(entry)}`),
         ].filter(Boolean)
-        return push(item, habits.length ? [`平时和小光的相处习惯：${habits.join('；')}。`] : [])
+        return push(item, habits.length ? [`平时和${ownerLabel}的相处习惯：${habits.join('；')}。`] : [])
       }
       case 'self-traits': {
         const bullets = (list: unknown) => strings(list).map((line) => `- ${line}`).join('\n')
@@ -411,7 +411,7 @@ function standingBlocks(items: ContextItem[], affect: Affect | undefined): Stand
           if (!quote && reason.includes('不太像现在的我')) continue
           noted.push(quote || text)
         }
-        return push(item, noted.length ? [`小光提醒过你的：${noted.join('；')}。`] : [])
+        return push(item, noted.length ? [`${ownerLabel}提醒过你的：${noted.join('；')}。`] : [])
       }
       case 'expression':
         return push(item, !affect?.expression?.length && texts(value) ? [`你想这样在场：${texts(value)}。`] : [])
@@ -556,9 +556,10 @@ export function renderContext(answer: Answer, dimensions: Record<string, Dimensi
   const items = itemsOf(answer)
   const affect = items.find((item) => item.id === 'affect')
   const mood = affect?.text ? JSON.parse(affect.text) as Affect : undefined
-  const moodLine = answer.moment?.replaceAll('用户甲', name('person:person_a')).replaceAll('小光', name('person:person_a'))
+  const ownerLabel = name('person:person_a')
+  const moodLine = answer.moment?.replaceAll('用户甲', ownerLabel)
     || (mood ? renderAffect(mood, dimensions) : '')
-  const currentStanding = standingBlocks(items, mood)
+  const currentStanding = standingBlocks(items, mood, ownerLabel)
   const standingText = currentStanding.map((entry) => entry.text).join('\n')
   const feeling = [moodLine, standingText].filter(Boolean).join('\n')
   const { impressionText, personImpressions, emittedImpressions, emittedRestsByItem } = extractPersonImpressions(

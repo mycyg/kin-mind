@@ -15,7 +15,7 @@
 import type { ScheduleCatalogEntry, ScheduleCreateRequest } from '@deepseek-ai/dsh-schedule'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { Delivery } from './contact/deliveries.js'
-import type { People } from './contact/people.js'
+import { DEFAULT_OWNER_NAME, ownersPhraseOf, type People } from './contact/people.js'
 import {
   addDays,
   daysBetween,
@@ -132,8 +132,10 @@ export interface KinCalendar {
   removeCycle(id: string): Promise<boolean>
   /** Reconciles overdue confirmation transitions and linked reminders for all cycles. */
   syncCycles(now?: Date): Promise<void>
-  /** Idempotently applies Core background review `calendar_changes` keyed by `eventId`. */
+  /** Idempotently applies Core background review `calendar_changes` keyed by `eventId`, persisting incomplete batches. */
   applyChanges(eventId: string, changes: CalendarChange[]): Promise<{ applied: number; skipped: number; errors: string[] }>
+  /** Retries any persisted incomplete `calendar_changes` batches across primary and secondary/group reviews. */
+  retryPendingChanges?(): Promise<void>
   /** Concise calendar summary with IDs and recipient IDs for Core background reviews. */
   reviewContext(now?: Date): Promise<string>
   /** Display name of a recipient (`own`, `person:*`, `group:*`) for tools and labels. */
@@ -183,7 +185,7 @@ export interface CalendarReminder {
   /** Actual DSH schedule fire time (`at - remindBeforeMinutes`), ISO-8601 UTC. */
   fireAt: string
   text: string
-  /** Coarse backward-compatible target (`'owner'` for 小光, `'own'` otherwise). */
+  /** Coarse backward-compatible target (`'owner'` for primary owner, `'own'` otherwise). */
   target: 'own' | 'owner'
   /** Exact recipient (`'own'`, `'person:person_a'`, or another bound `person:*` / `group:*`). */
   recipient?: string
@@ -235,6 +237,8 @@ interface CalendarBook {
   reminders: CalendarReminder[]
   cycles: CycleTracker[]
   appliedEvents: string[]
+  partialEvents?: Record<string, number[]>
+  pendingBatches?: Record<string, { changes: CalendarChange[]; tries: number; lastError?: string }>
 }
 
 /** What a thing on her calendar is, in a word: her page's tags, and `agenda`. */
@@ -601,6 +605,8 @@ export function calendar(host: Host) {
     reminders: Array.isArray(rawBook.reminders) ? rawBook.reminders : [],
     cycles: Array.isArray(rawBook.cycles) ? rawBook.cycles : [],
     appliedEvents: Array.isArray(rawBook.appliedEvents) ? rawBook.appliedEvents : [],
+    ...(rawBook.partialEvents && typeof rawBook.partialEvents === 'object' ? { partialEvents: { ...rawBook.partialEvents } } : {}),
+    ...(rawBook.pendingBatches && typeof rawBook.pendingBatches === 'object' ? { pendingBatches: { ...rawBook.pendingBatches } } : {}),
   }
   const pruneHistory = () => {
     const cutoffMs = Date.now() - HISTORY_KEEP_DAYS * DAY
@@ -622,7 +628,11 @@ export function calendar(host: Host) {
     people: [{ id: OWNER_ID, name: '', proactive: true, accounts: {} }],
     groups: [],
   })
-  const ownerNameOf = (dir: People) => dir.people.find((p) => p.id === OWNER_ID)?.name.trim() || '小光'
+  const ownerNameOf = (dir: People) => (
+    dir.people.find((p) => p.id === OWNER_ID)?.name.trim()
+    || host.ctx.get?.('kin')?.nameOf?.(OWNER_ID)?.trim()
+    || DEFAULT_OWNER_NAME
+  )
   const labelOf = (recipient?: string, forModel = false, dir?: People): string => {
     if (!recipient || recipient === 'own') return forModel ? '自己' : 'Kin'
     const peopleDir = dir ?? directory()
@@ -652,7 +662,7 @@ export function calendar(host: Host) {
     }
     const lower = raw.toLowerCase()
     if (lower === 'own' || lower === 'kin' || lower === 'agent:kin' || raw === '自己' || raw === '她自己' || raw === 'Kin 自己') return 'own'
-    if (lower === 'owner' || raw === OWNER_ID || raw === '主人' || raw === '小光') return OWNER_ID
+    if (lower === 'owner' || raw === OWNER_ID) return OWNER_ID
     const dir = directory()
     const all = [...dir.people, ...dir.groups]
     const byId = all.find((entry) => entry.id === raw)
@@ -1203,18 +1213,16 @@ export function calendar(host: Host) {
   function findCycle(idOrTitle: string, recipientHint?: string): CycleTracker | undefined {
     const q = idOrTitle.trim().replace(/^cycle:/, '')
     if (!q) return undefined
-    const byId = book.cycles.find((c) => c.id === q)
-    if (byId) return byId
-    let resolvedRec: string | undefined
+    let pool = book.cycles
     if (recipientHint?.trim()) {
+      let resolvedRec: string | undefined
       try { resolvedRec = resolveRecipient({ recipient: recipientHint }, 'own') } catch {}
+      if (!resolvedRec) return undefined
+      pool = book.cycles.filter((c) => c.recipient === resolvedRec)
     }
-    const candidates = book.cycles.filter((c) => c.title === q || c.title.includes(q))
-    if (resolvedRec) {
-      const scoped = candidates.find((c) => c.recipient === resolvedRec)
-      if (scoped) return scoped
-    }
-    return candidates[0]
+    const byId = pool.find((c) => c.id === q)
+    if (byId) return byId
+    return pool.find((c) => c.title === q || c.title.includes(q))
   }
 
   async function logCycle(idOrTitle: string, date: string, recipientHint?: string): Promise<{
@@ -1413,9 +1421,17 @@ export function calendar(host: Host) {
     }
     applyingEvents.add(eventId)
     let applied = 0
+    let skipped = 0
     const errors: string[] = []
+    const prevDone = new Set<number>(Array.isArray(book.partialEvents?.[eventId]) ? book.partialEvents![eventId]! : [])
+    const doneIndices = new Set<number>(prevDone)
     try {
-      for (const change of changes) {
+      for (let index = 0; index < changes.length; index++) {
+        if (prevDone.has(index)) {
+          skipped++
+          continue
+        }
+        const change = changes[index]
         try {
           if (!change || typeof change !== 'object') throw new Error('invalid calendar change')
           if (change.kind === 'daily_plan') {
@@ -1468,7 +1484,8 @@ export function calendar(host: Host) {
             }
           } else if (change.kind === 'routine') {
             if (change.action === 'add') {
-              await routine(change.text ?? '', change.time ?? '', change.weekdays, change.recipient_person_id ?? undefined)
+              const recipient = resolveRecipient({ recipient_person_id: change.recipient_person_id, target: change.target }, 'own')
+              await routine(change.text ?? '', change.time ?? '', change.weekdays, recipient)
             } else if (change.action === 'remove') {
               if (!change.id) throw new Error('routine remove missing id')
               if (!(await unroutine(change.id))) throw new Error(`routine not found: ${change.id}`)
@@ -1501,20 +1518,69 @@ export function calendar(host: Host) {
             throw new Error(`unsupported calendar change kind: ${String((change as { kind?: unknown }).kind)}`)
           }
           applied++
+          doneIndices.add(index)
         } catch (error) {
           const message = (error as Error).message || String(error)
           errors.push(`${change?.kind ?? 'unknown'}.${change?.action ?? 'unknown'}: ${message}`)
           host.log(`calendar: applyChanges(${eventId}) item failed: ${message}`)
         }
       }
-      if (applied > 0 || errors.length === 0) {
+      if (errors.length === 0) {
         book.appliedEvents = [...book.appliedEvents, eventId].slice(-MAX_APPLIED_EVENTS)
+        if (book.partialEvents) {
+          delete book.partialEvents[eventId]
+          if (!Object.keys(book.partialEvents).length) delete book.partialEvents
+        }
+        if (book.pendingBatches) {
+          delete book.pendingBatches[eventId]
+          if (!Object.keys(book.pendingBatches).length) delete book.pendingBatches
+        }
+        keep()
+      } else {
+        if (applied > 0) {
+          const nextPartial = { ...(book.partialEvents ?? {}), [eventId]: [...doneIndices].sort((a, b) => a - b) }
+          const keys = Object.keys(nextPartial)
+          if (keys.length > 64) {
+            for (const drop of keys.slice(0, keys.length - 64)) delete nextPartial[drop]
+          }
+          book.partialEvents = nextPartial
+        }
+        // P1-12: Persist incomplete batches for all callers (primary, co-owner, contact, group) across restarts.
+        const prevTries = book.pendingBatches?.[eventId]?.tries ?? 0
+        if (prevTries + 1 < 10) {
+          const nextBatches = {
+            ...(book.pendingBatches ?? {}),
+            [eventId]: { changes, tries: prevTries + 1, lastError: errors[0] },
+          }
+          const batchKeys = Object.keys(nextBatches)
+          if (batchKeys.length > 32) {
+            for (const drop of batchKeys.slice(0, batchKeys.length - 32)) delete nextBatches[drop]
+          }
+          book.pendingBatches = nextBatches
+        } else if (book.pendingBatches) {
+          delete book.pendingBatches[eventId]
+          if (!Object.keys(book.pendingBatches).length) delete book.pendingBatches
+        }
         keep()
       }
       invalidateCalendar()
-      return { applied, skipped: 0, errors }
+      return { applied, skipped, errors }
     } finally {
       applyingEvents.delete(eventId)
+    }
+  }
+
+  async function retryPendingChanges(): Promise<void> {
+    if (!book.pendingBatches) return
+    for (const [eventId, entry] of Object.entries({ ...book.pendingBatches })) {
+      if (!entry?.changes?.length) {
+        delete book.pendingBatches?.[eventId]
+        keep()
+        continue
+      }
+      await applyChanges(eventId, entry.changes).catch((error: Error) => {
+        host.log(`calendar: retryPendingChanges(${eventId}): ${error.message}`)
+      })
     }
   }
 
@@ -1776,9 +1842,10 @@ export function calendar(host: Host) {
       .sort((a, b) => a.from.localeCompare(b.from))
       .slice(0, 15)
     if (activeMarks.length) {
+      const ownerNoteLabel = ownersPhraseOf(peopleDir)
       sections.push(
         '记着的日子（mark）：\n' + activeMarks.map((entry) => (
-          `- id=${entry.id} ${entry.from}${entry.to !== entry.from ? '~' + entry.to : ''}「${entry.text}」${entry.by === 'owner' ? '（小光记的）' : ''}`
+          `- id=${entry.id} ${entry.from}${entry.to !== entry.from ? '~' + entry.to : ''}「${entry.text}」${entry.by === 'owner' ? `（${ownerNoteLabel}记的）` : ''}`
         )).join('\n'),
       )
     }
@@ -1819,8 +1886,9 @@ export function calendar(host: Host) {
     // Model-facing: 你 is Kin. What the owner marked is named as the owner's words.
     current() {
       const today = dayKey(new Date())
+      const ownerNoteLabel = ownersPhraseOf(directory())
       const under = book.marks.filter((mark) => mark.from <= today && today <= mark.to).map((mark) => {
-        const what = mark.by === 'owner' ? `小光在日程上记着「${mark.text}」` : mark.text
+        const what = mark.by === 'owner' ? `${ownerNoteLabel}在日程上记着「${mark.text}」` : mark.text
         return what + (mark.to !== today ? `，到 ${dayWords(mark.to)}` : mark.from === today ? '，就在今天' : '，今天是最后一天')
       })
       return under.length ? `（这段日子：${under.join('；')}）` : ''
@@ -1845,15 +1913,17 @@ export function calendar(host: Host) {
     removeCycle,
     syncCycles,
     applyChanges,
+    retryPendingChanges,
     reviewContext,
     recipientLabel: (recipient?: string) => labelOf(recipient, true),
     rest: () => align(managedScheduleIds),
   } satisfies KinCalendar)
 
-  // Reconcile freeze state and cycle reminder relays on startup.
+  // Reconcile freeze state, cycle reminder relays, and persisted partial calendar retries on startup.
   void host.ready?.then?.(async () => {
     await align(managedScheduleIds).catch((error: Error) => host.log('calendar: startup freeze: ' + error.message))
     await syncCycles()
+    await retryPendingChanges()
   }).catch((error: Error) => host.log('calendar: startup: ' + error.message))
 
   host.route('/api/kin/calendar', {

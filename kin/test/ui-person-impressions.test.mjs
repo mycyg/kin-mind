@@ -518,6 +518,32 @@ describe('Person Impressions UI: People drawer, World tile & view, Settings swit
     assert.ok(bodyText.includes('近期状态'))
     assert.ok(bodyText.includes('可查：猫咪日常'))
     assert.ok(bodyText.includes('手动记住'))
+
+    // Multi-owner separation: renders 主人 / 联系人 / 群聊 sections, supports promoting/demoting, and caps owners at 3.
+    const fullText = textOf(app.tree)
+    assert.ok(fullText.includes('主人（1/3）'))
+    assert.ok(fullText.includes('联系人（2）'))
+    assert.ok(fullText.includes('群聊（1）'))
+    assert.ok(fullText.includes('你 · 主主人'))
+
+    // Promote saved contact to co-owner -> 主人（2/3）, shows 共同主人 & 改为联系人.
+    findButton(app.tree, '设为主人').props.onClick()
+    await app.flush()
+    assert.ok(textOf(app.tree).includes('主人（2/3）'))
+    assert.ok(textOf(app.tree).includes('共同主人'))
+
+    // Add a 3rd owner -> hits cap (3/3), disabling 加一位主人 and 设为主人.
+    findButton(app.tree, '加一位主人').props.onClick()
+    await app.flush()
+    assert.ok(textOf(app.tree).includes('主人（3/3）'))
+    assert.equal(findButton(app.tree, '加一位主人').props.disabled, true)
+    assert.equal(findButton(app.tree, '设为主人').props.disabled, true)
+
+    // Demote co-owner back to contact -> 2/3, re-enables 加一位主人.
+    findButton(app.tree, '改为联系人').props.onClick()
+    await app.flush()
+    assert.ok(textOf(app.tree).includes('主人（2/3）'))
+    assert.equal(findButton(app.tree, '加一位主人').props.disabled, false)
     assert.ok(bodyText.includes('2026-04-18'))
     assert.ok(bodyText.includes('有效至 2026-04-19'))
 

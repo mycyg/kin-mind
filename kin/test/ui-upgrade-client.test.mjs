@@ -541,7 +541,7 @@ test('standalone expert form survives failed passive GET, refresh preserves cust
   assert.equal(label(f.tree, '自定义模型').props.value, expert.model)
   await f.change(label(f.tree, '权限审批'), 'human-approve')
   assert.equal(btn(f.tree, '测试连通').props.disabled, false)
-  assert.equal(tags(cls(f.tree, 'kin-specialist'), 'summary').map(text)[0], 'codex-cli · legacy-model · 人工审批（每次需小光点头）')
+  assert.equal(tags(cls(f.tree, 'kin-specialist'), 'summary').map(text)[0], 'codex-cli · legacy-model · 人工审批（每次需确认）')
   await f.click('添加专家')
   const cards = classes(f.tree, 'kin-specialist')
   assert.equal(cards.length, 2)

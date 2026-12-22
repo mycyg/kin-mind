@@ -69,6 +69,19 @@ export interface Delivery {
   written?: { session: string; turn: number; step: number; known?: true }
   /** Taken back (her message was written again, or never finished): nothing of it that has not gone goes now. */
   withdrawn?: true
+  /** Contact delivery opened locally before Core confirmed `settle(state='pending')`. Must confirm before sending. */
+  pendingCore?: {
+    desire_ids?: string[]
+    shown_ids?: string[]
+    text: string
+    bubbles: string[]
+  }
+  /** Plan-required delivery artifact canonical paths that must receive accepted receipts before step completion. */
+  requiredFiles?: string[]
+  /** Model-selected sharing references (`sharing-preflight`) to settle in Core memory on accepted delivery. */
+  references?: unknown[]
+  /** Fallback Desktop retry identity matching the initial `conversations.say()` call (R3-11). */
+  directDesktop?: { sessionId: string; sayId: string }
 }
 
 const MINUTE = 60_000
@@ -90,6 +103,8 @@ export interface ManagedMedia {
   part: number
   fileId: string
   file: string
+  /** Original source path when staged by copying (host-only metadata for exact dedup). */
+  originPath?: string
   sessionId: string
   sourceIds: string[]
   revision?: string
@@ -156,7 +171,8 @@ export class Deliveries {
   /** Reserve the destination durably before making the desktop copy. A retry uses that reservation. */
   stage(id: string, part: number, sessionId: string, file: string, sources: string[], copy: boolean, generated = false) {
     const root = realpathSync(this.host.config.dataDir)
-    const rel = relative(root, realpathSync(file)).split(sep).join('/')
+    const realFile = realpathSync(file)
+    const rel = relative(root, realFile).split(sep).join('/')
     let item = this.mediaFor(id, part)
     if (!item) {
       const existing = this.media.find(row => row.file === rel && row.revision === creationRevision(file))
@@ -164,8 +180,9 @@ export class Deliveries {
       if (!managed && !copy) return
       const fileId = existing?.fileId ?? randomUUID()
       const name = basename(file).replace(/[\x00-\x1f<>:"/\\|?*]/g, '_').replace(/^\.+/, '_').slice(-96)
-      item = { id, part, fileId, file: managed ? rel : 'shared/' + fileId + '-' + name, sessionId,
-        sourceIds: [...new Set(sources)], revision: managed ? creationRevision(file) : undefined }
+      item = { id, part, fileId, file: managed ? rel : 'shared/' + fileId + '-' + name,
+        ...(!managed ? { originPath: realFile } : {}),
+        sessionId, sourceIds: [...new Set(sources)], revision: managed ? creationRevision(file) : undefined }
       this.host.save(MEDIA, [...this.media, item])
       this.media.push(item)
     }
@@ -373,7 +390,7 @@ export class Deliveries {
   }
 
   /** A delivery under its own id: made once, and the same one when asked again. Its words change only while none has gone out. */
-  open(given: Pick<Delivery, 'id' | 'kind' | 'key' | 'recipient' | 'transport' | 'to' | 'parts'> & Pick<Delivery, 'fromSession' | 'notBefore' | 'written' | 'selfRelay' | 'sourceIds' | 'sensitiveSourceIds'>): Delivery {
+  open(given: Pick<Delivery, 'id' | 'kind' | 'key' | 'recipient' | 'transport' | 'to' | 'parts'> & Pick<Delivery, 'fromSession' | 'notBefore' | 'written' | 'selfRelay' | 'sourceIds' | 'sensitiveSourceIds' | 'pendingCore' | 'requiredFiles' | 'references' | 'directDesktop'>): Delivery {
     const known = this.all[given.id]
     if (known && (known.sent.length || known.state !== 'pending')) return known
     const safe = this.protect(given.parts, given.fromSession ?? given.written?.session,
@@ -390,12 +407,27 @@ export class Deliveries {
     return this.all[given.id]!
   }
 
+  /** Withdraw and delete any un-sent staged desktop copies for `id` (e.g. stage or prepare aborted). */
+  discardMedia(id: string): void {
+    let changed = false
+    for (const item of this.media) {
+      if (item.id !== id || item.withdrawn) continue
+      item.withdrawn = true
+      changed = true
+    }
+    if (changed) {
+      this.host.save(MEDIA, this.media)
+      this.cleanup()
+    }
+  }
+
   /** Rolls back a newly opened delivery that was never settled or sent (e.g. Core settle(pending) failed). */
   discard(id: string): boolean {
     const delivery = this.all[id]
     if (!delivery || delivery.state !== 'pending' || delivery.sent.length > 0) return false
     delete this.all[id]
     this.save()
+    this.discardMedia(id)
     return true
   }
 
@@ -496,7 +528,7 @@ export class Deliveries {
   }
 
   /** Cancels a pending or unknown delivery from the owner's page and settles Core state cleanly. */
-  async cancel(id: string, reason = '已被小光手动取消'): Promise<Delivery | undefined> {
+  async cancel(id: string, reason = '已被手动取消'): Promise<Delivery | undefined> {
     const delivery = this.all[id]
     if (!delivery) return undefined
     if (delivery.state !== 'pending' && delivery.state !== 'unknown') {
@@ -530,6 +562,42 @@ export class Deliveries {
     return true
   }
 
+  /** Manual reconciliation exit for `needs-review` or `unknown` deliveries: settles Core & memory cleanly. */
+  async resolveReview(id: string, delivered: boolean): Promise<Delivery | undefined> {
+    const delivery = this.all[id]
+    if (!delivery) return
+    if (delivery.state !== 'needs-review' && delivery.state !== 'unknown') {
+      throw Object.assign(new Error('只能核对需人工确认或状态不明的投递'), { status: 400 })
+    }
+    delete delivery.pendingCore
+    delete delivery.checkAt
+    delete delivery.retryAt
+    if (delivered) {
+      for (let i = 0; i < delivery.sent.length; i++) {
+        const cur = delivery.sent[i]
+        if (cur?.state === 'unknown') {
+          delivery.sent[i] = { state: 'accepted', platformId: cur.platformId ?? `manual:${delivery.id}:${i}` }
+        }
+      }
+      delivery.state = 'accepted'
+      delivery.acceptedAt ??= new Date().toISOString()
+      delivery.reason = '已人工确认送达'
+    } else {
+      for (let i = 0; i < delivery.sent.length; i++) {
+        if (delivery.sent[i]?.state === 'unknown') {
+          delivery.sent[i] = { state: 'failed', reason: '已人工确认未送达' }
+        }
+      }
+      delivery.state = 'cancelled'
+      delivery.reason = '已人工确认未送达'
+      this.discardMedia(delivery.id)
+    }
+    delivery.remembered = false
+    this.save()
+    await this.remember(delivery)
+    return delivery
+  }
+
   /** Clears backoff timers for deliveries waiting on a transport that just reconnected. */
   clearBackoff(transport: string) {
     let changed = false
@@ -549,24 +617,33 @@ export class Deliveries {
 
   /**
    * What is due: unknown outcomes asked about again, and what waited (quiet hours, a channel that was down, a
-   * refusal) tried again. `line` takes each in its conversation's turn, behind what is already waiting to go there.
+   * refusal) tried again. Distinct conversation keys advance concurrently while preserving FIFO order per key.
    */
   async tick(may: (delivery: Delivery) => boolean, line: (key: string, work: () => Promise<unknown>) => Promise<unknown> = (_key, work) => work()) {
     const now = new Date().toISOString()
+    const byKey = new Map<string, Delivery[]>()
     for (const delivery of Object.values(this.all)) {
       if (this.preparing.has(delivery.id)) continue
-      try {
-        if (delivery.state === 'unknown' && delivery.checkAt! <= now) {
-          await line(delivery.key, async () => { if (delivery.state === 'unknown') await this.check(delivery, () => may(delivery)) })
-        } else if (delivery.state === 'pending' && !this.busy.has(delivery.id) && (!delivery.retryAt || delivery.retryAt <= now)) {
-          await line(delivery.key, () => this.send(delivery.id, () => may(delivery)))
-        } else if (delivery.state !== 'pending' && !delivery.remembered) {
-          await this.remember(delivery)
-        }
-      } catch (error) {
-        this.host.log(`contact: tick delivery ${delivery.id}: ${(error as Error).message}`)
-      }
+      const list = byKey.get(delivery.key)
+      if (list) list.push(delivery)
+      else byKey.set(delivery.key, [delivery])
     }
+    await Promise.allSettled([...byKey.values()].map(async (group) => {
+      for (const delivery of group) {
+        if (this.preparing.has(delivery.id)) continue
+        try {
+          if (delivery.state === 'unknown' && delivery.checkAt! <= now) {
+            await line(delivery.key, async () => { if (delivery.state === 'unknown') await this.check(delivery, () => may(delivery)) })
+          } else if (delivery.state === 'pending' && !this.busy.has(delivery.id) && (!delivery.retryAt || delivery.retryAt <= now)) {
+            await line(delivery.key, () => this.send(delivery.id, () => may(delivery)))
+          } else if (delivery.state !== 'pending' && !delivery.remembered) {
+            await this.remember(delivery)
+          }
+        } catch (error) {
+          this.host.log(`contact: tick delivery ${delivery.id}: ${(error as Error).message}`)
+        }
+      }
+    }))
   }
 
   /** Notes what became of a delivery outside its sending (settled with Core, cancelled before it went). */
@@ -575,10 +652,63 @@ export class Deliveries {
     this.save()
   }
 
+  private async confirmPendingCore(delivery: Delivery): Promise<'ready' | 'wait' | 'cancelled'> {
+    const pendingCore = delivery.pendingCore
+    if (!pendingCore || delivery.kind !== 'contact') return 'ready'
+    const scope = { recipient_person_id: delivery.recipient, conversation_key: delivery.key }
+    let probe: { state?: string; reason?: string; attempt_id?: string; outbound?: { id?: string } }
+    try {
+      probe = await this.host.mind.call('candidate', scope)
+    } catch {
+      return 'wait'
+    }
+    if (probe?.state === 'pending' && probe.outbound?.id === delivery.id) {
+      delete delivery.pendingCore
+      this.save()
+      return 'ready'
+    }
+    if (probe?.reason === 'contact-preference-needs-review' || probe?.reason === 'action-policy-needs-review' || probe?.reason === 'action-appraisal-pending') {
+      return 'wait'
+    }
+    const cancelAlreadySettled = async (reason?: string) => {
+      delete delivery.pendingCore
+      delivery.state = 'cancelled'
+      delivery.remembered = true
+      delivery.reason = reason ?? 'Core contact attempt is no longer active'
+      delete delivery.checkAt
+      this.discardMedia(delivery.id)
+      this.save()
+      await this.host.mind.call('share-cancel', { draft_id: delivery.id }).catch(() => {})
+      return 'cancelled' as const
+    }
+    if (probe?.state === 'drafting' && probe.attempt_id === delivery.id) {
+      try {
+        const res = await this.host.mind.call<{ state?: string; reason?: string }>('settle', {
+          attempt_id: delivery.id, state: 'pending', ...scope,
+          ...(pendingCore.desire_ids ? { desire_ids: pendingCore.desire_ids } : {}),
+          ...(pendingCore.shown_ids ? { shown_ids: pendingCore.shown_ids } : {}),
+          text: pendingCore.text,
+          outbound: { id: delivery.id, text: pendingCore.text, bubbles: pendingCore.bubbles },
+        })
+        if (res?.state === 'canceled') return cancelAlreadySettled(res.reason)
+        delete delivery.pendingCore
+        this.save()
+        return 'ready'
+      } catch {
+        return 'wait'
+      }
+    }
+    return cancelAlreadySettled('Core contact attempt is no longer active')
+  }
+
   private async run(delivery: Delivery, may: () => boolean): Promise<Delivery> {
     if (delivery.state !== 'pending') return delivery
     if (delivery.withdrawn) return this.close(delivery)
     if (delivery.notBefore && delivery.notBefore > new Date().toISOString()) return delivery
+    if (delivery.pendingCore) {
+      const confirmed = await this.confirmPendingCore(delivery)
+      if (confirmed !== 'ready') return delivery
+    }
     const transport = this.transportOf(delivery.transport)
     // Its channel is not up: nothing went out, and it waits without burning retries.
     if (!transport) return delivery

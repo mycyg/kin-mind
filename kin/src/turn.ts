@@ -53,15 +53,27 @@ export function typed(message: UserMessage, store?: AttachmentPaths): string {
   return [textOf(message), ...sent].filter(Boolean).join('\n')
 }
 
+let configuredOwnerIds = new Set<string>([OWNER])
+
+/** Sync the active owner IDs (primary + up to 2 co-owners) from People settings for `ownerSpoke()`. */
+export function setOwnerIds(ids: Iterable<string>): void {
+  const next = new Set<string>([OWNER])
+  for (const id of ids) {
+    if (typeof id === 'string' && id.startsWith('person:')) next.add(id)
+  }
+  configuredOwnerIds = next
+}
+
 /**
- * Whether the latest words of this turn are the owner's own: typed in the app, or said under the owner's own
- * account on a platform. What only the owner may decide (a helper's approval) is answered on such a turn alone.
+ * Whether the latest words of this turn are an owner's own: typed in the app, or said under any configured
+ * owner's account on a platform (primary or co-owner). What only an owner may decide (a helper's approval) is
+ * answered on such a turn alone.
  */
-export function ownerSpoke(agent: Agent): boolean {
+export function ownerSpoke(agent: Agent, owners: ReadonlySet<string> = configuredOwnerIds): boolean {
   const last = lastTurn(agent).findLast((event) => event.type === 'user/message' && spoken(event.data))
   if (last?.type !== 'user/message') return false
   const { source } = last.data
-  return source.kind === 'user' || (source.kind === 'kin-channel' && source.speaker === OWNER)
+  return source.kind === 'user' || (source.kind === 'kin-channel' && Boolean(source.speaker) && owners.has(source.speaker))
 }
 
 /** The session's latest turn, oldest event first. */

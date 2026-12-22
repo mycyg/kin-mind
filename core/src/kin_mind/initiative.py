@@ -36,6 +36,7 @@ import json
 import re
 import sqlite3
 from datetime import date, timedelta
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from .autonomy_schema import enabled
@@ -47,6 +48,8 @@ CODE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}")
 # What counts as recent for a failed exploration, and how many are shown.
 FAILED_EXPLORATION_DAYS, FAILED_EXPLORATIONS_SHOWN = 7, 5
 FAILED_RUNS = ("failed", "timed-out")
+RECENT_CREATION_DAYS, RECENT_CREATIONS_SHOWN = 7, 4
+IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
 # A contact wish unsent this long is shown here and asked about again (actions._due_reviews).
 UNSENT_CONTACT_HOURS = 24
 UNSENT_SHOWN = 6
@@ -59,10 +62,13 @@ ANNIVERSARIES_SHOWN, TOPIC_CHARS = 3, 40
 ZONE = "Asia/Singapore"
 ERASED = "[已删除]"
 # NEEDS 用户甲 OK: what a request whose facts carry anniversaries is told about them.
-ANNIVERSARY_PROMPT = ("\nautonomy_context.initiative_facts.anniversaries_today 是今天刚好满一周、一百天、一个月、三个月、半年或整年的共同时刻"
-                      "（milestone 写满了多久，比如 1-week、100-days、1-month、3-months、6-months、2-years）：moment_id 是那天小光说过的话，"
+from .companions import for_owner as _for_owner
+
+_ANNIVERSARY_PROMPT_TPL = ("\nautonomy_context.initiative_facts.anniversaries_today 是今天刚好满一周、一百天、一个月、三个月、半年或整年的共同时刻"
+                      "（milestone 写满了多久，比如 1-week、100-days、1-month、3-months、6-months、2-years）：moment_id 是那天某位认识的人说过的话（条目里的 speaker_name 会写清是谁，未标时为{owner}），"
                       "date 是那一天，topic 是当时给这件事起的标题。这只是今天日子上的巧合，不算闹钟、任务或非发不可的理由；"
                       "要不要提、什么时候怎么提，全看你此刻的心情和最近的聊天，不提也很自然。想看细节用只读记忆工具去翻 moment_id 就好。")
+ANNIVERSARY_PROMPT = _for_owner(_ANNIVERSARY_PROMPT_TPL)
 
 
 def _hours(now, value):
@@ -99,6 +105,115 @@ def unsent_contacts(conn, mind, state, at):
                           **({"share": True} if desire.get("exploration_id") else {}),
                           **({"wait_decided_by": "host"} if desire["status"] == "waiting" and host_wait(desire.get("contact_wait")) else {})})
     return sorted(found, key=lambda entry: (-entry["hours_since_made"], entry["desire_id"]))
+
+
+def recent_creations(conn, mind, at):
+    """Recently completed, verified, non-sensitive creations with who has already been shown them."""
+    if not (_table(conn, "mind_plan_runs") and _table(conn, "mind_plans")):
+        return []
+    now, scope = timestamp(at), mind.scope.key()
+    cutoff = now - timedelta(days=RECENT_CREATION_DAYS)
+    plans_by_id = {
+        row["id"]: json.loads(row["data"])
+        for row in conn.execute("SELECT id,data FROM mind_plans WHERE scope=?", (scope,)).fetchall()
+    }
+    rows = conn.execute(
+        "SELECT id,plan_id,step_id,data FROM mind_plan_runs WHERE scope=? AND actor='create' AND state='completed' "
+        "ORDER BY rowid DESC LIMIT 20",
+        (scope,),
+    ).fetchall()
+    if not rows:
+        return []
+    deliveries = []
+    if _table(conn, "mind_runtime_events"):
+        for drow in conn.execute(
+            "SELECT data FROM mind_runtime_events WHERE scope=? AND json_extract(data,'$.kind')='delivery' "
+            "AND json_extract(data,'$.state')='accepted' ORDER BY rowid DESC LIMIT 120",
+            (scope,),
+        ).fetchall():
+            ddata = json.loads(drow["data"])
+            paths = set()
+            single = str((ddata.get("artifact") or {}).get("path") or "")
+            if single:
+                paths.add(single)
+            for extra in ddata.get("artifacts") or ():
+                if isinstance(extra, dict) and extra.get("path"):
+                    paths.add(str(extra["path"]))
+                elif isinstance(extra, str) and extra:
+                    paths.add(extra)
+            deliveries.append({
+                "at": ddata.get("at") or ddata.get("occurred_at") or "",
+                "recipient": ddata.get("recipient_person_id") or recipient.person_a,
+                "text": str(ddata.get("text") or ""),
+                "artifact_paths": paths,
+            })
+    tombstoned = set()
+    if _table(conn, "tombstones"):
+        tombstoned = {row[0] for row in conn.execute("SELECT key FROM tombstones").fetchall()}
+    items = []
+    for row in rows:
+        plan = plans_by_id.get(row["plan_id"])
+        if not plan:
+            continue
+        data = json.loads(row["data"])
+        res = data.get("result") or {}
+        if res.get("verified") is not True or res.get("sensitive") is True:
+            continue
+        finished_at = data.get("finished_at") or res.get("produced_at") or data.get("started_at")
+        if not finished_at or timestamp(finished_at) < cutoff:
+            continue
+        title = str(plan.get("title") or plan.get("goal") or "").strip()
+        summary = str(res.get("summary") or "").strip()
+        if ERASED in title or ERASED in summary:
+            continue
+        sources = set(res.get("source_ids") or []) | set(res.get("runtime_source_ids") or [])
+        if res.get("source_id"):
+            sources.add(res["source_id"])
+        raw_arts = res.get("artifacts") or []
+        artifacts = []
+        erased_or_sensitive = False
+        for art in raw_arts:
+            if not isinstance(art, dict):
+                continue
+            if art.get("sensitive") is True:
+                erased_or_sensitive = True
+                break
+            path_str = str(art.get("path") or "")
+            if not path_str or ".kin-sensitive" in Path(path_str).parts:
+                erased_or_sensitive = True
+                break
+            art_sources = set(art.get("source_ids") or [])
+            if art.get("artifact_source_id"):
+                art_sources.add(art["artifact_source_id"])
+            if art_sources & tombstoned:
+                erased_or_sensitive = True
+                break
+            if (art.get("inspection") or {}).get("render_verified"):
+                continue
+            name = Path(path_str).name
+            kind = "image" if Path(path_str).suffix.lower() in IMAGE_SUFFIXES else "file"
+            artifacts.append({"name": name, "path": path_str, "kind": kind})
+        if erased_or_sensitive or (sources & tombstoned) or not artifacts:
+            continue
+        art_paths = {a["path"] for a in artifacts}
+        shared_with = sorted({
+            d["recipient"]
+            for d in deliveries
+            if (not d["at"] or timestamp(d["at"]) >= timestamp(finished_at))
+            and bool(d["artifact_paths"] & art_paths)
+        })
+        items.append({
+            "plan_id": row["plan_id"],
+            "run_id": row["id"],
+            "title": title[:80] or "手作",
+            "summary": summary[:160],
+            "finished_at": finished_at,
+            "artifacts": artifacts[:4],
+            "shared_with": shared_with,
+        })
+        if len(items) >= RECENT_CREATIONS_SHOWN:
+            break
+    return items
 
 
 def facts(mind, at=None):
@@ -141,6 +256,7 @@ def facts(mind, at=None):
         except sqlite3.OperationalError:
             creation = None
         unsent = unsent_contacts(conn, mind, state, at)
+        creations = recent_creations(conn, mind, at)
         # A letter or a sealed diary whose day came lately: the entry, never its words (sealed.py).
         from . import sealed
         opened = sealed.opened(conn, scope, at) if sealed.enabled(conn, scope) else []
@@ -154,6 +270,7 @@ def facts(mind, at=None):
         "idle_reviews_since_last_wish": idle,
         "recent_failed_explorations": failed,
         "contact_wishes_unsent_a_day": unsent[:UNSENT_SHOWN],
+        **({"recent_creations": creations} if creations else {}),
         **({"sealed_opened": opened} if opened else {}),
         # Only with the switch on: off, the facts are what they always were, key for key.
         **({"anniversaries_today": anniversaries} if anniversaries is not None else {}),
@@ -210,24 +327,29 @@ _MOMENTS_CACHE: dict[tuple, list[dict]] = {}
 _MOMENTS_CACHE_MAX = 32
 
 
-def _owner_message(ref):
-    from .companions import person_a
+def _person_message(ref):
+    from .companions import is_person, person_a
     metadata = ref.get("metadata") or {}
     if not (ref.get("authority") == "explicit" and metadata.get("role") == "user"
             and metadata.get("host_event") == "message"):
-        return False
-    speaker = metadata.get("speaker_person_id")
-    if speaker is not None and speaker != person_a:
-        return False
-    recip = metadata.get("recipient_person_id")
-    if recip is not None and recip != person_a:
-        return False
+        return None
     if metadata.get("conversation_kind") == "group":
-        return False
-    return True
+        return None
+    speaker = metadata.get("speaker_person_id")
+    recip = metadata.get("recipient_person_id")
+    if speaker is None:
+        if recip is not None and recip != person_a:
+            return recip if is_person(recip) else None
+        return person_a
+    return speaker if is_person(speaker) else None
 
 
-def _moments_signature(conn, mind, zone_name):
+def _owner_message(ref):
+    from .companions import person_a
+    return _person_message(ref) == person_a
+
+
+def _moments_signature(conn, mind, zone_name, owners):
     scope = mind.scope.key()
     affect = conn.execute(
         "SELECT COALESCE(MAX(revision),0), COUNT(*) FROM mind_events WHERE scope=? AND kind='affect'",
@@ -242,16 +364,19 @@ def _moments_signature(conn, mind, zone_name):
         (scope,),
     ).fetchone()
     db_id = str(getattr(mind.engine.db, "path", id(mind.engine.db)))
-    return (db_id, scope, zone_name, tuple(affect), tuple(srcs), tuple(recs))
+    return (db_id, scope, zone_name, tuple(owners), tuple(affect), tuple(srcs), tuple(recs))
 
 
 def moments(conn, mind):
-    """The shared moments the history holds, one per local day: {moment_id, date, topic, importance,
-    cited}. See the module docstring for the rule."""
+    """The shared moments the history holds, one per (local day, owner): {moment_id, date, topic, importance,
+    cited}. Supports all configured owners (1..MAX_OWNERS) while excluding non-owner contacts."""
     from eventmem.core.db import Conflict, Missing
+    from .companions import owner_ids as _owner_ids
     from .dialogue import configured_timezone
     zone_name = configured_timezone(mind, conn=conn)
-    sig = _moments_signature(conn, mind, zone_name)
+    owners = _owner_ids(conn, scope=mind.scope.key())
+    owner_set = set(owners)
+    sig = _moments_signature(conn, mind, zone_name, owners)
     cached = _MOMENTS_CACHE.get(sig)
     if cached is not None:
         return [dict(m, cited=list(m["cited"])) for m in cached]
@@ -275,16 +400,20 @@ def moments(conn, mind):
             continue
         if not refs or not mind._fresh(conn, refs):
             continue
-        anchors = sorted((r for r in refs if _owner_message(r)), key=lambda r: (r["occurred_at"], r["source_id"]))
+        anchors = sorted(((r, who) for r in refs if (who := _person_message(r)) and who in owner_set),
+                         key=lambda pair: (pair[0]["occurred_at"], pair[0]["source_id"]))
         if not anchors:
             continue
-        day = timestamp(anchors[0]["occurred_at"]).astimezone(zone).date()
+        anchor_ref, speaker_id = anchors[0]
+        day = timestamp(anchor_ref["occurred_at"]).astimezone(zone).date()
         importance = understanding.get("importance")
-        moment = {"moment_id": anchors[0]["source_id"], "date": day.isoformat(), "topic": topic.strip()[:TOPIC_CHARS],
-                  "importance": importance, "cited": sorted({*cited, *(r["source_id"] for r in refs)})}
-        if day not in best or importance > best[day]["importance"]:
-            best[day] = moment
-    result = [best[day] for day in sorted(best)]
+        moment = {"moment_id": anchor_ref["source_id"], "date": day.isoformat(), "topic": topic.strip()[:TOPIC_CHARS],
+                  "importance": importance, "speaker_person_id": speaker_id,
+                  "cited": sorted({*cited, *(r["source_id"] for r in refs)})}
+        bucket = (day, speaker_id)
+        if bucket not in best or importance > best[bucket]["importance"]:
+            best[bucket] = moment
+    result = [best[key] for key in sorted(best)]
     if len(_MOMENTS_CACHE) >= _MOMENTS_CACHE_MAX:
         _MOMENTS_CACHE.pop(next(iter(_MOMENTS_CACHE)))
     _MOMENTS_CACHE[sig] = [dict(m, cited=list(m["cited"])) for m in result]
@@ -300,12 +429,20 @@ def local_day(at, *, mind=None, conn=None, zone=None):
 def anniversaries_on(conn, mind, day, shared=None):
     """The anniversaries of shared moments on local `day`, oldest moment first, at most
     ANNIVERSARIES_SHOWN. `shared` is `moments(conn, mind)` when one caller asks for many days."""
+    from .companions import configured_person_name, person_a, person_name
     found = []
+    scope = mind.scope.key()
     for moment in moments(conn, mind) if shared is None else shared:
         reached = milestone(date.fromisoformat(moment["date"]), day)
         if reached and not not_raised(conn, mind, {moment["moment_id"], *moment["cited"]}):
-            found.append({"moment_id": moment["moment_id"], "date": moment["date"], "milestone": reached,
-                          "topic": moment["topic"]})
+            speaker = moment.get("speaker_person_id") or person_a
+            named = configured_person_name(conn, speaker, scope=scope)
+            entry = {"moment_id": moment["moment_id"], "date": moment["date"], "milestone": reached,
+                     "topic": moment["topic"]}
+            if speaker != person_a or named:
+                entry["speaker_person_id"] = speaker
+                entry["speaker_name"] = named or person_name(conn, speaker, scope=scope)
+            found.append(entry)
     return found[:ANNIVERSARIES_SHOWN]
 
 

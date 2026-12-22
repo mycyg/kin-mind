@@ -519,7 +519,15 @@ class WeChatArchiveStore:
         return count
 
     def search_messages(
-        self, query: str, *, conv_ids=None, start_at=None, end_at=None, sender=None, limit: int = 30
+        self,
+        query: str,
+        *,
+        conv_ids=None,
+        start_at=None,
+        end_at=None,
+        sender=None,
+        sender_is_owner: bool = False,
+        limit: int = 30,
     ) -> list[WeChatMessage]:
         clauses, values = _scope(conv_ids)
         sql = "SELECT m.* FROM wx_messages m JOIN wx_conversations c ON c.internal_id=m.conv_id "
@@ -532,7 +540,10 @@ class WeChatArchiveStore:
             values.append(" AND ".join(f'"{token}"' for token in tokens))
         _dates(clauses, values, start_at, end_at)
         if sender:
-            clauses.append("(instr(casefold(m.sender_name),casefold(?))>0 OR m.sender_person_id=?)")
+            if sender_is_owner:
+                clauses.append("(instr(casefold(m.sender_name),casefold(?))>0 OR m.sender_person_id=? OR m.is_owner=1)")
+            else:
+                clauses.append("(instr(casefold(m.sender_name),casefold(?))>0 OR m.sender_person_id=?)")
             values.extend((sender, sender))
         sql += "WHERE " + " AND ".join(clauses) + " ORDER BY " + _order(True) + " LIMIT ?"
         with self._connect() as db:

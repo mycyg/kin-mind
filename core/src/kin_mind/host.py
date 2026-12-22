@@ -433,7 +433,9 @@ def _dispatch(config, action, request):
         return sealed.seal_letter(mind, request.get("text"), request.get("unlock_at"), request.get("command_id"))
     if action == "creations":
         from . import recipient
+        from .erasure import ERASED
         limit = max(1, min(40, int(request.get("limit", 24))))
+        include_provenance = bool(request.get("include_provenance"))
         root_dir = Path(config["creation_directory"]).resolve() if config.get("creation_directory") else None
         items = []
         with engine.db.connect() as conn:
@@ -441,18 +443,54 @@ def _dispatch(config, action, request):
             has_plans = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mind_plans'").fetchone()
             if not has_runs or not has_plans:
                 return {"creations": []}
-            plan_rows = conn.execute("SELECT id,data FROM mind_plans WHERE scope=? AND " + recipient.predicate(), (mind.scope.key(),)).fetchall()
+            tombstoned = set()
+            if include_provenance and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tombstones'").fetchone():
+                tombstoned = {row[0] for row in conn.execute("SELECT key FROM tombstones").fetchall()}
+            # P1-05: When include_provenance=True (shared proactive creation candidates), match plans across
+            # the whole scope (just like initiative.recent_creations()) so co-owner/contact creations are visible.
+            plan_rows = (
+                conn.execute("SELECT id,data FROM mind_plans WHERE scope=?", (mind.scope.key(),)).fetchall()
+                if include_provenance
+                else conn.execute("SELECT id,data FROM mind_plans WHERE scope=? AND " + recipient.predicate(), (mind.scope.key(),)).fetchall()
+            )
             plans_by_id = {r["id"]: json.loads(r["data"]) for r in plan_rows}
-            run_rows = conn.execute("SELECT id,plan_id,step_id,data FROM mind_plan_runs WHERE scope=? AND actor='create' AND state='completed' ORDER BY rowid DESC LIMIT ?", (mind.scope.key(), limit * 2)).fetchall()
+            run_rows = conn.execute(
+                "SELECT id,plan_id,step_id,data FROM mind_plan_runs WHERE scope=? AND actor='create' AND state='completed' ORDER BY rowid DESC LIMIT ?",
+                (mind.scope.key(), max(limit * 4, 40)),
+            ).fetchall()
             for r in run_rows:
                 plan = plans_by_id.get(r["plan_id"])
                 if not plan:
                     continue
                 data = json.loads(r["data"])
                 res = data.get("result") or {}
+                if include_provenance:
+                    if res.get("verified") is not True or res.get("sensitive") is True:
+                        continue
+                    run_sources = set(res.get("source_ids") or []) | set(res.get("runtime_source_ids") or [])
+                    if res.get("source_id"):
+                        run_sources.add(res["source_id"])
+                    if run_sources & tombstoned:
+                        continue
                 raw_artifacts = res.get("artifacts") or []
                 artifacts = []
+                skipped_sensitive = False
                 for art in raw_artifacts:
+                    if include_provenance:
+                        if art.get("sensitive") is True or (art.get("inspection") or {}).get("render_verified"):
+                            if art.get("sensitive") is True:
+                                skipped_sensitive = True
+                            continue
+                        art_path = str(art.get("path") or "")
+                        if ".kin-sensitive" in Path(art_path).parts:
+                            skipped_sensitive = True
+                            continue
+                        art_sources = set(art.get("source_ids") or [])
+                        if art.get("artifact_source_id"):
+                            art_sources.add(art["artifact_source_id"])
+                        if art_sources & tombstoned:
+                            skipped_sensitive = True
+                            continue
                     rel = art.get("relative")
                     abs_path = art.get("path")
                     if not rel and root_dir and abs_path:
@@ -464,19 +502,39 @@ def _dispatch(config, action, request):
                         rel = Path(abs_path).name
                     if not rel:
                         continue
-                    artifacts.append({"path": rel, "name": Path(rel).name, "bytes": art.get("bytes") or 0})
+                    entry = {"path": rel, "name": Path(rel).name, "bytes": art.get("bytes") or 0}
+                    if include_provenance:
+                        entry["abs_path"] = abs_path
+                        entry["source_ids"] = sorted(
+                            set(art.get("source_ids") or [])
+                            | ({art["artifact_source_id"]} if art.get("artifact_source_id") else set())
+                        )
+                    artifacts.append(entry)
+                if include_provenance and skipped_sensitive:
+                    continue
                 if not artifacts and not res.get("summary"):
                     continue
                 step = next((s for s in plan.get("steps") or [] if s.get("id") == r["step_id"]), {})
-                items.append({
+                title = plan.get("title") or plan.get("goal") or step.get("goal") or "手作"
+                summary = res.get("summary") or ""
+                if include_provenance and (ERASED in str(title) or ERASED in str(summary)):
+                    continue
+                item = {
                     "id": r["id"],
                     "plan_id": r["plan_id"],
-                    "title": plan.get("title") or plan.get("goal") or step.get("goal") or "手作",
+                    "title": title,
                     "step_goal": step.get("goal") or "",
-                    "summary": res.get("summary") or "",
+                    "summary": summary,
                     "finished_at": data.get("finished_at") or plan.get("updated_at") or "",
                     "artifacts": artifacts,
-                })
+                }
+                if include_provenance:
+                    item["source_ids"] = sorted(
+                        set(res.get("source_ids") or [])
+                        | set(res.get("runtime_source_ids") or [])
+                        | ({res["source_id"]} if res.get("source_id") else set())
+                    )
+                items.append(item)
                 if len(items) >= limit:
                     break
         return {"creations": items}
@@ -1090,11 +1148,20 @@ def _dispatch(config, action, request):
             from . import window_notes
             if window_notes.due(mind):
                 return window_notes.run(mind, background_provider())
-            # The background lane also writes the memories of archived records (archive_memory):
-            # when it has no job of its own to run, or when they have waited an hour for it.
-            from . import archive_memory
-            if archive_memory.due(mind, waited=0 if not jobs.runnable("enrichment") else archive_memory.STARVED_SECONDS):
+            # The background lane also writes archived memories and dirty person impressions:
+            # compare real wait times so neither starves the other under backlog.
+            from . import archive_memory, person_impressions
+            has_enrichment = jobs.runnable("enrichment")
+            am_due = archive_memory.due(mind, waited=0 if not has_enrichment else archive_memory.STARVED_SECONDS) > 0
+            pi_starved = person_impressions.due(mind, waited=person_impressions.STARVED_SECONDS) > 0
+            if am_due and pi_starved:
+                if person_impressions.oldest_wait(mind) > archive_memory.oldest_wait(mind):
+                    return person_impressions.run(mind, background_provider(), limit=1)
                 return archive_memory.run(mind, background_provider())
+            if am_due:
+                return archive_memory.run(mind, background_provider())
+            if pi_starved:
+                return person_impressions.run(mind, background_provider(), limit=1)
         if not jobs.runnable("enrichment"):
             from .traits import Traits
             if Traits(mind).consolidation_due():
@@ -1120,6 +1187,9 @@ def _dispatch(config, action, request):
         from . import recipient
         unified = config.get("companion", {}).get("shared_session") is True or config.get("exploration_backend") == "dsh"
         secondary = unified and recipient.current() != recipient.person_a
+        from .plans import AutonomousPlans
+        plans = AutonomousPlans(mind)
+        unified_people = []
         if not secondary:
             if unified:
                 primary = recipient.current()
@@ -1138,16 +1208,19 @@ def _dispatch(config, action, request):
                         for (person,) in conn.execute("SELECT DISTINCT COALESCE(json_extract(data,'$.recipient_person_id'),'') FROM mind_plans WHERE scope=?", (mind.scope.key(),)).fetchall():
                             if person and person not in people:
                                 people.append(person)
+                unified_people = people
                 for person in people:
                     with recipient.target_scope(mind, person):
                         actions.crossings()
+                        plans.tick(actions)
                         if person != primary:
+                            plans.sync_wishes()
                             actions.drain(jobs)
             else:
                 actions.crossings()
-        from .plans import AutonomousPlans
-        plans = AutonomousPlans(mind)
-        plans.tick(actions)
+                plans.tick(actions)
+        else:
+            plans.tick(actions)
         if not secondary:memory.queue_idle(actions)
         if not secondary:
             # Boredom may wake that idle review early (play.py).
@@ -1170,6 +1243,11 @@ def _dispatch(config, action, request):
         open_due(mind)
         result = run() if run else None
         plans.sync_wishes()
+        for person in unified_people:
+            if person != recipient.current():
+                with recipient.target_scope(mind, person):
+                    plans.sync_wishes()
+                    actions.drain(jobs)
         if run and isinstance(result, dict) and result.get("state") == "complete":
             # After a committed assessment the retention rule runs (desire_archive): a read that
             # finds nothing to move writes nothing, and a move is one revision of its own.
@@ -1186,7 +1264,17 @@ def _dispatch(config, action, request):
         # `exploration_decision_archive` on, and one count query a minute while nothing can move.
         from .exploration_decision_archive import auto as archive_decisions
         archive_decisions(mind)
-        if cadence.status()["state"] == "ready":
+        review_computer_ok = None
+        if any(k in request for k in ("workspace_activity", "wechat_archive_enabled", "wechat_events_pulse", "computer_available")):
+            ws = request.get("workspace_activity")
+            pulse = request.get("wechat_events_pulse")
+            review_computer_ok = bool(
+                request.get("computer_available")
+                or (isinstance(ws, dict) and ws.get("roots"))
+                or request.get("wechat_archive_enabled")
+                or (isinstance(pulse, dict) and pulse.get("active_events"))
+            )
+        if cadence.status(computer_available=review_computer_ok)["state"] == "ready":
             wake = Path(config["exploration_stop_file"]).parent / "mind-exploration-request.json"
             if not wake.exists():
                 # `mind-exploration-request.tmp` was one name two reviews shared, and
@@ -1231,7 +1319,16 @@ def _dispatch(config, action, request):
         provider.native_attempt = ("daily:" + mind.clock()[:10], config["agent_version"])
         return DailyReview(mind).run(provider, config["agent_version"])
     if action == "prepare-exploration":
-        reservation = cadence.reserve(config["agent_version"])
+        prep_computer_ok = request.get("computer_available")
+        if prep_computer_ok is None and any(k in request for k in ("workspace_roots", "wechat_archive_enabled", "wechat_events_pulse")):
+            ws_roots = [str(r) for r in (request.get("workspace_roots") or ()) if str(r).strip()]
+            pulse = request.get("wechat_events_pulse")
+            prep_computer_ok = bool(
+                ws_roots
+                or request.get("wechat_archive_enabled")
+                or (isinstance(pulse, dict) and pulse.get("active_events"))
+            )
+        reservation = cadence.reserve(config["agent_version"], computer_available=prep_computer_ok)
         if reservation["state"] != "ready":
             return reservation
         from . import recipient

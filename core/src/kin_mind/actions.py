@@ -384,7 +384,7 @@ class ActionEvents:
                         },
                     )
 
-    def exploration_candidate(self):
+    def exploration_candidate(self, *, computer_available: bool | None = None):
         from datetime import timedelta
 
         from .companions import person_a
@@ -463,7 +463,13 @@ class ActionEvents:
         pause = lambda d: (d.get("exploration_retry") or {}).get("not_before")
         pausing = [pause(d) for d in choices if pause(d) and timestamp(pause(d)) > now]
         choices = [d for d in choices if not (pause(d) and timestamp(pause(d)) > now)]
+        skipped_computer = False
+        if computer_available is False:
+            skipped_computer = any(d.get("exploration_target") == "computer" for d in choices)
+            choices = [d for d in choices if d.get("exploration_target") != "computer"]
         if not choices:
+            if skipped_computer:
+                return {"state": "waiting", "reason": "computer-exploration-disabled"}
             if pausing:
                 return {"state": "waiting", "reason": "exploration-retry-pending", "next_at": min(pausing, key=timestamp)}
             return {"state": "waiting", "reason": "daily-limit-reached" if limited else "no-exploration-intent"}

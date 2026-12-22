@@ -23,7 +23,7 @@ import * as mcpBridgesPreset from './mcp-bridges/preset.js'
 import * as wechatArchivePreset from './wechat-archive/preset.js'
 import { MindError } from './mind.js'
 import { noteSources, noteText, replyNoteContext, type PrivateNote } from './reply-context.js'
-import { REPLY_INSTRUCTION } from './reply-output.js'
+import { replyInstruction } from './reply-output.js'
 import { PROVIDER } from './models.js'
 import { RECALL, extractLegacyContextHints, mergeMomentState, mergeStandingState, renderContext, stamp, when } from './render.js'
 import * as steward from './steward/preset.js'
@@ -204,7 +204,7 @@ export function apply(ctx: Context) {
   ctx.effect(() => ctx.systemPrompt.section({ name: 'kin-presence', order: ctx.systemPrompt.getSectionOrder('TOOL_SUBAGENT'), text: PRESENCE }),
     'kin presence guide')
 
-  ctx.effect(() => ctx.systemPrompt.section({ name: 'kin-reply-envelope', order: ctx.systemPrompt.getSectionOrder('STRUCTURED_OUTPUT'), text: REPLY_INSTRUCTION }), 'kin reply envelope')
+  ctx.effect(() => ctx.systemPrompt.section({ name: 'kin-reply-envelope', order: ctx.systemPrompt.getSectionOrder('STRUCTURED_OUTPUT'), text: () => replyInstruction(kin.nameOf(OWNER)) }), 'kin reply envelope')
   ctx.on('agent/request', async ({ agent, turn, step, signal }, next) => {
     const request = await next()
     kin.replyTargets.set(agent.session.id, {

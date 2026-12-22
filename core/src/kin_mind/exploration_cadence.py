@@ -15,7 +15,7 @@ class ExplorationCadence:
                 "CREATE TABLE IF NOT EXISTS mind_exploration_selections(id TEXT PRIMARY KEY,scope TEXT NOT NULL,created_at TEXT NOT NULL,next_at TEXT NOT NULL,data TEXT NOT NULL)"
             )
 
-    def status(self):
+    def status(self, *, computer_available: bool | None = None):
         from .exploration import Explorations
         # A run whose worker is provably gone no longer holds the slot (K2-09).
         Explorations(self.mind).reclaim_dead()
@@ -30,12 +30,12 @@ class ExplorationCadence:
                 ).fetchone()
             ):
                 return {"state": "waiting", "reason": "exploration-in-progress"}
-        return ActionEvents(self.mind).exploration_candidate()
+        return ActionEvents(self.mind).exploration_candidate(computer_available=computer_available)
 
-    def reserve(self, agent_version, *, reason="Curiosity selected a sourced question"):
+    def reserve(self, agent_version, *, reason="Curiosity selected a sourced question", computer_available: bool | None = None):
         if not isinstance(agent_version, str) or not 1 <= len(agent_version) <= 200:
             raise ValueError("A configuration version is required")
-        candidate = self.status()
+        candidate = self.status(computer_available=computer_available)
         if candidate["state"] != "ready":
             return candidate
         desire = candidate["desire"]

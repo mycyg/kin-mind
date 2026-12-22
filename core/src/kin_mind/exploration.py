@@ -156,7 +156,7 @@ class Findings(Model):
     actionable_work: str | None = Field(
         default=None,
         description=(
-            "可选：如果这趟探索发现了值得顺手帮小光做成完整交付物的工作线索（如审阅批注、核对表、调研简报、修订副本或实用脚本），"
+            "可选：如果这趟探索发现了值得顺手帮对方（person:person_a）做成完整交付物的工作线索（如审阅批注、核对表、调研简报、修订副本或实用脚本），"
             "简述建议交付物以及已核对的聊天或文件依据；纯玩、兴趣闲逛或无需动手时写 null。"
         ),
     )
@@ -327,8 +327,14 @@ class Explorations:
         # A run the host stopped, or one settled before this release, left its working directory
         # with the words of its brief, its answers and its checkpoints: they go now (CL6-MM-07).
         self.sweep_workdirs(directory)
+        roots = [str(r) for r in (workspace_roots or ()) if str(r).strip()]
+        has_wechat = bool(
+            wechat_archive_enabled
+            or (isinstance(wechat_events_pulse, dict) and wechat_events_pulse.get("active_events"))
+        )
+        computer_available = bool(roots or has_wechat)
         actions = ActionEvents(self.mind)
-        candidate = actions.exploration_candidate()
+        candidate = actions.exploration_candidate(computer_available=computer_available)
         if candidate["state"] != "ready":
             return candidate
         if canceled():
@@ -338,12 +344,7 @@ class Explorations:
         from .companions import person_a
         desire_person = desire.get("recipient_person_id", person_a)
         target = desire.get("exploration_target", "knowledge")
-        roots = [str(r) for r in (workspace_roots or ()) if str(r).strip()]
-        has_wechat = bool(
-            wechat_archive_enabled
-            or (isinstance(wechat_events_pulse, dict) and wechat_events_pulse.get("active_events"))
-        )
-        if target == "computer" and not roots and not has_wechat:
+        if target == "computer" and not computer_available:
             # Local computer exploration requires whitelisted workspace roots or authorized WeChat context.
             return {"state": "waiting", "reason": "computer-exploration-disabled"}
         if desire_id and desire_id != desire["id"]:

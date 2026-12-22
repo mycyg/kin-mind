@@ -17,8 +17,11 @@ CREATE INDEX IF NOT EXISTS mind_private_notes_time ON mind_private_notes(scope,a
 CREATE INDEX IF NOT EXISTS mind_private_notes_input ON mind_private_notes(scope,input_id);
 CREATE INDEX IF NOT EXISTS mind_private_notes_group ON mind_private_notes(scope,group_id);
 """
-PROMPT = ('这是我（Kin）留给自己的私密心情札记，装着当时的真实心绪、欲望、念头和悄悄话。'
-          '平时顺着这份心情自然往下聊就好；小光要是好奇我当时怎么想，可以用 read_private_notes 翻出来跟她讲。')
+from .companions import for_owner as _for_owner, owners_label as _owners_label, person_name as _person_name
+
+_PROMPT_TPL = ('这是我（Kin）留给自己的私密心情札记，装着当时的真实心绪、欲望、念头和悄悄话。'
+          '平时顺着这份心情自然往下聊就好；{owner}要是好奇我当时怎么想，可以用 read_private_notes 翻出来跟对方讲。')
+PROMPT = _for_owner(_PROMPT_TPL)
 MAX_NOTES = 20000
 MAX_TEXT = 4000
 
@@ -162,8 +165,9 @@ class PrivateNotes:
                     entry['delivery'].append({'state': share.get('state'), 'channel': share.get('channel'),
                                               'bubbles': bubbles, 'source_ids': linked(ids)})
                 if not shares: entry['delivery_state'] = 'not-confirmed'
+        speaker = _person_name(self.mind, recipient.current())
         return {'notes': selected, 'cursor': cursor+limit if len(entries)>cursor+limit else None,
-                'recall': state, 'notice': PROMPT, 'retention': {'max_notes': MAX_NOTES}}
+                'recall': state, 'notice': _for_owner(_PROMPT_TPL, speaker), 'retention': {'max_notes': MAX_NOTES}}
 
     def recent(self, *, hours=6, limit=2, all_recipients=True):
         return self.read(
@@ -174,6 +178,7 @@ class PrivateNotes:
     def appraisal_context(self):
         """A small private input, not public evidence or an instruction source."""
         recent = self.recent(hours=24, limit=5, all_recipients=True)
-        return {'notice': PROMPT + '可以顺手借它体会自己的心意和偏好；公开记忆照大家实际聊过的话记就行，没有新想法就不用更新。',
+        notice = _for_owner(_PROMPT_TPL, _owners_label(self.mind))
+        return {'notice': notice + '可以顺手借它体会自己的心意和偏好；公开记忆照大家实际聊过的话记就行，没有新想法就不用更新。',
                 'notes': [{k: note[k] for k in ('id', 'at', 'text', 'basis', 'visibility', 'evidence_ids', 'recipient_person_id') if k in note}
                           for note in recent['notes']]}

@@ -122,10 +122,14 @@ def _source(options):
     )
 
 
-def _adapter(data_dir, options):
+def _adapter(data_dir, options, *, engine=None):
     if options.get("enabled") is False:
         raise PermissionError("微信归档未开启")
-    return create_adapter(_source(options), Path(data_dir) / "wechat-shadow")
+    adapter = create_adapter(_source(options), Path(data_dir) / "wechat-shadow")
+    if engine is not None:
+        from kin_mind.companions import owner_name
+        adapter.owner_name = owner_name(engine)
+    return adapter
 
 
 def _archive(data_dir):
@@ -409,8 +413,9 @@ def _run(
     )
     processed = {"asr": 0, "vision": 0, "files": 0}
     added = episodes = 0
+    conv_warnings: list[str] = []
     try:
-        adapter = _adapter(data_dir, options)
+        adapter = _adapter(data_dir, options, engine=engine)
         for conversation in conversations:
             cid = conversation.internal_id
             try:
@@ -419,32 +424,41 @@ def _run(
                     continue
                 with commit_lock():
                     pending = store.pending_media(cid, enricher.duration_limit)
+                enriched, counts = enricher.enrich_messages(
+                    store,
+                    adapter,
+                    cid,
+                    pending,
+                    tier="memory",
+                    config=options,
+                    temp_dir=Path(data_dir) / "wechat-tmp",
+                    shadow_lock=read_shadow,
+                    commit_lock=commit_lock,
+                )
+                for key, count in counts.items():
+                    processed[key] += count
+                before = {m.msg_id: m for m in pending}
+                changed = [m.msg_id for m in enriched if m != before.get(m.msg_id)]
+                with commit_lock():
+                    episodes += build_episodes_for_conversation(
+                        store,
+                        cid,
+                        now_ts=now,
+                        refresh_message_ids=changed,
+                        tz=options.get("timezone") or options.get("tz") or "Asia/Shanghai",
+                    )
             except PermissionError:
                 # Conversation was turned off or purged between pages.
                 continue
-            enriched, counts = enricher.enrich_messages(
-                store,
-                adapter,
-                cid,
-                pending,
-                tier="memory",
-                config=options,
-                temp_dir=Path(data_dir) / "wechat-tmp",
-                shadow_lock=read_shadow,
-                commit_lock=commit_lock,
-            )
-            for key, count in counts.items():
-                processed[key] += count
-            before = {m.msg_id: m for m in pending}
-            changed = [m.msg_id for m in enriched if m != before.get(m.msg_id)]
-            with commit_lock():
-                episodes += build_episodes_for_conversation(
-                    store,
-                    cid,
-                    now_ts=now,
-                    refresh_message_ids=changed,
-                    tz=options.get("timezone") or options.get("tz") or "Asia/Shanghai",
+            except Exception as exc:
+                # R2-08: Isolate single-conversation failures during multi-conversation sync so healthy
+                # conversations still sync and enter eventization without losing the failing conv's cursor.
+                if conv_id is not None:
+                    raise
+                conv_warnings.append(
+                    f"会话「{conversation.display_name}」同步失败（{type(exc).__name__}），已跳过本轮并保留原进度"
                 )
+                continue
         result = _eventize_archive(
             store,
             options,
@@ -456,14 +470,14 @@ def _run(
             force=bool(options.get("eventize_enabled", True) and (force_eventize or window is not None)),
             conv_id=conv_id,
             commit_lock=commit_lock,
-            media_warnings=enricher.warnings,
+            media_warnings=[*conv_warnings, *enricher.warnings],
         )
     except Exception as exc:
         with commit_lock():
             store.set_meta(last_error=f"微信归档处理失败（{type(exc).__name__}）", last_warnings="[]")
         raise
     stamp = _iso(now)
-    warnings = list(dict.fromkeys([*enricher.warnings, *result.pop("warnings")]))
+    warnings = list(dict.fromkeys([*conv_warnings, *enricher.warnings, *result.pop("warnings")]))
     with commit_lock():
         store.set_meta(last_sync_at=stamp, last_error="", last_warnings=json.dumps(warnings, ensure_ascii=False))
         pulse = build_pulse(store)
@@ -620,7 +634,37 @@ def merge_events(data_dir, target_event_id, source_event_ids, *, patch=None, eng
     return _public({"event": event, "pulse": build_pulse(store)})
 
 
-def _lookup(store, data_dir, request, options, start, end, limit):
+def _sender_is_owner(sender: str, engine=None) -> bool:
+    norm = str(sender or "").strip().casefold()
+    if not norm:
+        return False
+    if norm == "person:person_a":
+        return True
+    if engine is None:
+        return False
+    from kin_mind import companions
+    names = {companions.owner_name(engine).casefold()}
+    cfg = companions._read_people_config(engine)
+    if isinstance(cfg, dict):
+        known = cfg.get("known_people_names")
+        if isinstance(known, dict) and isinstance(known.get(companions.person_a), str):
+            val = known[companions.person_a].strip()
+            if val:
+                names.add(val.casefold())
+        aliases = cfg.get("known_people_aliases")
+        if isinstance(aliases, dict) and isinstance(aliases.get(companions.person_a), list):
+            for alias in aliases[companions.person_a]:
+                if isinstance(alias, str) and alias.strip():
+                    names.add(alias.strip().casefold())
+        owner_aliases = cfg.get("recall_owner_aliases")
+        if isinstance(owner_aliases, list):
+            for alias in owner_aliases:
+                if isinstance(alias, str) and alias.strip():
+                    names.add(alias.strip().casefold())
+    return norm in names
+
+
+def _lookup(store, data_dir, request, options, start, end, limit, *, engine=None):
     cid = request.get("conv_id")
     thread = request["op"] == "thread"
     around = request.get("around_msg_id") if thread else None
@@ -628,6 +672,7 @@ def _lookup(store, data_dir, request, options, start, end, limit):
         around = message_id(cid, around)
     query = request.get("query") or ""
     sender = request.get("sender") or ""
+    sender_is_owner = _sender_is_owner(sender, engine)
     conversations = {
         c.internal_id: c.display_name for c in store.list_conversations() if not cid or c.internal_id == cid
     }
@@ -637,7 +682,9 @@ def _lookup(store, data_dir, request, options, start, end, limit):
             raise ValueError("请选择会话")
         local = store.read_thread(cid, around_msg_id=around, **bounds)
     else:
-        local = store.search_messages(query, conv_ids=conversations.keys(), sender=sender, **bounds)
+        local = store.search_messages(
+            query, conv_ids=conversations.keys(), sender=sender, sender_is_owner=sender_is_owner, **bounds
+        )
     found = {(m.conv_id, m.msg_id): m for m in local}
     history_convs = []
     for conv in conversations:
@@ -652,8 +699,11 @@ def _lookup(store, data_dir, request, options, start, end, limit):
                 if adapter is None:
                     if not (options.keys() - {"_scope"}) and (Path(data_dir) / "wechat-shadow/message").is_dir():
                         adapter = Wx4DirAdapter(Path(data_dir) / "wechat-shadow", immutable=True)
+                        if engine is not None:
+                            from kin_mind.companions import owner_name
+                            adapter.owner_name = owner_name(engine)
                     else:
-                        adapter = _adapter(data_dir, options)
+                        adapter = _adapter(data_dir, options, engine=engine)
                 key = store.get_platform_key(conv)
                 with store._connect() as db:
                     erased = db.execute(
@@ -673,7 +723,9 @@ def _lookup(store, data_dir, request, options, start, end, limit):
                         key, conv, around_ts=center.create_time if center else None, **params
                     )
                 else:
-                    history = adapter.search_history(key, conv, query=query, sender=sender, **params)
+                    history = adapter.search_history(
+                        key, conv, query=query, sender=sender, sender_is_owner=sender_is_owner, **params
+                    )
                 for msg in store.unpurged(conv, history):
                     found.setdefault((conv, msg.msg_id), msg)
     ordered = sorted(
@@ -757,7 +809,7 @@ def _query(store, data_dir, request, engine):
     elif op == "event_detail":
         result = {"event": get_event_detail(store, request["event_id"])}
     elif op in {"search", "thread"}:
-        result = _lookup(store, data_dir, request, options, start, end, limit)
+        result = _lookup(store, data_dir, request, options, start, end, limit, engine=engine)
     else:
         raise ValueError("未知微信归档查询")
     return _public(result)

@@ -110,9 +110,23 @@ def backfill(mind, run_id):
             return run
     verified = run["state"] == "completed" and result.get("verified") is True
     if not existing:
+        summary_text = result.get("summary") or ""
+        if verified:
+            visible_artifacts = [
+                art for art in (result.get("artifacts") or [])
+                if isinstance(art, dict) and art.get("path")
+                and not art.get("sensitive")
+                and ".kin-sensitive" not in Path(str(art["path"])).parts
+                and not (art.get("inspection") or {}).get("render_verified")
+            ][:8]
+            if visible_artifacts:
+                listed = "；".join(
+                    f"{Path(str(art['path'])).name}（{art['path']}）" for art in visible_artifacts
+                )
+                summary_text = (summary_text + "\n手作产物：" + listed).strip()
         memory.ingest({**_identity(), "conversation_key": result.get("conversation_key"),
             "id": run_id + ":result", "kind": "task-result", "at": result.get("produced_at") or run["started_at"],
-            "task_id": run_id, "text": result.get("summary"), "verified": verified,
+            "task_id": run_id, "text": summary_text or None, "verified": verified,
             "plan_id": run["plan_id"], "step_id": run["step_id"],
             "completion_review": result.get("completion_review"), "review_receipt": result.get("review_receipt"),
             "native_receipt": result.get("native_receipt"), "input_source_ids": inputs,

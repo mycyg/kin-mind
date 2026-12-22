@@ -19,7 +19,7 @@ import type { Host } from '../index.js'
 import { Conversations, fileOf, IMAGE_TYPES, partsOf, PLATFORMS } from './conversations.js'
 import { Deliveries, PART_WORDS, type Delivery } from './deliveries.js'
 import { look } from './look.js'
-import { EMPTY, isGroup, mutateCallnames, nameOf, OWNER, revise, type CallnameMutation, type People } from './people.js'
+import { EMPTY, isGroup, isOwner, mutateCallnames, nameOf, OWNER, ownersPhraseOf, revise, type CallnameMutation, type People } from './people.js'
 import { Reaching, type Place } from './proactive.js'
 import { asked, corePolicy, DEFAULT_RULES, quiet, quietEnds, reached, reviseRules, type Activity, type Rules } from './rules.js'
 
@@ -143,7 +143,15 @@ const SHARED_FILE_TYPES: Record<string, string> = {
   '.pdf': 'application/pdf',
   '.txt': 'text/plain; charset=utf-8',
   '.md': 'text/markdown; charset=utf-8',
+  '.html': 'text/html; charset=utf-8',
+  '.htm': 'text/html; charset=utf-8',
+  '.svg': 'image/svg+xml; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
   '.csv': 'text/csv; charset=utf-8',
+  '.tsv': 'text/tab-separated-values; charset=utf-8',
+  '.yaml': 'text/yaml; charset=utf-8',
+  '.yml': 'text/yaml; charset=utf-8',
+  '.xml': 'application/xml; charset=utf-8',
   '.zip': 'application/zip',
   '.mp4': 'video/mp4',
   '.mov': 'video/quicktime',
@@ -154,6 +162,14 @@ const SHARED_FILE_TYPES: Record<string, string> = {
   '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   '.ppt': 'application/vnd.ms-powerpoint',
   '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+}
+
+/** Whether a local file can be served via `/api/kin/media` once staged in `shared/` (matching extension + size cap). */
+export function isDesktopServableFile(filePath: string, size?: number): boolean {
+  const ext = extname(filePath).toLowerCase()
+  if (!MEDIA_TYPES[ext] && !SHARED_FILE_TYPES[ext]) return false
+  if (typeof size === 'number' && (size <= 0 || size > MAX_SEND_FILE_BYTES)) return false
+  return true
 }
 
 function safeRealpath(path: string): string | undefined {
@@ -194,10 +210,10 @@ export function serveMedia(request: Request, dataDir: string): Response {
   if (!allowedRoots.some((root) => target.startsWith(root + sep))) return mediaError('not hers to show', 403)
   const info = statSync(target)
   if (!info.isFile()) return mediaError('not hers to show', 403)
-  if (info.size > MAX_MEDIA_BYTES) return mediaError('media file too large', 413)
+  const inShared = Boolean(sharedRoot && target.startsWith(sharedRoot + sep))
+  if (info.size > (inShared ? MAX_SEND_FILE_BYTES : MAX_MEDIA_BYTES)) return mediaError('media file too large', 413)
   const ext = extname(target).toLowerCase()
   const inlineType = MEDIA_TYPES[ext]
-  const inShared = Boolean(sharedRoot && target.startsWith(sharedRoot + sep))
   const attachmentType = !inlineType && inShared ? SHARED_FILE_TYPES[ext] : undefined
   const contentType = inlineType ?? attachmentType
   if (!contentType) return mediaError('unsupported media type', 403)
@@ -319,11 +335,20 @@ export function contact(host: Host) {
     ctx.effect(() => () => { transports = undefined }, 'kin transports gone')
   })
 
+  const existingFileForPart = (delivery: Delivery, index: number) => {
+    const part = delivery.parts[index]
+    if (!part || !('file' in part) || part.stickerId) return undefined
+    const media = deliveries.mediaFor?.(delivery.id, index)
+    const candidate = media?.originPath || part.file
+    try { if (existsSync(candidate) && statSync(candidate).isFile()) return candidate } catch {}
+    try { if (existsSync(part.file) && statSync(part.file).isFile()) return part.file } catch {}
+    return undefined
+  }
   const existingFileOf = (delivery: Delivery) => {
-    for (const part of delivery.parts) {
-      if ('file' in part && !part.stickerId) {
-        try { if (existsSync(part.file) && statSync(part.file).isFile()) return part.file } catch {}
-      }
+    for (let index = 0; index < delivery.parts.length; index++) {
+      if (delivery.sent[index]?.state !== 'accepted') continue
+      const found = existingFileForPart(delivery, index)
+      if (found) return found
     }
   }
 
@@ -333,8 +358,11 @@ export function contact(host: Host) {
       deliveries.mark(delivery.id, { remembered: true })
       return
     }
-    const accepted = delivery.sent.filter((sent) => sent.state === 'accepted')
-    const ids = accepted.map((sent, index) => sent.platformId ?? `${delivery.id}:${index}`)
+    const acceptedEntries = delivery.parts.flatMap((part, index) => (
+      delivery.sent[index]?.state === 'accepted' ? [{ part, sent: delivery.sent[index]!, index }] : []
+    ))
+    const accepted = acceptedEntries.map((entry) => entry.sent)
+    const ids = acceptedEntries.map(({ sent, index }) => sent.platformId ?? `${delivery.id}:${index}`)
     const formatParts = (parts: Delivery['parts'], receipts?: Delivery['sent']) => parts.map((part, index) => {
       if ('text' in part) return part.text
       const preview = receipts?.[index]?.preview ? '，缩小的预览' : ''
@@ -342,8 +370,18 @@ export function contact(host: Host) {
       if (part.label) return `[${PART_WORDS[part.kind]}：${part.label}${preview}]`
       return `[${PART_WORDS[part.kind]}：${basename(part.file)}${preview}]`
     }).join('\n\n')
-    const words = formatParts(delivery.parts.slice(0, accepted.length), accepted)
+    const words = formatParts(acceptedEntries.map((entry) => entry.part), accepted)
+    const acceptedOriginPaths = new Set<string>()
+    for (const entry of acceptedEntries) {
+      if ('file' in entry.part && !entry.part.stickerId) {
+        acceptedOriginPaths.add(entry.part.file)
+        const media = deliveries.mediaFor?.(delivery.id, entry.index)
+        if (media?.originPath) acceptedOriginPaths.add(media.originPath)
+      }
+    }
+    const missingRequired = (delivery.requiredFiles ?? []).some((req) => !acceptedOriginPaths.has(req))
     const filePath = existingFileOf(delivery)
+    const inputSources = delivery.sourceIds?.length ? { input_source_ids: delivery.sourceIds } : {}
     const scope = { recipient_person_id: delivery.recipient, conversation_key: delivery.key }
     const told = delivery.state === 'accepted' || (delivery.state === 'needs-review' && accepted.length > 0)
     if (delivery.kind === 'contact') {
@@ -355,9 +393,13 @@ export function contact(host: Host) {
         cancelled: accepted.length ? 'accepted' : hasUnknown ? 'unconfirmed' : 'canceled',
         pending: '',
       }[delivery.state]
+      const isPartial = accepted.length < delivery.parts.length || missingRequired
       await host.mind.call('settle', {
         attempt_id: delivery.id, state, ...scope,
-        ...(state === 'accepted' ? { message_id: ids[0], message_ids: ids, partial: accepted.length < delivery.parts.length, canceled_bubbles: delivery.parts.length - accepted.length } : {}),
+        ...(state === 'accepted' ? {
+          message_id: ids[0], message_ids: ids, partial: isPartial,
+          canceled_bubbles: Math.max(delivery.parts.length - accepted.length, missingRequired ? 1 : 0),
+        } : {}),
         ...(state === 'canceled' ? { aborted_before_send: true, reason: delivery.reason ?? 'Delivery refused before sending' } : {}),
         ...(state === 'unconfirmed' ? { reason: 'Receipt requires reconciliation' } : {}),
       })
@@ -371,16 +413,33 @@ export function contact(host: Host) {
       return
     }
     if (told && delivery.kind !== 'notice') {
+      const recordAcceptedParts = async (origin: string, entries: typeof acceptedEntries) => {
+        for (let pos = 0; pos < entries.length; pos++) {
+          const entry = entries[pos]!
+          const msgId = entry.sent.platformId ?? `${delivery.id}:${entry.index}`
+          const partText = formatParts([entry.part], [entry.sent])
+          const partArtifact = existingFileForPart(delivery, entry.index)
+          const receipt = await host.mind.call('runtime-event', {
+            id: pos === 0 ? delivery.id : `${delivery.id}:part:${entry.index}`,
+            bubble_id: `${delivery.id}:${entry.index}`,
+            kind: 'delivery', at: delivery.at, text: pos === 0 ? words : partText,
+            state: 'accepted', message_id: msgId, message_ids: pos === 0 ? ids : [msgId],
+            channel: delivery.transport, delivery_id: delivery.id, origin,
+            expected_bubbles: delivery.parts.length,
+            ...(delivery.kind === 'contact' ? { draft_id: delivery.id } : {}),
+            ...(pos === 0 && delivery.references?.length ? { references: delivery.references } : {}),
+            ...(partArtifact ? { artifact: { path: partArtifact } } : {}),
+            ...(pos > 0 ? { no_appraisal: true } : {}),
+            ...inputSources, ...scope,
+          })
+          if (receipt) deliveries.rememberMedia(delivery.id, [receipt.source_id, receipt.record_id])
+        }
+      }
       if (delivery.kind === 'reply' || delivery.kind === 'reminder') {
         const at = delivery.acceptedAt ?? delivery.at
         if (at > (activity(delivery.recipient).answered ?? '')) note(delivery.recipient, { answered: at })
         if (delivery.kind === 'reply' && delivery.parts.some(part => 'file' in part)) {
-          const receipt = await host.mind.call('runtime-event', {
-            id: delivery.id, kind: 'delivery', at: delivery.at, text: words, state: 'accepted', message_id: ids[0], message_ids: ids,
-            channel: delivery.transport, delivery_id: delivery.id, origin: 'reply', expected_bubbles: delivery.parts.length,
-            ...(filePath ? { artifact: { path: filePath } } : {}), ...scope,
-          })
-          if (receipt) deliveries.rememberMedia(delivery.id, [receipt.source_id, receipt.record_id])
+          await recordAcceptedParts('reply', acceptedEntries)
         }
       }
       else {
@@ -388,22 +447,13 @@ export function contact(host: Host) {
           const change = reached(activity(delivery.recipient), delivery.id, delivery.acceptedAt ?? delivery.at)
           if (change) note(delivery.recipient, change)
         }
-        // Her words are hers in memory, and the conversation they went to knows she said them.
-        const receipt = await host.mind.call('runtime-event', {
-          id: delivery.id, kind: 'delivery', at: delivery.at, text: words, state: 'accepted', message_id: ids[0], message_ids: ids,
-          channel: delivery.transport, delivery_id: delivery.id, origin: delivery.kind, expected_bubbles: delivery.parts.length,
-          ...(filePath ? { artifact: { path: filePath } } : {}), ...scope,
-        })
-        if (receipt) deliveries.rememberMedia(delivery.id, [receipt.source_id, receipt.record_id])
+        // Her words are hers in memory (per accepted bubble/part), and the conversation they went to knows she said them.
+        await recordAcceptedParts(delivery.kind, acceptedEntries)
         // A conversation not opened in this home yet (a delivery carried over from an old one) has no session to tell.
         const session = host.conversations()[delivery.key]?.sessionId
         if (delivery.transport !== 'app' && session) {
           const note = delivery.kind === 'relay' ? '你转告给对方的话，已送达' : delivery.kind === 'chime' ? '你在群里说的话，已送达' : '你主动发给对方的消息，已送达'
-          if (delivery.kind === 'relay') {
-            deferSay(() => conversations.say(session, 'told:' + delivery.id, words, note, undefined, undefined, { delivery }), `contact: relay notice not told for ${delivery.id}`)
-          } else {
-            await conversations.say(session, 'told:' + delivery.id, words, note, undefined, undefined, { delivery })
-          }
+          deferSay(() => conversations.say(session, 'told:' + delivery.id, words, note, undefined, undefined, { delivery }), `contact: ${delivery.kind} notice not told for ${delivery.id}`)
         }
         // After a send her review looks again.
         host.heartbeat.nudge()
@@ -527,7 +577,25 @@ export function contact(host: Host) {
       const dispatchDesktop = (deliver: () => Promise<void>) => {
         const work = () => deliveries.using(item, deliver)
         if (targetSessionId !== sessionId) return work()
-        deferSay(work, `contact: ${id} not shown`)
+        // R2-06: keep same-session append async (avoid P0-01 deadlock), but fall back to a retryable Desktop Delivery on failure.
+        deferSay(async () => {
+          try {
+            await work()
+          } catch (error) {
+            if (!item?.withdrawn && !deliveries.erased([id, ...sources]) && !deliveries.get(id)) {
+              const fallbackPart: Part = {
+                ...part,
+                ...(item ? { file: host.file(item.file), label: basename(part.file) } : {}),
+              }
+              deliveries.open({
+                id, kind: relay ? 'relay' : 'reply', key, recipient: recipientId, transport: 'app',
+                to: { chat: 'app', kind: 'direct' }, parts: [fallbackPart], sourceIds: sources,
+                directDesktop: { sessionId: targetSessionId, sayId: id },
+              })
+            }
+            throw error
+          }
+        }, `contact: ${id} not shown`)
         return Promise.resolve()
       }
       if (said) {
@@ -554,7 +622,8 @@ export function contact(host: Host) {
       const text = isRenderableMedia
         ? `[${PART_WORDS[part.kind]}：${name}]`
         : `[${PART_WORDS[part.kind]}：${name}]（/api/kin/media?file=${encodeURIComponent(rel)}）`
-      const noteText = part.kind === 'image' ? '你发给小光的图片' : part.kind === 'voice' ? '你发给小光的语音' : '你发给小光的文件'
+      const recipientName = nameOf(find(recipientId))
+      const noteText = part.kind === 'image' ? `你发给${recipientName}的图片` : part.kind === 'voice' ? `你发给${recipientName}的语音` : `你发给${recipientName}的文件`
       await dispatchDesktop(async () => {
         await conversations.say(targetSessionId, id, text, noteText, media, attachment, { item, sources })
         deliveries.assertLive(item)
@@ -567,7 +636,7 @@ export function contact(host: Host) {
       })
       return '发到桌面聊天里了。'
     }
-    const selfRelay = relay && recipientId === OWNER && scope.recipient_person_id === OWNER && scope.channel !== 'own'
+    const selfRelay = relay && recipientId === scope.recipient_person_id && isOwner(recipientId, people) && scope.channel !== 'own'
     const prior = deliveries.get(id)
     const pending = prior?.state === 'pending' || prior?.state === 'unknown' ? prior : undefined
     const delivery = pending || deliveries.open({
@@ -631,8 +700,8 @@ export function contact(host: Host) {
       const from = host.ctx.get('kin')!.scopeOf(sessionId)
       if (place.key === from.conversation_key) return `你就在和${nameOf(target)}的这段对话里，直接说就好。`
       // Frozen by the owner, nothing she starts herself goes out: a turn of her own (a routine come due) reaches no one until the thaw.
-      if (host.heartbeat.frozen && from.channel === 'own') return '小光把你的后台冻结了，这会儿不往外发；等解冻以后再说。'
-      const selfRelay = target.id === OWNER && from.recipient_person_id === OWNER && from.channel !== 'own'
+      if (host.heartbeat.frozen && from.channel === 'own') return `${ownersPhraseOf(people)}把你的后台冻结了，这会儿不往外发；等解冻以后再说。`
+      const selfRelay = target.id === from.recipient_person_id && isOwner(target.id, people) && from.channel !== 'own'
       const delivery = deliveries.open({
         id: `relay:${sessionId}:${callId}`, kind: 'relay', key: place.key, recipient: target.id, transport: place.channel, to: place.address,
         parts: partsOf(text), fromSession: sessionId,
@@ -830,7 +899,18 @@ export function contact(host: Host) {
           if (!delivery) return mediaError('找不到这条投递记录', 404)
           return { ok: true, delivery }
         }
+        if (body.action === 'confirm-delivered' || body.action === 'confirm-not-delivered') {
+          const delivery = await deliveries.resolveReview(id, body.action === 'confirm-delivered')
+          if (!delivery) return mediaError('找不到这条投递记录', 404)
+          return { ok: true, delivery }
+        }
         if (body.action === 'dismiss') {
+          const existing = deliveries.get(id)
+          if (!existing) return mediaError('找不到这条投递记录', 404)
+          // R2-04: Never silently orphan a Core `unconfirmed` contact attempt on dismiss.
+          if (existing.kind === 'contact' && existing.state === 'needs-review') {
+            await deliveries.resolveReview(id, false)
+          }
           const removed = deliveries.dismiss(id)
           if (!removed) return mediaError('找不到这条投递记录', 404)
           return { ok: true, id }

@@ -61,16 +61,20 @@ LAST_ENGAGING = (
 )
 
 # NEEDS 用户甲 OK: what an idle review that carries `autonomy_context.play` is told about it.
-PROMPT = ("\nautonomy_context.play 是你眼下的兴趣和无聊度（interests 按上心程度排，bored 为 true 表示闲得想找点乐子）。"
+from .companions import for_owner as _for_owner
+
+_PROMPT_TPL = ("\nautonomy_context.play 是你眼下的兴趣和无聊度（interests 按上心程度排，bored 为 true 表示闲得想找点乐子）。"
           "你的生活首先属于你自己——别把自己活成只懂加班的打工仔。你可以按兴致自由挑方向："
-          "（1）纯为自己瞎逛找乐子或深挖上心的爱好（explore 愿望，exploration_target 写 play 或 knowledge，翻好玩的小众社区、手作、音乐、故事、漫画或奇闻，也可以用 plan_changes 排 create 步骤做点自己喜欢的小玩意，文字草图或随笔也先存成工作区文件）；"
-          "（2）惦记小光或家里人的生活近况，顺手查点有趣的小资料或拿刚冒出的念头说两句（explore / contact 愿望）；"
-          "（3）只有当你真从聊天记忆、微信脉络或文件夹里撞见能替小光搭把手的线索时，才顺手起 computer 探索或 create 计划帮她干点实事；不想动就继续窝着休息（next_move 写 rest）。"
+          "（1）纯为自己瞎逛找乐子或深挖上心的爱好（explore 愿望，exploration_target 写 play 或 knowledge，翻好玩的小众社区、手作、音乐、故事、漫画或奇闻，也可以回头翻看或试玩自己手作匣里已经做好的小玩具/小作品，或者用 plan_changes 排 create 步骤做点自己喜欢的小玩意，文字草图或随笔也先存成工作区文件）；"
+          "（2）惦记{owners}或身边联系人的生活近况，顺手查点有趣的小资料或拿刚冒出的念头说两句（explore / contact 愿望）；"
+          "（3）只有当你真从聊天记忆、微信脉络或文件夹里撞见能替{owner}搭把手的线索时，才顺手起 computer 探索或 create 计划帮她干点实事；不想动就继续窝着休息（next_move 写 rest）。"
           "没有固定的每日次数：做不做、玩还是帮忙全凭兴致，left_today 为 null 就是随便玩。")
+PROMPT = _for_owner(_PROMPT_TPL)
 # What the executor of a play run is told besides the usual exploration rules.
-PLAY_GUIDE = ("这一趟不用当严肃研究做，就纯粹当自己出门瞎逛找乐子：去看你真觉得好玩、新鲜或戳中爱好的网页、作品、故事、手作灵感或生活奇思妙想，碰到喜欢的就多逗留一会儿。"
+_PLAY_GUIDE_TPL = ("这一趟不用当严肃研究做，就纯粹当自己出门瞎逛找乐子：去看你真觉得好玩、新鲜或戳中爱好的网页、作品、故事、手作灵感或生活奇思妙想，碰到喜欢的就多逗留一会儿；也可以去自己手作匣（若下方给出了只读目录）翻看或用只读脚本试玩自己做好的小玩具和旧作。"
               "summary 就像跟自己碎碎念那样写下真实感受和好玩的地方；findings 记几样打动你的细节或脑洞，不用端着写报告、也不用强求严谨结论；"
-              "真正点开读过的网页记进 sources。碰到一两句就能逗乐小光或家里人的小火花，顺手写进 suggested_share，不用等攒出大结论。\n")
+              "真正点开读过的网页记进 sources。碰到一两句就能逗乐{owners}或身边联系人的小火花，顺手写进 suggested_share，不用等攒出大结论。\n")
+PLAY_GUIDE = _for_owner(_PLAY_GUIDE_TPL)
 # NEEDS 用户甲 OK: the migration's one model call, which only lists what is already written.
 SEED_PROMPT = ("下面是 Kin 的人设，和 Kin 自己记下的偏好。把里面写到的、Kin 喜欢或者好奇的东西列出来，每样写成几个字的短词放进 topic；"
                "来自人设的 source 写 persona，来自自己记下的偏好写 chat。只列兴趣爱好和好奇的东西，不列人、关系、身份、规则或说话方式；"

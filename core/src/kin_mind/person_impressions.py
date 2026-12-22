@@ -228,11 +228,16 @@ def _parse_people_arg(people) -> list[tuple[str, str]]:
     return out
 
 
-def _default_name(person_id: str, name_map: dict[str, str] | None = None) -> str:
+def _default_name(person_id: str, name_map: dict[str, str] | None = None, *, conn=None, scope: str | None = None) -> str:
     if name_map and name_map.get(person_id):
         return name_map[person_id]
+    from .companions import configured_person_name, DEFAULT_OWNER_NAME
+    if conn is not None:
+        configured = configured_person_name(conn, person_id, scope=scope)
+        if configured:
+            return configured
     if person_id == person_a:
-        return "小光"
+        return DEFAULT_OWNER_NAME
     return person_id.split(":", 1)[-1]
 
 
@@ -388,7 +393,7 @@ def mark_dirty(conn, scope: str, person_id: str, *, immediate: bool = False, now
         (scope, person_id),
     ).fetchone()
     if row is None:
-        data = {"dirty_version": 1}
+        data = {"dirty_version": 1, "eligible_since": now_ts}
         if immediate:
             data["urgent_dirty"] = True
             if reason:
@@ -406,6 +411,8 @@ def mark_dirty(conn, scope: str, person_id: str, *, immediate: bool = False, now
         if reason:
             data["force_reason"] = reason
         data["urgent_dirty"] = True
+        if not row["dirty"] or not isinstance(data.get("eligible_since"), (int, float)):
+            data["eligible_since"] = now_ts
         conn.execute(
             "UPDATE mind_person_impressions SET dirty=1, next_at=0.0, attempts=0, data=?"
             " WHERE scope=? AND person_id=?",
@@ -501,19 +508,57 @@ def mark_mentioned_dirty(
     return marked
 
 
-def due(mind) -> int:
-    """Count dirty persons whose refresh cooldown has elapsed; 0 when disabled or idle."""
+STARVED_SECONDS = 3600
+
+
+def _ready_since(row) -> float:
+    next_at = float(row["next_at"])
+    try:
+        data = json.loads(row["data"]) if row["data"] else {}
+    except Exception:
+        data = {}
+    eligible_since = data.get("eligible_since")
+    if isinstance(eligible_since, (int, float)):
+        return max(next_at, float(eligible_since))
+    return next_at
+
+
+def due(mind, *, waited: int = 0) -> int:
+    """Count dirty persons whose refresh cooldown has elapsed (optionally overdue by >= `waited` seconds)."""
     scope = mind.scope.key()
     with mind.engine.db.connect() as conn:
         if not is_enabled(conn, scope) or not installed(conn):
             return 0
         now_ts = _now(mind)
-        row = conn.execute(
-            "SELECT COUNT(*) FROM mind_person_impressions"
+        if waited <= 0:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM mind_person_impressions"
+                " WHERE scope=? AND dirty=1 AND next_at<=? AND attempts<?",
+                (scope, now_ts, MAX_ATTEMPTS),
+            ).fetchone()
+            return int(row[0]) if row else 0
+        cutoff = now_ts - int(waited)
+        rows = conn.execute(
+            "SELECT next_at, data FROM mind_person_impressions"
             " WHERE scope=? AND dirty=1 AND next_at<=? AND attempts<?",
             (scope, now_ts, MAX_ATTEMPTS),
-        ).fetchone()
-        return int(row[0]) if row else 0
+        ).fetchall()
+        return sum(1 for r in rows if _ready_since(r) <= cutoff)
+
+
+def oldest_wait(mind) -> float:
+    """Seconds the longest-waiting due dirty person impression has actually waited (0.0 if none)."""
+    scope = mind.scope.key()
+    with mind.engine.db.connect() as conn:
+        if not is_enabled(conn, scope) or not installed(conn):
+            return 0.0
+        now_ts = _now(mind)
+        rows = conn.execute(
+            "SELECT next_at, data FROM mind_person_impressions"
+            " WHERE scope=? AND dirty=1 AND next_at<=? AND attempts<?",
+            (scope, now_ts, MAX_ATTEMPTS),
+        ).fetchall()
+        return max((max(0.0, now_ts - _ready_since(r)) for r in rows), default=0.0)
 
 
 # --- input collection (delta or cold bootstrap, strictly bounded to ~5k tokens) -------------------
@@ -1571,7 +1616,7 @@ def run(mind, provider=None, *, person_id: str | None = None, people=None, force
     details: list[dict] = []
 
     for pid in targets:
-        res = _run_one_person(mind, provider, pid, _default_name(pid, name_map), force=force)
+        res = _run_one_person(mind, provider, pid, _default_name(pid, name_map, conn=mind, scope=scope), force=force)
         details.append(res)
         total_calls += int(res.get("model_calls") or 0)
         if res["outcome"] == "refreshed":
@@ -1714,7 +1759,7 @@ def _select_people_payload(mind, conn, *, active_recipient: str | None = None, k
             break
         effective_budget = min(p_budget, remaining_total)
         items = by_person[pid]
-        rendered = render_person(items, _default_name(pid, name_map), budget=effective_budget, today=today_str)
+        rendered = render_person(items, _default_name(pid, name_map, conn=conn, scope=scope), budget=effective_budget, today=today_str)
         if not rendered:
             continue
         remaining_total -= len(rendered)
@@ -1842,7 +1887,7 @@ def list_impressions(mind, people=None) -> dict:
                     seen.add(pid)
                     ordered_ids.append(pid)
         cards = [
-            _person_card(conn, mind, scope, pid, _default_name(pid, name_map), today_str)
+            _person_card(conn, mind, scope, pid, _default_name(pid, name_map, conn=conn, scope=scope), today_str)
             for pid in ordered_ids
         ]
     return {
@@ -1946,7 +1991,7 @@ def edit_item(
                 "UPDATE mind_person_impressions SET revision=revision+1 WHERE scope=? AND person_id=?",
                 (scope, person_id),
             )
-        card = _person_card(conn, mind, scope, person_id, name or _default_name(person_id), today_str)
+        card = _person_card(conn, mind, scope, person_id, name or _default_name(person_id, conn=conn, scope=scope), today_str)
         saved_item = next((i for i in card["items"] if i["id"] == target_id), None)
     return {"ok": True, "person": card, "item": saved_item}
 
@@ -1983,5 +2028,5 @@ def delete_item(mind, *, person_id: str, item_id: str, name: str | None = None) 
                 "UPDATE mind_person_impressions SET revision=revision+1 WHERE scope=? AND person_id=?",
                 (scope, person_id),
             )
-        card = _person_card(conn, mind, scope, person_id, name or _default_name(person_id), today_str)
+        card = _person_card(conn, mind, scope, person_id, name or _default_name(person_id, conn=conn, scope=scope), today_str)
     return {"ok": True, "person": card, "deleted_id": item_id}

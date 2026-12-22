@@ -16,7 +16,7 @@ const APPROVAL_LABELS: Record<ApprovalMode, string> = {
   yolo: '全权执行',
   auto: 'Auto（工作区自动编辑）',
   'kin-approve': 'Kin 审批（派发前由 Kin 把关）',
-  'human-approve': '人工审批（每次需小光点头）',
+  'human-approve': '人工审批（每次需确认）',
 }
 const RECOVERY = { ready: '已就绪', pending: '恢复中', conflict: '恢复冲突' }
 const LIMITS = [
@@ -531,7 +531,7 @@ export function OrchestratorSettings({ editor, draft: controlled, onDraftChange 
                 <label className="kin-swarm-wide">Kin 代理审批
                   <select aria-label="Kin 代理审批" value={data.kinApprovalPolicy ?? 'off'}
                     onChange={e => change({ kinApprovalPolicy: e.target.value as Config['kinApprovalPolicy'] })}>
-                    <option value="off">关闭（人工审批均由小光确认）</option>
+                    <option value="off">关闭（人工审批均需手动确认）</option>
                     <option value="safe-auto">常规代批，高危问我（留群聊审计记录）</option>
                     <option value="commander-full">总指挥全权代批（仍守硬边界）</option>
                   </select>

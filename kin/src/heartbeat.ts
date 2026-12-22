@@ -83,6 +83,8 @@ export class Heartbeat {
   private dailyWaitingForAppraisal = false
   private startFailures = 0
   private starting?: Promise<void>
+  /** Partial or failed calendar batches queued for bounded retry on subsequent minutes (P1-12). */
+  private readonly pendingCalendar = new Map<string, { changes: CalendarChange[]; tries: number }>()
 
   constructor(
     private readonly mind: Mind,
@@ -94,7 +96,7 @@ export class Heartbeat {
     /** Bound destinations and shared-memory agendas for the main review only. */
     private readonly reviewTargets: () => Promise<Record<string, unknown>> = async () => ({}),
     /** Apply structured `calendar_changes` returned by Core's background review idempotently. */
-    private readonly onCalendarChanges?: (eventId: string, changes: CalendarChange[]) => Promise<void>,
+    private readonly onCalendarChanges?: (eventId: string, changes: CalendarChange[]) => Promise<{ applied?: number; skipped?: number; errors?: string[] } | void>,
     /** Optional read-only local workspace activity snapshot for idle-review awareness. */
     private readonly workspaceSnapshot?: () => Record<string, unknown> | null,
     /** Optional cached read-only external bridge snapshot for idle-review awareness. */
@@ -102,6 +104,10 @@ export class Heartbeat {
     private readonly wechatPulseSnapshot?: () => Record<string, unknown> | null | Promise<Record<string, unknown> | null>,
     private readonly beforeRecover?: () => Promise<void>,
     private readonly wechatArchiveEnabled?: () => boolean,
+    /** Pending creation review manifests so startup `plan-recover` never drops `review-existing-artifacts`. */
+    private readonly pendingReviewRuns?: () => unknown[],
+    /** Retry persisted partial calendar batches across primary and secondary/group reviews. */
+    private readonly onRetryPendingCalendar?: () => Promise<void>,
   ) {}
 
   /**
@@ -120,7 +126,13 @@ export class Heartbeat {
       await this.beforeRecover?.()
       if (this.closed) return
       await this.mind.run('recover')
-      await this.mind.run('plan-recover', { workers_stopped: true })
+      const pendingReviewRuns = this.pendingReviewRuns?.()
+      await this.mind.run('plan-recover', {
+        workers_stopped: true,
+        ...(pendingReviewRuns?.length ? { pending_review_runs: pendingReviewRuns } : {}),
+      })
+      if (this.closed || this.timer) return
+      await beforeMinute?.()
     } catch (error) {
       this.note('review', { state: 'failed', reason: 'start-up recovery: ' + (error as Error).message })
       const wait = Math.min(2 ** this.startFailures++, 10) * MINUTE * this.pace
@@ -128,8 +140,7 @@ export class Heartbeat {
       throw error
     }
     if (this.closed || this.timer) return
-    await beforeMinute?.()
-    if (this.closed || this.timer) return
+    this.startFailures = 0
     if (!this.paused) this.mind.keepWorker()
     this.timer = setInterval(() => this.minute(), MINUTE * this.pace)
     this.timer.unref()
@@ -221,10 +232,44 @@ export class Heartbeat {
     this.lanes.set(lane, { round, whileReplying, everyMinutes: Math.max(1, Math.floor(everyMinutes)) })
   }
 
+  private async applyCalendarBatch(eventId: string, changes: CalendarChange[], tries = 0) {
+    if (!this.onCalendarChanges || !changes.length) return
+    try {
+      const res = await this.onCalendarChanges(eventId, changes)
+      if (res && Array.isArray(res.errors) && res.errors.length) {
+        this.log(`heartbeat calendar_changes partial errors (${eventId}): ${res.errors.join('; ')}`)
+        if (tries + 1 < 5) {
+          this.pendingCalendar.set(eventId, { changes, tries: tries + 1 })
+          if (this.pendingCalendar.size > 32) {
+            const oldest = this.pendingCalendar.keys().next().value
+            if (oldest) this.pendingCalendar.delete(oldest)
+          }
+        } else {
+          this.pendingCalendar.delete(eventId)
+        }
+      } else {
+        this.pendingCalendar.delete(eventId)
+      }
+    } catch (error) {
+      this.log(`heartbeat calendar_changes: ${(error as Error).message}`)
+      if (tries + 1 < 5) this.pendingCalendar.set(eventId, { changes, tries: tries + 1 })
+      else this.pendingCalendar.delete(eventId)
+    }
+  }
+
+  private async retryPendingCalendar() {
+    if (!this.pendingCalendar.size) return
+    for (const [eventId, entry] of [...this.pendingCalendar.entries()]) {
+      await this.applyCalendarBatch(eventId, entry.changes, entry.tries)
+    }
+  }
+
   private minute() {
     if (this.paused) return
     const tick = this.tickCount++
     this.lastMinute = new Date().toISOString()
+    if (this.pendingCalendar.size) void this.retryPendingCalendar()
+    if (this.onRetryPendingCalendar) void this.onRetryPendingCalendar().catch((error: Error) => this.log(`heartbeat retryPendingCalendar: ${error.message}`))
     // When `review` is idle it performs the single `review-due` tick and directly kicks `enrich`
     // if enrichment work is due; only poll `enrich` independently when `review` is already busy.
     const reviewBusy = this.rounds.has('review')
@@ -304,8 +349,7 @@ export class Heartbeat {
         const changes = answer.result?.calendar_changes
         if (Array.isArray(changes) && changes.length && this.onCalendarChanges) {
           const eventId = answer.result?.event_id ?? answer.id ?? `review:${new Date().toISOString()}`
-          await this.onCalendarChanges(eventId, changes)
-            .catch((error: Error) => this.log(`heartbeat calendar_changes: ${error.message}`))
+          await this.applyCalendarBatch(eventId, changes)
         }
         if (!answer.result?.already_integrated) {
           integrated = true

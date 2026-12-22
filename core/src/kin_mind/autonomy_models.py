@@ -125,11 +125,11 @@ class CalendarChange(Model):
     prior_days: StrictInt | None = Field(default=None, ge=7, le=365, description="cycle add 可选：先验周期天数（7–365，默认 28）。")
     recipient_person_id: str | None = Field(
         default=None, max_length=120,
-        description="daily_plan 或 reminder 的对象：自己填 \"own\" 或留空；给小光填 \"person:person_a\"；给其他绑定联系人或群填对应的 person:*/group:* 编号。",
+        description="daily_plan 或 reminder 的对象：自己填 \"own\" 或留空；给用户（person:person_a）填 \"person:person_a\"；给其他绑定联系人或群填对应的 person:*/group:* 编号。",
     )
     target: Literal["own", "owner"] | None = Field(
         default=None,
-        description="兼容字段：own 表示自己，owner 表示小光（person:person_a）；优先使用 recipient_person_id。",
+        description="兼容字段：own 表示自己，owner 表示 person:person_a；优先使用 recipient_person_id。",
     )
     remind_before_minutes: StrictInt | None = Field(
         default=None, ge=0, le=1440,
@@ -295,10 +295,14 @@ def validate_calendar_change(
         if any(isinstance(day, bool) or not isinstance(day, int) or not 1 <= day <= 7 for day in item.weekdays):
             raise ValueError("routine weekdays must be integers from 1 to 7")
         weekdays = sorted(set(item.weekdays)) or None
+    has_recipient = bool((item.recipient_person_id or "").strip() or (item.target or "").strip())
+    rec, tgt = _resolve_calendar_recipient(item, allowed_recipients) if has_recipient else (None, None)
     return {
         "kind": "routine",
         "action": "add",
         "text": text,
         "time": clock_time,
         **({"weekdays": weekdays} if weekdays else {}),
+        **({"recipient_person_id": rec} if rec else {}),
+        **({"target": tgt} if tgt else {}),
     }

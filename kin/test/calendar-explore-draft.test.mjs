@@ -569,8 +569,9 @@ describe('heartbeat.ts — review calendar_changes bridge', () => {
 })
 
 describe('contact/draft.ts — balanced outreach guidance & references parsing', () => {
-  it('keeps warmth with 小光 while encouraging own-life sharing, wait, and optional references', () => {
-    assert.match(draftMod.OWNER_PRIVATE_DRAFT_HINT, /小光/)
+  it('keeps warmth with configured owner while encouraging own-life sharing, wait, and optional references', () => {
+    assert.match(draftMod.OWNER_PRIVATE_DRAFT_HINT, /用户/)
+    assert.match(draftMod.ownerPrivateDraftHint('小光'), /小光/)
     assert.match(draftMod.OWNER_PRIVATE_DRAFT_HINT, /梦|作品|好玩/)
     assert.match(draftMod.OWNER_PRIVATE_DRAFT_HINT, /wait/)
     assert.match(draftMod.INSTRUCTIONS, /"references"/)
@@ -801,7 +802,7 @@ describe('channels/stickers.ts, render.ts & draft.ts sticker', () => {
 })
 
 describe('natural naming, self-traits bullets, optional private_note, and Chinese compaction sections', () => {
-  it('callOf and rosterOf use the configured owner name (小光) instead of hardcoding 主人', () => {
+  it('callOf and rosterOf use the configured owner name instead of hardcoding 主人 or 小光', () => {
     const directory = {
       people: [
         { id: 'person:person_a', name: '小光', proactive: true, accounts: {} },
@@ -810,7 +811,7 @@ describe('natural naming, self-traits bullets, optional private_note, and Chines
       groups: [{ id: 'group:home', name: '家庭群', chats: {}, chime: false }],
     }
     assert.equal(peopleMod.callOf(directory, 'person:person_a'), '小光')
-    assert.equal(peopleMod.callOf({ people: [], groups: [] }, 'person:person_a'), '小光')
+    assert.equal(peopleMod.callOf({ people: [], groups: [] }, 'person:person_a'), '用户')
     const roster = peopleMod.rosterOf(directory)
     assert.match(roster, /person:person_a：小光/)
     assert.doesNotMatch(roster, /主人/)

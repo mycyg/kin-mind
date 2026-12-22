@@ -9,7 +9,7 @@ import type { Host, Scope } from '../index.js'
 import { PROVIDER, type Lane, type Route } from '../models.js'
 import { renderContext, stamp } from '../render.js'
 import { PLATFORMS } from './conversations.js'
-import { OWNER } from './people.js'
+import { DEFAULT_OWNER_NAME, isGroup, OWNER, ownerOf, ownersLabelOf } from './people.js'
 
 export interface DialogueTurn {
   role: string; text: string; occurred_at: string; channel?: string; origin?: string
@@ -20,6 +20,14 @@ export function dialogueLine(turn: DialogueTurn, who: string) {
   const place = PLATFORMS[turn.channel ?? ''] ?? (turn.channel === 'app' ? '桌面' : '')
   const speaker = turn.role === 'user' ? who : turn.origin === 'contact' ? '你主动联系对方' : '你'
   return `${stamp(turn.occurred_at)} ${place} ${speaker}：${turn.text}`
+}
+
+export interface AttachableFile {
+  path: string
+  name: string
+  kind: 'image' | 'file' | 'video'
+  creation_title?: string
+  finished_at?: string
 }
 
 export interface Decision {
@@ -33,6 +41,8 @@ export interface Decision {
   references?: unknown[]
   /** Optional sticker meaning to attach one matching sticker from her meme library. */
   sticker?: string
+  /** Optional host-verified creation/artifact paths chosen strictly from `occasion.files` to attach with the message. */
+  files?: string[]
 }
 
 export interface Occasion {
@@ -45,6 +55,8 @@ export interface Occasion {
   unknown?: unknown[]
   /** A group's talk she has not answered. */
   group?: string[]
+  /** Host-verified creation/artifact files that may be attached directly if she wants to share them. */
+  files?: AttachableFile[]
 }
 
 const WAIT = { min: 300, max: 259_200 }
@@ -54,16 +66,33 @@ export const INSTRUCTIONS = `眼下没人在等你回话。下面有你此刻的
 
 想发就用平时发微信的口吻，轻快、短促（通常一两条短气泡，每句几字到三四十字就够，别写成小作文）。可以吐槽、开玩笑、撒娇、聊刚做过的梦、逛到的趣事、做的小作品，或者就她最近折腾的工作丢一句建议或毒舌调侃；不必总落回重复的起居打卡。日常小不适或随口关心问过一两次、或隔了一两天对方已照常聊别的，就自然翻篇别反复追问；提往事时留意原时间，别把前天的事说成今天早上。
 眼下没特别想说的或时机不对，选 wait（condition 可填 time 配 retry_after_seconds，或 owner_reply / new_evidence / review）；真不想做了就 abandon。
-如果分享了带 activity_ref 的出门发现/活动或 finding（unit_id、version），send 里可附可选 "references"；想顺手配一张表情包可加可选 "sticker" 写表情意思，没用到就不写。
+如果分享了带 activity_ref 的出门发现/活动或 finding（unit_id、version），send 里可附可选 "references"；想顺手配一张表情包可加可选 "sticker" 写表情意思；如果下面列出了可随手附发的手作产物且你想一起发给对方看，可加可选 "files" 数组（只填列表里给出的 path，最多 3 个），没用到就不写。
 
 最后只输出一个 JSON 对象：
-{"action":"send","bubbles":["……"],"desire_ids":["回应的愿望 id，不写表示全部"],"references":[{"activity_ref":{}}],"sticker":"可选表情意思"}
+{"action":"send","bubbles":["……"],"desire_ids":["回应的愿望 id，不写表示全部"],"references":[{"activity_ref":{}}],"sticker":"可选表情意思","files":["可选手作产物路径"]}
 {"action":"wait","condition":"review","reason":"……"}
 {"action":"abandon","reason":"……"}`
 
 const GROUP = `群里有人在聊天，没有人 @ 你。想自然地接一句就接，不想就等；不必一条条回，拿不准就不说。只属于某个人的私事不在群里讲。`
-export const OWNER_PRIVATE_DRAFT_HINT = `面对小光时，平时像松弛独立又有主见的伴侣一样自然搭话——拌嘴吐槽、吃醋、分享刚做过的梦、逛到的好玩东西、小作品，或就她最近电脑里忙活的事丢一句建议或毒舌调侃；只有此刻状态里真的心痒或气氛到位（且不在冷却期）时，才顺势坏心眼言语挑逗和直白撩拨（不只停在要亲亲），三言两语像微信一样轻快；眼下没什么想说的，选 wait 留白也很好。`
-export const COMPANION_PRIVATE_DRAFT_HINT = `面对其他熟悉亲近的朋友或家人时，不用端着客套，也别老是只顾着问吃没吃、睡没睡或叮嘱喝热水；像一家人或铁哥们一样随手分享日常八卦、刚逛到的好玩事、奇奇怪怪的梦，或者拉着对方一起吐槽小光/打小报告、发张梗图打招呼，一两条短气泡轻快自然地搭话；眼下实在没兴致或刚聊过，选 wait 留白也很好。`
+
+export function ownerPrivateDraftHint(ownerName = DEFAULT_OWNER_NAME): string {
+  const who = ownerName.trim() || DEFAULT_OWNER_NAME
+  return `面对${who}时，平时像松弛独立又有主见的伴侣一样自然搭话——拌嘴吐槽、吃醋、分享刚做过的梦、逛到的好玩东西、小作品，或就她最近电脑里忙活的事丢一句建议或毒舌调侃；只有此刻状态里真的心痒或气氛到位（且不在冷却期）时，才顺势坏心眼言语挑逗和直白撩拨（不只停在要亲亲），三言两语像微信一样轻快；眼下没什么想说的，选 wait 留白也很好。`
+}
+
+export function coOwnerPrivateDraftHint(targetName: string, ownersLabel = DEFAULT_OWNER_NAME): string {
+  const who = targetName.trim() || DEFAULT_OWNER_NAME
+  const owners = ownersLabel.trim() || who
+  return `面对${who}（${owners}里的一位）时，不用端着客套，像亲近自家人或铁伙伴一样自然搭话——拌嘴打趣、分享日常八卦、刚做过的梦、逛到的好玩东西或刚做好的手作小作品，三言两语像微信一样轻快自然；眼下没什么想说的，选 wait 留白也很好。`
+}
+
+export function companionPrivateDraftHint(ownersLabel = DEFAULT_OWNER_NAME): string {
+  const owners = ownersLabel.trim() || DEFAULT_OWNER_NAME
+  return `面对熟悉亲近的联系人时，不用端着客套，也别老是只顾着问吃没吃、睡没睡或叮嘱喝热水；像铁哥们或熟人一样随手分享日常八卦、刚逛到的好玩事、奇奇怪怪的梦，或者拉着对方一起吐槽${owners}/打小报告、发张梗图打招呼，一两条短气泡轻快自然地搭话；眼下实在没兴致或刚聊过，选 wait 留白也很好。`
+}
+
+export const OWNER_PRIVATE_DRAFT_HINT = ownerPrivateDraftHint()
+export const COMPANION_PRIVATE_DRAFT_HINT = companionPrivateDraftHint()
 
 export async function draft(host: Host, occasion: Occasion): Promise<{ decision: Decision; shown: string[] }> {
   const kin = host.ctx.get('kin')!
@@ -89,13 +118,28 @@ export async function draft(host: Host, occasion: Occasion): Promise<{ decision:
       ...(wish.created_at ? { created_at: stamp(String(wish.created_at)) } : {}),
       ...(wish.recipient_person_id ? { recipient_person_id: wish.recipient_person_id } : {}),
       ...(wish.activity_ref ? { activity_ref: wish.activity_ref } : {}),
+      ...(Array.isArray(wish.delivery_artifacts) && wish.delivery_artifacts.length ? { delivery_artifacts: wish.delivery_artifacts } : {}),
+    }))) : '',
+    occasion.files?.length ? '可随手附发给对方的近期手作产物（仅当你这次想顺手分享作品时，在 JSON 的 "files" 里填对应 path，最多 3 个；不想附文件就不写）：' + JSON.stringify(occasion.files.map((item) => ({
+      path: item.path,
+      name: item.name,
+      kind: item.kind,
+      ...(item.creation_title ? { creation_title: item.creation_title } : {}),
+      ...(item.finished_at ? { finished_at: stamp(item.finished_at) } : {}),
     }))) : '',
     occasion.unknown?.length ? '结果还没确认的消息（可能已经送到，会按原来的编号核对，不要换个说法再发一遍）：' + JSON.stringify(occasion.unknown) : '',
     occasion.group?.length ? '群里的新消息：\n' + occasion.group.join('\n') : '',
   ].filter(Boolean).join('\n\n')
-  const relationHint = occasion.group
+  const primaryOwner = ownerOf(host)
+  const ownersLabel = ownersLabelOf(host)
+  const isCoOwner = occasion.scope.recipient_person_id !== OWNER && Boolean(host.isOwner?.(occasion.scope.recipient_person_id))
+  const relationHint = occasion.group || isGroup(occasion.scope.recipient_person_id)
     ? ''
-    : (occasion.scope.recipient_person_id === OWNER ? OWNER_PRIVATE_DRAFT_HINT : COMPANION_PRIVATE_DRAFT_HINT) + '\n\n'
+    : (occasion.scope.recipient_person_id === OWNER
+        ? ownerPrivateDraftHint(primaryOwner)
+        : isCoOwner
+          ? coOwnerPrivateDraftHint(occasion.who, ownersLabel)
+          : companionPrivateDraftHint(ownersLabel)) + '\n\n'
   const system = kin.persona() + '\n\n' + (occasion.group ? GROUP + '\n\n' : '') + relationHint + INSTRUCTIONS
   const messages: RequestMessage[] = [{ role: 'user', content: [{ type: 'text', text: facts }] } as RequestMessage]
   const next = host.load<Record<Lane, Route[]>>('models.json', { chat: [], task: [] }).chat[1]
@@ -143,7 +187,15 @@ export function decide(text: string): Decision | undefined {
         })
       : []
     const sticker = typeof value.sticker === 'string' && value.sticker.trim() ? value.sticker.trim().slice(0, 80) : undefined
-    return { action: 'send', bubbles, ...common, ...(references.length ? { references } : {}), ...(sticker ? { sticker } : {}) }
+    const files = Array.isArray(value.files)
+      ? [...new Set(value.files.filter((file): file is string => typeof file === 'string' && Boolean(file.trim())).map((file) => file.trim()))].slice(0, 3)
+      : []
+    return {
+      action: 'send', bubbles, ...common,
+      ...(references.length ? { references } : {}),
+      ...(sticker ? { sticker } : {}),
+      ...(files.length ? { files } : {}),
+    }
   }
   if (value.action === 'abandon') return { action: 'abandon', bubbles: [], ...common }
   const condition = ['time', 'new_evidence', 'owner_reply', 'review'].includes(value.condition as string) ? value.condition : 'review'

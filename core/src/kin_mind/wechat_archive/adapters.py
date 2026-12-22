@@ -500,6 +500,7 @@ class _MessageTable:
         resources=None,
         chat_column=None,
         chat_value=None,
+        owner_name=None,
     ):
         self.db, self.table, self.shard, self.key = db, table, shard, key
         self.names, self.members, self.refs = contacts
@@ -507,6 +508,7 @@ class _MessageTable:
         self.media_dir = media_dir
         self.resources = resources
         self.chat_column, self.chat_value = chat_column, chat_value
+        self.owner_name = owner_name
         cols = _columns(db, table)
         local = _get(cols, *_LOCAL)
         if not local:
@@ -628,7 +630,8 @@ class _MessageTable:
         name = name or _display(_get(r, "sender_name", "sender_display_name", "sender_nickname", "from_name"))
         if not group and not name and (not sender or sender == self.key):
             name = self.names.get(self.key)
-        name = "小光" if owner else name or ("群成员" if group else "对方")
+        owner_label = getattr(self, "owner_name", None) or "用户"
+        name = owner_label if owner else name or ("群成员" if group else "对方")
         body = _body(
             local_type,
             _int(_get(r, "sub_type", "app_msg_type")),
@@ -749,7 +752,7 @@ class _History:
                             if msg.msg_id == expected and msg._media_locator:
                                 yield msg
 
-    def _history(self, platform_key, conv_id, query, start_ts, end_ts, sender, limit, desc):
+    def _history(self, platform_key, conv_id, query, start_ts, end_ts, sender, limit, desc, *, sender_is_owner=False):
         if limit <= 0:
             return []
         found = []
@@ -762,6 +765,7 @@ class _History:
                     msg = stream.message(row, conv_id, ts)
                     if (
                         sender
+                        and not (sender_is_owner and msg.is_owner)
                         and sender != msg.sender_person_id
                         and sender.casefold() not in msg.sender_name.casefold()
                     ):
@@ -792,9 +796,12 @@ class _History:
         start_ts: int | None = None,
         end_ts: int | None = None,
         sender: str = "",
+        sender_is_owner: bool = False,
         limit: int = 50,
     ) -> list[WeChatMessage]:
-        return self._history(platform_key, conv_id, query, start_ts, end_ts, sender, limit, True)
+        return self._history(
+            platform_key, conv_id, query, start_ts, end_ts, sender, limit, True, sender_is_owner=sender_is_owner
+        )
 
     def read_history_window(
         self,
@@ -900,6 +907,7 @@ class _Wx4SqliteReader(_History):
                         self.media_dir,
                         senders=senders,
                         resources=resources,
+                        owner_name=getattr(self, "owner_name", None),
                     )
 
     def extract_voice_blob(self, shard: str, local_id: int, server_id: str | None = None) -> bytes | None:
@@ -1010,7 +1018,15 @@ class _ExportReader(_History):
             if sessions:
                 ref = next((value for user, value, _ in self._sessions(db, layout) if user == key), key)
             yield _MessageTable(
-                db, messages, "0", key, _contacts(db), self.media_dir, chat_column=chat, chat_value=ref
+                db,
+                messages,
+                "0",
+                key,
+                _contacts(db),
+                self.media_dir,
+                chat_column=chat,
+                chat_value=ref,
+                owner_name=getattr(self, "owner_name", None),
             )
 
     def extract_voice_blob(self, shard: str, local_id: int, server_id: str | None = None) -> bytes | None:

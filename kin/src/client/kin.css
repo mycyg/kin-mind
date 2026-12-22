@@ -606,6 +606,7 @@
 /* Cards */
 .kin-card { padding: 16px 18px; }
 .kin-card-title { margin: 0 0 8px; font-size: 13px; font-weight: 600; letter-spacing: .24em; color: var(--kin-ink-2); }
+.kin-sub-title { margin: 14px 0 6px; font-size: 12px; font-weight: 600; color: var(--kin-ink-2); }
 .kin-list { list-style: none; margin: 0; padding: 0; }
 .kin .kin-list-scroll { max-height: min(360px, 50vh); overflow-y: auto; overscroll-behavior-y: contain; scrollbar-width: thin; scrollbar-color: var(--kin-ink-3) transparent; scrollbar-gutter: stable; padding-right: 10px; }
 .kin-list li { padding: 8px 0; line-height: 1.6; }

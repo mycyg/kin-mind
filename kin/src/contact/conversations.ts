@@ -27,7 +27,7 @@ import type { Address, Inbound, Part, Transport } from '../channels/transport.js
 import type { Conversation, Host } from '../index.js'
 import { isKinRef, KIN_REF_PREFIX } from '../sensitive-refs.js'
 import { PART_WORDS, type Deliveries, type Delivery, type ManagedMedia } from './deliveries.js'
-import { isGroup, nameOf, OWNER, placeOf, type People } from './people.js'
+import { isGroup, nameOf, OWNER, ownerOf, placeOf, type People } from './people.js'
 import { assertReceiptSurfaceReady, ReceiptSurfaceNotReadyError } from './session-head.js'
 
 declare module '@deepseek-ai/dsh-llm' {
@@ -79,6 +79,13 @@ interface Writing {
   out: number
 }
 
+interface PendingAttachment {
+  id: string
+  at: string
+  tries: number
+  payload: Record<string, unknown>
+}
+
 interface Inbox {
   /** Arrivals not taken in yet, as the platform gave them: a platform does not send one twice. */
   arriving: Inbound[]
@@ -90,6 +97,8 @@ interface Inbox {
   seen: string[]
   /** Who wrote to her that the owner has not placed yet, for her page. */
   strangers: (Omit<Inbound, 'text' | 'files' | 'id'>)[]
+  /** Inbound attachment `artifact-observed` events whose initial write failed and must be retried. */
+  pendingAttachments?: PendingAttachment[]
 }
 
 export class Conversations {
@@ -127,13 +136,6 @@ export class Conversations {
     for (const list of ['seen', 'strangers'] as const) this.inbox[list] ??= []
     this.forwarded = host.load<Record<string, number>>('forwarded.json', {})
     host.onForgot?.(ids => this.eraseDeleted(ids))
-    // Once her mind is up: what was waiting for its quiet when she last stopped goes, what had arrived and was
-    // not taken in is, and words that went out as she wrote and are in no message of hers are told to her.
-    const ready = host.ready.then(async () => {
-      await host.swarmRecoveryReady?.()
-      for (const key of Object.keys(this.inbox.bursts)) this.schedule(key, MENTION_MS)
-      for (const message of [...this.inbox.arriving]) this.receive(message)
-    })
     // Queue recovery ahead of a reconnect, even when forwarded.json already advanced past the reply.
     for (const delivery of deliveries().list?.() ?? []) {
       if (!delivery.id.startsWith('reply:') || delivery.erased || delivery.withdrawn) continue
@@ -142,7 +144,34 @@ export class Conversations {
       this.recovering.get(delivery.key)!.push(delivery)
     }
     for (const key of this.recovering.keys()) void this.queue(key, async () => {})
-    void ready.then(() => this.recover()).catch((error: Error) => host.log(`contact: catching up after a restart: ${error.message}`))
+    this.startCatchUp()
+  }
+
+  private startupRetry?: NodeJS.Timeout
+  private startupFailures = 0
+
+  private startCatchUp() {
+    clearTimeout(this.startupRetry)
+    this.startupRetry = undefined
+    void Promise.resolve(this.host.ready).then(async () => {
+      await this.host.swarmRecoveryReady?.()
+      if (this.closed) return
+      for (const key of Object.keys(this.inbox.bursts)) this.schedule(key, MENTION_MS)
+      for (const message of [...this.inbox.arriving]) this.receive(message)
+      await this.retryPendingAttachments()
+      await this.recover()
+      this.startupFailures = 0
+    }).catch((error: Error) => {
+      this.host.log(`contact: catching up after a restart: ${error.message}`)
+      if (!this.closed && !this.startupRetry) {
+        const wait = Math.min(2 ** this.startupFailures++, 10) * this.host.ms(60_000)
+        this.startupRetry = setTimeout(() => {
+          this.startupRetry = undefined
+          if (!this.closed) this.startCatchUp()
+        }, wait)
+        this.startupRetry.unref()
+      }
+    })
   }
 
   get pending() {
@@ -188,6 +217,80 @@ export class Conversations {
     this.timers.clear()
     this.flushAgain.clear()
     clearTimeout(this.retaking)
+    clearTimeout(this.attachmentRetry)
+    this.attachmentRetry = undefined
+    clearTimeout(this.startupRetry)
+    this.startupRetry = undefined
+  }
+
+  private attachmentRetry?: NodeJS.Timeout
+  private retryingAttachments = false
+
+  private queuePendingAttachment(id: string, at: string, payload: Record<string, unknown>) {
+    const list = (this.inbox.pendingAttachments ??= [])
+    if (!list.some((item) => item.id === id)) {
+      list.push({ id, at, tries: 0, payload })
+      if (list.length > 64) list.splice(0, list.length - 64)
+      this.save()
+    }
+    if (!this.closed && !this.attachmentRetry) {
+      this.attachmentRetry = setTimeout(() => {
+        this.attachmentRetry = undefined
+        if (!this.closed) void this.retryPendingAttachments()
+      }, this.host.ms(RETAKE_MS)).unref()
+    }
+  }
+
+  async retryPendingAttachments() {
+    if (this.retryingAttachments || !this.inbox.pendingAttachments?.length) return
+    this.retryingAttachments = true
+    try {
+      const batch = [...this.inbox.pendingAttachments]
+      const removeIds = new Set<string>()
+      let dirty = false
+      for (const item of batch) {
+        const inputSources = Array.isArray(item.payload.input_source_ids)
+          ? (item.payload.input_source_ids as string[])
+          : []
+        if (inputSources.some((sid) => this.host.model?.erased?.has(sid))) {
+          removeIds.add(item.id)
+          dirty = true
+          continue
+        }
+        const artPath = (item.payload.artifact as { path?: string } | undefined)?.path
+        if (artPath) {
+          let regular = false
+          try { regular = existsSync(artPath) && statSync(artPath).isFile() } catch {}
+          if (!regular) { removeIds.add(item.id); dirty = true; continue }
+        }
+        try {
+          await this.host.mind.call('runtime-event', item.payload)
+          removeIds.add(item.id)
+          dirty = true
+        } catch (error) {
+          item.tries++
+          dirty = true
+          this.host.log(`contact: file observation retry failed (${item.id}, attempt ${item.tries}): ${(error as Error).message}`)
+          if (item.tries >= 5 || Date.now() - Date.parse(item.at) > KEEP_ARRIVAL_MS) {
+            removeIds.add(item.id)
+          }
+        }
+      }
+      if (dirty) {
+        const live = (this.inbox.pendingAttachments ?? []).filter((entry) => !removeIds.has(entry.id))
+        if (live.length) this.inbox.pendingAttachments = live
+        else delete this.inbox.pendingAttachments
+        this.save()
+      }
+      if (this.inbox.pendingAttachments?.length && !this.closed && !this.attachmentRetry) {
+        this.attachmentRetry = setTimeout(() => {
+          this.attachmentRetry = undefined
+          if (!this.closed) void this.retryPendingAttachments()
+        }, this.host.ms(RETAKE_MS)).unref()
+      }
+    } finally {
+      this.retryingAttachments = false
+    }
   }
 
   /**
@@ -261,7 +364,7 @@ export class Conversations {
       let regular = false
       try { regular = existsSync(file.path) && statSync(file.path).isFile() } catch {}
       if (!regular) continue
-      await this.host.mind.call('runtime-event', {
+      const obsPayload: Record<string, unknown> = {
         id: `${mark}:file:${idx}`, kind: 'artifact-observed', at: message.at, session: conversation.sessionId,
         channel: message.transport, conversation_key: key, conversation_kind: group ? 'group' : 'p2p',
         recipient_person_id: recipient.id, ...(speaker ? { speaker_person_id: speaker.id, actor: speaker.id } : {}),
@@ -269,7 +372,11 @@ export class Conversations {
         artifact: { path: file.path, ...(file.name ? { name: file.name } : {}) },
         text: `${speaker ? nameOf(speaker) : message.senderName || '对方'}发来${PART_WORDS[file.kind]}${file.name ? '（' + file.name + '）' : ''}：${file.path}${message.text?.trim() ? ' — ' + message.text.trim() : ''}`,
         no_appraisal: true,
-      }).catch((error: Error) => this.host.log(`contact: file observation not recorded: ${error.message}`))
+      }
+      await this.host.mind.call('runtime-event', obsPayload).catch((error: Error) => {
+        this.host.log(`contact: file observation not recorded: ${error.message}`)
+        this.queuePendingAttachment(String(obsPayload.id), message.at, obsPayload)
+      })
     }
     this.inbox.seen = [...this.inbox.seen, mark].slice(-500)
     this.heard(recipient.id, message.at, key)
@@ -426,6 +533,7 @@ export class Conversations {
   }
 
   async sweep() {
+    await this.retryPendingAttachments()
     const sources = [...this.trackedSources(), ...this.deliveries().trackedSources?.() ?? []]
     if (!sources.length) return
     const { deleted } = await this.host.mind.call<{ deleted: string[] }>('deleted-sources', { source_ids: sources })
@@ -444,6 +552,13 @@ export class Conversations {
       held.burst = held.burst.filter(keep)
       held.backlog = held.backlog.filter(keep)
       if (!held.burst.length) this.handed.delete(key)
+    }
+    if (this.inbox.pendingAttachments?.length) {
+      this.inbox.pendingAttachments = this.inbox.pendingAttachments.filter((item) => {
+        const sids = Array.isArray(item.payload.input_source_ids) ? (item.payload.input_source_ids as string[]) : []
+        return !deleted.has(item.id) && !sids.some((sid) => deleted.has(sid))
+      })
+      if (!this.inbox.pendingAttachments.length) delete this.inbox.pendingAttachments
     }
     this.save()
   }
@@ -789,14 +904,19 @@ export class Conversations {
     close: async () => {},
     status: () => ({ state: 'connected' }),
     send: async (_to: Address, part: Part, id: string) => {
-      const { sessionId } = await this.host.conversation('app', { channel: 'app', title: '和 KIN 的聊天' })
       const split = id.lastIndexOf(':')
       const index = Number(id.slice(split + 1))
-      const delivery = this.deliveries().get?.(id.slice(0, split))
-      const item = this.deliveries().mediaFor?.(id.slice(0, split), index)
+      const deliveryId = id.slice(0, split)
+      const delivery = this.deliveries().get?.(deliveryId)
+      const item = this.deliveries().mediaFor?.(deliveryId, index)
+      const sessionId = delivery?.directDesktop?.sessionId
+        ?? (await this.host.conversation('app', { channel: 'app', title: '和 KIN 的聊天' })).sessionId
+      const sayId = delivery?.directDesktop && index === 0 ? delivery.directDesktop.sayId : id
+      const toName = this.host.ctx.get?.('kin')?.nameOf?.(delivery?.recipient ?? OWNER) ?? ownerOf(this.host)
       let text: string
-      let note = '你主动发给小光的消息'
+      let note = `你主动发给${toName}的消息`
       let media: { kind: 'image' | 'voice'; file: string } | undefined
+      let attachment: { kind: 'file' | 'video'; file: string; name: string } | undefined
       if ('text' in part) {
         // The desktop transport appends a durable kin-said message. Keep its original handle.
         const saved = delivery?.parts[index]
@@ -804,22 +924,30 @@ export class Conversations {
       } else {
         const mediaKind = part.kind === 'image' || part.kind === 'voice' ? part.kind : undefined
         const resolvedFile = resolve(part.file)
-        const allowedRoots = [resolve(this.host.file('voice')), resolve(join(this.host.file('memes'), 'originals')), resolve(this.host.file('shared'))]
-        const rel = relative(resolve(this.host.config.dataDir), resolvedFile)
-        if (mediaKind && rel && !rel.startsWith('..') && !isAbsolute(rel) && allowedRoots.some((root) => resolvedFile.startsWith(root + sep))) {
+        const sharedRoot = resolve(this.host.file('shared'))
+        const allowedRoots = [resolve(this.host.file('voice')), resolve(join(this.host.file('memes'), 'originals')), sharedRoot]
+        const rel = relative(resolve(this.host.config.dataDir), resolvedFile).split(sep).join('/')
+        const inAllowed = Boolean(rel && !rel.startsWith('..') && !isAbsolute(rel) && allowedRoots.some((root) => resolvedFile.startsWith(root + sep)))
+        const inShared = Boolean(rel && !rel.startsWith('..') && !isAbsolute(rel) && resolvedFile.startsWith(sharedRoot + sep))
+        const displayName = part.label || basename(part.file)
+        if (mediaKind && inAllowed) {
           media = { kind: mediaKind, file: rel }
           if (mediaKind === 'voice') keepVoiceFile(this.host.file('voice'), resolvedFile)
+        } else if ((part.kind === 'file' || part.kind === 'video') && inShared) {
+          attachment = { kind: part.kind, file: rel, name: displayName }
         }
         text = part.stickerId
-          ? `[表情包：${part.label || basename(part.file)}]`
-          : part.label
-            ? `[${PART_WORDS[part.kind]}：${part.label}]`
-            : `[${PART_WORDS[part.kind]}：${basename(part.file)}]`
-        if (part.stickerId) note = '你主动发给小光的表情'
-        else if (part.kind === 'voice') note = '你主动发给小光的语音'
+          ? `[表情包：${displayName}]`
+          : attachment
+            ? `[${PART_WORDS[part.kind]}：${displayName}]（/api/kin/media?file=${encodeURIComponent(rel)}）`
+            : `[${PART_WORDS[part.kind]}：${displayName}]`
+        if (part.stickerId) note = `你主动发给${toName}的表情`
+        else if (part.kind === 'voice') note = `你主动发给${toName}的语音`
+        else if (part.kind === 'image') note = `你主动发给${toName}的图片`
+        else note = `你主动发给${toName}的文件`
       }
       try {
-        return { state: 'accepted', platformId: await this.say(sessionId, id, text, note, media, undefined, { item, delivery }) }
+        return { state: 'accepted', platformId: await this.say(sessionId, sayId, text, note, media, attachment, { item, delivery }) }
       } catch (error) {
         if (error instanceof ReceiptSurfaceNotReadyError) return { state: 'failed', reason: error.message }
         throw error

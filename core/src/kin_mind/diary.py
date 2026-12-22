@@ -37,9 +37,12 @@ REPLY_LIMIT = 2000
 EXCERPT = 400
 
 # --- Model-facing wording (NEEDS 用户甲 OK) ----------------------------------------------------------
-REPLY_PROMPT = ("\ndiary_replies 里是小光刚给你日记写的回复：reply_id 对应小光在 new_evidence 里的那句原话，"
-                "diary 是她回的那篇日记（需要时可以用它的 source_id 引用；为 null 说明那篇已经删了）。"
-                "小光回你日记算一次真实互动，顺着她的话和当时的心情自然回应就好。")
+from .companions import for_owner as _for_owner
+
+_REPLY_PROMPT_TPL = ("\ndiary_replies 里是{owners}刚给你日记写的回复：reply_id 对应对方在 new_evidence 里的那句原话，"
+                "diary 是对方回的那篇日记（需要时可以用它的 source_id 引用；为 null 说明那篇已经删了）。"
+                "回复日记算一次真实互动，顺着对方的话和当时的心情自然回应就好。")
+REPLY_PROMPT = _for_owner(_REPLY_PROMPT_TPL)
 
 
 def _thought(text):

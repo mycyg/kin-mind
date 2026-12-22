@@ -101,7 +101,7 @@ export async function confine(sandbox: Sandbox, argv: string[], boundary: Execut
     const scratch = canonicalPath(runtimeWritableDir)
     if (!inside(scratch, tmpRoot) || scratch === tmpRoot || intersects(scratch, workspaceRoot) || intersects(scratch, data))
       throw Error('unsupported')
-    if (!write) scratchRule = ' (allow file-write* (subpath ' + JSON.stringify(scratch) + '))'
+    scratchRule = ' (allow file-write* (subpath ' + JSON.stringify(scratch) + '))'
   }
   const finalPolicy: SandboxPolicy = { mode: write ? 'workspace-write' : 'read-only', workspaceRoot, additionalWritableRoots: [] }
   const exemptChild = !inside(data, workspaceRoot) && inside(workspaceRoot, data) &&
@@ -317,6 +317,7 @@ export interface CliRequest extends LockOptions {
   candidatePaths?: string[]
   agy?: { candidates: string[]; polish: boolean }
   codexHome?: { workId: string; ephemeral: boolean }
+  runtimeWritableDir?: string
 }
 export interface ProcessResult { code: number | null; stdout: string; stderr: string; health: Health; nativeId?: string; response?: string; changedPaths?: string[] }
 const launch = Symbol('confined-launch')
@@ -439,6 +440,12 @@ function createIsolatedCodexHome() {
   return dir
 }
 
+function createIsolatedCommandTmp() {
+  const dir = canonicalPath(mkdtempSync(join(tmpdir(), 'kin-cmd-tmp-')))
+  chmodSync(dir, 0o700)
+  return dir
+}
+
 function syncCodexLogin(dir: string) {
   if (!lstatSync(dir).isDirectory() || realpathSync(dir) !== dir) throw Error('invalid-codex-home')
   const source = resolve(process.env.CODEX_HOME || join(homedir(), '.codex'), 'auth.json')
@@ -524,7 +531,7 @@ export class HostProcessRunner {
     if (canonicalPath(boundary.dataDir) !== canonicalPath(this.dataDir)) throw Error('invalid-data-root')
     const resolvedArgv = [resolveCliExecutable(req.argv[0]), ...req.argv.slice(1)]
     const argv = fullAccess(req) ? resolvedArgv : await confine(this.sandbox, resolvedArgv, boundary, req.write, signal,
-      req.codexHome ? env.CODEX_HOME : undefined, req.backend)
+      req.codexHome ? env.CODEX_HOME : req.runtimeWritableDir, req.backend)
     revalidate(req)
     if (readActiveProcsStrict(this.dataDir).some(p => p.runId === runId)) throw Error('duplicate-run')
     const p: ActiveProc = { workspaceRoot, runId, workId, generation: req.generation,
@@ -657,6 +664,8 @@ export async function execExternalCli(host: HostProcessRunner, req: CliRequest) 
     const env = childEnvironment(process.env, req.backend)
     const codex = req.codexHome ? host.prepareCodexHome(req.codexHome) : undefined
     if (codex) env.CODEX_HOME = codex.dir
+    const cmdTmp = req.purpose === 'command' && !codex && !req.runtimeWritableDir ? createIsolatedCommandTmp() : undefined
+    if (cmdTmp) env.TMPDIR = cmdTmp
     let prepared: LaunchChanges | undefined
     let revokeFailure: unknown
     const revoke = () => {
@@ -672,7 +681,8 @@ export async function execExternalCli(host: HostProcessRunner, req: CliRequest) 
         req.signal.addEventListener('abort', revoke, { once: true })
         revalidate(req)
       }
-      const raw = await host[launch](prepared?.argv ? { ...req, argv: prepared.argv } : req, { ...env, ...prepared?.env }, revoke)
+      const launchReq = { ...(prepared?.argv ? { ...req, argv: prepared.argv } : req), ...(cmdTmp ? { runtimeWritableDir: cmdTmp } : {}) }
+      const raw = await host[launch](launchReq, { ...env, ...prepared?.env }, revoke)
       const changedPaths = changes?.()
       const result = req.agy ? assessAgy(raw, !!changedPaths?.length, req.agy.polish ? 'polish' : req.purpose ?? 'ordinary') : raw
       if (changedPaths) result.changedPaths = changedPaths
@@ -682,6 +692,7 @@ export async function execExternalCli(host: HostProcessRunner, req: CliRequest) 
       req.signal.removeEventListener('abort', revoke)
       revoke()
       if (codex && !readActiveProcsStrict(host.dataDir).some(p => p.runId === req.runId)) codex.cleanup()
+      if (cmdTmp && !readActiveProcsStrict(host.dataDir).some(p => p.runId === req.runId)) rmSync(cmdTmp, { recursive: true, force: true })
       if (revokeFailure) throw revokeFailure
     }
   }

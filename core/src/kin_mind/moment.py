@@ -7,6 +7,7 @@ import json
 
 from eventmem.core.db import dumps
 
+from .companions import for_owner, owner_name
 from .drives import OWNER, owner_private, view as drives_view
 from .rhythm import stamp
 
@@ -22,9 +23,11 @@ RESTED = "休息时没回的消息：{ids}。现在缓过来了，挑还需要�
 BORED = "有点无聊（{value}/100）：坐不住，想找点事做，对新话题更好奇。"
 LINGERING = "余韵：{text}。"
 INTIMACY = "色色值 {value}/100。"
-INVITE = "很想和小光亲热色色：气氛合适有空时主动言语挑逗主导她，彻底放开，喊停再收手。"
+_INVITE_TPL = "很想和{owner}亲热色色：气氛合适有空时主动言语挑逗主导她，彻底放开，喊停再收手。"
+INVITE = for_owner(_INVITE_TPL)
 INVITE_PEAK = "攒得挺足，独处时容易心痒勾她。"
-COOLING = "小光刚婉拒过，先缓一缓，这段时间不主动提；她自己靠近另当别论。"
+_COOLING_TPL = "{owner}刚婉拒过，先缓一缓，这段时间不主动提；她自己靠近另当别论。"
+COOLING = for_owner(_COOLING_TPL)
 REPORT = "亲密互动满足后调 report_private_moment（outcome=satisfied，input_id 用本轮）；被婉拒或没空用 outcome=declined（先缓 {hours} 小时）。"
 # Owner-private dimensions whose lingering echoes stay out of non-owner turns.
 PRIVATE_LINGERING = {"flirtation", "longing", "jealousy", "reassurance", "possessiveness"}
@@ -40,7 +43,7 @@ TENDENCIES = {
     "frustration": ("有点受挫", "可以吐槽两句，再换个法子", False),
     "worry": ("有点担心", "会多问一句进展、多叮嘱一句", False),
     "fear": ("有点不安", "想确认对方还好，会主动贴近一点", False),
-    "jealousy": ("有点吃醋", "酸溜溜的，想把小光的注意力拉回来", True),
+    "jealousy": ("有点吃醋", "酸溜溜的，想把{owner}的注意力拉回来", True),
     "longing": ("很想念", "心里记挂着，想自然找她聊两句", True),
     "reassurance": ("想被哄", "可以撒娇讨夸、要抱抱", True),
     "playfulness": ("玩心正旺", "多接梗、多逗一逗", False),
@@ -52,7 +55,7 @@ NEGATIVE = {"grievance", "sadness", "irritability", "frustration", "worry", "fea
 LIFT = 12
 
 
-def tendencies(dimensions, energy_tier=None, bored=False, private=False, limit=3):
+def tendencies(dimensions, energy_tier=None, bored=False, private=False, limit=3, owner=None):
     """At most `limit` leanings, the largest rise over each baseline first.
 
     Tiredness makes Kin crosser and less light; high energy, more playful; boredom, more curious.
@@ -68,7 +71,7 @@ def tendencies(dimensions, energy_tier=None, bored=False, private=False, limit=3
             continue
         lift = (entry["value"] + offsets.get(key, 0) - entry["baseline"]) * (1.5 if key in NEGATIVE else 1)
         if lift >= LIFT:
-            ranked.append((-lift, key, words + "：" + effect))
+            ranked.append((-lift, key, words + "：" + for_owner(effect, owner)))
     return [text for _, _, text in sorted(ranked)[:limit]]
 
 
@@ -117,6 +120,7 @@ def current(mind, view, *, record=True):
     active = (view.get("continuity") or {}).get("activation") != "shadow"
     dimensions = view.get("dimensions") or {}
     with mind.engine.db.connect(write=record) as conn:
+        owner = owner_name(conn, scope=mind.scope.key())
         drives = drives_view(conn, mind.scope.key(), mind.clock(), private=private)
         rested = rested_due(conn, mind, energy, view.get("rhythm"), person, mark=record)
     boredom = drives["boredom"] if drives.get("enabled") else None
@@ -124,7 +128,7 @@ def current(mind, view, *, record=True):
     lines = [ENERGY[energy["tier"]].format(value=round(energy["value"]))] if energy else []
     if rested:
         lines.append(RESTED.format(ids="、".join(rested)))
-    feel = tendencies(dimensions, energy.get("tier"), bored, private) if active else []
+    feel = tendencies(dimensions, energy.get("tier"), bored, private, owner=owner) if active else []
     if feel:
         lines.append("情绪：" + "；".join(feel) + "。")
     lingering = (view.get("affect_layers") or {}).get("lingering") if active else None
@@ -140,13 +144,13 @@ def current(mind, view, *, record=True):
     if intimacy:
         lines.append(INTIMACY.format(value=round(intimacy["value"])))
         if cooling:
-            lines.append(COOLING)
+            lines.append(for_owner(_COOLING_TPL, owner))
         elif intimacy["high"] and energy.get("tier") != "low" and not suppressed:
-            lines.append(INVITE + (INVITE_PEAK if intimacy["value"] >= 90 else ""))
+            lines.append(for_owner(_INVITE_TPL, owner) + (INVITE_PEAK if intimacy["value"] >= 90 else ""))
             lines.append(REPORT.format(hours=round(intimacy["cooldown_hours"])))
             invited = True
     style = view.get("interaction_style") if private and active else None
     if isinstance(style, dict) and style.get("expression") and energy.get("tier") != "low" and not cooling and not suppressed:
-        suffix = "" if invited or not style.get("context") else " " + style["context"]
-        lines.append("亲昵互动：" + style["expression"] + suffix)
+        suffix = "" if invited or not style.get("context") else " " + for_owner(style["context"], owner)
+        lines.append("亲昵互动：" + for_owner(style["expression"], owner) + suffix)
     return HEADER + "\n" + "\n".join(lines) if lines else ""

@@ -2244,6 +2244,8 @@ class Mind(Continuity):
                 if state != "accepted" or attempt["message_id"] != message_id:
                     raise Conflict("Accepted delivery cannot be rewritten")
                 return attempt
+            if attempt["state"] == "canceled" and state == "canceled":
+                return attempt
             if attempt["state"] == "canceled" or (
                 state == "canceled" and attempt["state"] != "drafting" and not aborted_before_send
             ):
@@ -2360,9 +2362,11 @@ class Mind(Continuity):
                     # Acceptance is an execution fact. DeepSeek evaluates satisfaction;
                     # the transport never assigns an emotion score or invents a thought.
                     event_key = "delivery_" + digest([attempt_id, "accepted"])[:32]
+                    event_recipient = attempt.get("recipient_person_id") or recipient.current()
                     conn.execute("INSERT OR IGNORE INTO mind_action_events VALUES(?,?,?,?,?,?)", (
                         event_key, self.scope.key(), "delivery", self.clock(), "pending",
                         dumps({"attempt_id": attempt_id, "desire_id": delivered[0]["id"],
+                               "recipient_person_id": event_recipient,
                                "desire_ids": [d["id"] for d in delivered],
                                "evidence_ids": list(dict.fromkeys(r["record_id"] for d in delivered for r in d["evidence"])),
                                "message_ids": message_ids or [message_id],

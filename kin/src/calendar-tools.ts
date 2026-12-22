@@ -2,6 +2,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { dayKey, daysOf, repeatOf } from './calendar.js'
+import { DEFAULT_OWNER_NAME, OWNER } from './contact/people.js'
 import { formatCycleLine } from './cycle.js'
 import { stamp } from './render.js'
 import type {} from './index.js'
@@ -14,18 +15,20 @@ const answer = { schema: { type: 'string' } as const, render: (_args: unknown, v
 
 export function apply(ctx: Context) {
   const { kinCalendar } = ctx
+  const owner = () => ctx.get?.('kin')?.nameOf?.(OWNER) || DEFAULT_OWNER_NAME
+  const owners = () => ctx.get?.('kin')?.ownersLabel?.() || owner()
 
   ctx.tools.register(defineTool({
     name: 'kin_remind',
     description: '定一条一次性定时提醒（带提前提醒、对象隔离和日程编号；既适合近期提醒，也适合数周后的周期/复查/跟进提醒）。'
       + 'add 定一条，list 看看还没到点的提醒和编号，remove 按编号取消。'
       + '工具分工：一次性定时提醒用 kin_remind；单日可勾选打算用 kin_daily_plan；每天/每周重复习惯用 kin_routine；多天或整日备忘用 kin_calendar_mark。'
-      + '提醒对象（recipient）不填时默认按当前对话的对象（在小光对话里就是小光，在自己对话里就是自己）；给别人或自己定提醒时务必写清 recipient。',
+      + `提醒对象（recipient）不填时默认按当前对话的对象（在和${owner()}的对话里就是${owner()}，在自己对话里就是自己）；给别人或自己定提醒时务必写清 recipient。`,
     parameters: {
       action: { type: 'string', enum: ['add', 'list', 'remove'], required: true },
       at: { type: 'string', description: 'add：什么时候提醒，本地时间 YYYY-MM-DD HH:MM 或 ISO-8601 时间' },
       text: { type: 'string', description: 'add：要提醒什么，用你自己的话写一句' },
-      recipient: { type: 'string', description: 'add：可选，提醒谁；own/自己 表示提醒你自己，owner/小光 表示小光，也可填联系人/群名字或编号（如 person:person_a）' },
+      recipient: { type: 'string', description: `add：可选，提醒谁；own/自己 表示提醒你自己，owner 表示${owner()}，也可填联系人/群名字或编号（如 person:person_a）` },
       remind_before_minutes: { type: 'integer', description: 'add：可选，提前多少分钟提醒（0-1440）' },
       id: { type: 'string', description: 'remove：那条提醒的编号' },
     },
@@ -71,14 +74,14 @@ export function apply(ctx: Context) {
     description: '管理你某一天（默认今天）的可勾选「今日打算」：具体要做的小安排或待办，可不填时间（全天）或填几点（HH:MM）并设提前提醒。'
       + '到点会在你自己的对话里提醒你，做完后可勾选完成（done）。'
       + '工具分工：单日可勾选打算用 kin_daily_plan；一次性定时提醒用 kin_remind；每天/每周重复习惯用 kin_routine；多天或整日备忘（出差、考试周）用 kin_calendar_mark。'
-      + '如果这件事是给某个具体人的（比如小光或联系人），填 recipient 标明对象，以免和自己的事混淆。',
+      + `如果这件事是给某个具体人的（比如${owners()}或联系人），填 recipient 标明对象，以免和自己的事混淆。`,
     parameters: {
       action: { type: 'string', enum: ['add', 'list', 'done', 'undone', 'remove'], required: true },
       day: { type: 'string', description: 'add/list：哪一天，YYYY-MM-DD；不填默认今天' },
       text: { type: 'string', description: 'add：打算做什么，用你自己的话写一句' },
       time: { type: 'string', description: 'add：可选，几点做，24 小时制 HH:MM；填了会到点提醒' },
       remind_before_minutes: { type: 'integer', description: 'add：可选，配合 time 使用，提前多少分钟提醒（0-1440）' },
-      recipient: { type: 'string', description: 'add：可选，给谁的；不填或 own/自己 表示你自己，也可填小光、联系人/群名字或编号（如 person:person_a）' },
+      recipient: { type: 'string', description: `add：可选，给谁的；不填或 own/自己 表示你自己，也可填${owners()}、联系人/群名字或编号（如 person:person_a）` },
       id: { type: 'string', description: 'done/undone/remove：那条今日打算的编号' },
     },
     output: answer,
@@ -120,11 +123,11 @@ export function apply(ctx: Context) {
   ctx.tools.register(defineTool({
     name: 'kin_calendar_mark',
     description: '在你的日程上记下一段日子或整日备忘（出差、考试周、放假、出去玩等）。'
-      + '记下的会铺在日程上那几天，你和小光都看得见；正过着的那段，每次说话时你都会知道。'
+      + `记下的会铺在日程上那几天，你和${owners()}都看得见；正过着的那段，每次说话时你都会知道。`
       + '单日可勾选打算用 kin_daily_plan，重复习惯用 kin_routine，定时提醒用 kin_remind。'
       + '记：写 text 和 from（只有一天就不填 to）。去掉：remove 填它的编号。什么都不填：看看还记着哪些，连同编号。',
     parameters: {
-      text: { type: 'string', description: '这段日子是什么，用你自己的话写一句，比如「小光去杭州出差」' },
+      text: { type: 'string', description: `这段日子是什么，用你自己的话写一句，比如「${owner()}去杭州出差」` },
       from: { type: 'string', description: '从哪天开始，YYYY-MM-DD' },
       to: { type: 'string', description: '到哪天为止（含这天），YYYY-MM-DD；只有一天就不填' },
       remove: { type: 'string', description: '要去掉的那段日子的编号' },
@@ -135,7 +138,7 @@ export function apply(ctx: Context) {
       if (!text?.trim()) {
         const marks = kinCalendar.marks()
         return marks.length
-          ? '日程上还记着的日子：\n' + marks.map((mark) => `- ${mark.id}：${daysOf(mark)}「${mark.text}」${mark.by === 'owner' ? '（小光记的）' : ''}`).join('\n')
+          ? '日程上还记着的日子：\n' + marks.map((mark) => `- ${mark.id}：${daysOf(mark)}「${mark.text}」${mark.by === 'owner' ? `（${owners()}记的）` : ''}`).join('\n')
           : '日程上眼下没有记着的日子。'
       }
       if (!from) throw new Error('写上从哪天开始（YYYY-MM-DD）')
