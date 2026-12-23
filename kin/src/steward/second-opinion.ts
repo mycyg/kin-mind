@@ -47,6 +47,21 @@ const scope = (r: Review) => ({ sessionId: r.selection.sessionId, requestId: r.r
 const conflict = (message: string): never => { throw Object.assign(new Error(message), { status: 409 }) }
 const gone = () => Object.assign(new Error('原消息已撤回或不在当前对话中'), { status: 410 })
 const unique = (ids: string[]) => [...new Set(ids)]
+const CLAUDE_BINARY_EXT = /\.(?:pdf|docx|xlsx|pptx|zip|png|jpe?g|webp|gif)$/i
+function isBinaryAttachment(name: string, bytes: Uint8Array): boolean {
+  if (CLAUDE_BINARY_EXT.test(name)) return true
+  const limit = Math.min(bytes.length, 8192)
+  for (let i = 0; i < limit; i++) if (bytes[i] === 0) return true
+  return false
+}
+function claudeFailureReason(detail?: string): string | undefined {
+  if (!detail) return undefined
+  if (detail.includes('claude-binary-attachment-unsupported'))
+    return 'Claude 席位暂不支持直接复核图片或二进制附件，请去掉附件或改选 DeepSeek / Codex / AGY 复核'
+  if (detail.includes('claude-cn-desensitization-required'))
+    return '内容含敏感线索且未能自动脱敏，请改选 DeepSeek / Codex / AGY 复核'
+  return undefined
+}
 
 /** Each review owns one dispatch in the steward's existing pool. The stored row never contains an expanded answer. */
 export function secondOpinion(host: Host, orch: Orchestrator) {
@@ -139,7 +154,8 @@ export function secondOpinion(host: Host, orch: Orchestrator) {
   // Material ids refer only to immutable DSH attachments on the original app surface.
   async function materials(agent: Agent, r: Review, signal: AbortSignal) {
     const files: PrivateInput['materials']['files'] = []
-    if (!r.materialIds.length) return files
+    let hasImage = false
+    if (!r.materialIds.length) return { files, hasImage }
     const events = await agent.session.readEvents()
     const nodes = new Set(agent.session.surface.nodes)
     const store = ctx.get('attachments')
@@ -150,6 +166,7 @@ export function secondOpinion(host: Host, orch: Orchestrator) {
       const index = event.data.content.findIndex(b => (b.type === 'image' || b.type === 'file') && b.attachment.attachmentId === key)
       const block = event.data.content[index]
       if (block.type !== 'file' && block.type !== 'image') throw new BadRequestError('所选附件不可用')
+      if (block.type === 'image') hasImage = true
       const ref = block.attachment
       const label = block.type === 'image' ? 'image.' + block.attachment.mediaType.split('/')[1] : block.attachment.name
       const name = (files.length + 1) + '-' + label.replace(/[\\/\x00-\x1f]/g, '_')
@@ -164,7 +181,7 @@ export function secondOpinion(host: Host, orch: Orchestrator) {
       files.push({ bytes, entry: { name, bytes: ref.bytes, sha256: ref.attachmentId,
         revision: Number(event.seq) + 1, stagedAt: new Date(event.time).toISOString() } })
     }
-    return files
+    return { files, hasImage }
   }
 
   function approve(r: Review, target: HumanTarget, signal: AbortSignal) {
@@ -239,7 +256,7 @@ export function secondOpinion(host: Host, orch: Orchestrator) {
       r.runId = result.runId
       if (result.health !== 'completed' || !(result.response || result.resultRef)) {
         r.state = 'failed'
-        r.reason = result.health
+        r.reason = claudeFailureReason(result.stderr) ?? result.health
       } else {
         r.sources = unique([...r.sources, result.runId, ...refs.sourceIdsIn(result.resultRef ?? result.response)])
         save()
@@ -248,7 +265,12 @@ export function secondOpinion(host: Host, orch: Orchestrator) {
         r.state = 'completed'
       }
     } catch (error) {
-      if (isCurrent()) { r.state = 'failed'; r.reason = '复核未完成'; host.log('second opinion ' + String(error)) }
+      if (isCurrent()) {
+        const detail = error instanceof Error ? error.message : String(error)
+        r.state = 'failed'
+        r.reason = claudeFailureReason(detail) ?? '复核未完成'
+        host.log('second opinion ' + String(error))
+      }
     } finally {
       jobs.delete(r)
       approvals.get(r)?.resolve(false)
@@ -498,7 +520,7 @@ export function secondOpinion(host: Host, orch: Orchestrator) {
         const r: Review = { requestId, selection: s, specialistId, materialIds, workId, state: 'running',
           sources: [workId, ...selected.sources], inputs: selected.inputs }
         const controller = new AbortController()
-        const files = await materials(selected.agent, r, controller.signal)
+        const { files, hasImage } = await materials(selected.agent, r, controller.signal)
         r.sources = unique(r.sources)
         r.inputs = unique(r.inputs)
         await ctx.kin.verifySources(r.sources, r.inputs)
@@ -517,8 +539,13 @@ export function secondOpinion(host: Host, orch: Orchestrator) {
         }
         const sourceId = model.messageLinks.get(s.messageId)?.sourceId
         if (sourceId && !r.sources.includes(sourceId)) r.sources.push(sourceId)
-        if (!orch.config().swarmEnabled || !orch.eligibleSpecialists({}).some(p => p.id === specialistId))
+        const specialist = orch.config().swarmEnabled
+          ? orch.eligibleSpecialists({}).find(p => p.id === specialistId)
+          : undefined
+        if (!specialist)
           return conflict('这位专家当前不可用')
+        if (specialist.backend === 'claude-cli' && (hasImage || files.some(f => isBinaryAttachment(f.entry.name, f.bytes))))
+          throw new BadRequestError('Claude 席位暂不支持直接复核图片或二进制附件（避免泄露敏感资料），请去掉附件或改选 DeepSeek / Codex / AGY。')
         records.set(requestId, r)
         try { save() } catch (error) { records.delete(requestId); throw error }
         jobs.set(r, controller)

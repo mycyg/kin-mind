@@ -323,7 +323,14 @@ function validReceipt(updated: Config, requested: Config, baseline?: number) {
   const expected = { ...defaults, ...requested }
   for (const key of Object.keys(expected) as (keyof Config)[]) {
     if (key === 'configVersion' || key === 'specialists' || key === 'masterRoute' || key === 'backendSlots') continue
-    if (actual[key] === null || actual[key] !== expected[key]) return false
+    const got = actual[key]
+    const want = expected[key]
+    if (got === null) return false
+    if (Array.isArray(want)) {
+      if (!Array.isArray(got) || got.length !== want.length || !want.every((item, i) => got[i] === item)) return false
+      continue
+    }
+    if (got !== want) return false
   }
   if (!BACKENDS.every(name => actual.backendSlots?.[name] === expected.backendSlots[name])) return false
   const sameRows = <T extends object>(rows: T[], saved: T[]) => rows.length === saved.length &&

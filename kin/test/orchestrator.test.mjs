@@ -919,7 +919,7 @@ test('#24 exact CLI read/write, resume and diagnostic arguments without launchin
   assert.deepEqual(kin.cliArguments({ ...req('codex-cli'), resume: id }), [...codex, 'resume', id, '-'])
   assert.deepEqual(kin.cliArguments({ ...req('codex-cli'), ephemeral: true }), [...codex, '--ephemeral', '-'])
   const common = ['claude', '--print', '--output-format', 'stream-json', '--verbose', '--model', 'demo', '--effort', 'high',
-    '--disable-slash-commands', '--permission-prompts', 'none', '--strict-mcp-config', '--no-session-persistence']
+    '--disable-slash-commands', '--permission-prompts', 'none', '--strict-mcp-config', '--setting-sources', 'user', '--no-session-persistence']
   assert.deepEqual(kin.cliArguments(req('claude-cli')), [...common, '--restricted', '--tools', 'Read,Glob,Grep', '--disallowedTools', 'Bash,Edit,Write'])
   assert.deepEqual(kin.cliArguments({ ...req('claude-cli'), write: true }), [...common, '--permission-mode', 'acceptEdits'])
   const persistent = common.slice(0, -1)
@@ -1909,7 +1909,7 @@ test('#37a exact CLI arguments and actual execution of both roles at all four ap
   for (const approvalMode of ['invalid', '', null, true]) assert.throws(() => parseMode({ ...profile, approvalMode }))
 
   const claude = ['claude', '--print', '--output-format', 'stream-json', '--verbose', '--model', 'demo', '--disable-slash-commands']
-  const strict = ['--strict-mcp-config', '--no-session-persistence']
+  const strict = ['--strict-mcp-config', '--setting-sources', 'user', '--no-session-persistence']
   const standard = [...claude, '--permission-prompts', 'none', ...strict]
   const agy = ['agy', '--model', 'demo', '--output-format', 'stream-json', '--disable-slash-commands']
   const codex = ['codex', 'exec', '-C', ws, '--dangerously-bypass-approvals-and-sandbox', '--skip-git-repo-check', '--ignore-user-config',
@@ -2882,7 +2882,7 @@ test('Seatbelt denies private reads after granting only the authorized scratch c
     CLAUDE_TEST: 'c', ANTHROPIC_TEST: 'd', AGY_TEST: 'e', GOOGLE_TEST: 'f', GEMINI_TEST: 'g' }
   assert.deepEqual(kin.childEnvironment(all), env)
   assert.deepEqual(kin.childEnvironment(all, 'codex-cli'), { ...env, CODEX_TEST: 'a', OPENAI_TEST: 'b' })
-  assert.deepEqual(kin.childEnvironment(all, 'claude-cli'), { ...env, CLAUDE_TEST: 'c', ANTHROPIC_TEST: 'd' })
+  assert.deepEqual(kin.childEnvironment(all, 'claude-cli'), { ...env, LANG: 'en_US.UTF-8', LC_ALL: 'en_US.UTF-8', TZ: 'UTC', CLAUDE_TEST: 'c', ANTHROPIC_TEST: 'd' })
   assert.deepEqual(kin.childEnvironment(all, 'agy-cli'), { ...env, AGY_TEST: 'e', GOOGLE_TEST: 'f', GEMINI_TEST: 'g' })
 })
 

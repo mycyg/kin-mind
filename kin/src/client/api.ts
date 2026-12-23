@@ -133,6 +133,9 @@ export interface OrchestratorConfigData {
   applyToCreation: boolean
   quotaAwareDispatch?: boolean
   showSpecialistQuota?: boolean
+  claudeCnDesensitize?: boolean
+  claudeSensitiveTerms?: string[]
+  claudeDesensitizeModel?: string
   maxGlobalSlots: number
   maxSlotsPerWork: number
   backendSlots: Record<SpecialistProfile['backend'], number>

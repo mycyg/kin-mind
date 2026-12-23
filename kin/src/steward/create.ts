@@ -670,11 +670,11 @@ async function runSwarm(host: Host, run: Helpers, orch: Orchestrator, claimed: C
   }
 }
 
-const liveSwarmCreationBriefFor = (owner: string) =>
-  `请完成下面选定的自主创作、工作协助或计算步骤。附带的记忆背景与白名单工作目录只供参考，不要往外发消息，也严禁修改、覆盖或删除${owner}任何原文件——所有产物一律写入当前工作区。\n`
+export const liveSwarmCreationBriefFor = (owner: string) =>
+  `你是这次自主创作的总导演 Kin，请完成下面选定的自主创作、工作协助或计算步骤。附带的记忆背景与白名单工作目录只供参考，不要往外发消息，也严禁修改、覆盖或删除${owner}任何原文件——所有产物一律写入当前工作区。\n`
   + '如果工作区里已有上次未做完的产物（见 existing_workspace_files 或目录内现有文件），先读取核对已有进度，直接在原稿上接着完成或补齐，不要推翻重做，也别无故另建子目录复制一整套。\n'
-  + `本次创作必须在当前工作区内写出至少 1 个非空产物文件（哪怕只是随笔、小诗、草图或推演笔记，也要存成工作区里的 .md / .txt 等文件）。如果是随笔、小诗、灵感卡片、手写信或创意草稿，保持 Kin 自己鲜活自然的口吻；如果是帮${owner}分担工作的审阅/调研/改稿/脚本，务必扎实、结构清晰、可直接拿来用。\n`
-  + '若调用 work_run_gate，buildCommand 仅用轻量脚本/命令（如 node、python3），不要在受限沙箱里拉起桌面浏览器进程。收尾时简要写明完成了什么、产物文件在工作区里的相对路径，以及已核对或遗留的事项。\n'
+  + `本次创作必须在当前工作区内写出至少 1 个非空产物文件（哪怕只是随笔、小诗、草图或推演笔记，也要存成工作区里的 .md / .txt 等文件）。按分工拿手活来：纯文字随笔、小诗、灵感卡片、手写信或创意草稿由 Kin 用自己鲜活自然的口吻亲笔来写；网页、3D 卡片、交互小玩具、代码脚本、生图或重度审阅调研，请果断按特长点将派给对口专家（不涉生图的纯前端/3D 卡片与交互创意优先派给 Claude，生图/严谨脚本/数据分析交 Codex，长文梳理与检索交 DeepSeek/DSH），你负责定基调、写清楚验收标准、检查把关并收尾；如果是帮${owner}分担工作的审阅/调研/改稿/脚本，务必扎实、结构清晰、可直接拿来用。\n`
+  + '如果是自娱小玩具、娱乐手作、纯前端或 3D 卡片类小样，专家做完后你检查觉得好看好玩就可以直接收尾，不必再拉 Codex 做正式复核；只有严肃代码改动、重要交付或拿不准的复杂工程才走 work_run_gate。若调用 work_run_gate，buildCommand 仅用轻量脚本/命令（如 node、python3），不要在受限沙箱里拉起桌面浏览器进程。收尾时简要写明完成了什么、产物文件在工作区里的相对路径，以及已核对或遗留的事项。\n'
 
 function collectWorkspaceFiles(workspace: string, maxFiles: number): string[] {
   if (!lstatSync(workspace, { throwIfNoEntry: false })?.isDirectory()) return []

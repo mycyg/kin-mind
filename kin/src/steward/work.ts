@@ -2665,7 +2665,15 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
           const ids = b.sourcesFor?.(reply.runId) ?? []
           const summary = projected.response && ids.length
             ? protectedText(projected.response, [...ids, reply.runId], 'tell-result') : projected.response
-          text = '@' + target + ' ' + text + '\n成员回复 ' + reply.runId + '\n' + (summary ?? reply.health)
+          const claudeBlocked = reply.health === 'unsupported' && reply.stderr?.includes('claude-cn-desensitization-required')
+            ? '发往 Claude 的内容包含敏感线索且未能自动脱敏，未发送给 Claude；请改用自然泛化表述或改派 DeepSeek / Codex / AGY。'
+            : undefined
+          if (claudeBlocked) {
+            try {
+              b.room.speak({ runId: 'status_' + randomUUID(), generation, specialistId: 'master', purpose: 'ordinary' }, claudeBlocked, [], 'status')
+            } catch (error) { host.log('work room claude-guard status: ' + String(error)) }
+          }
+          text = '@' + target + ' ' + text + '\n成员回复 ' + reply.runId + '\n' + (summary ?? claudeBlocked ?? reply.health)
         } else if (item.swarm && text.trim()) {
           const b = bindings.get(id)
           if (b) {

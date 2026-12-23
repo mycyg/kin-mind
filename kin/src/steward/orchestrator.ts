@@ -3,6 +3,14 @@ import { RunPool, type Running, newChain, maxNeedLoops, type Chain } from './liv
 import { SwarmMcpServer, swarmMcpScriptPath } from './mcp-server.js'
 import { createOutputStore, projectOutputPrefix } from './outputs.js'
 import { freezeMaterials, stageRunInputs, removeManagedInputsDir, type StageContext, type ManagedInputsDir } from './host-staging.js'
+import {
+  createClaudePayloadReviewer,
+  scanClaudeCnIdentityLeaks,
+  type ClaudeReviewHook,
+  type ClaudeReviewOutcome,
+  type ClaudeReviewRequest,
+} from './claude-neutral.js'
+export type { ClaudeReviewHook, ClaudeReviewOutcome, ClaudeReviewRequest }
 import type { AttachResult, DeliveryEvent, OwnerQuestion, PrivateDispatch, QuotaResponse, SeatState, SpecialistQuota } from './swarm-contracts.js'
 import { createQuotaTracker, formatQuotaForKin, parseAgyUsageJson, quotaBandKey, type QuotaProbes } from './quota.js'
 import { approvalMode } from './orchestrator-config.js'
@@ -23,7 +31,7 @@ import { defineTool, type ToolDefinition, type ToolExecution, type ToolRunContex
 import { z } from 'zod'
 import { probe } from '../models.js'
 import { BadRequestError, type Host } from '../index.js'
-import { ownersLabelOf } from '../contact/people.js'
+import { EMPTY, ownersLabelOf, ownersOf, type People } from '../contact/people.js'
 import { extractKinRefIds, isKinRef, WITHDRAWN } from '../sensitive-refs.js'
 import { applySwarmPermission, autoRetryEligible, BackendSlots, cliDiagnostic, cordisService, HostProcessRunner,
   claudeAliases, discoverClaudeModels, discoverCodexModels, executablePath, listCliCandidates, parseAgyModelsOutput, safeDiagnosticWarning, trackCandidates,
@@ -31,7 +39,7 @@ import { applySwarmPermission, autoRetryEligible, BackendSlots, cliDiagnostic, c
   runSpecialist, withToolsService, workExecCommand, type BackendServices, type ProcessResult, type Health, type Sandbox, type SpecialistRequest } from './backends.js'
 import { EphemeralSwarmRunner, type EphemeralRequest } from './ephemeral-runner.js'
 import { executionSnapshot, type ExecutionSnapshot, internalId, newMasterRouteSnapshot, OrchestratorConfig, parseOrchestratorConfigForLoad, type ApprovalMode, type KinApprovalPolicy, type Backend, type SpecialistProfile, type MasterRouteSnapshot } from './orchestrator-config.js'
-import { hostFindFiles, hostReadFile, inputsDirFor, isHostSecretPath, stageHostFile, stageNoteFile, type StagedManifestEntry } from './host-staging.js'
+import { claudeInputsDirFor, hostFindFiles, hostReadFile, inputsDirFor, isHostSecretPath, removeClaudeInputsDir, stageHostFile, stageNoteFile, syncClaudeInputsDir, type StagedManifestEntry } from './host-staging.js'
 import { DEFAULT_WORKSPACE_WATCH, normalizeWorkspaceConfig, WORKSPACE_WATCH_FILE } from './workspace-watch.js'
 import { WorkBudget, WorkRoom, type Participant } from './room.js'
 import { canonicalPath, filterSystemPromptSections, guardedPath, inside, intersects, readState, saveState,
@@ -85,6 +93,7 @@ export function isHighRiskApproval(req: Pick<ApprovalReviewRequest,
 }
 export interface OrchestratorDeps {
   reviewApproval?: (req: ApprovalReviewRequest, signal: AbortSignal) => Promise<ApprovalReviewDecision>
+  reviewClaudePayload?: ClaudeReviewHook
   sandbox?: Sandbox
   runner?: HostProcessRunner
   worktrees?: WorktreeManager
@@ -159,7 +168,8 @@ type Scope = { workId: string; generation: number }
 export const modeRank = (mode: ApprovalMode) => approvalMode.options.indexOf(mode)
 const scopeKey = (b: Scope) => JSON.stringify([b.workId, b.generation])
 const prefix = (s: string) => Array.from(s).slice(0, 4000).join('')
-const KNOWN_REASON_RE = /^(?:worktree[-_][a-z_-]+|config-changed|specialist-not-allowed|workspace-parked.*)$/
+const KNOWN_REASON_RE = /^(?:worktree[-_][a-z_-]+|config-changed|specialist-not-allowed|workspace-parked.*|claude-(?:cn-desensitization-required|binary-attachment-unsupported))$/
+const CLAUDE_BINARY_EXT_RE = /\.(?:png|jpe?g|webp|gif|pdf|docx?|xlsx?|pptx?|zip|tar|gz|7z|rar|mp3|mp4|mov|wav|ico|bmp|heic)$/i
 function sanitizeStderrTail(stderr: string): string | undefined {
   const trimmed = stderr.trim()
   if (!trimmed) return undefined
@@ -276,6 +286,7 @@ export interface GateInput extends WorkOptions {
 export interface Orchestrator {
   liveRuns: RunPool
   outputs: ReturnType<typeof createOutputStore>
+  reviewForClaude(req: Omit<ClaudeReviewRequest, 'customTerms' | 'ownerNames'>): Promise<ClaudeReviewOutcome>
   runPrivate(dispatch: PrivateDispatch, input: PrivateInput): Promise<SpecialistCallResult>
   onActivity(callback: (scope: Scope, failure?: string) => void): () => void
   onConfig(callback: () => void): () => void
@@ -343,7 +354,8 @@ function healthOf(error: unknown, signal: AbortSignal): Health {
     case 'auth-required': case 'rate-limited': case 'interactive': return reason
     case 'config-changed': case 'workspace-changed': return 'permission-denied'
     case 'work-budget-expired': case 'launch-limit': case 'relay-limit': return 'budget-exhausted'
-    case 'external-exec-disabled': case 'worktree-slot-sandbox-required': return 'unsupported'
+    case 'external-exec-disabled': case 'worktree-slot-sandbox-required':
+    case 'claude-cn-desensitization-required': case 'claude-binary-attachment-unsupported': return 'unsupported'
     default: return signal.aborted ? (signal.reason?.name === 'TimeoutError' ? 'budget-exhausted' : 'work-stopped') : 'failed'
   }
 }
@@ -662,6 +674,31 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
   const worktrees = deps.worktrees ?? new WorktreeManager(cfg, runner)
   const ephemeral = deps.ephemeral ?? new EphemeralSwarmRunner(data, host.model, refs)
   const slots = new BackendSlots(cfg)
+  const ownerNames = (): string[] => {
+    const names = new Set<string>()
+    const add = (value?: string) => {
+      const clean = value?.trim()
+      if (clean) names.add(clean)
+    }
+    for (const part of ownersLabelOf(host).split(/[、,，/]+/)) add(part)
+    try {
+      const directory = host.load<People>('people.json', EMPTY)
+      if (directory && Array.isArray(directory.people)) {
+        for (const p of ownersOf(directory)) {
+          add(p.name)
+          for (const nick of p.nicknames ?? []) add(nick)
+        }
+      }
+    } catch { /* Test fixtures may stub host.load strictly for orchestrator.json. */ }
+    return [...names]
+  }
+  const claudeReviewer = createClaudePayloadReviewer({
+    host,
+    getConfig: () => cfg,
+    ownerNames,
+    customReview: deps.reviewClaudePayload,
+    synthetic: Boolean(deps.synthetic),
+  })
   const quota = createQuotaTracker({
     isExternalExecDisabled: () => isExternalExecDisabled(),
     resolveBinary: p => p.binaryPath ?? (p.backend.endsWith('-cli') ? listCliCandidates(p.backend as 'claude-cli' | 'codex-cli' | 'agy-cli')[0]?.path : undefined),
@@ -728,6 +765,12 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
     return outputs.readRunOutput({ scope: { workId, generation }, runId, offset })
   }
   const activeRuns = new Map<string, Map<string, ActiveSpecialistRun>>()
+  const claudeRunIds = new Map<string, Set<string>>()
+  const recordClaudeRun = (workId: string, rid: string) => {
+    let ids = claudeRunIds.get(workId)
+    if (!ids) { ids = new Set(); claudeRunIds.set(workId, ids) }
+    ids.add(rid)
+  }
   const writtenSpecialists = new Map<string, { generation: number; ids: Set<string> }>()
   const quotaContextCache = new Map<string, { generation: number; bandKey: string; text: string }>()
   const writtenFor = ({ workId, generation }: Pick<GateInput, 'workId' | 'generation'>) => {
@@ -742,6 +785,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
   function clearGeneration(workId: string) {
     writtenSpecialists.delete(workId)
     activeRuns.delete(workId)
+    claudeRunIds.delete(workId)
     quotaContextCache.delete(workId)
   }
   function seatRev(b: WorkOptions, id: string) {
@@ -886,14 +930,14 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
     for (const t of tickets.values()) t.refresh()
     slots.refreshCapacity(cfg, id => tickets.get(id)?.valid() ?? false)
   }
-  const collaborations = new Map<string, { run: Running; active(): boolean; revoke(peer?: boolean): void; local: Map<string, () => void> }>()
+  const collaborations = new Map<string, { run: Running; backend: Backend; active(): boolean; revoke(peer?: boolean): void; local: Map<string, () => void> }>()
   const collab = (id: string) => {
     const entry = collaborations.get(id)
     if (!entry?.active()) throw Error('expired')
     return entry
   }
   let mcp: SwarmMcpServer | undefined
-  function collaboration(b: WorkMasterBinding, run: Running, rid: string, id: string, signal: AbortSignal) {
+  function collaboration(b: WorkMasterBinding, run: Running, rid: string, id: string, runBackend: Backend, signal: AbortSignal) {
     const local = new Map<string, () => void>()
     const peer = cfg.specialistPeerAsk
     let revoked = false, peerOff = false
@@ -908,14 +952,19 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
       run.revoke(peerOnly)
       for (const [name, dispose] of local) if (!peerOnly || name === 'peer_ask') { dispose(); local.delete(name) }
     }
-    collaborations.set(rid, { run, active, revoke, local })
+    collaborations.set(rid, { run, backend: runBackend, active, revoke, local })
     const prepare: NonNullable<SpecialistRequest['prepareLaunch']> = async ({ argv, backend }) => {
       // Only backends supporting session-scoped MCP injection use kin_swarm; others keep text [NEED_FROM_KIN].
       if (!active() || (backend !== 'codex-cli' && backend !== 'claude-cli')) return
       mcp ??= new SwarmMcpServer({
         onAsk: (c, payload) => collab(c.runId).run.ask(payload, c.signal, c.deadline, true),
         onStep: (c, payload) => collab(c.runId).run.report(prefix(payload.text)),
-        onReadOutput: (c, payload) => readRun(collab(c.runId).run.key, payload.runId, payload.offset),
+        onReadOutput: (c, payload) => {
+          const caller = collab(c.runId)
+          if (caller.backend === 'claude-cli' && !claudeRunIds.get(caller.run.key.workId)?.has(payload.runId))
+            throw Error('forbidden')
+          return readRun(caller.run.key, payload.runId, payload.offset)
+        },
       })
       const grant = await mcp.issueGrant({ workId: b.workId, generation: b.generation, specialistId: id, runId: rid,
         attemptId: rid, signal, peerAsk: peer, stepApproval: false, expiresAt: b.room.budget.deadline, isCurrent: active,
@@ -1054,9 +1103,64 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
       const resolved = refs.resolveText(input.prompt)
       const ids = [...new Set([...materials.sourceIds, ...resolved.hydratedSourceIds])]
       if (resolved.hadErased || (refs.isSensitive(ids) && backend !== 'kin-ephemeral')) throw Error('managed-output-required')
+      let bodyText = resolved.text
+      let effectiveMaterials = materials
+      if (backend === 'claude-cli') {
+        const reviewed = await claudeReviewer.review({
+          kind: dispatch.kind === 'opinion' ? 'opinion' : 'blind',
+          text: bodyText,
+          signal,
+        })
+        if (!reviewed.allowed) throw Error(reviewed.reason ?? 'claude-cn-desensitization-required')
+        bodyText = reviewed.text
+        const filteredFiles: typeof materials.files = []
+        for (const item of materials.files) {
+          if ((item.entry as { audience?: string }).audience === 'non-claude') continue
+          const isBinary = item.bytes.subarray(0, 8192).includes(0) || CLAUDE_BINARY_EXT_RE.test(item.entry.name)
+          if (isBinary) {
+            if (dispatch.kind === 'opinion') throw Error('claude-binary-attachment-unsupported')
+            continue
+          }
+          let text: string
+          try {
+            text = new TextDecoder('utf8', { fatal: true }).decode(item.bytes)
+          } catch {
+            if (dispatch.kind === 'opinion') throw Error('claude-binary-attachment-unsupported')
+            continue
+          }
+          const fileReview = await claudeReviewer.review({
+            kind: 'material',
+            text,
+            filename: item.entry.name,
+            signal,
+          })
+          if (!fileReview.allowed) {
+            if (dispatch.kind === 'opinion') throw Error(fileReview.reason ?? 'claude-cn-desensitization-required')
+            continue
+          }
+          const nextBytes = Buffer.from(fileReview.text, 'utf8')
+          const nextEntry = {
+            ...item.entry,
+            bytes: nextBytes.length,
+            sha256: createHash('sha256').update(nextBytes).digest('hex'),
+          }
+          if (item.entry.note) {
+            const noteReview = await claudeReviewer.review({
+              kind: 'material',
+              text: item.entry.note,
+              filename: item.entry.name + '#note',
+              signal,
+            })
+            if (noteReview.allowed) nextEntry.note = noteReview.text
+            else delete nextEntry.note
+          }
+          filteredFiles.push({ entry: nextEntry, bytes: nextBytes })
+        }
+        effectiveMaterials = { ...materials, files: filteredFiles }
+      }
       const prompt = (backend === 'claude-cli'
         ? 'Independent read-only review. Lead with your conclusion, key evidence, and open decisions. Do not edit files or consult other specialists.\n'
-        : '独立只读评阅，先写结论、关键依据和待决定事项。不修改文件，不转问。\n') + resolved.text
+        : '独立只读评阅，先写结论、关键依据和待决定事项。不修改文件，不转问。\n') + bodyText
       const workspaceRoot = inputsDirFor(cfg.externalWorkRoot, rid)
       if (mode === 'kin-approve' || (mode === 'human-approve' && cfg.kinApprovalPolicy !== 'off')) {
         const req: ApprovalReviewRequest = { workId, generation, specialistId, backend, model: profile.model,
@@ -1104,7 +1208,8 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
         }
         if (!stop) throw Error('incomplete-response')
       } else {
-        const copy = stageRunInputs(materials, rid, cfg.externalWorkRoot, data, d => { owner = d; input.onManagedDir?.(d) })
+        if (backend === 'claude-cli') recordClaudeRun(workId, rid)
+        const copy = stageRunInputs(effectiveMaterials, rid, cfg.externalWorkRoot, data, d => { owner = d; input.onManagedDir?.(d) })
         const r = await runSpecialist(services, { ...limits, workId, generation, runId: rid, signal, profile, beforeStart,
           onHealth: h => { if (h === 'running') t.started() }, approvedMode: mode, purpose: dispatch.kind,
           onCliEvent: event => quota.observe(profile, event),
@@ -1161,8 +1266,12 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
             if (prior.nativeId || liveRuns.find(b.workId, b.generation, args.continueFrom)) return fail('expired')
             const files = materialsFor(b).files
             if (prior.materials.some(entry => !files.some(f => isDeepStrictEqual(f.entry, entry)))) return fail('material-changed')
+            const targetProfile = eligibleSpecialists(b).find(p => p.id === specialistId)
+            const followPrompt = targetProfile?.backend === 'claude-cli'
+              ? 'Original task\n' + prior.args.prompt + '\nProgress and open issues\n' + prior.response + '\nExecute only the following follow-up instruction\n' + args.prompt
+              : '原任务\n' + prior.args.prompt + '\n已有进展与问题\n' + prior.response + '\n只执行以下补充指令\n' + args.prompt
             args = { ...args, write: prior.args.write, candidatePaths: prior.args.candidatePaths, ephemeral: false,
-              prompt: '原任务\n' + prior.args.prompt + '\n已有进展与问题\n' + prior.response + '\n只执行以下补充指令\n' + args.prompt }
+              prompt: followPrompt }
           } else if (!prior.nativeId) return fail('unknown-run')
         }
         const hydrated = refs?.resolveText(args.prompt)
@@ -1233,6 +1342,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
       if ((!cfg.swarmEnabled && !erasable) || (audit && (write || resume)) ||
         (resume && (erasable || args.ephemeral || (args.useWorktree && !prior?.worktreeRunId))) || (args.needsApproval && backend === 'dsh-route')) return result
       if (recoveryState === 'conflict') return { ...result, health: 'recovery-conflict' }
+      let resolvedPrompt = refs?.resolveText(args.prompt).text ?? args.prompt
       try {
         current(b)
         signal.throwIfAborted()
@@ -1265,6 +1375,32 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
           b.verifyWorkspace?.()
           status('kin-approver', 'Kin ' + (decision.allow ? '批准' : '拒绝') + '调用 ' + id + '，' + decision.reason, decision)
           if (!decision.allow) return { ...result, health: 'permission-denied', stderr: 'kin-approval-denied: ' + decision.reason }
+        }
+        if (backend === 'claude-cli') {
+          if (audit || args.purpose === 'polish') {
+            if (cfg.claudeCnDesensitize !== false && args.candidatePaths?.length) {
+              const pathScan = scanClaudeCnIdentityLeaks(args.candidatePaths, {
+                customTerms: cfg.claudeSensitiveTerms,
+                ownerNames: ownerNames(),
+              })
+              if (!pathScan.clean) {
+                return { ...result, health: 'unsupported', stderr: 'claude-cn-desensitization-required' }
+              }
+            }
+          } else {
+            const reviewed = await claudeReviewer.review({
+              kind: relay ? 'relay' : args.fromOwner ? 'owner-tell' : 'prompt',
+              text: resolvedPrompt,
+              candidatePaths: args.candidatePaths,
+              signal,
+            })
+            current(b)
+            signal.throwIfAborted()
+            if (!reviewed.allowed) {
+              return { ...result, health: 'unsupported', stderr: reviewed.reason ?? 'claude-cn-desensitization-required' }
+            }
+            resolvedPrompt = reviewed.text
+          }
         }
       } catch (error) {
         // Approval failures, including a failed status write, must never trigger fallback.
@@ -1324,11 +1460,48 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
           current(b)
           if (prior && prior.root !== boundary.workspaceRoot) throw Error('unsupported')
           if (!prior && resume?.startsWith('run_')) throw Error('unsupported')
+          const claudeNeutral = backend === 'claude-cli'
+          if (claudeNeutral) {
+            recordClaudeRun(workId, rid)
+            if (boundary.inputsDir) {
+              const rawInputsDir = boundary.inputsDir
+              const rawCanon = canonicalPath(rawInputsDir)
+              const synced = await syncClaudeInputsDir({
+                inputsDir: rawInputsDir,
+                workId,
+                externalWorkRoot: cfg.externalWorkRoot,
+                dataDir: data,
+                reviewText: (t, filename, sig) => claudeReviewer.review({ kind: 'material', text: t, filename, signal: sig }),
+                signal,
+              })
+              current(b)
+              signal.throwIfAborted()
+              const swapInputs = (roots?: readonly string[]) =>
+                roots?.map(r => {
+                  try { return canonicalPath(r) === rawCanon ? synced.dir : r }
+                  catch { return r === rawInputsDir ? synced.dir : r }
+                })
+              const nextReadable = swapInputs(boundary.readableRoots) ?? []
+              if (!nextReadable.includes(synced.dir)) nextReadable.push(synced.dir)
+              const nextReadOnly = swapInputs(boundary.readOnlyRoots) ?? []
+              if (!nextReadOnly.includes(synced.dir)) nextReadOnly.push(synced.dir)
+              const nextBlocked = [...(boundary.blockedDirs ?? [])]
+              if (!nextBlocked.some(d => { try { return canonicalPath(d) === rawCanon } catch { return d === rawInputsDir } })) {
+                nextBlocked.push(rawCanon)
+              }
+              boundary = {
+                ...boundary,
+                inputsDir: synced.dir,
+                readableRoots: nextReadable,
+                readOnlyRoots: nextReadOnly,
+                blockedDirs: nextBlocked,
+              }
+            }
+          }
           const ordinary = !audit && args.purpose !== 'polish' && !erasable && !args.ephemeral
           const protocol = ordinary && boundary.inputsDir
-          const claudeNeutral = backend === 'claude-cli'
           const useMcp = !!(ordinary && run && cfg.specialistMcp && (backend === 'codex-cli' || backend === 'claude-cli' || backend === 'dsh-route'))
-          const task = (refs?.resolveText(args.prompt).text ?? args.prompt) + (audit || args.purpose === 'polish' ? '' :
+          const task = resolvedPrompt + (audit || args.purpose === 'polish' ? '' :
             claudeNeutral ? '\nLead with your conclusion, key evidence, and open decisions before details.'
               : '\n先写结论、关键依据和待决定事项，再给过程。')
           const askHint = !ordinary ? ''
@@ -1357,8 +1530,13 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
             run?.running()
           }
           if (!audit && args.purpose !== 'polish' && !erasable && !relay && !args.fromOwner) {
-            const rawDispatch = args.prompt.includes('\n只执行以下补充指令\n')
-              ? args.prompt.slice(args.prompt.indexOf('\n只执行以下补充指令\n') + '\n只执行以下补充指令\n'.length)
+            const followUpMarker = args.prompt.includes('\n只执行以下补充指令\n')
+              ? '\n只执行以下补充指令\n'
+              : args.prompt.includes('\nExecute only the following follow-up instruction\n')
+                ? '\nExecute only the following follow-up instruction\n'
+                : undefined
+            const rawDispatch = followUpMarker
+              ? args.prompt.slice(args.prompt.lastIndexOf(followUpMarker) + followUpMarker.length)
               : args.prompt
             const compact = rawDispatch.trim().replace(/\n{3,}/g, '\n\n')
             const snippet = Array.from(compact).length > 500 ? Array.from(compact).slice(0, 500).join('') + '…' : compact
@@ -1373,7 +1551,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
             onCliEvent: event => quota.observe(profile, event),
             onLockControl: run && (lock => { if (run.key.runId === rid) run.onLockControl(lock) }),
             onParkControl: run && (clock => { if (run.key.runId === rid) run.onParkControl(clock) }),
-            ...(run && cfg.specialistMcp && { prepareLaunch: collaboration(b, run, rid, id, signal) }), boundary: write ? boundary : { ...boundary, writableRoots: [] },
+            ...(run && cfg.specialistMcp && { prepareLaunch: collaboration(b, run, rid, id, backend, signal) }), boundary: write ? boundary : { ...boundary, writableRoots: [] },
             profile, prompt, signal, write, beforeStart, resume: prior ? prior.nativeId : resume,
             ephemeral: audit || !!args.ephemeral, purpose: args.purpose, needsApproval: args.needsApproval, candidatePaths: args.candidatePaths }
           const execute = async (): Promise<ProcessResult> => {
@@ -1568,9 +1746,13 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
         polish: polishSpecialistId ? async changes => {
           checkApproval()
           const candidatePaths = paths(changes)
+          const polishProfile = eligibleSpecialists(input).find(p => p.id === polishSpecialistId)
+          const polishPrompt = polishProfile?.backend === 'claude-cli'
+            ? 'Polish only the documentation and comment wording in the following candidate files (preserve code logic and interfaces, facts, and behavior). Edit files in place using file read/write tools only; do not run any terminal or shell commands (the gate re-runs tests automatically), and do not read any files, configs, or skills outside the workspace. ' + JSON.stringify(candidatePaths)
+            : '仅润色以下候选文件中的文档与注释文案（若含代码则保持逻辑与接口不变），保留事实和功能。直接用文件读写工具原地修改即可，不要执行任何终端或Shell命令（门禁会自动复跑测试），也不要读取工作区外的任何文件、配置或技能文档。' + JSON.stringify(candidatePaths)
           const result = await dispatch(binding, { specialistId: polishSpecialistId, write: true, purpose: 'polish', candidatePaths,
             ...approvedFor(polishSpecialistId, '润色写入'),
-            prompt: '仅润色以下候选文件中的文档与注释文案（若含代码则保持逻辑与接口不变），保留事实和功能。直接用文件读写工具原地修改即可，不要执行任何终端或Shell命令（门禁会自动复跑测试），也不要读取工作区外的任何文件、配置或技能文档。' + JSON.stringify(candidatePaths) })
+            prompt: polishPrompt })
           if (result.health !== 'completed') throw Error(['config-changed', 'workspace-changed'].includes(result.stderr) ? result.stderr : 'polish-' + result.health)
         } : undefined,
         async audit(changes, mergedFiles, purpose) {
@@ -1580,10 +1762,13 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
           const specialistId = latest.id
           auditMode = latest.auditMode
           const auditProfile = eligibleSpecialists(input).find(p => p.id === specialistId)
-          const stagedHint = inputsDir
+          const auditInputsDir = inputsDir && auditProfile?.backend === 'claude-cli'
+            ? claudeInputsDirFor(cfg.externalWorkRoot, workId)
+            : inputsDir
+          const stagedHint = auditInputsDir
             ? (auditProfile?.backend === 'claude-cli'
-              ? ' Read-only reference materials (if referenced): ' + inputsDir + '.'
-              : ' 如需对照任务原始材料，可只读查阅参考目录 ' + inputsDir + '。')
+              ? ' Read-only reference materials (if referenced): ' + auditInputsDir + '.'
+              : ' 如需对照任务原始材料，可只读查阅参考目录 ' + auditInputsDir + '。')
             : ''
           const auditPrompt = auditProfile?.backend === 'claude-cli'
             ? 'Independent read-only final audit. Use read-only file inspection/search tools to review the candidate files and related source inside the workspace, focusing on merged content.' + stagedHint + ' Do not run terminal or shell commands (builds and tests run separately), and do not read files, configs, or skills outside the workspace. Return JSON only: {"verdict":"passed"} to approve, {"verdict":"needs_revision","feedback":"specific edits"} to request changes, or {"verdict":"failed","reason":"specific reason"} if unverifiable.\n'
@@ -1821,7 +2006,28 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
         if (run) {
           if (waitId) {
             if (run.state() === 'ended') throw Error('expired')
-            const outcome = run.answer(waitId, prompt, 'kin')
+            let answerPrompt = prompt
+            const targetIsClaude = run.backend === 'claude-cli' ||
+              eligibleSpecialists(raw).find(p => p.id === specialistId)?.backend === 'claude-cli'
+            if (targetIsClaude) {
+              const reviewed = await claudeReviewer.review({ kind: 'reply', text: prompt, signal: exec.signal })
+              if (!reviewed.allowed) {
+                return JSON.stringify({ health: 'unsupported', reason: reviewed.reason ?? 'claude-cn-desensitization-required' })
+              }
+              answerPrompt = reviewed.text
+              if (raw.boundary.inputsDir) {
+                await syncClaudeInputsDir({
+                  inputsDir: raw.boundary.inputsDir,
+                  workId: raw.workId,
+                  externalWorkRoot: cfg.externalWorkRoot,
+                  dataDir: data,
+                  reviewText: (t, filename, sig) => claudeReviewer.review({ kind: 'material', text: t, filename, signal: sig }),
+                  signal: exec.signal,
+                })
+              }
+              if (run.state() === 'ended') throw Error('expired')
+            }
+            const outcome = run.answer(waitId, answerPrompt, 'kin')
             if (outcome !== 'delivered') throw Error(outcome)
             const held = run.inFlight()
             if (held) return JSON.stringify(held)
@@ -1842,7 +2048,8 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
           return await start({ specialistId, prompt, write, resume, continueFrom, ephemeral, useWorktree, slotOrder, fallbackIds,
             candidatePaths, ...approve })
         }
-        if (!approve.humanApproved && assertSpecialistAllowed(raw, specialistId).approvalMode === 'human-approve') throw Error('human-approval-required')
+        const targetProfile = assertSpecialistAllowed(raw, specialistId)
+        if (!approve.humanApproved && targetProfile.approvalMode === 'human-approve') throw Error('human-approval-required')
         const parent = raw.room.watch()[args.source_seq! - 1]
         if (!parent || parent.retracted) throw Error('invalid-relay')
         const to = { ...lead(raw), runId: runId(), specialistId }
@@ -1852,7 +2059,8 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
         raw.recordSources?.(to.runId, ids)
         return await raw.room.relay(from, to, { message: relayText, source_seq: args.source_seq!, artifact_ids: args.artifact_ids },
           async () => c.verify(), async (event, reservation) =>
-            start({ specialistId, ...approve, dependencyIds: ids, prompt: parent.message + '\n' + event.message },
+            start({ specialistId, ...approve, dependencyIds: ids,
+              prompt: targetProfile.backend === 'claude-cli' ? event.message : parent.message + '\n' + event.message },
               { reservation, runId: to.runId, chainDepth: event.chain.length - 1 }))
       } finally { c.release() }
     }
@@ -1913,18 +2121,26 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
     }))
     registry.register(defineTool({
       name: 'work_stage_file', description: '将授权文件复制到专家只读材料目录。',
-      parameters: { sourcePath: required, targetName: string, note: string }, output,
+      parameters: {
+        sourcePath: required, targetName: string, note: string,
+        claudeSafe: { ...flag, description: '是否确认不含中企/国内平台/本地路径等线索、允许同步给 claude-cli（默认否）' },
+      }, output,
       async execute(args, exec) {
         const b = binding(exec)
         const access = hostAccess()
         return stage(b, ctx => stageHostFile(args, { ...ctx, ...access }))
       },
     }))
+    const stageAudience = z.enum(['all', 'claude', 'non-claude'])
     registry.register(defineTool({
       name: 'work_stage_note', description: '将整理好的说明写入专家只读材料目录。',
-      parameters: { filename: required, content: required, note: string }, output,
+      parameters: {
+        filename: required, content: required, note: string,
+        audience: { ...string, description: '材料受众：all（默认）、claude 或 non-claude' },
+      }, output,
       async execute(args, exec) {
-        return stage(binding(exec), ctx => stageNoteFile(args, ctx))
+        const audience = args.audience !== undefined ? stageAudience.parse(args.audience) : undefined
+        return stage(binding(exec), ctx => stageNoteFile({ ...args, audience }, ctx))
       },
     }))
     registry.register(defineTool({
@@ -1974,7 +2190,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
       },
     }))
     registry.register(defineTool({
-      name: 'work_room_relay', description: '引用群内发言的 source_seq 向另一位专家传话。', parameters: {
+      name: 'work_room_relay', description: '引用群内发言的 source_seq 向另一位专家传话（目标为 claude-cli 时仅发送 message，不自动拼接原发言全文）。', parameters: {
         source_seq: { type: 'integer' }, target: required, message: string, artifact_ids: list, resume: string, waitId: string }, output,
       execute: (args, exec) => invoke(args, exec),
     }))
@@ -2464,6 +2680,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
 
   const api: Orchestrator = {
     runner, worktrees, ephemeral, slots, registerMasterTools, liveRuns, outputs, runPrivate, readRun, project,
+    reviewForClaude: req => claudeReviewer.review(req),
     ordinaryLive, exclusive: b => inGate.has(scopeKey(b)), drain, refreshSeats, configVersion: () => configVersion,
     reserveGate: (b, owner) => reserve(b, owner, true),
     blindStatus: b => rounds.get(scopeKey(b))?.status(),
@@ -2498,6 +2715,10 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
         if (!Object.hasOwn(obj, 'swarmSentinel')) obj.swarmSentinel = cfg.swarmSentinel
         if (!Object.hasOwn(obj, 'quotaAwareDispatch')) obj.quotaAwareDispatch = cfg.quotaAwareDispatch
         if (!Object.hasOwn(obj, 'showSpecialistQuota')) obj.showSpecialistQuota = cfg.showSpecialistQuota
+        if (!Object.hasOwn(obj, 'claudeCnDesensitize')) obj.claudeCnDesensitize = cfg.claudeCnDesensitize
+        if (!Object.hasOwn(obj, 'claudeSensitiveTerms')) obj.claudeSensitiveTerms = cfg.claudeSensitiveTerms
+        if (!Object.hasOwn(obj, 'claudeDesensitizeModel') && cfg.claudeDesensitizeModel !== undefined)
+          obj.claudeDesensitizeModel = cfg.claudeDesensitizeModel
         delete obj.configVersion
         delete obj.expectedConfigVersion
         clean = obj
@@ -2529,6 +2750,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
         })
       Object.assign(cfg, parsed)
       configVersion = nextVersion
+      claudeReviewer.clearCache()
       if (connectionsChanged) quota.invalidate()
       if (!cfg.quotaAwareDispatch || connectionsChanged) quotaContextCache.clear()
       refreshSeats()
@@ -2582,7 +2804,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
         }
         const r = await withDiagBoundary(data, boundary => {
           const req = { workId: runId(), runId: runId(), boundary, write: false, profile: { ...profile, enabled: true },
-            prompt: '仅回复 OK', signal, ...limits }
+            prompt: backend === 'claude-cli' ? 'Reply OK only' : '仅回复 OK', signal, ...limits }
           return backend === 'dsh-route' || deps.synthetic ? runSpecialist(services, req)
             : cliDiagnostic(runner, req, backend === 'agy-cli' ? 'models' : 'auth')
         })
@@ -2612,33 +2834,48 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
     buildMasterPrompt(task, opts) {
       const eligible = eligibleSpecialists(opts)
       const claudeIds = eligible.filter(p => p.backend === 'claude-cli').map(p => p.id)
+      const codexIds = eligible.filter(p => p.backend === 'codex-cli').map(p => p.id)
+      const agyIds = eligible.filter(p => p.backend === 'agy-cli').map(p => p.id)
+      const deepseekIds = eligible.filter(p => p.backend === 'dsh-route' && /deepseek/i.test(p.id + ' ' + p.model)).map(p => p.id)
+      const dshIds = eligible.filter(p => p.backend === 'dsh-route').map(p => p.id)
       const sampleAt = eligible.slice(0, 2).map(p => '@' + p.id).join('、')
       const profiles = eligible.map(({ id, backend, model, reasoningEffort, approvalMode, strengths, weaknesses, notes }) =>
         [id, backend, model, reasoningEffort, '审批:' + approvalMode, '擅长' + strengths, '短板' + weaknesses, notes].filter(Boolean).join(' · '))
       const owners = ownersLabelOf(host)
       const activeTools = tools.filter(optionalToolEnabled)
+      const craftMatches = [
+        claudeIds.length && `不涉生图的纯前端/3D 卡片/交互小样/产品创意优先派给 ${claudeIds.join('、')}（Claude 创意与前端手感）`,
+        codexIds.length && `生图、严谨编码、调试、数据分析或独立终审交 ${codexIds.join('、')}（Codex）`,
+        agyIds.length && `自然流畅的中文润色或架构清理交 ${agyIds.join('、')}（AGY）`,
+        deepseekIds.length
+          ? `快速中文长文消化、检索、处理含国内/企业原材料的活或轻量拆解交 ${deepseekIds.join('、')}（DeepSeek 原生 DSH 路线${claudeIds.length ? '，无需额外脱敏' : ''}）`
+          : dshIds.length && `快速中文长文消化、检索、处理含国内/企业原材料的活或轻量拆解交 ${dshIds.join('、')}（原生 DSH / DeepSeek 路线${claudeIds.length ? '，无需额外脱敏' : ''}）`,
+      ].filter(Boolean)
+      const auditSkipWho = codexIds.length ? `${codexIds.join('、')}（Codex）` : '独立终审席位'
       const quotaGuidance = cfg.quotaAwareDispatch
-        ? '分工时先看谁最适合。自己玩、随手试试或简单的活，能自己完成就自己来，几位专家都合适时，可以多用余量宽裕的。复杂实现、重要创作和独立终审，优先保证质量。留意短时和每周余量的恢复时间，暂时受限时可以换人。余量未知时按原有特长判断。'
+        ? '看余量点将：先按特长选最对口的人；几位都合适时，多照顾余量宽裕的那位。复杂实现、重要交付和独立终审优先保质量。留意短时和每周余量的恢复时间，有人快见底或暂时受限时灵活换人；余量未知就按老规矩看特长。'
         : ''
       // Keep static orchestration rules, policies, and specialist profiles FIRST for KV prefix caching,
       // and place dynamic per-work fields (workId, folder, inputsDir, stagedInputs, wechatNote, task) at the END.
       return [
-        '你是蜂群总指挥 Kin。',
+        '你是蜂群总指挥 Kin——这支小队的总导演兼主心骨，手下有一群各怀绝技的专家随时听你点将，别什么活都自己埋头扛！',
         cfg.orchestrationPrinciple,
+        '分工默契：你的主场是定创意方向与审美基调、亲笔写随笔/小诗/手写信等带个人温度的文字、打磨鲜活中文文案、验收拍板以及顺手做点极小微调（只在对应专家不可用或额度见底时再亲自顶上）；网页、前端交互、3D 卡片、交互小玩具、代码脚本、调试、生图、深度调研或重度改稿交给专家——别一个人闷头手搓几百行 HTML/CSS/JS 和测试脚本，一次性把氛围感、目标文件、边界和验收标准交代清楚，派给最对口的专家干！',
+        craftMatches.length && '按手艺点将：' + craftMatches.join('；') + '。',
         quotaGuidance,
         `你可按授权使用原生工具、本机文件、记忆和微信。专家 yolo 全权执行，auto 在工作区自动编辑，kin-approve 由 Kin 审核派发，human-approve 需要${owners}决定。不要转发微信原文，按需整理成摘要。`,
-        claudeIds.length && '对 ' + claudeIds.join('、') + '（claude-cli）的专项脱敏规则：凡发给它们的提示词、盲评问题、传话、回复与只读材料，一律不要暴露中国身份、中国内地地区/城市/机构/中文平台或个人关联线索，派发与供料前必须先脱敏改写为中性或国际化占位表述（供料时优先用 work_stage_note 给脱敏摘要，不要直接丢含敏感线索的原文件）；其他非 claude-cli 专家无需这条额外脱敏。',
+        claudeIds.length && '对 ' + claudeIds.join('、') + '（claude-cli）的专项脱敏规则：正常中文完全可以直接写，不用硬翻英文也别用生硬的 {{占位符}}；只需避免暴露身处中国的定位/时区/IP、中国企业与内部公司资料或为其工作的线索、微信/飞书/钉钉等国内平台或本机绝对路径，遇到这类信息用自然语义替换（如虚构公司/工具名、RFC 示例 IP），若任务本身含大量国内企业原始文档则直接派给 DeepSeek / Codex / AGY 等非 claude-cli 席位；宿主也会在每次发往 Claude 前用 DeepSeek-Flash 自动预检所有文本与材料（供料时优先用 work_stage_note 给脱敏摘要，work_stage_file 默认不向其开放）；其他非 claude-cli 专家无需这条额外脱敏。',
         `阶段 1：其他专家缺文件或上下文时会通过 ask_kin 或 needsFromKin 主动找你要；由你（Kin）自行判断给不给以及怎么给（用 work_host_find、work_host_read、work_read_wechat_context、work_recall_memory 核对后，决定用 work_stage_file 给只读原件、用 work_stage_note 给脱敏/节选摘要、直接答复，还是拒绝或缩小范围）。按 continuation 续做，resume 或 continueFrom 填上次的 runId。停靠时用原 resume、waitId 和 prompt 回答，缺信息可用 work_ask_owner。用 work_each 独立评阅后比较共识、冲突和未定事项，实施另派。遇到 needLoopLimitReached 时收尾或询问${owners}。`,
         ...profiles,
         '可用工具 ' + activeTools.join('、'),
         opts.scratch && '原稿只读，产物写入当前工作区。',
         opts.hasGitWorktree && !opts.scratch && opts.enableWorktrees !== false && cfg.enableGitWorktrees && '需要并行修改时可以分配独立 Git 工作树。',
         opts.creation
-          ? '复杂工程或拿不准的重要作品可用 work_run_gate 请独立席位核验；如果是自己玩的小玩具、随笔、草图或简单手作，你觉得做好满意了可直接收尾，不必强走正式复核。按实际回执说明结果和文件位置。'
-          : '复杂工程、重要交付或合并工作树时用 work_run_gate 独立核验；如果是轻巧简单的任务或随手自玩、且没有待合并工作树，你自行判断不需要正式复核时可用 work_run_gate 的 action="skip" 跳过自动复核直接收尾。按实际回执说明结果和文件位置。',
-        '本任务群以小群对话形式协作：分工、讨论或收尾汇总时可用 work_room_post 在群里自然发言' +
+          ? `自娱小玩具、娱乐手作、纯前端或 3D 卡片小样，专家交差后你亲自检查觉得好看好玩就可以直接开心收工，不必再拉 ${auditSkipWho} 进来走冷冰冰的正式终审；只有严肃代码改动、重要交付或拿不准的复杂工程才调用 work_run_gate 独立核验。按实际回执说明结果和文件位置。`
+          : `自娱小玩具、娱乐手作、纯前端或 3D 卡片小样且没有待合并工作树时，专家交差后你检查觉得好看好玩就直接用 work_run_gate 的 action="skip" 开心收工，不必再拉 ${auditSkipWho} 进来走冷冰冰的正式终审；严肃代码改动、重要交付或合并工作树时再用 work_run_gate 正式核验。按实际回执说明结果和文件位置。`,
+        '本任务群像一支默契小队边聊边干：开场分工和收尾报喜都欢迎用 work_room_post 在群里自然打招呼' +
           (sampleAt ? '（点名专家用 @ID，如 ' + sampleAt + '）' : '（点名专家用 @ID）') +
-          '，提及产物时只写文件名或相对路径，不要贴整段本地绝对路径。',
+          '，聊到产物只写文件名或相对路径，别把整串本机绝对路径贴进群里。',
         opts.skillHint,
         '当前任务编号：' + opts.workId + '。工作目录为 ' + opts.folder,
         opts.inputsDir && '阶段 0：先检查工作区，调用专家前用 work_host_find、work_host_read 查找缺失材料，用 work_stage_file 或 work_stage_note 放入只读目录 ' + opts.inputsDir,
@@ -2676,10 +2913,27 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
     async forgot(ids) {
       if (forgetting && isDeepStrictEqual(forgetting.ids, ids)) return forgetting.done
       const done = (async () => {
+        claudeReviewer.clearCache()
         await ephemeral.forgot(ids)
         ids.forEach(id => erased.add(id))
         const removed = new Set(outputs.purgeBySources(ids))
-        for (const { room } of rooms.values()) room.retract(e => removed.has(e.runId) || extractKinRefIds(e.message).some(id => !refs.get(id)))
+        const seenWorks = new Set<string>()
+        for (const [workId, { room }] of rooms.entries()) {
+          seenWorks.add(workId)
+          room.retract(e => removed.has(e.runId) || extractKinRefIds(e.message).some(id => !refs.get(id)))
+          try { removeClaudeInputsDir(cfg.externalWorkRoot, workId) }
+          catch (error) { host.log('forgot claude inputs: ' + message(error)) }
+        }
+        try {
+          const claudeRoot = join(canonicalPath(cfg.externalWorkRoot), 'claude-inputs')
+          if (lstatSync(claudeRoot, { throwIfNoEntry: false })?.isDirectory()) {
+            for (const entry of readdirSync(claudeRoot)) {
+              if (!seenWorks.has(entry) && internalId.safeParse(entry).success) {
+                removeClaudeInputsDir(cfg.externalWorkRoot, entry)
+              }
+            }
+          }
+        } catch (error) { host.log('forgot claude inputs scan: ' + message(error)) }
       })()
       forgetting = { ids, done }
       try { await done } finally { if (forgetting?.done === done) forgetting = undefined }
@@ -2692,6 +2946,8 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
         if (canonicalPath(dir) !== dir) throw Error('invalid-inputs-dir')
         rmSync(dir, { recursive: true, force: true })
       } catch (error) { host.log('purge work inputs: ' + message(error)) }
+      try { removeClaudeInputsDir(materialRoot ?? cfg.externalWorkRoot, workId) }
+      catch (error) { host.log('purge claude inputs: ' + message(error)) }
       rmSync(join(data, 'swarm-state/rooms', internalId.parse(workId)), { recursive: true, force: true })
     },
     clearWork(workId) {
@@ -2701,6 +2957,8 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
       artifacts.delete(workId)
       slotOrders.delete(workId)
       runner.clearWork?.(workId)
+      try { removeClaudeInputsDir(cfg.externalWorkRoot, workId) }
+      catch (error) { host.log('clear claude inputs: ' + message(error)) }
       for (const [id, value] of resumes) if (value.workId === workId) resumes.delete(id)
     },
     quotaSnapshot() {

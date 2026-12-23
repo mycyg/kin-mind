@@ -285,8 +285,9 @@ export class SwarmMcpServer {
             spec.peerAvailable?.(to) === false) return send(res, forbidden)
         payload = { kind, question, to, idempotencyKey: key, waitId: call.waitId }
       } else {
-        if (kind !== 'ask_kin' || !only('kind', 'question', 'files', 'wechat') || !strings(files) || !strings(wechat))
-          return send(res, invalid)
+        if (kind !== 'ask_kin' || !only('kind', 'question', 'files', 'wechat')) return send(res, invalid)
+        if (spec.neutral && wechat !== undefined) return send(res, forbidden)
+        if (!strings(files) || !strings(wechat)) return send(res, invalid)
         payload = { kind, question, files, wechat, idempotencyKey: key, waitId: call.waitId }
       }
       if (grant.questions >= 4 || spec.claimQuestion?.() === false)
@@ -307,7 +308,14 @@ export class SwarmMcpServer {
       const { runId: target, offset = 0 } = args
       if (!only('runId', 'offset') || !text(target) || typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0)
         return send(res, invalid)
-      run = async () => ok(await this.handlers.onReadOutput(call, { runId: target, offset }))
+      run = async () => {
+        try {
+          return ok(await this.handlers.onReadOutput(call, { runId: target, offset }))
+        } catch (error) {
+          if (error instanceof Error && error.message === 'forbidden') return forbidden
+          throw error
+        }
+      }
     } else {
       const { actionId, tool, input } = args
       if (!only('actionId', 'tool', 'input') || !text(actionId) || !text(tool) || !object(input))

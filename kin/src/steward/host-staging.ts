@@ -171,6 +171,17 @@ export function inputsDirFor(externalWorkRoot: string, workId: string): string {
   return join(canonicalPath(externalWorkRoot), 'inputs', internalId.parse(workId))
 }
 
+export function claudeInputsDirFor(externalWorkRoot: string, workId: string): string {
+  return join(canonicalPath(externalWorkRoot), 'claude-inputs', internalId.parse(workId))
+}
+
+export function removeClaudeInputsDir(externalWorkRoot: string, workId: string): void {
+  const root = join(canonicalPath(externalWorkRoot), 'claude-inputs')
+  const dir = claudeInputsDirFor(externalWorkRoot, workId)
+  if (!inside(dir, root) || dir === root) throw Error('invalid-claude-inputs-dir')
+  rmSync(dir, { recursive: true, force: true })
+}
+
 export function ensureInputsDir(externalWorkRoot: string, workId: string, dataDir: string): string {
   const dir = inputsDirFor(externalWorkRoot, workId)
   if (canonicalPath(dir) !== dir || [dataDir, '/tmp', tmpdir()].some(root => intersects(dir, canonicalPath(root))))
@@ -182,9 +193,12 @@ export function ensureInputsDir(externalWorkRoot: string, workId: string, dataDi
 const stagedName = z.string().refine(name => !/[\\\x00-\x1f]/.test(name) &&
   name.split('/').every(part => part.trim() && !/^(?:\.|\.\.|\.git|\.kin-sensitive|manifest\.json)$/i.test(part)),
   'invalid-staged-name')
+const audienceSchema = z.enum(['all', 'claude', 'non-claude'])
+export type StagedAudience = z.infer<typeof audienceSchema>
 const entrySchema = z.strictObject({
   name: stagedName, bytes: z.number().int().nonnegative().max(25 * MiB), sha256: z.string().regex(/^[a-f0-9]{64}$/),
   revision: z.number().int().positive().optional(), stagedAt: z.iso.datetime(), note: z.string().optional(),
+  audience: audienceSchema.optional(),
 })
 const manifestSchema = z.strictObject({
   revision: z.number().int().nonnegative().optional(), workId: internalId, inputsDir: z.string().startsWith('/'), entries: z.array(entrySchema).max(64),
@@ -210,16 +224,17 @@ function writeAtomic(dir: string, path: string, bytes: Buffer, mode: number) {
   } finally { rmSync(temp, { force: true }) }
 }
 
-export function stageHostFile(args: { sourcePath: string; targetName?: string; note?: string },
+export function stageHostFile(args: { sourcePath: string; targetName?: string; note?: string; claudeSafe?: boolean },
   ctx: HostContext & StageContext): StagedManifestEntry {
   const { bytes } = readHostBytes(args.sourcePath, ctx, 25 * MiB)
   if (!bytes.length) throw Error('host-empty-file')
-  return stageBytes(args.targetName ?? basename(args.sourcePath), bytes, args.note, ctx)
+  return stageBytes(args.targetName ?? basename(args.sourcePath), bytes, args.note, ctx, args.claudeSafe ? 'all' : 'non-claude')
 }
 
-export function stageNoteFile(args: { filename: string; content: string; note?: string }, ctx: StageContext): StagedManifestEntry {
+export function stageNoteFile(args: { filename: string; content: string; note?: string; audience?: StagedAudience },
+  ctx: StageContext): StagedManifestEntry {
   if (Buffer.byteLength(args.content, 'utf8') > 512 * 1024) throw Error('staged-note-too-large')
-  return stageBytes(args.filename, Buffer.from(args.content, 'utf8'), args.note, ctx)
+  return stageBytes(args.filename, Buffer.from(args.content, 'utf8'), args.note, ctx, args.audience ?? 'all')
 }
 
 // These receipts belong to the host. Only revision numbers go into MANIFEST.json.
@@ -306,7 +321,7 @@ export function recoverMaterialChange(pending: PendingMaterial, notify?: StageCo
   return serial(pending.inputsDir, () => finishReplacement(pending, notify))
 }
 
-function stageBytes(name: string, bytes: Buffer, note: string | undefined, ctx: StageContext): StagedManifestEntry {
+function stageBytes(name: string, bytes: Buffer, note: string | undefined, ctx: StageContext, audience?: StagedAudience): StagedManifestEntry {
   stagedName.parse(name)
   const dir = canonicalPath(ctx.inputsDir)
   if (dir !== expandRootPath(ctx.inputsDir)) throw Error('invalid-inputs-dir')
@@ -317,7 +332,8 @@ function stageBytes(name: string, bytes: Buffer, note: string | undefined, ctx: 
     name = old?.name ?? name
     const revision = (prior.revision ?? 0) + 1
     const entry = { name, revision, bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'),
-      stagedAt: new Date().toISOString(), ...(note !== undefined && { note }) }
+      stagedAt: new Date().toISOString(), ...(note !== undefined && { note }),
+      ...(audience !== undefined && { audience }) }
     replacement(prior, entry)
     const path = materialPath(dir, name)
     const previousId = identity(path)
@@ -431,4 +447,130 @@ export function removeManagedInputsDir(owner: ManagedInputsDir) {
     rmSync(dir, { recursive: true })
   }
   return { cleanup: 'complete' as const, runId }
+}
+
+const CLAUDE_BINARY_EXTENSIONS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'pdf', 'docx', 'xlsx', 'pptx', 'zip'])
+
+function isClaudeBinaryMaterial(name: string, bytes: Buffer): boolean {
+  const ext = name.includes('.') ? name.split('.').pop()!.toLowerCase() : ''
+  if (CLAUDE_BINARY_EXTENSIONS.has(ext)) return true
+  return bytes.subarray(0, 8192).includes(0)
+}
+
+function pruneStaleClaudeFiles(root: string, dir: string, keep: ReadonlySet<string>) {
+  for (const name of readdirSync(dir)) {
+    const full = join(dir, name)
+    const rel = relative(root, full).split(sep).join('/')
+    if (dir === root && name === 'MANIFEST.json') continue
+    const stat = lstatSync(full, { throwIfNoEntry: false })
+    if (!stat) continue
+    if (stat.isDirectory()) {
+      pruneStaleClaudeFiles(root, full, keep)
+      if (!readdirSync(full).length) rmSync(full, { recursive: true, force: true })
+    } else if (!keep.has(fold(rel))) {
+      rmSync(full, { force: true })
+    }
+  }
+}
+
+export async function syncClaudeInputsDir(opts: {
+  inputsDir: string
+  workId: string
+  externalWorkRoot: string
+  dataDir: string
+  reviewText: (text: string, filename: string, signal?: AbortSignal) => Promise<{ allowed: boolean; text: string }>
+  signal?: AbortSignal
+}): Promise<{ dir: string; files: string[]; skipped: string[] }> {
+  opts.signal?.throwIfAborted()
+  const rawClaudeDir = claudeInputsDirFor(opts.externalWorkRoot, opts.workId)
+  if (canonicalPath(rawClaudeDir) !== rawClaudeDir ||
+    [opts.dataDir, '/tmp', tmpdir(), opts.inputsDir].some(root => intersects(rawClaudeDir, canonicalPath(root)))) {
+    throw Error('invalid-claude-inputs-dir')
+  }
+  mkdirSync(rawClaudeDir, { recursive: true, mode: 0o700 })
+  const dir = canonicalPath(rawClaudeDir)
+
+  const manifest = readInputsManifest(opts.inputsDir)
+  if (!manifest || !manifest.entries.length) {
+    saveManifest(manifestSchema.parse({
+      ...(manifest?.revision !== undefined ? { revision: manifest.revision } : {}),
+      workId: opts.workId,
+      inputsDir: dir,
+      entries: [],
+    }))
+    pruneStaleClaudeFiles(dir, dir, new Set())
+    return { dir, files: [], skipped: [] }
+  }
+
+  const sourceDir = canonicalPath(opts.inputsDir)
+  const files: string[] = []
+  const skipped: string[] = []
+  const syncedEntries: StagedManifestEntry[] = []
+
+  for (const entry of manifest.entries) {
+    opts.signal?.throwIfAborted()
+    if (entry.audience === 'non-claude') {
+      skipped.push(entry.name)
+      continue
+    }
+    let bytes: Buffer
+    try {
+      const srcPath = materialPath(sourceDir, entry.name)
+      const stat = lstatSync(srcPath)
+      if (!stat.isFile() || stat.nlink !== 1) {
+        skipped.push(entry.name)
+        continue
+      }
+      bytes = readFileSync(srcPath)
+    } catch {
+      skipped.push(entry.name)
+      continue
+    }
+    if (isClaudeBinaryMaterial(entry.name, bytes)) {
+      skipped.push(entry.name)
+      continue
+    }
+    let decoded: string
+    try {
+      decoded = new TextDecoder('utf8', { fatal: true }).decode(bytes)
+    } catch {
+      skipped.push(entry.name)
+      continue
+    }
+    const reviewed = await opts.reviewText(decoded, entry.name, opts.signal)
+    opts.signal?.throwIfAborted()
+    if (!reviewed.allowed) {
+      skipped.push(entry.name)
+      continue
+    }
+    let sanitizedNote: string | undefined
+    if (entry.note !== undefined) {
+      const noteReviewed = await opts.reviewText(entry.note, entry.name, opts.signal)
+      opts.signal?.throwIfAborted()
+      if (noteReviewed.allowed) sanitizedNote = noteReviewed.text
+    }
+    const outBytes = Buffer.from(reviewed.text, 'utf8')
+    const destPath = materialPath(dir, entry.name)
+    mkdirSync(dirname(destPath), { recursive: true, mode: 0o700 })
+    writeAtomic(dir, destPath, outBytes, 0o444)
+    syncedEntries.push({
+      name: entry.name,
+      bytes: outBytes.length,
+      sha256: createHash('sha256').update(outBytes).digest('hex'),
+      ...(entry.revision !== undefined ? { revision: entry.revision } : {}),
+      stagedAt: entry.stagedAt,
+      ...(sanitizedNote !== undefined ? { note: sanitizedNote } : {}),
+      audience: entry.audience ?? 'all',
+    })
+    files.push(entry.name)
+  }
+
+  saveManifest(manifestSchema.parse({
+    ...(manifest.revision !== undefined ? { revision: manifest.revision } : {}),
+    workId: opts.workId,
+    inputsDir: dir,
+    entries: syncedEntries,
+  }))
+  pruneStaleClaudeFiles(dir, dir, new Set(files.map(fold)))
+  return { dir, files, skipped }
 }

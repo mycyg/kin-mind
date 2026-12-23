@@ -18,7 +18,7 @@ export function detectBrand(profileOrId: Profile | string): Brand {
 
 const labels = new Map(Object.entries({
   master: 'Kin', kin: 'Kin', 'kin-approver': 'Kin', owner: '你',
-  claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity',
+  claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity', deepseek: 'DeepSeek',
   opus: 'Opus', astra: 'Astra', neon: 'Neon',
 }))
 

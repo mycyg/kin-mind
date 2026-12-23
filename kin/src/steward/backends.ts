@@ -208,6 +208,9 @@ export async function confine(sandbox: Sandbox, argv: string[], boundary: Execut
   const blocked = [
     ...['swarm-state', 'db', 'memory', 'wechat-archive', 'appearance', 'KIN/skills'].map(name => join(data, name)),
     ...boundary.blockedDirs ?? [], ...boundary.protectedRoots ?? [],
+    ...(backend === 'claude-cli' ? [
+      'history.jsonl', 'plans', 'sessions', ...(argv.includes('--resume') ? [] : ['projects']),
+    ].map(name => join(home, '.claude', name)) : []),
   ]
   for (const root of new Set(blocked.map(canonicalPath))) {
     if (root !== data && !inside(workspaceRoot, root)) reads += denyRead(root)
@@ -290,8 +293,17 @@ export function childEnvironment(env: NodeJS.ProcessEnv, backend?: Backend) {
   const extra = backend === 'codex-cli' ? /^(?:CODEX|OPENAI)_/
     : backend === 'claude-cli' ? /^(?:CLAUDE|ANTHROPIC)_/
     : backend === 'agy-cli' ? /^(?:AGY|ANTIGRAVITY|GEMINI|GOOGLE|CLOUD)_/ : undefined
-  return Object.fromEntries(Object.entries(env).filter((pair): pair is [string, string] =>
+  const result = Object.fromEntries(Object.entries(env).filter((pair): pair is [string, string] =>
     pair[1] !== undefined && (base.test(pair[0]) || !!extra?.test(pair[0]))))
+  if (backend === 'claude-cli') {
+    for (const key of Object.keys(result)) {
+      if (key === 'LANG' || key === 'TZ' || key.startsWith('LC_')) delete result[key]
+    }
+    result.LANG = 'en_US.UTF-8'
+    result.LC_ALL = 'en_US.UTF-8'
+    result.TZ = 'UTC'
+  }
+  return result
 }
 
 interface LaunchChanges { argv?: string[]; env?: Record<string, string>; revoke: () => void }
@@ -741,6 +753,7 @@ export function cliArguments(req: SpecialistRequest) {
       return [binary, '--print', '--output-format', 'stream-json', '--verbose', '--model', model,
         ...(p.reasoningEffort ? ['--effort', p.reasoningEffort] : []),
         '--disable-slash-commands', ...(bypass ? [] : ['--permission-prompts', 'none']), '--strict-mcp-config',
+        '--setting-sources', 'user',
         ...(!resume && ephemeral !== false ? ['--no-session-persistence'] : []),
         ...(bypass ? ['--permission-mode', 'bypassPermissions', '--allow-dangerously-skip-permissions']
           : !write ? ['--restricted', '--tools', 'Read,Glob,Grep', '--disallowedTools', 'Bash,Edit,Write']

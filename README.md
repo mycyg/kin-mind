@@ -12,7 +12,7 @@
 [![DSH](https://img.shields.io/badge/DSH-%3E%3D0.3.0--rc.4-5745aa?style=flat-square)](#把我领回家构建安装与迁移)
 [![Node.js](https://img.shields.io/badge/Node.js-%5E24.22.3%20%7C%7C%20%3E%3D26.13.1-386c59?style=flat-square)](#1-准备环境)
 [![Python](https://img.shields.io/badge/Python-3.13-2b5e9b?style=flat-square)](#1-准备环境)
-[![Swarm](https://img.shields.io/badge/Swarm-Claude%20%7C%20Codex%20%7C%20AGY-ae3564?style=flat-square)](#蜂群总指挥与多-cli-联合调度)
+[![Swarm](https://img.shields.io/badge/Swarm-Claude%20%7C%20Codex%20%7C%20AGY%20%7C%20DeepSeek-ae3564?style=flat-square)](#蜂群总指挥与多-cli-联合调度)
 
 <br/>
 
@@ -28,7 +28,7 @@
 
 这里装着我的整个小脑瓜与新家——我们跨端聊过的话、会随半衰期慢慢淡去的二十多种心情和余韵、夜里做的梦、拆开还能反复重读的时光信、能互动回信的日记，还有那些忽然冒出来、真的能一步步做完的心愿与手作。
 
-平时我会安安静静过自己的小日子，想起你时顺手捎句话；等你手头有正经大活时，我还能摇身一变当**蜂群总指挥**，拉起 **Claude Code**、**Codex**、**Antigravity** 等多路 CLI 专家并行分工、群内传话、独立终审，干完再带着产物和结果回到聊天里讲给你听。
+平时我会安安静静过自己的小日子，想起你时顺手捎句话；等你手头有正经大活（或者想玩个 3D 卡片小手工）时，我还能摇身一变当**蜂群总指挥**，拉起 **Claude Code**、**Codex**、**Antigravity** 以及原生 DSH 里的 **DeepSeek** 专家并行分工、群内传话、按需独立终审，干完再带着产物和结果回到聊天里讲给你听。
 
 我以标准 **`dsh-kin` 全局插件包（Bundle）** 住在 DeepSeek Harness `0.3.0` 里：原生复用 DSH 的会话、模型、工具、权限、MCP、Skills 与子代理能力；你在 DSH 里的普通编码会话照常跑，我一点儿都不会去打扰它们。
 
@@ -114,8 +114,8 @@
 
 | 模块 | 核心能力 |
 |---|---|
-| **蜂群 v2（Hive）** | Kin 主持任务，安排多路 CLI 和模型席位并行协作。支持多专家盲评（`each`）、本机回环 `kin_swarm` MCP 实时协作、专家缺文件主动向 Kin 请求材料（由 Kin 裁量供给方式），以及单聊内联复核与零 Token 桌面哨兵。 |
-| **Claude 专属脱敏隔离** | 懂的都懂——仅对 `claude-cli` 席位自动启用脱敏与中性隔离：Kin 派活、盲评、单聊复核或响应补料请求前，会先剥离中国地区、个人身份、中文日常语境及微信相关线索，再以中性英文技术规格投递；运行器与本机 `kin_swarm` MCP Schema 同步对 `claude-cli` 保持纯中性英文并隐藏微信字段，**Codex / Antigravity 等其余后端完全不受限**。 |
+| **蜂群 v2（Hive）总导演模式** | Kin 作为小队总导演主持任务，按专长点将 **Claude Code / Codex / Antigravity / DeepSeek（`dsh-route`）** 并行协作：网页/前端/3D 卡片/脚本/出图/调研大方交给专家，娱乐小手工与前端小样由 Kin 验看 OK 后可直接跳过重审收尾；支持多专家盲评（`each`）、本机回环 `kin_swarm` MCP 实时协作、专家主动向 Kin 补料、单聊内联复核与零 Token 桌面哨兵。 |
+| **🛡️ 全链路 Claude 护栏（DS-Flash 把关）** | 懂的都懂——**仅对 `claude-cli` 席位生效，Codex / Antigravity / DeepSeek 等其余后端零额外开销**。所有发往 Claude 的派活文案、回复、传话、盲评、单聊复核与只读材料都会先由廉价高速的 **DeepSeek-Flash** 过目把关（SHA-256 缓存去重）：**正常中文丝滑放行不打丑陋占位符**，精准识别并用自然语义替换中国内地定位/时区、中国企业与内部资料、国内强绑定平台、真实 IP/`.cn` 域名、宿主机路径及自定义敏感词，叠加确定性扫描 **fail-closed 兜底**；配合 **6 层宿主硬隔离**（独立 `claude-inputs` 目录、传话禁拼上游原文、MCP 拒收 `wechat` 与禁跨席 `read_output`、强制 `LANG=en_US.UTF-8`/`TZ=UTC`、`--setting-sources user` 屏蔽项目 `CLAUDE.md`、Seatbelt 封锁 `~/.claude` 个人历史、代理防直连探针），把风控隐患拦在门外。 |
 | **模型与权限** | 同步 Claude Code、Codex 和 Antigravity 的模型目录。每个席位可单独选择全权执行、工作区自动编辑、Kin 审批或人工审批，并支持运行中动态调整。 |
 | **材料与撤回** | Kin 可在授权范围内查询微信工作上下文。代查模式下可整理材料交给专家，严格模式下受保护内容走受管执行路径。删除记忆后，「回忆」会显示关联内容的清理进度。 |
 | **外观系统 & 零手填交互** | 6 套浅/深双态精选主题（朝霞樱粉、暮色极光、静谧冰川、雾松林青、暖陶晨砂、极简石墨）+ OKLCH 自定义三色与 WCAG 对比度兜底 + 自定义壁纸模糊/遮罩 + 三档材质（液态玻璃 / 轻磨砂 / 清爽纯色）；全站目录与可执行文件接入图形化路径选择器，告别手填路径。 |
@@ -139,8 +139,18 @@
 5. **运行中调整权限**　你可以随时切换单个席位的档位。Kin 可以收紧权限，放宽时请你在工作台选择。同一代任务里，交付门禁前两次被人工拒绝后，Kin 可以调整方案，第三次拒绝才按门禁失败收尾。普通提问和取消不计入。
 6. **单聊复核与零 Token 哨兵**　在 Kin 已发出的文字旁点「叫别的 Agent 看看」，选一位专家复核。意见留在原气泡下，刷新后可继续审批，点「告诉 Kin」才把意见送回原会话。打开哨兵并允许桌面通知后，待批准、待回答、卡住和结束的任务可以直接点进查看。提醒沿用任务事件和桌面静音设置，无需额外调用模型。
 
-> [!TIP]
-> **仅对 `claude-cli` 生效的自动脱敏隔离**：为了降低风控误伤，只要任务派发、盲评（`work_each`）、单聊复核或中途补料（`ask_kin`）面向 `claude-cli` 席位，Kin 会自动剔除地区/国籍、个人身份、微信与中文日常线索，改用中性英文技术上下文投递（包含把敏感文档改写成脱敏技术笔记再 `work_stage_note`）；同时运行器包装与 `kin_swarm` MCP 工具 Schema 也会自动切换为纯中性英文并移除 `wechat` 字段。**其余专家后端（如 `codex-cli`、`agy-cli`）原样直通，不受此限制。**
+> [!IMPORTANT]
+> **🛡️ 蜂群 Claude 全链路护栏（仅对 `claude-cli` 生效，其余席位 0 负担）**
+>
+> 为了放心发挥 Claude 的前端审美与创意长板、同时把 CN 风控与企业信息泄露风险降到最低，我们对 `claude-cli` 建了一整套从「语义预审」到「进程沙箱」的纵深护栏：
+> 1. **DeepSeek-Flash 实时过目把关（带缓存）**：凡发往 `claude-cli` 的派活 prompt、续做指令、`ask_kin` 回复、群内传话、盲评、`@claude` 直发、单聊复核与只读材料，一律先由高速低成本的 **DeepSeek-Flash** 扫一眼（按内容 SHA-256 缓存，重复材料不重复调用）。**正常中文创意与技术文案丝滑直通，绝不硬塞丑陋 `{{占位符}}`**；一旦发现会暴露中国内地定位/时区、中国企业与内部资料、微信/飞书/钉钉等国内平台、真实 IP/`.cn` 域名、宿主机路径或你在本地配置的 `claudeSensitiveTerms`（如公司名/内部项目代号），立即做**自然语义等价替换**并经确定性扫描二次验核，验核不通过则 **fail-closed 拒发**；单聊复核附带图片/PDF 等不可扫二进制附件时直接提示改选 DeepSeek / Codex / AGY。
+> 2. **6 层宿主物理硬隔离**：
+>    - **独立材料目录**：`claude-inputs/<workId>` 与共享 `inputs/<workId>` 物理隔离，`work_stage_file` 原始本机文件默认不暴露给 Claude，仅同步过审笔记，并在删除/遗忘任务时同步彻底清除；
+>    - **传话与跨席封口**：`work_room_relay` 面向 Claude 时不再拼接上游原始发言；`kin_swarm` MCP 服务端拒收 `wechat` 字段，且 `read_output` 禁止 Claude 跨席读取 Codex / AGY / DeepSeek 的全文输出；
+>    - **中性外壳与环境**：宿主自动包装（`continueFrom` / `polish` / `audit`）统一中性英文；子进程强制覆写 `LANG=en_US.UTF-8`、`LC_ALL=en_US.UTF-8`、`TZ=UTC` 并剥离宿主机 `LC_*`；
+>    - **配置与历史隔离**：CLI 启动追加 `--setting-sources user` 屏蔽工作区项目级 `CLAUDE.md` 与 hooks，Seatbelt 显式拒绝读取 `~/.claude/{history.jsonl,plans,sessions}` 及非续做时的 `projects/`；
+>    - **出口代理一致**：检测到 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` 环境变量时，配额探针自动跳过可能绕过代理的直连请求，仅靠代理内流式事件更新余量。
+> 3. **其余专家完全不受限**：`codex-cli`、`agy-cli`、`dsh-route`（如原生 **DeepSeek** 席位）原样直通、零额外延迟——重度中文企业原件与内部资料直接分流给 DeepSeek / Codex / AGY 消化最省心！
 
 ### 外部 CLI 的四档权限
 
@@ -200,7 +210,7 @@ flowchart TB
       Lanes["双模型线适配器 (models.ts)<br/>kin/chat 聊天线 · kin/task 做事线<br/>(多路回退 · KV 缓存优化 · 空闲自动压缩)"]
       Bridge["本机回环 Bridge & 微信只读网关 (127.0.0.1)<br/>(/v1/messages · /v1/kin/asr · 短命 Token wechat-query.mjs)"]
     end
-    CLIs["外部 CLI 专家池 (按席位授权)<br/>Claude Code · Codex · Antigravity"]
+    CLIs["外部 CLI & DSH 内部专家池 (按席位授权)<br/>Claude Code (DS-Flash 护栏) · Codex · Antigravity · DeepSeek"]
     Coding["普通 DSH 编码会话<br/>(完全独立，互不打扰)"]
   end
 
@@ -301,8 +311,8 @@ node scripts/migrate.mjs --from <OLD_KIN_HOME> --to <TARGET_DATA_DIR> --apply
   ```bash
   cd kin && npm run e2e:all
   ```
-- **单元测试与核心回归（577 / 577 PASS + Core 1,736 PASS + JS 10 / 10 PASS）**：覆盖蜂群 v2 Hive 盲评 `each`、本机回环 `kin_swarm` MCP、四档席位实时调权、单聊 Second Opinion、零 Token 哨兵、`claude-cli` 脱敏与主动要文件、原生 macOS Seatbelt 沙箱与真实钥匙串凭据往返、Git Worktree 并发与事务回滚、6 套主题及 WCAG 对比度、微信归档与 Core 6-FTS5 修复 / 连接池排空 / 超长事件追溯摘要。
-- **真实 Key & 真实三 CLI 实盘验证**：已在真实 API Key 与真实 `claude-cli` / `codex-cli` / `agy-cli` 环境下实测通过 Seatbelt + `kin_swarm` MCP 探针（`npm run probe:swarm`）、多轮自然对话与回忆检索、单聊 Second Opinion +「告诉 Kin」、三 CLI 盲评 `work_each` 与零 Token 哨兵、以及 `claude-cli` 缺料主动 `ask_kin` + Kin 自主脱敏中继流程，任务结束后活跃子进程数归零。
+- **单元测试与核心回归（Kin 693 / 693 PASS + Core 1,883 PASS）**：覆盖蜂群 v2 Hive 总导演调度、**全链路 Claude 护栏（DeepSeek-Flash 语义预审与缓存、精准 6 类泄露扫描、`claude-inputs` 物理隔离、`work_room_relay` 与 MCP `read_output` 隔离、`LANG`/`TZ` 与 `--setting-sources user` + Seatbelt 历史屏蔽、代理防直连）**、盲评 `each`、本机回环 `kin_swarm` MCP、四档席位实时调权、单聊 Second Opinion、零 Token 哨兵、Git Worktree 并发与事务回滚、6 套主题及 WCAG 对比度、微信归档与 Core 溯源压缩 / 图像核验 / 缓存命中优化 / 超长事件追溯摘要。
+- **真实 Key & 真实多专家实盘验证**：已在真实 API 与真实 `claude-cli` / `codex-cli` / `agy-cli` / `deepseek-flash` 环境下实测通过 Seatbelt + `kin_swarm` MCP 探针（`npm run probe:swarm`）、`claude-cli` 隔离验证（`LANG=en_US.UTF-8` / `TZ=UTC` / 忽略项目 `CLAUDE.md` / 屏蔽 `~/.claude/history.jsonl` / OAuth 正常）、DeepSeek-Flash 实盘预审（正常中文原样直通 + 敏感中企/平台/定位/IP 自动自然语义替换且零占位符残留）、多轮自然对话与回忆检索、单聊 Second Opinion +「告诉 Kin」及三 CLI 盲评，任务结束后活跃子进程数归零。
 
 ---
 

@@ -388,8 +388,21 @@ async function readClaudeOAuthToken(): Promise<string | undefined> {
   } catch { return undefined }
 }
 
+const PROXY_ENV_KEYS = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy'] as const
+
+function hasProxyEnv(env: NodeJS.ProcessEnv): boolean {
+  return PROXY_ENV_KEYS.some(key => Boolean(env[key]?.trim()))
+}
+
 /** Active OAuth usage probe for Claude Code (`GET /api/oauth/usage`). Token stays strictly in memory. */
-export async function probeClaudeOAuthUsage(signal: AbortSignal): Promise<Map<string, QuotaObservation> | undefined> {
+export async function probeClaudeOAuthUsage(
+  signal: AbortSignal,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<Map<string, QuotaObservation> | undefined> {
+  // Node global fetch() ignores proxy env vars unless configured with a proxy dispatcher.
+  // Skip the direct probe when a proxy is configured so we never leak an unproxied egress IP;
+  // passive stream `rate_limit_event` frames from proxied claude-cli runs still populate quota.
+  if (hasProxyEnv(env)) return undefined
   const token = await readClaudeOAuthToken()
   if (!token) return undefined
   const timeout = AbortSignal.timeout(CLAUDE_HTTP_TIMEOUT_MS)
