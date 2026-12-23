@@ -438,7 +438,7 @@ class Explorations:
                     if prior.get("desire_id") == desire["id"] and isinstance(prior.get("checkpoint"), dict):
                         options["continuation"] = prior["checkpoint"]
                         break
-            from .decision_context import execution_brief, sources_named
+            from .decision_context import execution_brief, model_brief, sources_named
             shown.extend(sources_named(options.get("continuation")))
             reviewed_brief = execution_brief(self.mind, question=desire["content"], evidence_ids=data["evidence_ids"], shown=shown, since=mark)
             mode_extra = {"mode": "play"} if target == "play" else (
@@ -472,7 +472,7 @@ class Explorations:
                             mode_extra["wechat_events_pulse"] = options["wechat_events_pulse"] = pulse
                     else:
                         mode_extra["wechat_events_pulse"] = options["wechat_events_pulse"] = pulse
-            output = runner(executable, {**reviewed_brief, "topic": desire["topic"],
+            output = runner(executable, {**model_brief(reviewed_brief), "topic": desire["topic"],
                 "source_ids": data["evidence_ids"], **mode_extra}, Path(directory)/eid,
                 budget_seconds=budget_seconds, canceled=self._stop_when(canceled, desire["id"]), model=model, **options)
             output = normalize_execution_report(output)

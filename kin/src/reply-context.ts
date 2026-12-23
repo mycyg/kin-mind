@@ -22,9 +22,11 @@ export async function replyNoteContext(
   read: (id: string) => Promise<{ notes: PrivateNote[] }>,
   knownStepNote?: (stepId: string) => boolean | undefined,
   store?: SensitiveRefStore,
+  hasLinkedRests?: (messageId: string) => boolean,
 ) {
   const seen = new Set<string>()
   const toolIds: string[] = []
+  let assistantId: string | undefined
   let start = -1
   let turn = 0, step = 0
   // Scan backwards from the tail to the latest step/start: O(1) on long sessions.
@@ -35,6 +37,7 @@ export async function replyNoteContext(
     if (event.type === 'user/message' && event.data.source.kind === 'kin-context') {
       for (const id of event.data.source.noteIds ?? []) seen.add(id)
     } else if (event.type === 'assistant/message') {
+      if (!assistantId && event.data.message.id) assistantId = event.data.message.id
       for (const block of event.data.message.content) {
         if (block.type === 'tool-call' && block.name === 'kin_note') {
           toolIds.push(`${event.data.turn}:${event.data.step}:${block.id}`)
@@ -63,7 +66,24 @@ export async function replyNoteContext(
   // A failed read propagates before the new step starts, so pending notes cannot be skipped.
   const notes = (await Promise.all(missing.map(read))).flatMap(answer => answer.notes)
   if (!notes.length) return undefined
-  const rests = new Set(notes.flatMap(noteSources))
+  // When the preceding step's assistant message is already linked in the host provenance DAG, reference
+  // that direct parent (plus any tool-call / direct evidence ids) instead of re-embedding Core's full
+  // transitive SourceGraph expansion into `kin-context.rests` on every turn.
+  const stepLinked = Boolean(assistantId && hasLinkedRests?.(assistantId))
+  const rests = new Set<string>()
+  const toolPrefix = `${stepId}:tool:`
+  for (const note of notes) {
+    if (stepLinked && assistantId && (note.id === stepId || note.id.startsWith(toolPrefix))) {
+      rests.add(assistantId)
+      if (note.id.startsWith(toolPrefix)) {
+        const callId = note.id.slice(toolPrefix.length)
+        if (callId) rests.add(callId)
+      }
+      for (const id of note.evidence_ids ?? []) if (id) rests.add(id)
+    } else {
+      for (const id of noteSources(note)) rests.add(id)
+    }
+  }
   const text = '刚才心里记的（自己的心绪）：\n'
     + notes.map(note => `[${note.at}] ${noteText(note, store)}`).join('\n')
   return createUserMessage({ content: [{ type: 'text', text }], source: {

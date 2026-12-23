@@ -357,15 +357,23 @@ def candidates(engine, request, *, full_lexical=False, policy=None):
                     [request.query] + scopes,
                 ).fetchall()
                 channels["exact"] = [r[0] for r in exact]
-                precomputed = []
-                for cue in list(dict.fromkeys(tokenize(request.query).split()))[:30]:
+                query_tokens = list(dict.fromkeys(tokenize(request.query).split()))
+                cues = query_tokens[:30]
+                if cues:
+                    cue_marks = ",".join("?" for _ in cues)
                     rows = conn.execute(
-                        f"SELECT p.record_id FROM prefetch p JOIN records r ON r.id=p.record_id AND r.revision=p.revision WHERE p.scope IN ({placeholders}) AND p.cue=? LIMIT 30",
-                        scopes + [cue],
+                        f"SELECT p.cue, p.record_id FROM prefetch p JOIN records r ON r.id=p.record_id AND r.revision=p.revision WHERE p.scope IN ({placeholders}) AND p.cue IN ({cue_marks})",
+                        scopes + cues,
                     ).fetchall()
-                    precomputed.extend(r[0] for r in rows)
-                channels["prefetch"] = list(dict.fromkeys(precomputed))
-                words = list(dict.fromkeys(tokenize(request.query).split()))[:40]
+                    by_cue: dict[str, list[str]] = defaultdict(list)
+                    for row in rows:
+                        bucket = by_cue[row[0]]
+                        if len(bucket) < 30:
+                            bucket.append(row[1])
+                    channels["prefetch"] = list(dict.fromkeys(rid for cue in cues for rid in by_cue.get(cue, ())))
+                else:
+                    channels["prefetch"] = []
+                words = query_tokens[:40]
                 if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*_[A-Za-z0-9_]+", request.query):
                     words = [request.query.lower()]
                 if words:

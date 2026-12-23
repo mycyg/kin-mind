@@ -435,3 +435,12 @@
 .ks-ask-tabs { display: flex; gap: 4px; max-width: 840px; margin: 0 auto 5px; overflow-x: auto; scrollbar-width: thin; }
 .ks-adjust { font-size: 13px; text-align: center; color: var(--kin-ink-2); padding-block: 5px; }
 .ks-approval .ks-row { flex-wrap: wrap; }
+.ks-issue-callout {
+  margin-block: 10px; padding: 11px 14px; border-radius: 14px; font-size: 13px;
+  background: color-mix(in srgb, var(--kin-danger) 7%, var(--kin-card-bg));
+  border: 1px solid color-mix(in srgb, var(--kin-danger) 24%, var(--kin-hairline));
+  display: grid; gap: 4px;
+}
+.ks-issue-callout strong { color: var(--kin-danger); font-size: 12.5px; }
+.ks-issue-callout p { color: var(--kin-ink); white-space: pre-wrap; overflow-wrap: anywhere; }
+.ks-issue-callout small { color: var(--kin-ink-muted); font-size: 11.5px; }

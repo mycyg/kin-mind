@@ -335,14 +335,120 @@ function targetOwnerOf(host: Host, claimed: Claimed): string {
   return ownerOf(host)
 }
 
-function creationPrompt(claimed: Claimed, activity: ReturnType<typeof scanWorkspaceActivity>, existingFiles: string[] = [], targetName?: string) {
+const PROVENANCE_STRIP_KEYS = new Set([
+  'source_ids', 'record_ids', 'input_source_ids', 'shown_sources',
+  'evaluated_sources', 'runtime_source_ids', 'evidence_ids',
+])
+const BRIEF_STRIP_KEYS = new Set([...PROVENANCE_STRIP_KEYS, 'review_receipt'])
+const CORE_STEP_KEYS = [
+  'id', 'actor', 'goal', 'completion', 'state', 'revision',
+  'not_before', 'not_after', 'waiting_reason', 'owner_status',
+  'input_ids', 'depends_on', 'preconditions',
+] as const
+const COMPACT_DECISION_KEYS = ['id', 'action', 'reason', 'at', 'next_review_at', 'procedure_ids'] as const
+const COMPACT_RECEIPT_KEYS = [
+  'run_id', 'state', 'reason', 'failure_code', 'summary', 'verified', 'phase',
+  'verification_gaps', 'review_gaps', 'resume_action', 'checkpoint', 'completion_review',
+] as const
+const COMPACT_ARTIFACT_KEYS = ['artifact_id', 'name', 'path', 'bytes', 'sha256', 'inspection'] as const
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value)
+}
+
+function stripProvenance(value: unknown, stripKeys: ReadonlySet<string> = PROVENANCE_STRIP_KEYS): unknown {
+  if (Array.isArray(value)) return value.map(item => stripProvenance(item, stripKeys))
+  if (!isPlainRecord(value)) return value
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(value)) {
+    if (stripKeys.has(k)) continue
+    out[k] = stripProvenance(v, stripKeys)
+  }
+  return out
+}
+
+function compactJsonText(text: string): string {
+  const trimmed = text.trim()
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return text
+  try {
+    const parsed = JSON.parse(trimmed)
+    if (!isPlainRecord(parsed)) return text
+    return JSON.stringify(stripProvenance(parsed, BRIEF_STRIP_KEYS))
+  } catch {
+    return text
+  }
+}
+
+function pickKeys(source: Record<string, unknown>, keys: readonly string[], stripKeys?: ReadonlySet<string>): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  for (const key of keys) {
+    if (Object.hasOwn(source, key) && source[key] !== undefined) {
+      out[key] = stripKeys ? stripProvenance(source[key], stripKeys) : source[key]
+    }
+  }
+  return out
+}
+
+function compactStep(step: unknown): unknown {
+  if (!isPlainRecord(step)) return step
+  const out = pickKeys(step, CORE_STEP_KEYS, PROVENANCE_STRIP_KEYS)
+  if (isPlainRecord(step.decision)) {
+    out.decision = pickKeys(step.decision, COMPACT_DECISION_KEYS, BRIEF_STRIP_KEYS)
+  }
+  if (Array.isArray(step.receipts)) {
+    out.receipt_count = step.receipts.length
+    out.receipts = step.receipts.slice(-2).map(entry => {
+      if (!isPlainRecord(entry)) return entry
+      const compacted = pickKeys(entry, COMPACT_RECEIPT_KEYS, BRIEF_STRIP_KEYS)
+      if (Array.isArray(entry.artifacts)) {
+        compacted.artifacts = entry.artifacts.map(art =>
+          isPlainRecord(art) ? pickKeys(art, COMPACT_ARTIFACT_KEYS, PROVENANCE_STRIP_KEYS) : art,
+        )
+      }
+      return compacted
+    })
+  }
+  return out
+}
+
+function compactBrief(brief: unknown): unknown {
+  if (!isPlainRecord(brief)) return brief
+  const out: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(brief)) {
+    if (BRIEF_STRIP_KEYS.has(key)) continue
+    if (key === 'known_evidence' && Array.isArray(value)) {
+      out[key] = value.map(item => {
+        if (!isPlainRecord(item)) return item
+        const cleaned = stripProvenance(item, BRIEF_STRIP_KEYS) as Record<string, unknown>
+        if (typeof cleaned.text === 'string') cleaned.text = compactJsonText(cleaned.text)
+        return cleaned
+      })
+    } else if (key === 'work_history' || key === 'share_history' || key === 'previous_explorations' ||
+      key === 'procedure_candidates' || key === 'recent_dialogue') {
+      out[key] = stripProvenance(value, BRIEF_STRIP_KEYS)
+    } else {
+      out[key] = stripProvenance(value, PROVENANCE_STRIP_KEYS)
+    }
+  }
+  return out
+}
+
+function normalizeExecutorCode(code?: string): string | undefined {
+  if (typeof code !== 'string') return undefined
+  const clean = code.trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80)
+  return /^[a-z0-9][a-z0-9-]{0,79}$/.test(clean) ? clean : undefined
+}
+
+export function creationPrompt(claimed: Claimed, activity?: ReturnType<typeof scanWorkspaceActivity>, existingFiles: string[] = [], targetName?: string) {
   const { plan, step, brief } = claimed
   return {
     plan: {
       id: plan.id, goal: plan.goal, motivation: plan.motivation,
       ...(plan.recipient_person_id ? { recipient_person_id: plan.recipient_person_id } : {}),
       ...(targetName ? { recipient_name: targetName } : {}),
-    }, step, brief,
+    },
+    step: compactStep(step),
+    brief: compactBrief(brief),
     ...(existingFiles.length ? { resuming_checkpoint: true, existing_workspace_files: existingFiles } : {}),
     ...(activity?.roots.length ? { workspace_activity: { roots: activity.roots,
       recent_files: activity.recent_files.slice(0, 12).map(({ path, rel, mtime }) => ({ path, rel, mtime })) } } : {}),
@@ -436,8 +542,8 @@ async function runSwarm(host: Host, run: Helpers, orch: Orchestrator, claimed: C
     [...sources].some(id => id.startsWith('wechat:'))
   if ([...sources].some(id => host.model.erased.has(id))) fail('source-erased')
   const result = (workspace: string, session: string, structured: unknown, complete: boolean,
-    files?: SensitiveFileEntry[]) => ({
-    workspace, structured, files, complete, receipt: {
+    files?: SensitiveFileEntry[], failureCode?: string) => ({
+    workspace, structured, files, complete, failureCode, receipt: {
       executor: 'kin-swarm', thread_id: session, configured_route: host.load<{ creation_model?: string }>('mind-config.json', {}).creation_model ?? 'kin/task',
       model: snapshot?.model ?? model, specialists_used: specialists, gate_receipts: gates, swarm: { specialists, gates },
     },
@@ -564,13 +670,11 @@ async function runSwarm(host: Host, run: Helpers, orch: Orchestrator, claimed: C
   }
 }
 
-const liveSwarmCreationBriefFor = (owner: string, quotaAware = false) => `请作为总指挥完成下面选定的自主创作、工作协助或计算步骤。附带的记忆背景与白名单工作目录只供参考，不要往外发消息，也严禁修改、覆盖或删除${owner}任何原文件——所有产物一律写入当前工作区。\n`
+const liveSwarmCreationBriefFor = (owner: string) =>
+  `请完成下面选定的自主创作、工作协助或计算步骤。附带的记忆背景与白名单工作目录只供参考，不要往外发消息，也严禁修改、覆盖或删除${owner}任何原文件——所有产物一律写入当前工作区。\n`
   + '如果工作区里已有上次未做完的产物（见 existing_workspace_files 或目录内现有文件），先读取核对已有进度，直接在原稿上接着完成或补齐，不要推翻重做，也别无故另建子目录复制一整套。\n'
-  + `你可以根据任务需要直接动笔，也可以用 work_call_specialist / work_each 调度可用的专家协同完成与核验；开工、分工、拿到阶段进展或收尾时，顺手用 work_room_post 在群里说一两句自然进展，让房间里看得见动静。涉及${owner}本地文件时，可用 work_host_find / work_host_read / work_stage_file 准备材料，需要查微信讨论背景时可用 work_read_wechat_context 核对口径。\n`
-  + (quotaAware ? '自己玩的时候，余量紧张的专家可以留给更需要它的事情。碰到真正难做、重要或拿不准的部分，照样可以请最合适的专家帮忙。\n' : '')
-  + '关于复核：复杂工程、重要交付或拿不准时再调 work_run_gate（buildCommand 仅用轻量脚本/命令如 node、python3 校验，不要在受限沙箱里拉起桌面浏览器进程）；如果是日常自己玩的小玩具、随笔、小诗、涂鸦或轻巧手作，你自己验过满意就能直接收尾，不必强跑正式复核。\n'
   + `本次创作必须在当前工作区内写出至少 1 个非空产物文件（哪怕只是随笔、小诗、草图或推演笔记，也要存成工作区里的 .md / .txt 等文件）。如果是随笔、小诗、灵感卡片、手写信或创意草稿，保持 Kin 自己鲜活自然的口吻；如果是帮${owner}分担工作的审阅/调研/改稿/脚本，务必扎实、结构清晰、可直接拿来用。\n`
-  + '收尾时简要写明完成了什么、产物文件在工作区里的相对路径，以及已核对或遗留的事项。\n'
+  + '若调用 work_run_gate，buildCommand 仅用轻量脚本/命令（如 node、python3），不要在受限沙箱里拉起桌面浏览器进程。收尾时简要写明完成了什么、产物文件在工作区里的相对路径，以及已核对或遗留的事项。\n'
 
 function collectWorkspaceFiles(workspace: string, maxFiles: number): string[] {
   if (!lstatSync(workspace, { throwIfNoEntry: false })?.isDirectory()) return []
@@ -838,13 +942,30 @@ export function creating(host: Host, run: Helpers, skillsDir?: string, orchestra
       const resumeWorkspace = join(root, resumePlanKey, resumeStepKey)
       const existingFiles = collectWorkspaceFiles(resumeWorkspace, artifactBounds.max)
       const targetName = targetOwnerOf(host, claimed)
-      const payload = creationPrompt(claimed, activity, existingFiles, targetName)
       const refs = host.sensitiveRefs
       const includeRefs = (value: unknown) => {
-        const resolved = refs?.resolveText(JSON.stringify(value))
-        if (resolved?.hadErased) fail('creation-anomalous-dependency')
-        resolved?.hydratedSourceIds.forEach(id => sources.add(id))
+        if (!refs) return
+        if (typeof value === 'string') {
+          if (!value.includes('@kin-ref:')) return
+          const resolved = refs.resolveText(value)
+          if (resolved.hadErased) fail('creation-anomalous-dependency')
+          resolved.hydratedSourceIds.forEach(id => sources.add(id))
+          return
+        }
+        if (Array.isArray(value)) {
+          for (const item of value) includeRefs(item)
+          return
+        }
+        if (value && typeof value === 'object') {
+          for (const [k, v] of Object.entries(value)) {
+            includeRefs(k)
+            includeRefs(v)
+          }
+        }
       }
+      // Register every @kin-ref in the raw claim BEFORE compaction so derived erasure is never weakened.
+      includeRefs({ plan: claimed.plan, step: claimed.step, brief: claimed.brief })
+      const payload = creationPrompt(claimed, activity, existingFiles, targetName)
       includeRefs(payload)
       const checkLive = () => {
         check()
@@ -894,7 +1015,7 @@ export function creating(host: Host, run: Helpers, skillsDir?: string, orchestra
           readOnlyRoots: watch.enabled ? watch.roots : [], writableDirs: skillsDir ? [workspace, skillsDir] : [workspace],
           allowBash: true, prompt: briefFor(targetName) + (skillsDir ? '\n' + skillsGuide(skillsDir) + '\n' : ''),
         })
-        return { workspace, complete: made.state === 'complete', structured: made.structured, files: undefined,
+        return { workspace, complete: made.state === 'complete', structured: made.structured, files: undefined, failureCode: undefined as string | undefined,
           receipt: { executor: 'dsh-helper', model: 'kin/task', thread_id: made.session,
             ...(made.wechatReads?.length ? { wechat_reads: made.wechatReads } : {}) } }
       }
@@ -910,7 +1031,7 @@ export function creating(host: Host, run: Helpers, skillsDir?: string, orchestra
           const made = await runCreation!({
             label: '创作：' + plan.goal,
             folder: workspace,
-            prompt: liveSwarmCreationBriefFor(targetName, !!swarm?.config().quotaAwareDispatch) + JSON.stringify(payload),
+            prompt: liveSwarmCreationBriefFor(targetName) + JSON.stringify(payload),
             signal: budget,
             onStarted,
           })
@@ -923,6 +1044,7 @@ export function creating(host: Host, run: Helpers, skillsDir?: string, orchestra
             complete: made.state === 'done' && relFiles.length > 0,
             structured,
             files: undefined,
+            failureCode: made.failureCode ?? (made.state === 'failed' ? 'native-run-error' : made.state === 'interrupted' ? 'interrupted' : made.state === 'done' && relFiles.length === 0 ? 'empty-artifacts' : undefined),
             receipt: {
               executor: 'kin-swarm',
               thread_id: made.sessionId,
@@ -958,9 +1080,21 @@ export function creating(host: Host, run: Helpers, skillsDir?: string, orchestra
       includeRefs(made.structured ?? {})
       const checked = await inspectCreationOutputAsync(made.structured, workspace, lease.id, receipt)
       checkLive()
-      if (!checked.ok || !made.complete) return { workspace, failed: { state: 'failed',
-        reason: !made.complete || checked.ok ? 'native-run-incomplete' : checked.reason,
-        receipt, checkpoint: workspace, runtime_source_ids: [...sources] } }
+      if (!checked.ok || !made.complete) {
+        const failureCode = normalizeExecutorCode(made.failureCode)
+        const reason = failureCode ?? (!made.complete || checked.ok ? 'native-run-incomplete' : checked.reason)
+        return {
+          workspace,
+          failed: {
+            state: 'failed',
+            reason,
+            ...(failureCode ? { failure_code: failureCode } : {}),
+            receipt,
+            checkpoint: workspace,
+            runtime_source_ids: [...sources],
+          },
+        }
+      }
       const { summary, verification, remaining, produced_at } = checked.result
       const runtime_source_ids = [...sources]
       const artifacts = checked.result.artifacts.map(a => {

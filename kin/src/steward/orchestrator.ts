@@ -4,7 +4,7 @@ import { SwarmMcpServer, swarmMcpScriptPath } from './mcp-server.js'
 import { createOutputStore, projectOutputPrefix } from './outputs.js'
 import { freezeMaterials, stageRunInputs, removeManagedInputsDir, type StageContext, type ManagedInputsDir } from './host-staging.js'
 import type { AttachResult, DeliveryEvent, OwnerQuestion, PrivateDispatch, QuotaResponse, SeatState, SpecialistQuota } from './swarm-contracts.js'
-import { createQuotaTracker, formatQuotaForKin, parseAgyUsageJson, type QuotaProbes } from './quota.js'
+import { createQuotaTracker, formatQuotaForKin, parseAgyUsageJson, quotaBandKey, type QuotaProbes } from './quota.js'
 import { approvalMode } from './orchestrator-config.js'
 import { writeCommitBackups, cleanupCommitBackups, directJournal } from './worktree.js'
 import { createHash, randomUUID } from 'node:crypto'
@@ -19,7 +19,7 @@ import { ReasoningEffortId, type ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
-import { defineTool, type ToolExecution, type ToolRunContext } from '@deepseek-ai/dsh-tools'
+import { defineTool, type ToolDefinition, type ToolExecution, type ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { z } from 'zod'
 import { probe } from '../models.js'
 import { BadRequestError, type Host } from '../index.js'
@@ -159,6 +159,20 @@ type Scope = { workId: string; generation: number }
 export const modeRank = (mode: ApprovalMode) => approvalMode.options.indexOf(mode)
 const scopeKey = (b: Scope) => JSON.stringify([b.workId, b.generation])
 const prefix = (s: string) => Array.from(s).slice(0, 4000).join('')
+const KNOWN_REASON_RE = /^(?:worktree[-_][a-z_-]+|config-changed|specialist-not-allowed|workspace-parked.*)$/
+function sanitizeStderrTail(stderr: string): string | undefined {
+  const trimmed = stderr.trim()
+  if (!trimmed) return undefined
+  if (KNOWN_REASON_RE.test(trimmed)) return trimmed
+  const clean = trimmed
+    .replace(/\x1b\[[0-9;]*m/g, '')
+    .replace(/(?:\/Users|\/home)\/[^/\s:'"`)]+(?:\/[^\s:'"`)]*)*/g, '[host-path]')
+    .replace(/[A-Za-z]:\\Users\\[^\\\s:'"`)]+(?:\\[^\s:'"`)]*)*/g, '[host-path]')
+  const lines = clean.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+  if (!lines.length) return undefined
+  const joined = lines.join('\n')
+  return joined.length > 400 ? '…' + joined.slice(-399) : joined
+}
 export function projectResult(r: SpecialistCallResult, resolveRef?: (ref: string) => string) {
   const body = r.resultRef ?? r.response
   const p = body && projectOutputPrefix(body, r.runId, resolveRef)
@@ -168,7 +182,7 @@ export function projectResult(r: SpecialistCallResult, resolveRef?: (ref: string
     ...(r.quota && { quota: r.quota }),
     needsFromKin: needs, continuation: r.continuation, needLoopLimitReached: r.needLoopLimitReached,
     changedPaths: r.changedPaths, worktreeRunId: r.worktreeRunId, triedTargets: r.triedTargets,
-    reason: r.health !== 'completed' && /^(?:worktree[-_][a-z_-]+|config-changed|specialist-not-allowed|workspace-parked.*)$/.test(r.stderr) ? r.stderr : undefined }
+    reason: r.health !== 'completed' ? sanitizeStderrTail(r.stderr) : undefined }
 }
 const requestsList = z.array(z.string().trim().min(1)).max(10).optional()
 const needsSchema = z.strictObject({ files: requestsList, wechat: requestsList, questions: requestsList })
@@ -366,16 +380,93 @@ function answer(stdout: string) {
   return stdout.trim()
 }
 class Revision extends Error {}
-function checkAudit(report: string) {
-  const raw = report.trim().replace(/^\x60{3}(?:json)?\s*|\s*\x60{3}$/g, '')
-  if (/^passed$/i.test(raw)) return
-  let review: Record<string, unknown>
-  try { review = JSON.parse(raw) } catch { throw Error('invalid-audit-response') }
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value)
+}
+function tryParseObject(text: string): Record<string, unknown> | undefined {
+  const trimmed = text.trim()
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return undefined
+  try {
+    const parsed = JSON.parse(trimmed)
+    return isPlainObject(parsed) ? parsed : undefined
+  } catch {
+    return undefined
+  }
+}
+function extractAuditObject(report: string): Record<string, unknown> | undefined {
+  const stripped = report.trim().replace(/^\x60{3}(?:json)?\s*|\s*\x60{3}$/g, '').trim()
+  const direct = tryParseObject(stripped)
+  if (direct) return direct
+  // 1. Prefer the last fenced JSON/code block containing a valid JSON object.
+  const fencedMatches = [...report.matchAll(/\x60{3}(?:json)?\s*([\s\S]*?)\x60{3}/gi)]
+  let fallbackObj: Record<string, unknown> | undefined
+  for (let i = fencedMatches.length - 1; i >= 0; i--) {
+    const candidate = tryParseObject(fencedMatches[i][1] ?? '')
+    if (!candidate) continue
+    if (typeof candidate.verdict === 'string') return candidate
+    fallbackObj ??= candidate
+  }
+  // 2. Scan balanced {...} objects (respecting JSON string literals & escapes) from last to first.
+  const spans: Array<[number, number]> = []
+  let depth = 0
+  let start = -1
+  let inString = false
+  let escaped = false
+  for (let i = 0; i < report.length; i++) {
+    const ch = report[i]
+    if (inString) {
+      if (escaped) { escaped = false; continue }
+      if (ch === '\\') { escaped = true; continue }
+      if (ch === '"') inString = false
+      continue
+    }
+    if (ch === '"') { inString = true; continue }
+    if (ch === '{') {
+      if (depth === 0) start = i
+      depth++
+    } else if (ch === '}' && depth > 0) {
+      depth--
+      if (depth === 0 && start >= 0) {
+        spans.push([start, i + 1])
+        start = -1
+      }
+    }
+  }
+  for (let i = spans.length - 1; i >= 0; i--) {
+    const [s, e] = spans[i]
+    const candidate = tryParseObject(report.slice(s, e))
+    if (!candidate) continue
+    if (typeof candidate.verdict === 'string') return candidate
+    fallbackObj ??= candidate
+  }
+  return fallbackObj
+}
+function formatAuditDetail(value: unknown, depth = 0): string {
+  if (value == null || depth > 3) return ''
+  if (typeof value === 'string') return value.trim()
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value)
+  if (Array.isArray(value)) {
+    return value.map(item => formatAuditDetail(item, depth + 1)).filter(Boolean).join('；')
+  }
+  if (isPlainObject(value)) {
+    const loc = [value.path, value.file, value.line].filter(v => typeof v === 'string' || typeof v === 'number').join(':')
+    const text = formatAuditDetail(value.feedback ?? value.reason ?? value.message ?? value.issue ?? value.detail ?? value.summary ?? value.issues, depth + 1)
+    if (text) return loc ? `${loc}: ${text}` : text
+    try { return JSON.stringify(value) } catch { return '' }
+  }
+  return ''
+}
+export function checkAudit(report: string) {
+  const stripped = report.trim().replace(/^\x60{3}(?:json)?\s*|\s*\x60{3}$/g, '').trim()
+  if (/^passed$/i.test(stripped)) return
+  const review = extractAuditObject(report)
+  if (!review) throw Error('invalid-audit-response')
   if (review.verdict === 'passed' && !review.error) return
-  const reason = review.feedback ?? review.reason ?? review.report
-  if (review.verdict === 'needs_revision' && !review.error && typeof reason === 'string' && reason.trim())
-    throw new Revision(reason.trim())
-  throw Error('audit-failed')
+  const detail = formatAuditDetail(review.feedback ?? review.reason ?? review.issues ?? review.summary ?? review.report).slice(0, 2000)
+  if (review.verdict === 'needs_revision' && !review.error && detail)
+    throw new Revision(detail)
+  const errDetail = detail || formatAuditDetail(review.error).slice(0, 2000)
+  throw Error(errDetail ? 'audit-failed: ' + errDetail : 'audit-failed')
 }
 
 // Direct work has no Git registration. Its journal shares the backup layout but is recovered
@@ -452,10 +543,12 @@ async function directGate(input: GateInput, checks: GateChecks, runner: HostProc
   const data = runner.dataDir
   if (!input.candidatePaths.length || intersects(root, stage) || canonicalPath(stage) !== stage) throw Error('invalid-candidates')
   const paths = [...new Set(input.candidatePaths.map(p => relative(root, guardedPath(boundary, p, true))))]
+  const targetedSegments = new Set(paths.flatMap(p => p.split('/')))
+  const skipDirs = new Set(['node_modules', '.venv', '__pycache__'].filter(dir => !targetedSegments.has(dir)))
   const scan = (folder: string, copy = false) => {
     const result = new Map<string, Stamp>()
     const view = folder === root ? boundary : { ...boundary, workspaceRoot: folder, readableRoots: [folder], exemptDirs: [folder] }
-    for (const { path } of workSearchFiles({}, view, signal, 'baseline')) {
+    for (const { path } of workSearchFiles({}, view, signal, 'baseline', { skipDirs })) {
       const { bytes, mark } = sample(folder, path)
       result.set(path, mark)
       if (copy) {
@@ -636,6 +729,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
   }
   const activeRuns = new Map<string, Map<string, ActiveSpecialistRun>>()
   const writtenSpecialists = new Map<string, { generation: number; ids: Set<string> }>()
+  const quotaContextCache = new Map<string, { generation: number; bandKey: string; text: string }>()
   const writtenFor = ({ workId, generation }: Pick<GateInput, 'workId' | 'generation'>) => {
     const entry = writtenSpecialists.get(workId)
     return entry?.generation === generation ? entry.ids : new Set<string>()
@@ -648,6 +742,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
   function clearGeneration(workId: string) {
     writtenSpecialists.delete(workId)
     activeRuns.delete(workId)
+    quotaContextCache.delete(workId)
   }
   function seatRev(b: WorkOptions, id: string) {
     return (Object.hasOwn(revisions, id) ? revisions[id] : 0) + (b.seatRevs?.[id] ?? 0)
@@ -1337,12 +1432,14 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
         const errMsg = message(error)
         result.stderr = errMsg === 'workspace-changed' ? errMsg : erasable ? result.health : errMsg
       } finally { tickets.delete(rid) }
+      let worktreeDiscarded = false
       if (result.worktreeRunId && !prior?.worktreeRunId && result.health !== 'completed' && result.health !== 'recovery-conflict' &&
           !worktrees.list().some(t => t.runId === result.worktreeRunId && t.preserve)) {
         await worktrees.remove(result.worktreeRunId)
         delete result.worktreeRunId
+        worktreeDiscarded = true
       }
-      if (erasable || relay || prior || changed.size || (write && !deps.synthetic) || result.stderr === 'worktree-unavailable' || !autoRetryEligible(result.health, signal)) break
+      if (erasable || relay || prior || changed.size || (write && !deps.synthetic && !worktreeDiscarded) || result.stderr === 'worktree-unavailable' || !autoRetryEligible(result.health, signal)) break
     }
     return changed.size ? { ...result, changedPaths: [...changed] } : result
   }
@@ -1489,12 +1586,12 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
               : ' 如需对照任务原始材料，可只读查阅参考目录 ' + inputsDir + '。')
             : ''
           const auditPrompt = auditProfile?.backend === 'claude-cli'
-            ? 'Independent read-only final audit. Use read-only file inspection/search tools to review the candidate files and related source inside the workspace, focusing on merged content.' + stagedHint + ' Do not run terminal or shell commands (builds and tests run separately), and do not read files, configs, or skills outside the workspace. Return JSON only: {"verdict":"passed"} to approve, {"verdict":"needs_revision","feedback":"specific edits"} to request changes, or {"verdict":"failed"} if unverifiable.\n'
+            ? 'Independent read-only final audit. Use read-only file inspection/search tools to review the candidate files and related source inside the workspace, focusing on merged content.' + stagedHint + ' Do not run terminal or shell commands (builds and tests run separately), and do not read files, configs, or skills outside the workspace. Return JSON only: {"verdict":"passed"} to approve, {"verdict":"needs_revision","feedback":"specific edits"} to request changes, or {"verdict":"failed","reason":"specific reason"} if unverifiable.\n'
             : auditProfile?.backend === 'codex-cli'
-              ? '独立只读终审。请只读核查当前工作区内的候选文件与关联源码（可用只读文件查看/搜索命令如 cat、sed、head、rg、ls 读取工作区内容，禁止修改文件、禁止运行构建或测试命令，也不要读取工作区外的其他目录、配置或技能文档）。' + stagedHint + '仅返回 JSON，通过用 {"verdict":"passed"}，要求修改用 {"verdict":"needs_revision","feedback":"具体修改建议"}，确实无法核验时用 {"verdict":"failed"}。\n'
+              ? '独立只读终审。请只读核查当前工作区内的候选文件与关联源码（可用只读文件查看/搜索命令如 cat、sed、head、rg、ls 读取工作区内容，禁止修改文件、禁止运行构建或测试命令，也不要读取工作区外的其他目录、配置或技能文档）。' + stagedHint + '仅返回 JSON，通过用 {"verdict":"passed"}，要求修改用 {"verdict":"needs_revision","feedback":"具体修改建议"}，确实无法核验时用 {"verdict":"failed","reason":"具体原因"}。\n'
               : '独立只读终审。仅使用只读文件读取/搜索工具逐项核查工作区内的候选文件与关联源码，重点核对合并内容；' +
                 '不要执行任何终端或 Shell 命令（门禁已单独运行构建与测试），也不要读取工作区外的任何文件、配置或技能文档。' + stagedHint + '仅返回 JSON，' +
-                '通过用 {"verdict":"passed"}，要求修改用 {"verdict":"needs_revision","feedback":"具体修改建议"}，无法核验用 {"verdict":"failed"}。\n'
+                '通过用 {"verdict":"passed"}，要求修改用 {"verdict":"needs_revision","feedback":"具体修改建议"}，无法核验用 {"verdict":"failed","reason":"具体原因"}。\n'
           const result = await dispatch(binding, { specialistId, write: false, purpose, ephemeral: true, candidatePaths: paths(changes),
             auditMode, ...approvedFor(specialistId, '只读终审'),
             prompt: auditPrompt + JSON.stringify({ changes, mergedFiles }) })
@@ -1543,8 +1640,39 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
   }
 
   const tools: string[] = []
+  const optionalToolEnabled = (name: string): boolean => {
+    if (name === 'work_host_find' || name === 'work_host_read' || name === 'work_stage_file') {
+      return cfg.kinHostReadAccess !== 'off'
+    }
+    if (name === 'work_recall_memory') {
+      return Boolean(cfg.kinMasterMemoryRecall)
+    }
+    if (name === 'work_read_wechat_context') {
+      return Boolean(host.ctx.get?.('kinWechatArchive')?.isEnabled?.())
+    }
+    return true
+  }
   const registerMasterTools: Orchestrator['registerMasterTools'] = (context, lookupWork) => {
-    const registry = new AgentToolRegistry()
+    class MasterToolRegistry extends AgentToolRegistry {
+      private readonly deferred = new WeakMap<ToolDefinition, ToolDefinition>()
+      private view(tool: ToolDefinition, scope?: Parameters<AgentToolRegistry['getAll']>[0]): ToolDefinition {
+        if (!scope || children.has((scope as Agent).session?.id) || optionalToolEnabled(tool.name)) return tool
+        let copy = this.deferred.get(tool)
+        if (!copy) {
+          copy = { ...tool, deferLoading: true }
+          this.deferred.set(tool, copy)
+        }
+        return copy
+      }
+      override get(name: string, scope?: Parameters<AgentToolRegistry['get']>[1]) {
+        const tool = super.get(name, scope)
+        return tool ? this.view(tool, scope) : undefined
+      }
+      override getAll(scope?: Parameters<AgentToolRegistry['getAll']>[0]) {
+        return super.getAll(scope).map(tool => this.view(tool, scope))
+      }
+    }
+    const registry = new MasterToolRegistry()
     // The execution token survives context copies made by the native approval pipeline.
     const asked = new WeakMap<ToolExecution | symbol, { direct?: HumanTarget; targets?: GateTarget[] }>()
     function approvalFor(exec: ToolExecution, id: string) {
@@ -2084,7 +2212,19 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
           if (children.has(session.id)) return ''
           const b = lookupWork(session.id)
           if (!b || !b.isCurrent() || sensitive(b.boundary)) return ''
-          return formatQuotaForKin(quota.snapshot(eligibleSpecialists(b)))
+          const snap = quota.snapshot(eligibleSpecialists(b))
+          const bandKey = quotaBandKey(snap)
+          if (!bandKey) {
+            quotaContextCache.delete(b.workId)
+            return ''
+          }
+          const cached = quotaContextCache.get(b.workId)
+          if (cached && cached.generation === b.generation && cached.bandKey === bandKey) {
+            return cached.text
+          }
+          const text = formatQuotaForKin(snap)
+          quotaContextCache.set(b.workId, { generation: b.generation, bandKey, text })
+          return text
         },
       })
       if (typeof (context as { inject?: unknown }).inject === 'function') {
@@ -2390,6 +2530,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
       Object.assign(cfg, parsed)
       configVersion = nextVersion
       if (connectionsChanged) quota.invalidate()
+      if (!cfg.quotaAwareDispatch || connectionsChanged) quotaContextCache.clear()
       refreshSeats()
       for (const c of collaborations.values()) {
         if (!cfg.specialistMcp || !cfg.swarmEnabled) c.revoke()
@@ -2475,16 +2616,22 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
       const profiles = eligible.map(({ id, backend, model, reasoningEffort, approvalMode, strengths, weaknesses, notes }) =>
         [id, backend, model, reasoningEffort, '审批:' + approvalMode, '擅长' + strengths, '短板' + weaknesses, notes].filter(Boolean).join(' · '))
       const owners = ownersLabelOf(host)
+      const activeTools = tools.filter(optionalToolEnabled)
       const quotaGuidance = cfg.quotaAwareDispatch
         ? '分工时先看谁最适合。自己玩、随手试试或简单的活，能自己完成就自己来，几位专家都合适时，可以多用余量宽裕的。复杂实现、重要创作和独立终审，优先保证质量。留意短时和每周余量的恢复时间，暂时受限时可以换人。余量未知时按原有特长判断。'
         : ''
-      return [task, '你是任务 ' + opts.workId + ' 的总指挥 Kin。工作目录为 ' + opts.folder, cfg.orchestrationPrinciple, quotaGuidance,
+      // Keep static orchestration rules, policies, and specialist profiles FIRST for KV prefix caching,
+      // and place dynamic per-work fields (workId, folder, inputsDir, stagedInputs, wechatNote, task) at the END.
+      return [
+        '你是蜂群总指挥 Kin。',
+        cfg.orchestrationPrinciple,
+        quotaGuidance,
         `你可按授权使用原生工具、本机文件、记忆和微信。专家 yolo 全权执行，auto 在工作区自动编辑，kin-approve 由 Kin 审核派发，human-approve 需要${owners}决定。不要转发微信原文，按需整理成摘要。`,
         claudeIds.length && '对 ' + claudeIds.join('、') + '（claude-cli）的专项脱敏规则：凡发给它们的提示词、盲评问题、传话、回复与只读材料，一律不要暴露中国身份、中国内地地区/城市/机构/中文平台或个人关联线索，派发与供料前必须先脱敏改写为中性或国际化占位表述（供料时优先用 work_stage_note 给脱敏摘要，不要直接丢含敏感线索的原文件）；其他非 claude-cli 专家无需这条额外脱敏。',
-        opts.inputsDir && '阶段 0：先检查工作区，调用专家前用 work_host_find、work_host_read 查找缺失材料，用 work_stage_file 或 work_stage_note 放入只读目录 ' + opts.inputsDir,
-        opts.stagedInputs?.length && '已备材料 ' + JSON.stringify(opts.stagedInputs.map(({ name, bytes, note }) => ({ name, bytes, note }))),
         `阶段 1：其他专家缺文件或上下文时会通过 ask_kin 或 needsFromKin 主动找你要；由你（Kin）自行判断给不给以及怎么给（用 work_host_find、work_host_read、work_read_wechat_context、work_recall_memory 核对后，决定用 work_stage_file 给只读原件、用 work_stage_note 给脱敏/节选摘要、直接答复，还是拒绝或缩小范围）。按 continuation 续做，resume 或 continueFrom 填上次的 runId。停靠时用原 resume、waitId 和 prompt 回答，缺信息可用 work_ask_owner。用 work_each 独立评阅后比较共识、冲突和未定事项，实施另派。遇到 needLoopLimitReached 时收尾或询问${owners}。`,
-        ...profiles, '可用工具 ' + tools.join('、'), opts.scratch && '原稿只读，产物写入当前工作区。',
+        ...profiles,
+        '可用工具 ' + activeTools.join('、'),
+        opts.scratch && '原稿只读，产物写入当前工作区。',
         opts.hasGitWorktree && !opts.scratch && opts.enableWorktrees !== false && cfg.enableGitWorktrees && '需要并行修改时可以分配独立 Git 工作树。',
         opts.creation
           ? '复杂工程或拿不准的重要作品可用 work_run_gate 请独立席位核验；如果是自己玩的小玩具、随笔、草图或简单手作，你觉得做好满意了可直接收尾，不必强走正式复核。按实际回执说明结果和文件位置。'
@@ -2492,7 +2639,13 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
         '本任务群以小群对话形式协作：分工、讨论或收尾汇总时可用 work_room_post 在群里自然发言' +
           (sampleAt ? '（点名专家用 @ID，如 ' + sampleAt + '）' : '（点名专家用 @ID）') +
           '，提及产物时只写文件名或相对路径，不要贴整段本地绝对路径。',
-        opts.wechatNote, opts.skillHint].filter(Boolean).join('\n')
+        opts.skillHint,
+        '当前任务编号：' + opts.workId + '。工作目录为 ' + opts.folder,
+        opts.inputsDir && '阶段 0：先检查工作区，调用专家前用 work_host_find、work_host_read 查找缺失材料，用 work_stage_file 或 work_stage_note 放入只读目录 ' + opts.inputsDir,
+        opts.stagedInputs?.length && '已备材料 ' + JSON.stringify(opts.stagedInputs.map(({ name, bytes, note }) => ({ name, bytes, note }))),
+        opts.wechatNote,
+        task,
+      ].filter(Boolean).join('\n')
     },
     async runSensitiveEphemeral(req) {
       const room = roomFor(req.workId, rooms.get(req.workId)?.generation ?? 1, true)

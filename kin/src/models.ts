@@ -21,6 +21,7 @@ import { modelRequest, rememberRoute } from './model-history.js'
 import type { Context } from '@deepseek-ai/cordis'
 import {
   LlmAdapter, LlmError, ReasoningEffortId, type GenerateOptions, type RequestMessage, type LlmFailure, type LlmResolvedModelInfo, type StreamChunk,
+  type SystemPromptUpdate, type ToolHistory, type ToolSchema, type ToolUpdate,
 } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-agent-default-model'
 import type {} from '@deepseek-ai/dsh-compaction'
@@ -68,8 +69,41 @@ export interface MessageLink {
   rests?: string[]
 }
 
+/**
+ * Keep `toolHistory` synchronized with already-projected `messages` and `tools` when forwarding
+ * from the virtual `kin/*` adapter to a concrete route adapter, preventing double-projection from
+ * dropping all `developer` tool updates when outer `LlmRuntime` pruned or rebased earlier updates.
+ */
+export function syncToolHistory(
+  messages: readonly RequestMessage[],
+  tools: readonly ToolSchema[] | undefined,
+  toolHistory: ToolHistory | undefined,
+): ToolHistory | undefined {
+  if (!toolHistory) return undefined
+  const developerMessages = new Map(
+    messages.flatMap((message) => (message.role === 'developer' ? [[message.id, message.content] as const] : [])),
+  )
+  let changed = false
+  const updates = toolHistory.updates.flatMap((update) => {
+    const content = developerMessages.get(update.messageId)
+    if (!content) {
+      changed = true
+      return []
+    }
+    const addedNames = new Set(content.flatMap((block) => (block.type === 'tool-addition' ? [block.toolName] : [])))
+    const additions = update.additions.filter((tool) => addedNames.has(tool.name))
+    if (additions.length !== update.additions.length) {
+      changed = true
+      return [{ ...update, additions }]
+    }
+    return [update]
+  })
+  if (!changed) return toolHistory
+  return { tools: tools ?? toolHistory.tools, updates }
+}
+
 export class KinModel extends LlmAdapter {
-  readonly replyTargets = new Map<string, ReplyTarget & { signal?: AbortSignal }>()
+  readonly replyTargets = new Map<string, ReplyTarget & { signal?: AbortSignal; directSourceIds?: string[] }>()
   readonly messageLinks = new Map<string, MessageLink>()
 
   /** Only dependencies represented by this message. Recalled sources are not automatically sensitive. */
@@ -249,13 +283,60 @@ export class KinModel extends LlmAdapter {
     return []
   }
 
+  /**
+   * Prune `dependencies` down to direct DAG parent edges for the current request: any id already
+   * reachable as an ancestor of a linked prior assistant message in `messages` is represented by
+   * that assistant message's own id (since `sourceIndex.forgot()` walks `messageLinks` transitively).
+   */
+  directDependencies(messages: readonly RequestMessage[], dependencies: ReadonlySet<string>): string[] {
+    const priorAssistants: string[] = []
+    for (const message of messages) {
+      if (message.role !== 'assistant' || !message.id) continue
+      if (!dependencies.has(message.id)) continue
+      if (this.messageLinks.get(message.id)?.rests !== undefined) priorAssistants.push(message.id)
+    }
+    if (!priorAssistants.length) return [...dependencies]
+    const covered = new Set<string>()
+    const stack: string[] = []
+    for (const id of priorAssistants) {
+      const link = this.messageLinks.get(id)
+      if (!link?.rests) continue
+      for (const parent of link.rests) {
+        if (parent && !covered.has(parent)) {
+          covered.add(parent)
+          stack.push(parent)
+        }
+      }
+    }
+    while (stack.length) {
+      const current = stack.pop()!
+      const link = this.messageLinks.get(current)
+      if (!link) continue
+      for (const parent of [link.observation, link.sourceId, ...(link.rests ?? [])]) {
+        if (parent && !covered.has(parent)) {
+          covered.add(parent)
+          stack.push(parent)
+        }
+      }
+    }
+    return [...dependencies].filter((id) => !covered.has(id))
+  }
+
   // Any route of the lane may take the turn, so the conversation must fit the smallest of them.
   override async resolveModel(_provider: string, model: string, signal?: AbortSignal): Promise<LlmResolvedModelInfo> {
     const lane = laneOf(model)
-    const settled = await Promise.allSettled(this.routes(model).map((route) => this.ctx.llm.resolveModelInfo(route.provider, route.model, signal)))
+    const routes = this.routes(model)
+    const settled = await Promise.allSettled(routes.map((route) => this.ctx.llm.resolveModelInfo(route.provider, route.model, signal)))
     const infos = settled.flatMap((result) => (result.status === 'fulfilled' ? [result.value] : []))
+    const allResolved = routes.length > 0 && infos.length === routes.length
     const sized = infos.flatMap((info) => (info.context ? [{ window: info.context.contextWindow, output: info.defaultMaxTokens ?? OUTPUT_BUDGET }] : []))
     const images = infos.length > 0 && infos.every((info) => info.inputModalities?.includes('image'))
+    const systemPromptUpdate: SystemPromptUpdate | undefined = allResolved && infos.every((info) => info.systemPromptUpdate === 'in-history')
+      ? 'in-history'
+      : undefined
+    const toolUpdate: ToolUpdate | undefined = allResolved && infos.every((info) => info.toolUpdate !== undefined)
+      ? (infos.every((info) => info.toolUpdate === 'in-history') ? 'in-history' : 'addition-only')
+      : undefined
     // What a request leaves for the conversation is its route's window less the output that route reserves:
     // the lane says the smallest window and, as its own reservation, what makes the smallest such room.
     const window = Math.min(...sized.map((route) => route.window))
@@ -263,6 +344,8 @@ export class KinModel extends LlmAdapter {
     return {
       provider: PROVIDER, id: modelId(model).startsWith('task@') ? model : lane, name: NAMES[lane],
       inputModalities: images ? ['text', 'image'] : ['text'],
+      ...(systemPromptUpdate ? { systemPromptUpdate } : {}),
+      ...(toolUpdate ? { toolUpdate } : {}),
       ...(sized.length ? { context: { contextWindow: window }, ...(reserved > 0 ? { defaultMaxTokens: reserved } : {}) } : {}),
     }
   }
@@ -306,6 +389,7 @@ export class KinModel extends LlmAdapter {
       return store ? store.resolveAllRefsInObject(message, hydrate) : message
     })
     const sources = [...new Set([...dependencies, ...active])], sensitiveSourceIds = [...active]
+    const directDeps = target ? this.directDependencies(messages, dependencies) : undefined
     if (sensitiveSourceIds.length && !store) throw new Error('敏感引用存储未就绪')
     // The note writer can wrap a local cancellation in a save error.
     let localAbort: LlmFailure | undefined
@@ -320,8 +404,16 @@ export class KinModel extends LlmAdapter {
     else if (target) this.sensitiveSourceIds.delete(target.sessionId)
     if (target) {
       if (options.messages.length || inputId !== undefined) target.inputId = inputId
+      // Keep full active-window dependencies on `target.sourceIds` for Core boundaries (`private-note-save`,
+      // `reply-choice`, deliveries), while storing compact direct DAG parent edges on `target.directSourceIds`
+      // for Host `message-sources.json` (whose `forgot()` + `checkSources()` traverse `messageLinks` transitively).
       target.sourceIds = [...dependencies]
+      target.directSourceIds = directDeps
     }
+    const syncedToolHistory = syncToolHistory(messages, options.tools, options.toolHistory)
+    const forwardedOptions = syncedToolHistory === options.toolHistory
+      ? options
+      : { ...options, toolHistory: syncedToolHistory }
     const tokenCache = new Map<string, number>()
     const fileText = (ref: Parameters<typeof this.ctx.llm.fileRequestText>[0]) => this.ctx.llm.fileRequestText(ref)
     const routes = this.routes(options.model)
@@ -348,7 +440,7 @@ export class KinModel extends LlmAdapter {
         const threshold = requestThreshold(info.context.contextWindow, output)
         if (routes.length && roughUpperFor() >= threshold * FAST_BUDGET_SKIP_RATIO) {
           const estimates = routes.map(route => {
-            const request = modelRequest({ ...options, messages, provider: route.provider, model: route.model }, route)
+            const request = modelRequest({ ...forwardedOptions, messages, provider: route.provider, model: route.model }, route)
             return estimateRequestTokens(request, this.ctx.llm.imageRequestPricing?.(route.provider, route.model),
               fileText, tokenCache)
           })
@@ -374,7 +466,7 @@ export class KinModel extends LlmAdapter {
       let estimatedTokens: number | undefined
       const requestEstimate = () => {
         if (estimatedTokens !== undefined) return estimatedTokens
-        const request = modelRequest({ ...options, messages, provider: route.provider, model: route.model }, route)
+        const request = modelRequest({ ...forwardedOptions, messages, provider: route.provider, model: route.model }, route)
         return estimatedTokens = estimateRequestTokens(request, this.ctx.llm.imageRequestPricing?.(route.provider, route.model),
           fileText, tokenCache)
       }
@@ -437,7 +529,7 @@ export class KinModel extends LlmAdapter {
           const attemptEffort = retryAttempt > 0 && !route.effort ? undefined : effort
           checkLive()
           return modelOutput(observe(this.ctx.llm.stream(modelRequest({
-            ...options, messages: feedback ? [...messages, { role: 'user', content: [{ type: 'text', text: feedback }] }] : messages, maxTokens, provider: route.provider, model: route.model, signal: attempt.signal,
+            ...forwardedOptions, messages: feedback ? [...messages, { role: 'user', content: [{ type: 'text', text: feedback }] }] : messages, maxTokens, provider: route.provider, model: route.model, signal: attempt.signal,
             reasoningEffort: attemptEffort ? ReasoningEffortId(attemptEffort) : undefined,
           }, route))), { keepUnclosedThought: lane === 'task' })
         }

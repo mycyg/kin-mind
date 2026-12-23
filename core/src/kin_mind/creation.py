@@ -1,6 +1,7 @@
 """Host verification of isolated creator output before plan completion."""
 import json
 import re
+import struct
 from xml.etree.ElementTree import ParseError as ET_ERRORS
 from pathlib import Path
 
@@ -22,6 +23,131 @@ class CompletionReview(Model):
 
 
 COMPLETION_REVIEW_RETRIES = 2
+
+TEXT_ARTIFACT_SUFFIXES = frozenset({
+    ".txt", ".md", ".json", ".csv", ".svg", ".html", ".py", ".js",
+    ".ts", ".tsx", ".jsx", ".css", ".scss", ".yaml", ".yml", ".toml",
+    ".xml", ".sql", ".sh", ".mjs", ".cjs", ".tsv", ".jsonl",
+})
+IMAGE_ARTIFACT_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
+_IMAGE_EXPECTED_FORMATS = {
+    ".png": {"PNG"},
+    ".jpg": {"JPEG", "MPO"},
+    ".jpeg": {"JPEG", "MPO"},
+    ".webp": {"WEBP"},
+    ".gif": {"GIF"},
+}
+_JPEG_SOF_MARKERS = frozenset({
+    0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+    0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF,
+})
+
+
+def _verify_raster_image_stdlib(path: Path, suffix: str) -> tuple[int, int]:
+    data = path.read_bytes()
+    if suffix == ".png":
+        if len(data) < 33 or data[:8] != b"\x89PNG\r\n\x1a\n":
+            raise ValueError("invalid-png")
+        pos, width, height, saw_iend = 8, 0, 0, False
+        while pos + 12 <= len(data):
+            chunk_len = struct.unpack(">I", data[pos:pos + 4])[0]
+            chunk_type = data[pos + 4:pos + 8]
+            chunk_end = pos + 12 + chunk_len
+            if chunk_end > len(data):
+                raise ValueError("truncated-png")
+            if pos == 8:
+                if chunk_type != b"IHDR" or chunk_len != 13:
+                    raise ValueError("invalid-png-ihdr")
+                width, height = struct.unpack(">II", data[pos + 8:pos + 16])
+            if chunk_type == b"IEND":
+                saw_iend = True
+                break
+            pos = chunk_end
+        if not saw_iend or width <= 0 or height <= 0:
+            raise ValueError("invalid-png")
+        return width, height
+    if suffix == ".gif":
+        if len(data) < 14 or data[:6] not in (b"GIF87a", b"GIF89a"):
+            raise ValueError("invalid-gif")
+        width, height = struct.unpack("<HH", data[6:10])
+        if width <= 0 or height <= 0 or 0x3B not in data[13:]:
+            raise ValueError("invalid-gif")
+        return width, height
+    if suffix in (".jpg", ".jpeg"):
+        if len(data) < 4 or data[:2] != b"\xff\xd8":
+            raise ValueError("invalid-jpeg")
+        pos, size = 2, len(data)
+        while pos < size:
+            if data[pos] != 0xFF:
+                raise ValueError("invalid-jpeg-marker")
+            while pos < size and data[pos] == 0xFF:
+                pos += 1
+            if pos >= size:
+                break
+            marker = data[pos]
+            pos += 1
+            if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+                continue
+            if marker in (0xD9, 0xDA):
+                break
+            if pos + 2 > size:
+                raise ValueError("truncated-jpeg")
+            seg_len = struct.unpack(">H", data[pos:pos + 2])[0]
+            if seg_len < 2 or pos + seg_len > size:
+                raise ValueError("truncated-jpeg")
+            if marker in _JPEG_SOF_MARKERS:
+                if seg_len < 7:
+                    raise ValueError("invalid-jpeg-sof")
+                height, width = struct.unpack(">HH", data[pos + 3:pos + 7])
+                if width <= 0 or height <= 0:
+                    raise ValueError("invalid-jpeg-dimensions")
+                return width, height
+            pos += seg_len
+        raise ValueError("missing-jpeg-sof")
+    if suffix == ".webp":
+        if len(data) < 25 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+            raise ValueError("invalid-webp")
+        riff_size = struct.unpack("<I", data[4:8])[0]
+        if riff_size < 4 or 8 + riff_size > len(data):
+            raise ValueError("truncated-webp")
+        fourcc = data[12:16]
+        if fourcc == b"VP8 ":
+            if len(data) < 30 or (data[20] & 1) != 0 or data[23:26] != b"\x9d\x01\x2a":
+                raise ValueError("invalid-webp-vp8")
+            width = struct.unpack("<H", data[26:28])[0] & 0x3FFF
+            height = struct.unpack("<H", data[28:30])[0] & 0x3FFF
+        elif fourcc == b"VP8L":
+            if len(data) < 25 or data[20] != 0x2F:
+                raise ValueError("invalid-webp-vp8l")
+            bits = struct.unpack("<I", data[21:25])[0]
+            width = (bits & 0x3FFF) + 1
+            height = ((bits >> 14) & 0x3FFF) + 1
+        elif fourcc == b"VP8X":
+            if len(data) < 30:
+                raise ValueError("invalid-webp-vp8x")
+            width = int.from_bytes(data[24:27], "little") + 1
+            height = int.from_bytes(data[27:30], "little") + 1
+        else:
+            raise ValueError("invalid-webp-chunk")
+        if width <= 0 or height <= 0:
+            raise ValueError("invalid-webp-dimensions")
+        return width, height
+    raise ValueError("unsupported-image")
+
+
+def _verify_raster_image(path: Path, suffix: str) -> tuple[int, int]:
+    try:
+        from PIL import Image
+    except ImportError:
+        return _verify_raster_image_stdlib(path, suffix)
+    with Image.open(path) as img:
+        if img.format not in _IMAGE_EXPECTED_FORMATS[suffix]:
+            raise ValueError("image-format-mismatch")
+        width, height = img.size
+        img.verify()
+    if not isinstance(width, int) or not isinstance(height, int) or width <= 0 or height <= 0:
+        raise ValueError("invalid-image-dimensions")
+    return width, height
 
 
 def _is_transient_review_error(error: Exception) -> bool:
@@ -305,14 +431,19 @@ def accept_result(mind, config, request, provider=None):
             raise Conflict("Creation output differs from its receipt", code="creation-output-changed")
         if not actual["bytes"]:
             raise Conflict("Creation output is empty", code="creation-artifact-invalid")
-        inspection = {"format": path.suffix.lower(), "content_verified": False}
-        if path.suffix.lower() in {".txt", ".md", ".json", ".csv", ".svg", ".html", ".py", ".js"}:
+        suffix = path.suffix.lower()
+        inspection = {"format": suffix, "content_verified": False}
+        if suffix in TEXT_ARTIFACT_SUFFIXES:
             # An unreadable artifact is a reason Kin is told, not an unexplained stop (K2-02).
             try:
                 text = path.read_text(encoding="utf-8")
-                if path.suffix.lower() == ".json":
+                if suffix == ".json":
                     json.loads(text)
-                if path.suffix.lower() == ".svg":
+                elif suffix == ".jsonl":
+                    for line in text.splitlines():
+                        if line.strip():
+                            json.loads(line)
+                elif suffix == ".svg":
                     import xml.etree.ElementTree as ET
                     if not ET.fromstring(text).tag.endswith("svg"):
                         raise ValueError("not-svg")
@@ -320,6 +451,12 @@ def accept_result(mind, config, request, provider=None):
                 raise Conflict("Invalid artifact content", code="creation-artifact-invalid") from error
             inspection.update(excerpt=text[:18000], excerpt_complete=len(text) <= 18000)
             inspection["content_verified"] = True
+        elif suffix in IMAGE_ARTIFACT_SUFFIXES:
+            try:
+                width, height = _verify_raster_image(path, suffix)
+            except Exception as error:  # noqa: BLE001 - Pillow or stdlib header parser validation
+                raise Conflict("Invalid artifact content", code="creation-artifact-invalid") from error
+            inspection.update(width=width, height=height, image_verified=True, content_verified=True)
         own = sorted(independent[index]) if index in independent else inputs
         actual.update(source_ids=own, evaluated_sources=[{"source_id": sid} for sid in own]
                       if index in independent else shown)
@@ -383,14 +520,17 @@ def accept_result(mind, config, request, provider=None):
     worker = threading.Thread(target=renew, daemon=True)
     worker.start()
     review_prompt = (
-        "请对照原生执行结果和宿主核验过的产物，看看这一步的目标和完成条件算不算达成了。对照原始材料做核验，别单看命令退出或生成了文件就直接判通过。如果是工作协助产出（审阅批注、竞品/文献简报、修订草案、数据核对表、实用脚本）或日常自娱创作（小手帐、文案、涂鸦、小玩具），只要工作区里真实写出了非空且扎实符合本步心意的产物就痛快通过，别拿死板工程标准吹毛求疵。只评估当前这一步：本步还没补齐的地方填 step_remaining（remaining 作兼容别名），后续对外交付和对方反馈留到 downstream，可有可无的优化放进 advisory；执行器自己填的 remaining 要按实际判断，别机械卡死结清。普通交付已经有条件授权，按目前的行动决定、联系偏好、用户优先和平台回执走就行，不用多问一遍确认。要求做渲染检查的必须真实通过，靠重跑计划凑的不算；引用清单里的 artifact_ids，证据不够就把 complete 设为 false。涉及用户参与的地方要看真实用户来源，这里只作复核不直接发消息。"
+        "请对照原生执行结果和宿主核验过的产物，看看这一步的目标和完成条件算不算达成了。对照原始材料做核验，别单看命令退出或生成了文件就直接判通过。如果是工作协助产出（审阅批注、竞品/文献简报、修订草案、数据核对表、实用脚本）或日常自娱创作（小手帐、文案、涂鸦、小玩具），只要工作区里真实写出了非空且扎实符合本步心意的产物就痛快通过，别拿死板工程标准吹毛求疵。对于图像产物（如 .png/.jpg/.webp/.gif），宿主已核验文件完整性与像素尺寸（width×height，image_verified=true、content_verified=true）；当前纯文本复核通道无法附带原始像素，请结合宿主核验的尺寸/哈希与创作者的看图核验摘要判断，不要仅因未附原图像素而拒绝。只评估当前这一步：本步还没补齐的地方填 step_remaining（remaining 作兼容别名），后续对外交付和对方反馈留到 downstream，可有可无的优化放进 advisory；执行器自己填的 remaining 要按实际判断，别机械卡死结清。普通交付已经有条件授权，按目前的行动决定、联系偏好、用户优先和平台回执走就行，不用多问一遍确认。要求做渲染检查的必须真实通过，靠重跑计划凑的不算；引用清单里的 artifact_ids，证据不够就把 complete 设为 false。涉及用户参与的地方要看真实用户来源，这里只作复核不直接发消息。"
     )
     review_payload = {
         "goal": plan["goal"],
         "step": {k: v for k, v in step.items() if k not in {"receipts", "decision"}},
         "authorization": "普通交付已有条件授权，按当前行动决定、联系偏好、用户优先和平台回执执行，不必额外再逐项讨确认。",
         "result": result,
-        "verified_artifacts": artifacts,
+        "verified_artifacts": [
+            {k: v for k, v in art.items() if k not in {"source_ids", "evaluated_sources"}}
+            for art in artifacts
+        ],
     }
     decision = review_receipt = None
     last_error = None
@@ -398,7 +538,7 @@ def accept_result(mind, config, request, provider=None):
         for attempt in range(1, COMPLETION_REVIEW_RETRIES + 1):
             try:
                 decision, review_receipt = provider.structured(
-                    "review_creation_completion", CompletionReview, review_prompt, review_payload
+                    "review_creation_completion", CompletionReview, review_prompt, review_payload, max_tokens=16384
                 )
                 last_error = None
                 break

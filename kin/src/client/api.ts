@@ -266,6 +266,9 @@ export interface Work {
   labelRef?: string
   resultRef?: string
   gateVerdict?: string
+  gateReason?: string
+  failureCode?: string
+  failureReason?: string
   roomCount?: number
   folder: string
   state: 'running' | 'done' | 'stopped' | 'failed' | 'interrupted'

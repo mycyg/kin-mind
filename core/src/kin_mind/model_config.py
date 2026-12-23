@@ -114,7 +114,11 @@ def wire_request(profile, body):
         return 'messages', body
     messages = []
     if body.get('system'):
-        messages.append({'role': 'system', 'content': body['system']})
+        system_val = body['system']
+        if isinstance(system_val, list):
+            system_val = '\n'.join(b['text'] for b in system_val if isinstance(b, dict) and b.get('text'))
+        if system_val:
+            messages.append({'role': 'system', 'content': system_val})
     for message in body['messages']:
         blocks = message['content']
         if isinstance(blocks, str):
@@ -188,8 +192,27 @@ def wire_response(value, protocol):
             content.append({'type': 'text', 'text': message['content']})
         content += [{'type': 'tool_use', 'id': t['id'], 'name': t['function']['name'], 'input': json.loads(t['function']['arguments'])} for t in message.get('tool_calls', [])]
     usage = value.get('usage') or {}
+    normalized_usage = None
+    if usage:
+        normalized_usage = {
+            'input_tokens': usage.get('input_tokens', usage.get('prompt_tokens', 0)),
+            'output_tokens': usage.get('output_tokens', usage.get('completion_tokens', 0)),
+        }
+        details = usage.get('prompt_tokens_details') or usage.get('input_tokens_details')
+        cached = usage.get('cached_tokens')
+        if cached is None and isinstance(details, dict):
+            cached = details.get('cached_tokens')
+        if cached is None:
+            cached = usage.get('prompt_cache_hit_tokens')
+        if isinstance(cached, int) and not isinstance(cached, bool):
+            normalized_usage['cached_tokens'] = cached
+            normalized_usage['cache_read_input_tokens'] = cached
+        if isinstance(usage.get('prompt_tokens_details'), dict) and 'cached_tokens' in usage['prompt_tokens_details']:
+            normalized_usage['prompt_tokens_details'] = {'cached_tokens': usage['prompt_tokens_details']['cached_tokens']}
+        elif isinstance(usage.get('input_tokens_details'), dict) and 'cached_tokens' in usage['input_tokens_details']:
+            normalized_usage['input_tokens_details'] = {'cached_tokens': usage['input_tokens_details']['cached_tokens']}
     return {'id': value.get('id'), 'model': value.get('model'), 'content': content, 'stop_reason': stop,
-            'usage': {'input_tokens': usage.get('input_tokens', usage.get('prompt_tokens', 0)), 'output_tokens': usage.get('output_tokens', usage.get('completion_tokens', 0))} if usage else None}
+            'usage': normalized_usage}
 
 
 def model_match(requested, reported):

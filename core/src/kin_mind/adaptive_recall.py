@@ -210,6 +210,7 @@ class AdaptiveRecall:
         info = {"mode_used": mode_used, "degraded_reasons": [], "pending_ids": [],
                 "expanded_ids": [], "rounds": 0, "model_requests": 0, "evidence_versions": {}}
         pool, scores, pinned, model_protected = {}, defaultdict(float), set(), set()
+        raw_records, record_event_ids = {}, defaultdict(list)
         # For the admission only: what passes without a score, what coverage asks of a note, and the
         # selection of the last ranking that answered.
         constraint_ids, note_facts, answered = set(), {}, None
@@ -238,22 +239,19 @@ class AdaptiveRecall:
         def add_record(record, score):
             if concealed(record):
                 return
-            item = self.contexts.record_item(record, historical=history, policy=policy)
-            attributes = record.get("attributes", {})
-            item["source_form"] = "original_owner_turn" if (
-                attributes.get("role") == "user" and attributes.get("host_event") == "message"
-                and not record["generated"] and not attributes.get("source_input_ids")) else "stored_record"
-            pool[item["id"]] = item
-            scores[item["id"]] += score
+            rid = record["id"]
+            if rid not in pool:
+                raw_records[rid] = record
+            scores[rid] += score
             if relevant_protection(record, query):
-                pinned.add(item["id"])
+                pinned.add(rid)
             if admission:
                 from .recall_admission import note_facts as facts_of
                 if (record.get("attributes") or {}).get("constraint"):
-                    constraint_ids.add(item["id"])
+                    constraint_ids.add(rid)
                 found = facts_of(record)
                 if found:
-                    note_facts[item["id"]] = found
+                    note_facts[rid] = found
 
         def add_graph(node, edges, score):
             if policy.envelope(node.get("text", "")):
@@ -407,14 +405,14 @@ class AdaptiveRecall:
                                 neighbor = json.loads(row[0])
                                 if valid(neighbor, request, policy) is None:
                                     add_record(neighbor, 1 / 60)
-                                    if neighbor["id"] in pool:
+                                    if neighbor["id"] in pool or neighbor["id"] in raw_records:
                                         neighbors.append(neighbor["id"])
                 requested_neighbors = []
             # An original hit also recalls the stable events owning that evidence.
             # Threads are the same kind of container one level up: a turn that belongs to a
             # correction chain recalls the chain, not only the single event holding it.
             with self.engine.db.connect() as conn:
-                for rid in sorted(pool, key=lambda i: -scores[i])[:24]:
+                for rid in sorted(pool.keys() | raw_records.keys(), key=lambda i: -scores[i])[:24]:
                     if not rid.startswith("mem_"):
                         continue
                     nodes = conn.execute(
@@ -442,14 +440,18 @@ class AdaptiveRecall:
                 original = item.get("original_record_id")
                 # A corrected event carries later evidence absent from its original
                 # message; deduplicating it as the same text would drop that update.
-                if original and original in pool and not item.get("facts", {}).get("corrections_and_resolutions"):
+                if original and (original in pool or original in raw_records) and not item.get("facts", {}).get("corrections_and_resolutions"):
                     scores[original] = max(scores[original], scores[identifier])
-                    pool[original].setdefault("event_ids", []).append(identifier)
+                    if original in pool:
+                        pool[original].setdefault("event_ids", []).append(identifier)
+                    else:
+                        record_event_ids[original].append(identifier)
                     if identifier in pinned:
                         pinned.add(original)
                     del pool[identifier]
-            ordered = sorted(pool, key=lambda i: (i not in pinned | model_protected, -scores[i], i))[:40]
-            neighbor_ids = list(dict.fromkeys(i for i in neighbors if i in pool))[:32]
+            all_ids = pool.keys() | raw_records.keys()
+            ordered = sorted(all_ids, key=lambda i: (i not in pinned | model_protected, -scores[i], i))[:40]
+            neighbor_ids = list(dict.fromkeys(i for i in neighbors if i in all_ids))[:32]
             fresh = []
             if round_no:
                 fresh = fresh_leads(ordered, previous_ids, scores)
@@ -459,8 +461,24 @@ class AdaptiveRecall:
                 # Tournament ranking covers the tail of the bounded pool as
                 # well: eight retained results plus at most sixteen unseen
                 # candidates still fit one 24-item request.
-                ordered = list(dict.fromkeys([*[i for i in best_ids if i in pool],
+                ordered = list(dict.fromkeys([*[i for i in best_ids if i in all_ids],
                                               *[i for i in ordered if i not in reviewed], *ordered]))[:40]
+            # Materialize record_item() / source_facts() only after RRF prunes to <=40 candidates.
+            to_build = [i for i in ordered if i not in pool and i in raw_records]
+            if to_build:
+                with self.engine.db.connect() as conn:
+                    for rid in to_build:
+                        rec = raw_records[rid]
+                        item = self.contexts.record_item(rec, historical=history, policy=policy, conn=conn)
+                        attributes = rec.get("attributes", {})
+                        item["source_form"] = "original_owner_turn" if (
+                            attributes.get("role") == "user" and attributes.get("host_event") == "message"
+                            and not rec["generated"] and not attributes.get("source_input_ids")) else "stored_record"
+                        if rid in record_event_ids:
+                            item["event_ids"] = list(dict.fromkeys(record_event_ids.pop(rid)))
+                        pool[rid] = item
+            raw_records.clear()
+            record_event_ids.clear()
             # Enforce the candidate cap after every expansion; originals remain
             # available through explicit reads and returned continuation IDs.
             pool = {i: pool[i] for i in ordered}
@@ -478,7 +496,7 @@ class AdaptiveRecall:
                 key_to_id[key] = identifier
                 selected.append({"id": key, "text": excerpt, "excerpt_only": partial,
                                  "basis": item.get("basis"), "facts": {k:v for k,v in item.get("facts", {}).items()
-                                     if k in {"occurred_at", "valid_from", "valid_until", "status", "state", "confirmation", "work_id", "version", "corrections", "source_ids"}},
+                                     if k in {"occurred_at", "valid_from", "valid_until", "status", "state", "confirmation", "work_id", "version", "corrections"}},
                                  "previously_protected": identifier in model_protected,
                                  "source_form": "cached_summary" if item.get("cached_summary") else item.get("source_form", "event_view")})
             if not selected:
@@ -533,7 +551,7 @@ class AdaptiveRecall:
                             if valid(anchor, request, policy) is None and key not in expanded_neighbors:
                                 expanded_neighbors.add(key)
                                 requested_neighbors.append(key)
-                if not queries and (requested_neighbors or any(i not in reviewed for i in ordered)) and round_no < 2:
+                if not queries and requested_neighbors and round_no < 2:
                     queries.append(Continuation(lookup))
             except Exception as error:  # noqa: BLE001 - optional provider failures retain local evidence
                 info["degraded_reasons"].append("rerank:" + type(error).__name__)

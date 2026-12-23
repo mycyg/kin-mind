@@ -312,7 +312,7 @@
           - id: persona
             name: '@deepseek-ai/dsh-persona'
             config:
-              prefix: You are a coding agent powered by the {{model}} model.
+              prefix: 你是 Kin 蜂群总指挥（主协调者），基于 {{model}} 模型，负责拆解任务、调度专家、独立验收并交付干净产物。
           - id: agent-instructions
             name: '@deepseek-ai/dsh-agent-instructions'
             config:
@@ -333,8 +333,6 @@
               sampleOverCapGlobResults: false
           - id: tool-jobs
             name: '@deepseek-ai/dsh-tool-jobs'
-          - id: tool-schedule
-            name: '@deepseek-ai/dsh-tool-schedule'
           - id: skill-filesystem
             name: '@deepseek-ai/dsh-skill-filesystem'
             config:
@@ -342,24 +340,6 @@
                 - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@deepseek-ai/dsh-agent-preset/package.json')), 'skills')
           - id: tool-skill
             name: '@deepseek-ai/dsh-tool-skill'
-          - id: command-goal
-            name: '@deepseek-ai/dsh-command-goal'
-          - id: tool-goal
-            name: '@deepseek-ai/dsh-tool-goal'
-          - id: planning
-            name: cordis:group
-            group: true
-            isolate:
-              planMode: true
-            config:
-              - id: plan-mode
-                name: '@deepseek-ai/dsh-plan-mode'
-                config:
-                  section: |
-                    计划模式下只做调查和规划，先核对现有资料和代码。需要小光决定时用 ask_user_question。
-                    用 exit_plan_mode 提交包含实施步骤和验证方法的完整计划，等小光批准或切换模式后再修改文件或执行变更。
-          - id: tool-ask-user
-            name: '@deepseek-ai/dsh-tool-ask-user'
           - id: tool-todo
             name: '@deepseek-ai/dsh-tool-todo'
             config:
@@ -369,20 +349,16 @@
             config:
               fetch: true
               searchTimeoutMs: 60000
-          - id: tool-cordis
-            name: '@deepseek-ai/dsh-tool-cordis'
           - id: present
             name: '@deepseek-ai/dsh-tool-present'
           - id: tool-document
             name: '@deepseek-ai/dsh-tool-document'
-          - id: tool-plugin-manager
-            name: '@deepseek-ai/dsh-plugin-manager/tools'
-            disabled: !!js "!ctx.get('profileContext')"
           - id: compaction
             name: cordis:group
             group: true
             isolate:
               compaction: true
+              toolResultPruner: true
             config:
               # The same margin as her own preset: this one runs on her lanes too.
               - id: compaction-basic
@@ -394,11 +370,15 @@
                   summarizationProvider: ''
                   summarizationModel: ''
                   retainTokens: 20000
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
           - id: delegation
             name: cordis:group
             group: true
-            isolate:
-              workflowEngine: true
             config:
               - id: tool-subagent-control
                 name: '@deepseek-ai/dsh-tool-subagent-control'
@@ -411,17 +391,6 @@
                   toolName: subagent
                   modelSelection: true
                   modelDiscovery: true
-              - id: tool-subagent-fork
-                name: '@deepseek-ai/dsh-tool-subagent'
-                config:
-                  provider: fork
-                  toolName: subagent_fork
-              - id: workflow-ptc
-                name: '@deepseek-ai/dsh-workflow-ptc'
-                config:
-                  provider: spawn
-              - id: tool-workflow
-                name: '@deepseek-ai/dsh-tool-workflow'
     - id: preset-kin-swarm-isolated
       name: '@deepseek-ai/dsh-agent-preset'
       config:
@@ -454,6 +423,7 @@
             group: true
             isolate:
               compaction: true
+              toolResultPruner: true
             config:
               # The same margin as her own preset: this one runs on her lanes too.
               - id: compaction-basic
@@ -465,3 +435,9 @@
                   summarizationProvider: ''
                   summarizationModel: ''
                   retainTokens: 20000
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024

@@ -310,12 +310,14 @@ export function extractLegacyContextHints(blockText: string): {
   here: boolean
   mood: string
   standing: string
+  asked: string
   hasElsewhere: boolean
   memoryLines: string[]
 } {
   let here = false
   let hasElsewhere = false
   let mood = ''
+  let asked = ''
   const momentLines: string[] = []
   const standingBlocks: string[] = []
   const memoryLines: string[] = []
@@ -336,6 +338,9 @@ export function extractLegacyContextHints(blockText: string): {
     flushMoment()
     if (line.startsWith('（当前对话：')) {
       here = true
+      mode = 'none'
+    } else if (/^（对方说过先别打扰，到 .+ 为止。）$/.test(line)) {
+      asked = line
       mode = 'none'
     } else if (line === MOMENT_HEADER) {
       momentLines.length = 0
@@ -365,7 +370,7 @@ export function extractLegacyContextHints(blockText: string): {
     }
   }
   flushMoment()
-  return { here, mood, standing: standingBlocks.join('\n'), hasElsewhere, memoryLines }
+  return { here, mood, standing: standingBlocks.join('\n'), asked, hasElsewhere, memoryLines }
 }
 
 /** Her standing state besides her mood, one logical block each: the owner's habits with her, her traits, what the owner set right. 你 is Kin. */
@@ -540,13 +545,38 @@ function extractPersonImpressions(
  * With `ids`, each memory carries Core's id for it, for her tools that read further or set it right.
  * `rests`: the memories and sources the block's words rest on, for taking it down when one of them is deleted.
  */
+const EPISODE_WINDOW_MS = 3 * 60_000
+const EPISODE_HALF_WINDOW_MS = EPISODE_WINDOW_MS / 2
+
+/** Normalize `who` into a symmetric conversation-party identifier so adjacent bubbles in the same chat share episode keys. */
+function episodeParty(who: string): string {
+  const dm = /^(.+?)私下跟(.+?)说$/.exec(who)
+  if (dm) return 'dm:' + [dm[1]!, dm[2]!].sort().join('|')
+  const group = /^.+?在(.+?)里说$/.exec(who)
+  if (group) return 'grp:' + group[1]!
+  return who || 'unknown'
+}
+
+/** Overlapping 3-minute episode bucket keys so adjacent bubbles (e.g. 22:41 and 22:42) from the same exchange match across turns. */
+function memoryEpisodeKeys(memory: Memory): string[] {
+  if (!memory.at) return []
+  const ts = Date.parse(memory.at)
+  if (!Number.isFinite(ts)) return []
+  const party = episodeParty(memory.who)
+  const scope = `${party}:${memory.basis ?? ''}`
+  const w0 = Math.floor(ts / EPISODE_WINDOW_MS)
+  const w1 = Math.floor((ts + EPISODE_HALF_WINDOW_MS) / EPISODE_WINDOW_MS)
+  return [`ep0:${scope}:${w0}`, `ep1:${scope}:${w1}`]
+}
+
 export function renderContext(answer: Answer, dimensions: Record<string, Dimension>, name: Names,
-  { now = Date.now(), shown, shownStanding, shownImpressions, shownMemories, impressionKey, memoryKey, ids, excludeSources, refreshMomentSlots }: {
+  { now = Date.now(), shown, shownStanding, shownImpressions, shownMemories, shownOmitted, impressionKey, memoryKey, ids, excludeSources, refreshMomentSlots }: {
     now?: number
     shown?: string
     shownStanding?: string
     shownImpressions?: ReadonlyMap<string, string>
     shownMemories?: ReadonlySet<string>
+    shownOmitted?: ReadonlySet<string>
     impressionKey?: (rendered: string) => string
     memoryKey?: (text: string) => string
     ids?: boolean
@@ -592,7 +622,16 @@ export function renderContext(answer: Answer, dimensions: Record<string, Dimensi
   }
   if (impressionText) sections.push(impressionText)
   const normMemory = (s: string) => s.trim().replace(/\s+/g, ' ')
+  const canonicalMemory = (s: string) => normMemory(s).toLowerCase().replace(/[\p{P}\p{S}\s]+/gu, '')
   const hashMem = (s: string) => (memoryKey ? memoryKey(normMemory(s)) : normMemory(s))
+  const seenMemoryIdBases = new Set<string>()
+  if (shownMemories) {
+    for (const key of shownMemories) {
+      if (!key.startsWith('id:')) continue
+      const atIdx = key.indexOf('@', 3)
+      if (atIdx > 3) seenMemoryIdBases.add(key.slice(3, atIdx))
+    }
+  }
   const rawMemories = memoriesOf(answer, name, excludeSources)
   const emittedMemories: { memory: Memory; line: string }[] = []
   const emittedMemoryIds = new Set<string>()
@@ -604,19 +643,27 @@ export function renderContext(answer: Answer, dimensions: Record<string, Dimensi
     const idKey = memory.id ? `id:${memory.id}@${memory.revision ?? 1}` : ''
     const txtKey = `txt:${hashMem(memory.text)}`
     const lineKey = `line:${hashMem(body)}`
-    const keys = [idKey, txtKey, lineKey].filter(Boolean)
-    if (keys.some((k) => shownMemories?.has(k) || turnSeenMemoryKeys.has(k))) continue
-    for (const k of keys) turnSeenMemoryKeys.add(k)
-    emittedMemoryKeys.push(...keys)
+    const canonical = canonicalMemory(memory.text)
+    const normTxtKey = canonical ? `ntxt:${memoryKey ? memoryKey(canonical) : canonical}` : ''
+    const episodeKeys = memoryEpisodeKeys(memory)
+    // An explicit revision update of a previously emitted memory id should still surface its updated wording.
+    const isRevisionUpdate = Boolean(memory.id && idKey && !shownMemories?.has(idKey) && seenMemoryIdBases.has(memory.id))
+    const exactKeys = [idKey, txtKey, lineKey].filter(Boolean)
+    const turnKeys = [...exactKeys, ...(normTxtKey ? [normTxtKey] : [])]
+    const priorKeys = isRevisionUpdate ? exactKeys : [...turnKeys, ...episodeKeys]
+    if (priorKeys.some((k) => shownMemories?.has(k)) || turnKeys.some((k) => turnSeenMemoryKeys.has(k))) continue
+    for (const k of turnKeys) turnSeenMemoryKeys.add(k)
+    emittedMemoryKeys.push(...turnKeys, ...episodeKeys)
     if (memory.id) emittedMemoryIds.add(memory.id)
     emittedMemories.push({ memory, line: `- ${body}` })
   }
   if (emittedMemories.length) {
     sections.push('想起来的事（仅作背景参考，不是对方刚发的消息）：\n' + emittedMemories.map((entry) => entry.line).join('\n'))
   }
-  const omittedRecall = (answer.omitted_ids ?? []).filter((id) => !STANDING.has(id))
-  if (omittedRecall.length) {
-    sections.push(`（${sections.length ? '还有' : '有'} ${omittedRecall.length} 条相关记忆未展开，需要细节可用 kin_recall）`)
+  const omittedRecall = (answer.omitted_ids ?? []).filter((id) => !STANDING.has(id) && !shownOmitted?.has(id))
+  const emittedOmittedIds = [...new Set(omittedRecall)]
+  if (emittedOmittedIds.length) {
+    sections.push(`（${sections.length ? '还有' : '有'} ${emittedOmittedIds.length} 条相关记忆未展开，需要细节可用 kin_recall）`)
   }
   const text = sections.join('\n')
   const rests = [...new Set(items.filter((item) => item.id !== 'affect').flatMap((item) => {
@@ -636,7 +683,7 @@ export function renderContext(answer: Answer, dimensions: Record<string, Dimensi
   }).filter((id) => Boolean(id) && !STANDING.has(id)))]
   return {
     text, feeling, moodLine, moodState, moodEmitted, standingText, standingState, standingEmitted,
-    impressionText, personImpressions, emittedImpressions, emittedMemoryKeys, rests,
+    impressionText, personImpressions, emittedImpressions, emittedMemoryKeys, emittedOmittedIds, rests,
   }
 }
 

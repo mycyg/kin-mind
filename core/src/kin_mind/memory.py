@@ -661,10 +661,23 @@ class MemoryContinuity:
 
         if not source_id:
             def received(observed, derived_from, shown):
+                if kind == "owner-message":
+                    source_text = observed.get("text", "")
+                else:
+                    compact_observed = {
+                        k: v for k, v in observed.items()
+                        if k not in {"input_source_ids", "shown_sources"}
+                    }
+                    compact_artifact = (
+                        {k: v for k, v in artifact.items() if k not in {"source_ids", "evaluated_sources"}}
+                        if isinstance(artifact, dict)
+                        else artifact
+                    )
+                    source_text = dumps({**compact_observed, "artifact": compact_artifact})
                 return self.engine.receive(SourceInput(
                     namespace="kin-runtime", key=event_id, scope=self.scope, session=observed.get("session", "host"),
                     version="receipt-only-v1" if observed.get("inputs_withheld") else "1",
-                    text=dumps({**observed, "artifact": artifact}) if kind != "owner-message" else observed.get("text", ""),
+                    text=source_text,
                     authority=authority, occurred_at=observed["at"], extract=False,
                     metadata={"host_event": kind, "role": "user" if kind == "owner-message" else "assistant",
                               "runtime_event_id": event_id, "channel": observed.get("channel"), "internal": kind not in {"owner-message", "assistant-message"},

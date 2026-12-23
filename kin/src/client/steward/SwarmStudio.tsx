@@ -69,6 +69,16 @@ function statusOf(item: WorkItem) {
   return actions(item)[0]?.title ?? (item.state === 'running' ? item.progress || '进行中' : item.state === 'done' ? '已完成' : '已停止')
 }
 
+function issueReasonOf(item: WorkItem): string | undefined {
+  if (item.blind || item.label === '（内容已撤回）') return undefined
+  const raw = item.gateVerdict && item.gateVerdict !== 'passed'
+    ? (item.gateReason || item.failureReason)
+    : (item.state === 'failed' || item.state === 'interrupted')
+      ? (item.failureReason || item.gateReason)
+      : undefined
+  return raw?.trim() || undefined
+}
+
 function failure(error: unknown) {
   return error instanceof Error ? error.message : String(error)
 }
@@ -154,7 +164,7 @@ function Studio({ session, onSelect, onOpenSettings, onRefresh, warmth = .5 }: S
   const loading = !page || (!!exact && !outside.data)
   const item = created && created.id === selected && (created.generation ?? 1) > (current?.generation ?? 0)
     ? created : current ?? (loading ? prior : undefined)
-  const { resolve } = useSensitiveRefs(items.flatMap(i => [i.labelRef, i.label, i.blind ? undefined : i.progress]))
+  const { resolve } = useSensitiveRefs(items.flatMap(i => [i.labelRef, i.label, i.blind ? undefined : i.progress, i.blind ? undefined : i.failureReason, i.blind ? undefined : i.gateReason]))
   useLayoutEffect(() => {
     if (rail.current?.clientHeight) rail.current.scrollTop = railTop.current
   }, [detail, !!page])
@@ -211,13 +221,18 @@ function Studio({ session, onSelect, onOpenSettings, onRefresh, warmth = .5 }: S
             setDockId(id)
             select(id)
           }} />
-          {items.map(row => (
-            <button key={row.id} className="ks-task" aria-current={row.id === selected} onClick={() => select(row.id)}>
-              <strong>{resolve(row.labelRef ?? row.label)}</strong>
-              <time>{ago(row.ended ?? row.started)}</time>
-              <span data-attention={needsAttention(row) || undefined}>{resolve(statusOf(row))}</span>
-            </button>
-          ))}
+          {items.map(row => {
+            const reason = issueReasonOf(row)
+            return (
+              <button key={row.id} className="ks-task" aria-current={row.id === selected} onClick={() => select(row.id)}>
+                <strong>{resolve(row.labelRef ?? row.label)}</strong>
+                <time>{ago(row.ended ?? row.started)}</time>
+                <span data-attention={needsAttention(row) || undefined} title={reason ? resolve(reason) : undefined}>
+                  {resolve(statusOf(row))}{reason ? ' · ' + resolve(reason) : ''}
+                </span>
+              </button>
+            )
+          })}
           {!items.length && !error && <p className="ks-muted">{!page ? '正在读取任务…' : filter === 'all' ? '还没有任务' : '这里暂时没有任务'}</p>}
           {page?.hasMore && <button className="ks-btn" disabled={!list.data} onClick={() => setLimit(n => n + 30)}>加载更多</button>}
         </div>
@@ -531,7 +546,7 @@ function Room({ item, config, quotas, warmth, positions, session, error }: {
   const concealed = withdrawn || !!item.blind
   const room = useApi<WorkRoomResponse>(item.swarm && !concealed ? 'api/kin/work/room?id=' + encodeURIComponent(id) : undefined, 4_000)
   const messages = !concealed && room.data?.workId === id && room.data.generation === generation ? room.data.messages : []
-  const { resolve } = useSensitiveRefs([item.labelRef, item.label, ...(concealed ? [] : [item.progress, item.resultRef, item.result]),
+  const { resolve } = useSensitiveRefs([item.labelRef, item.label, ...(concealed ? [] : [item.progress, item.resultRef, item.result, item.failureReason, item.gateReason]),
     ...asks.flatMap(q => [q.summary, q.reason, q.detail]), ...messages.flatMap(m => [m.message, m.approval?.action, m.approval?.reason])])
   const [stopping, setStopping] = useState<number>()
   const [stopError, setStopError] = useState<string>()
@@ -547,6 +562,7 @@ function Room({ item, config, quotas, warmth, positions, session, error }: {
   const artifact = files.find(file => file.path === preview)
   const active = concealed ? [] : actions(item)
   const verdict = verdicts[item.gateVerdict ?? '']
+  const issueReason = concealed ? undefined : issueReasonOf(item)
   const reload = (includeConfig = false) => { session.refresh.current?.(includeConfig); void room.reload() }
   const stop = async () => {
     setStopping(generation)
@@ -581,7 +597,7 @@ function Room({ item, config, quotas, warmth, positions, session, error }: {
         </button>
         {running ? <button className="ks-btn ks-danger" onClick={stop} disabled={stopping === generation}>
           {stopping === generation ? '正在停止…' : '停下'}
-        </button> : <span>{resolve(statusOf(item))}</span>}
+        </button> : <span title={issueReason ? resolve(issueReason) : undefined}>{resolve(statusOf(item))}</span>}
       </div>
       <div className="ks-row">
         {item.swarm && !concealed && <div className="ks-room-roster" role="group" aria-label="群成员">
@@ -594,8 +610,9 @@ function Room({ item, config, quotas, warmth, positions, session, error }: {
             </span>
           })}
         </div>}
-        <span className="ks-cut">{folder} · 第 {generation} 轮{active.length ? ' · ' + active.map(a => a.title).join('、') : ''}
-          {!concealed && stagedInputs.length > 0 && ` · 已投喂 ${stagedInputs.length} 份资料`}</span>
+        <span className="ks-cut" title={issueReason ? resolve(issueReason) : undefined}>{folder} · 第 {generation} 轮{active.length ? ' · ' + active.map(a => a.title).join('、') : ''}
+          {!concealed && stagedInputs.length > 0 && ` · 已投喂 ${stagedInputs.length} 份资料`}
+          {!running && issueReason && ` · ${resolve(issueReason)}`}</span>
         {(room.error || error || stopError) && <button className="ks-btn ks-danger" title={stopError || room.error || error}
           onClick={() => { setStopError(undefined); reload() }}>{stopError ? '叫停失败' : '刷新中断'}，重试刷新</button>}
       </div>
@@ -603,6 +620,13 @@ function Room({ item, config, quotas, warmth, positions, session, error }: {
     {details && <Dialog panel title="任务详情" close={() => setDetails(false)}>
       <h3>{resolve(item.labelRef ?? item.label)}</h3>
       <div className="ks-progress"><Progress item={item} /></div>
+      {!concealed && issueReason && (
+        <div className="ks-issue-callout" role="status">
+          <strong>{item.gateVerdict && item.gateVerdict !== 'passed' ? '复核说明' : '失败原因'}</strong>
+          <p>{resolve(issueReason)}</p>
+          {item.failureCode && <small>错误码：{item.failureCode}</small>}
+        </div>
+      )}
       {!concealed && <>
         <p>{folder === '临时工作区' ? folder : item.folder}</p>
         {item.swarm ? <p>总指挥 · Kin（主脑统筹）</p> : (item.team || item.crew) && <p>原生团队任务，不能同时启用蜂群。</p>}
@@ -649,7 +673,13 @@ function Room({ item, config, quotas, warmth, positions, session, error }: {
         {run.independent && <small>使用全新{run.mode !== 'yolo' && '只读'}会话，不沿用刚才的工作上下文</small>}
         {run.mode && <small>{approvals[run.mode]}</small>}
       </div>)}
-      {!concealed && verdict && <p className="ks-action">{verdict}</p>}
+      {!concealed && verdict && (!issueReason || item.gateVerdict === 'passed') && <p className="ks-action">{verdict}</p>}
+      {!concealed && !running && issueReason && (
+        <div className="ks-issue-callout" role="status">
+          <strong>{resolve(statusOf(item))}</strong>
+          <p>{resolve(issueReason)}</p>
+        </div>
+      )}
       {!concealed && !!files.length && <Files files={files} id={id} open={setPreview} />}
     </Feed>
     {!withdrawn && <Approval item={item} asks={asks} session={session} refresh={reload} resolve={resolve} openSeats={() => setDetails(true)} />}

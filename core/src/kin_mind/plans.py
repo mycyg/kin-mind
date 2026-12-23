@@ -60,6 +60,126 @@ HELD_OFF_RETRIES = 3
 
 STOP_REASONS = {"owner-stop", "plan-changed", "lease-lost", "host-closing", "creation-lease-aborted"}
 EXECUTOR_CODE = re.compile(r"[a-z0-9][a-z0-9-]{0,79}")
+_STEP_RECEIPT_KEYS = (
+    "id", "kind", "status", "reason", "failure_code", "waiting_reason",
+    "summary", "verified", "phase", "produced_at", "source_id",
+    "checkpoint", "checkpoint_retained", "completion_review",
+    "verification_gaps", "review_gaps", "resume_action", "native_receipt",
+    "partial", "complete", "message_id", "open_questions",
+)
+
+
+def _derived_source_refs(conn, scope, source_ids):
+    """Map live derived source id -> set of direct `src_...` parent IDs from non-empty `derived_from`."""
+    mapping = {}
+    for start in range(0, len(source_ids), 500):
+        page = source_ids[start:start + 500]
+        marks = ",".join("?" * len(page))
+        for row in conn.execute(
+            f"SELECT id,data FROM sources WHERE scope=? AND deleted=0 AND id IN ({marks})",
+            [scope, *page],
+        ).fetchall():
+            derived = json.loads(row["data"]).get("derived_from")
+            if not isinstance(derived, list) or not derived:
+                continue
+            parents = set()
+            for ref in derived:
+                if isinstance(ref, str) and ref.startswith("src_") and ref != row["id"]:
+                    parents.add(ref)
+                elif isinstance(ref, dict):
+                    sid = ref.get("source_id")
+                    if isinstance(sid, str) and sid.startswith("src_") and sid != row["id"]:
+                        parents.add(sid)
+            if parents:
+                mapping[row["id"]] = parents
+    return mapping
+
+
+def _minimal_erasure_sources(conn, scope, source_ids, *, threshold=64):
+    """Keep a minimal subset of `source_ids` whose forward erasure closure covers every ID.
+    Non-`src_` IDs (e.g. `mem_...`) are always preserved alongside the reduced `src_` frontier."""
+    deduped = list(dict.fromkeys(s for s in source_ids if isinstance(s, str) and s))
+    src_ids = [s for s in deduped if s.startswith("src_")]
+    other_ids = [s for s in deduped if not s.startswith("src_")]
+    if len(src_ids) <= threshold:
+        return deduped
+    id_set = set(src_ids)
+    covered = set()
+    for parents in _derived_source_refs(conn, scope, src_ids).values():
+        covered.update(parents & id_set)
+    frontier = [s for s in src_ids if s not in covered] or src_ids
+    return [*frontier, *other_ids]
+
+
+def _compact_step_artifact(conn, scope, artifact):
+    if not isinstance(artifact, dict):
+        return artifact
+    drop = {"evaluated_sources"}
+    if artifact.get("per_artifact_provenance") is not True:
+        drop.add("source_ids")
+        return {k: v for k, v in artifact.items() if k not in drop}
+    compact = {k: v for k, v in artifact.items() if k not in drop}
+    own_sources = compact.get("source_ids")
+    if isinstance(own_sources, list) and len(own_sources) > 64:
+        art_sid = compact.get("artifact_source_id")
+        remaining = list(dict.fromkeys(s for s in own_sources if isinstance(s, str) and s))
+        if isinstance(art_sid, str) and art_sid.startswith("src_"):
+            covered = _derived_source_refs(conn, scope, [art_sid]).get(art_sid, set())
+            if covered:
+                remaining = [s for s in remaining if s not in covered]
+        reduced = _minimal_erasure_sources(conn, scope, remaining, threshold=0) if remaining else []
+        if reduced:
+            compact["source_ids"] = reduced
+        else:
+            compact.pop("source_ids", None)
+    return compact
+
+
+def _compact_step_receipt(conn, scope, run_id, state, result):
+    """Compact step receipt stored on `mind_plans` / `mind_plan_history`. Full provenance stays
+    on `mind_plan_runs` (resolved by `SourceGraph` via `run_id`), while keeping verified minimal
+    erasure anchors so `erasure.scrub` reaches every derived word."""
+    receipt = {"run_id": run_id, "state": state}
+    for key in _STEP_RECEIPT_KEYS:
+        if key in result:
+            receipt[key] = result[key]
+    if isinstance(result.get("artifacts"), list):
+        receipt["artifacts"] = [_compact_step_artifact(conn, scope, a) for a in result["artifacts"]]
+    anchor_inputs = list(dict.fromkeys(
+        s for s in (*(result.get("source_ids") or ()), *(result.get("runtime_source_ids") or ()))
+        if isinstance(s, str) and s
+    ))
+    if anchor_inputs:
+        cover_candidates = []
+        own_sid = receipt.get("source_id")
+        if isinstance(own_sid, str) and own_sid.startswith("src_"):
+            cover_candidates.append(own_sid)
+        for art in (result.get("artifacts") or ()):
+            if (isinstance(art, dict) and art.get("per_artifact_provenance") is not True
+                    and isinstance(art.get("artifact_source_id"), str)
+                    and art["artifact_source_id"].startswith("src_")):
+                if art["artifact_source_id"] not in cover_candidates:
+                    cover_candidates.append(art["artifact_source_id"])
+        # Collapse any anchor inputs strictly covered by live derived artifact/receipt sources.
+        cover_refs = _derived_source_refs(conn, scope, cover_candidates) if cover_candidates else {}
+        remaining_src = {s for s in anchor_inputs if s.startswith("src_")}
+        used_covers = []
+        for cid in cover_candidates:
+            hits = remaining_src & cover_refs.get(cid, set())
+            if hits:
+                remaining_src -= hits
+                if cid != own_sid:
+                    used_covers.append(cid)
+                if not remaining_src:
+                    break
+        remaining = [s for s in anchor_inputs if (not s.startswith("src_")) or s in remaining_src]
+        reduced = _minimal_erasure_sources(conn, scope, remaining, threshold=0) if remaining else []
+        anchors = list(dict.fromkeys([*used_covers, *reduced]))
+        if isinstance(own_sid, str):
+            anchors = [s for s in anchors if s != own_sid]
+        if anchors:
+            receipt["source_ids"] = anchors
+    return receipt
 
 
 def review_interruption(intent, reason):
@@ -767,7 +887,7 @@ class AutonomousPlans:
                 "linked_wish": {"id": did, "status": wish.get("status") if wish else None} if did else None,
                 "receipt_count": len(receipts),
                 "latest_outcome": {k: v for k, v in receipts[-1].items() if k in
-                    {"id", "run_id", "state", "status", "complete", "verified", "source_id", "message_id", "reason", "checkpoint_retained"}} if receipts else None}
+                    {"id", "run_id", "state", "status", "complete", "verified", "source_id", "message_id", "reason", "failure_code", "checkpoint_retained"}} if receipts else None}
 
     def _source_state(self, conn, ref):
         """What freshness of this evidence rests on: a later state of it is a different fact."""
@@ -1054,7 +1174,7 @@ class AutonomousPlans:
                 step["decision"]["plan_revision"] = plan["revision"] + 1
             else:
                 step.pop("decision", None)
-            step["receipts"].append({"run_id": run_id, "state": state, **result})
+            step["receipts"].append(_compact_step_receipt(conn, self.scope, run_id, state, result))
             plan.update(revision=plan["revision"] + 1, **({} if held_off else {"next_review_at": self.mind.clock()}))
             self._finish(plan)
             self._save(conn, plan, "settle:" + run_id)
@@ -1202,7 +1322,9 @@ class AutonomousPlans:
             if step.get("run_id") == row["id"]:
                 step.update(state="unconfirmed" if state == "unconfirmed" else "waiting", revision=step["revision"] + 1)
                 step.pop("decision", None)
-                step.setdefault("receipts", []).append({"run_id": row["id"], "state": state, "reason": reason, "checkpoint_retained": True, **(review or {})})
+                step.setdefault("receipts", []).append(_compact_step_receipt(
+                    conn, self.scope, row["id"], state, {"reason": reason, "checkpoint_retained": True, **(review or {})},
+                ))
             plan.update(revision=plan["revision"] + 1, next_review_at=self.mind.clock())
             self._save(conn, plan, "reclaim:" + row["id"])
 

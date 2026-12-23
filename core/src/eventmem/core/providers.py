@@ -1,14 +1,68 @@
 from __future__ import annotations
 
+import atexit
 import base64
 import json
 import os
+import threading
 import time
+from collections import OrderedDict
 from contextlib import contextmanager
+from urllib.parse import urlsplit
 
 import httpx
 
 from .models import ModelRole
+
+_REAL_HTTPX_CLIENT = httpx.Client
+_HTTP_CLIENT_POOL: OrderedDict[tuple, httpx.Client] = OrderedDict()
+_HTTP_CLIENT_LOCK = threading.Lock()
+_HTTP_CLIENT_POOL_MAX = 32
+_HTTP_CLIENT_LIMITS = httpx.Limits(max_connections=32, max_keepalive_connections=16)
+
+
+def _http_origin(endpoint: str) -> str:
+    parts = urlsplit(endpoint)
+    return f"{parts.scheme}://{parts.netloc}" if parts.scheme and parts.netloc else endpoint.rstrip("/")
+
+
+def _pooled_http_client(endpoint: str, *, trust_env: bool, timeout: float | None = None) -> tuple[tuple, httpx.Client]:
+    """Return a shared thread-safe `httpx.Client` for an origin so keep-alive pools persist."""
+    key = (_http_origin(endpoint), bool(trust_env), round(float(timeout), 3) if timeout is not None else None)
+    with _HTTP_CLIENT_LOCK:
+        client = _HTTP_CLIENT_POOL.get(key)
+        if client is not None and not client.is_closed:
+            _HTTP_CLIENT_POOL.move_to_end(key)
+            return key, client
+        client = _REAL_HTTPX_CLIENT(
+            timeout=timeout if timeout is not None else 60.0,
+            follow_redirects=False,
+            trust_env=trust_env,
+            limits=_HTTP_CLIENT_LIMITS,
+        )
+        _HTTP_CLIENT_POOL[key] = client
+        while len(_HTTP_CLIENT_POOL) > _HTTP_CLIENT_POOL_MAX:
+            _HTTP_CLIENT_POOL.popitem(last=False)
+        return key, client
+
+
+def _drop_pooled_http_client(key: tuple) -> None:
+    with _HTTP_CLIENT_LOCK:
+        _HTTP_CLIENT_POOL.pop(key, None)
+
+
+def close_http_clients() -> None:
+    with _HTTP_CLIENT_LOCK:
+        clients = list(_HTTP_CLIENT_POOL.values())
+        _HTTP_CLIENT_POOL.clear()
+    for client in clients:
+        try:
+            client.close()
+        except Exception:  # noqa: BLE001 - best-effort shutdown cleanup
+            pass
+
+
+atexit.register(close_http_clients)
 
 
 class NotConfigured(Exception):
@@ -161,9 +215,15 @@ class Providers:
         from contextlib import nullcontext
 
         from kin_mind.attempts import cost_entry, token_counts
+        from kin_mind.model_config import resolve, PROVIDER_ROLES, post
         from kin_mind.model_runtime import model_slot
-        with self.engine.db.connect() as conn:
-            has_shared_slots = bool(conn.execute("SELECT 1 FROM sqlite_master WHERE name='mind_model_leases'").fetchone())
+        thinks = self.thinks(role, config)
+        has_shared_slots = False
+        if thinks:
+            with self.engine.db.connect() as conn:
+                has_shared_slots = bool(conn.execute("SELECT 1 FROM sqlite_master WHERE name='mind_model_leases'").fetchone())
+        wire = resolve(self.engine, PROVIDER_ROLES[role]) if role in PROVIDER_ROLES else None
+        use_pool = httpx.Client is _REAL_HTTPX_CLIENT
         start = time.perf_counter()
 
         def unknown_usage(outcome):
@@ -175,18 +235,31 @@ class Providers:
                                                                  "outcome": outcome, "usage_status": "unknown"})
             self.engine.db.metric("model_ms", (time.perf_counter() - start) * 1000, {"role": role})
         for attempt in range(2 if local else 1):
+            pool_key = None
             try:
                 # Jobs mark themselves background; anything else reaching a model here is a recall somebody waits for.
-                with (model_slot(self, role, default="foreground") if has_shared_slots and self.thinks(role, config) else nullcontext()), httpx.Client(
-                    timeout=config.timeout_seconds,
-                    follow_redirects=False,
-                    trust_env=not local,
-                ) as client:
-                    from kin_mind.model_config import resolve, PROVIDER_ROLES, post
-                    wire = resolve(self.engine, PROVIDER_ROLES[role]) if role in PROVIDER_ROLES else None
-                    response = post(wire, client, json_) if wire else client.post(
-                        config.endpoint.rstrip("/") + "/" + route,
-                        headers=headers, json=json_, files=files, data=data)
+                slot_cm = model_slot(self, role, default="foreground") if has_shared_slots and thinks else nullcontext()
+                with slot_cm:
+                    if use_pool:
+                        pool_key, client = _pooled_http_client(
+                            wire["endpoint"] if wire else config.endpoint,
+                            trust_env=not local,
+                            timeout=config.timeout_seconds if wire else None,
+                        )
+                        response = post(wire, client, json_) if wire else client.post(
+                            config.endpoint.rstrip("/") + "/" + route,
+                            headers=headers, json=json_, files=files, data=data,
+                            timeout=config.timeout_seconds,
+                        )
+                    else:
+                        with httpx.Client(
+                            timeout=config.timeout_seconds,
+                            follow_redirects=False,
+                            trust_env=not local,
+                        ) as client:
+                            response = post(wire, client, json_) if wire else client.post(
+                                config.endpoint.rstrip("/") + "/" + route,
+                                headers=headers, json=json_, files=files, data=data)
                 if response.status_code >= 400:
                     if local and attempt == 0 and response.status_code == 503:
                         continue
@@ -204,6 +277,8 @@ class Providers:
                 unknown_usage("timeout")
                 raise
             except (httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError):
+                if pool_key is not None:
+                    _drop_pooled_http_client(pool_key)
                 if not local or attempt:
                     unknown_usage("network-error")
                     raise

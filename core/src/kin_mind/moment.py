@@ -119,10 +119,13 @@ def current(mind, view, *, record=True):
     energy = energy if energy.get("enabled") else {}
     active = (view.get("continuity") or {}).get("activation") != "shadow"
     dimensions = view.get("dimensions") or {}
-    with mind.engine.db.connect(write=record) as conn:
+    with mind.engine.db.connect() as conn:
         owner = owner_name(conn, scope=mind.scope.key())
         drives = drives_view(conn, mind.scope.key(), mind.clock(), private=private)
-        rested = rested_due(conn, mind, energy, view.get("rhythm"), person, mark=record)
+        rested = rested_due(conn, mind, energy, view.get("rhythm"), person, mark=False)
+    if record and rested:
+        with mind.engine.db.connect(write=True) as conn:
+            rested = rested_due(conn, mind, energy, view.get("rhythm"), person, mark=True)
     boredom = drives["boredom"] if drives.get("enabled") else None
     bored = bool(boredom and boredom["bored"])
     lines = [ENERGY[energy["tier"]].format(value=round(energy["value"]))] if energy else []

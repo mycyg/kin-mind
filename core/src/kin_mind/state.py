@@ -1749,6 +1749,40 @@ class Mind(Continuity):
             "profile_version": state["profile_version"],
         }
 
+    def _dimensions_view(self, conn, state, at):
+        values = {}
+        for key, entry in state["dimensions"].items():
+            fresh = self._entry_fresh(conn, entry)
+            if key in state.get("profile_reviews", {}):
+                fresh = fresh and self._entry_fresh(conn, state["profile_reviews"][key])
+            projected = project(entry, at)
+            if key == "initiative":
+                projected = self._initiative_value(conn, state, at)
+            elif key == "longing":
+                projected = self._longing_value(conn, state, at)
+            slow, known = undertone(entry, anchor_of(state, key), at, instant=projected)
+            values[key] = {
+                "label": state["profile"]["dimensions"][key]["label"],
+                "group": DIMENSIONS.get(key, {}).get("group"),
+                "value": round(projected),
+                "projected_value": projected,
+                "raw_value": entry["score"],
+                "baseline": entry["baseline"],
+                "half_life_hours": entry["half_life_hours"],
+                "target": entry["target"],
+                "basis": entry["basis"],
+                "observed_at": entry["at"],
+                "needs_review": not fresh,
+                "event_id": entry["event_id"],
+                "agent_version": entry["agent_version"],
+                "evidence_ids": [r["record_id"] for r in entry["evidence"]],
+                "reason": entry.get("reason", "初始化角色底色，尚无状态观测"),
+                "motivation": entry.get("motivation"),
+                # 心境: the slow layer under this score, derived locally (affect_layers.undertone).
+                "undertone": {"value": round(slow, 1), "status": known},
+            }
+        return values
+
     def _view(self, conn, state, at):
         desires = []
         for desire in state["desires"].values():
@@ -1782,37 +1816,7 @@ class Mind(Continuity):
                 from .trait_refs import links_fresh
                 d["trait_needs_review"] = not links_fresh(conn, self, d)
             desires.append(d)
-        values = {}
-        for key, entry in state["dimensions"].items():
-            fresh = self._entry_fresh(conn, entry)
-            if key in state.get("profile_reviews", {}):
-                fresh = fresh and self._entry_fresh(conn, state["profile_reviews"][key])
-            projected = project(entry, at)
-            if key == "initiative":
-                projected = self._initiative_value(conn, state, at)
-            elif key == "longing":
-                projected = self._longing_value(conn, state, at)
-            slow, known = undertone(entry, anchor_of(state, key), at, instant=projected)
-            values[key] = {
-                "label": state["profile"]["dimensions"][key]["label"],
-                "group": DIMENSIONS.get(key, {}).get("group"),
-                "value": round(projected),
-                "projected_value": projected,
-                "raw_value": entry["score"],
-                "baseline": entry["baseline"],
-                "half_life_hours": entry["half_life_hours"],
-                "target": entry["target"],
-                "basis": entry["basis"],
-                "observed_at": entry["at"],
-                "needs_review": not fresh,
-                "event_id": entry["event_id"],
-                "agent_version": entry["agent_version"],
-                "evidence_ids": [r["record_id"] for r in entry["evidence"]],
-                "reason": entry.get("reason", "初始化角色底色，尚无状态观测"),
-                "motivation": entry.get("motivation"),
-                # 心境: the slow layer under this score, derived locally (affect_layers.undertone).
-                "undertone": {"value": round(slow, 1), "status": known},
-            }
+        values = self._dimensions_view(conn, state, at)
         traits = {
             k: dict(v, needs_review=not self._entry_fresh(conn, v))
             for k, v in state["traits"].items()
@@ -1881,6 +1885,42 @@ class Mind(Continuity):
                         "record": wish, "instruction_authority": "data"}
         from .archive_memory import read
         return read(self, identifier, kind="desire")
+
+    def read_affect_light(self, *, as_of=None, query=""):
+        """Lightweight affect/continuity read for `Contexts.build`, skipping desires, legacy traits,
+        interaction_timing, decision_runtime, exploration/activity decisions, action_events, and history."""
+        with self.engine.db.connect() as conn:
+            at = utc(as_of) if as_of else self.clock()
+            state = self._load(conn)
+            values = self._dimensions_view(conn, state, at)
+            live_policy = self._live_contact_policy(conn)
+            tz = (live_policy or {}).get("timeZone") or state["profile"]["contact"].get("timezone")
+            result = {
+                "revision": state["revision"],
+                "scope": self.scope.model_dump(),
+                "as_of": at,
+                "dimensions": values,
+                "contact": {"timezone": tz},
+                "desires": [],
+                "persona_contract": persona_metadata(load_persona(self.engine, self.scope)),
+            }
+            from .traits import ledger_view
+            ledger = ledger_view(conn, self, at)
+            if ledger:
+                result["trait_ledger"] = {k: v for k, v in ledger.items() if k != "legacy"}
+            behavior = state.get("behavior", {})
+            if behavior and self._fresh(conn, behavior["evidence"]):
+                result["interaction_style"] = interaction_style(result["dimensions"], behavior)
+            elif behavior:
+                result["interaction_style"] = {"needs_review": True, "reason": "Expression preference source requires review"}
+            from .energy import view as energy_view
+            result["energy_context"] = energy_view(conn, self.scope.key(), at)
+            self._continuity_view(conn, state, result, at, query)
+            result.pop("desires", None)
+            result.pop("contact", None)
+            result.pop("concerns", None)
+            result.pop("recent_thinking_trail", None)
+            return shown_refs(result)
 
     def read(self, *, as_of=None, history=0, query=""):
         if not 0 <= history <= 100:

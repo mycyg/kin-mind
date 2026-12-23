@@ -46,6 +46,14 @@ IMPRESSIONS_ITEM = "person-impressions"
 RESTS_ON = ("source_ids", "record_ids")
 SET_FROM = "evidence"
 CACHE_RESTS_ON = "rests_on"
+# Host-only provenance/dependency keys that never belong in model compression inputs.
+_PACK_HOST_KEYS = frozenset({
+    "source_ids", "record_ids", "dependencies", "graph_dependencies", "node_dependency",
+    "state_dependency", "digest_dependency", "coverage_dependency", "activity_dependency",
+    "checkpoint_dependency", "pending_dependency", "evidence", "event_ids",
+    "original_record_id", "historical", "read_depth", "priority", "cached_summary",
+    "person_id", "needs_review", "origin_id",
+})
 # A reduction compresses the summaries of a pack's batches as groups, which name no item.
 REDUCTION_GROUP = "group:"
 BUDGETS = {"startup": 2000, "chat": 800, "proactive": 2500, "work": 4000, "read": 2000}
@@ -238,17 +246,17 @@ class Contexts:
         delete since it began, and is not kept."""
         from .erasure import read_ids, reads_truncated, tombstoned_since
 
-        # What its items rest on besides their own ids -- the conversation habits' sources and records
-        # (`habits_item`) -- is named with the row, so a delete finds it and drops it; named when it is
-        # nothing too, so a row kept before a release named it is told apart (`unnamed_compression`).
-        rests = sorted({identifier for item in depends for key in RESTS_ON for identifier in item.get(key) or ()})
-        text = dumps({**value, CACHE_RESTS_ON: rests})
-        with self.engine.db.connect(write=True) as conn:
+        with self.engine.db.connect(write=key is not None) as conn:
             if not self._still(conn, depends, policy, *self._words(value)) or tombstoned_since(conn, read_ids(value), since):
                 return False
             if reads_truncated(value):
                 return True
             if key is not None:
+                # What its items rest on besides their own ids -- the conversation habits' sources and records
+                # (`habits_item`) -- is named with the row, so a delete finds it and drops it; named when it is
+                # nothing too, so a row kept before a release named it is told apart (`unnamed_compression`).
+                rests = sorted({identifier for item in depends for rkey in RESTS_ON for identifier in item.get(rkey) or ()})
+                text = dumps({**value, CACHE_RESTS_ON: rests})
                 conn.execute("INSERT OR REPLACE INTO mind_context_cache VALUES(?,?,?,?)",
                              (key, self.mind.scope.key(), text, self.mind.clock()))
         return True
@@ -455,6 +463,7 @@ class Contexts:
                 # retains an origin ID. Very long single paragraphs stay pageable.
                 batches, batch, used = [], [], 0
                 unprocessed = []
+                part_origins = {}
                 for item in items:
                     paragraphs = re.split(r"(?<=\n)\n+", item["text"])
                     parts = []
@@ -481,8 +490,26 @@ class Contexts:
                         part.append(paragraph); cost += size
                     if part:
                         parts.append("\n".join(part))
+                    base_piece = {k: v for k, v in item.items() if k not in _PACK_HOST_KEYS}
                     for index, part in enumerate(parts):
-                        piece = {**item, "id": item["id"] + (f":part:{index}" if len(parts) > 1 else ""), "origin_id": item["id"], "text": part}
+                        part_id = item["id"] + (f":part:{index}" if len(parts) > 1 else "")
+                        part_origins[part_id] = item["id"]
+                        part_text = part
+                        if item.get("id") == IMPRESSIONS_ITEM and isinstance(part, str):
+                            try:
+                                imp_data = json.loads(part)
+                                if isinstance(imp_data, dict) and isinstance(imp_data.get("people"), list):
+                                    part_text = dumps({
+                                        **imp_data,
+                                        "people": [
+                                            {k: v for k, v in p.items() if k not in {"source_ids", "record_ids"}}
+                                            if isinstance(p, dict) else p
+                                            for p in imp_data["people"]
+                                        ],
+                                    })
+                            except ValueError:
+                                pass
+                        piece = {**base_piece, "id": part_id, "text": part_text}
                         size = tokens(dumps(piece))
                         if batch and used + size > 16000:
                             batches.append(batch); batch, used = [], 0
@@ -496,7 +523,7 @@ class Contexts:
                 def rests_on(payload):
                     # The inputs a part was made from: a batch's pieces name their item, a reduction's
                     # groups the items their summaries cover.
-                    origins = {x.get("origin_id") or x["id"] for x in payload["items"]}
+                    origins = {part_origins.get(x["id"], x["id"]) for x in payload["items"]}
                     origins.update(i for x in payload["items"] for i in x.get("item_ids", []))
                     return [source[i] for i in sorted(origins) if i in source]
                 def compress(payload):
@@ -548,7 +575,7 @@ class Contexts:
                 selected_batches = batches if require_all else batches[:3]
                 for batch in selected_batches:
                     value, receipt = compress({"query": query, "budget_tokens": target(summary_budget // max(1, len(selected_batches))), "items": batch})
-                    ids = {i["id"]: i["origin_id"] for i in batch}
+                    ids = {i["id"]: part_origins[i["id"]] for i in batch}
                     covered = [identifier for e in value.entries for identifier in e.item_ids]
                     if set(covered) & set(value.omitted_ids) or set(covered + value.omitted_ids) != set(ids):
                         raise ValueError("Compression coverage is incomplete or fabricated")
@@ -558,7 +585,7 @@ class Contexts:
                     omitted.extend(ids[i] for i in value.omitted_ids)
                     receipts.append(receipt)
                 for batch in batches[len(selected_batches):]:
-                    omitted.extend(i["origin_id"] for i in batch)
+                    omitted.extend(part_origins[i["id"]] for i in batch)
                 if len(batches) > 1 and entries:
                     reduced = [{"id": REDUCTION_GROUP + str(i), "text": e["summary"], "item_ids": e["item_ids"]} for i, e in enumerate(entries)]
                     # Summary of summaries is still tied to original dependencies.
@@ -974,12 +1001,15 @@ class Contexts:
             "summary_state": summary_state, "stale_summary_revision": stale_revision,
             "index": [{k: n.get(k) for k in ("id", "kind", "revision", "needs_review")} for n in graph["nodes"]], "instruction_authority": "data"}
 
-    def record_item(self, record, *, historical=False, policy=None):
+    def record_item(self, record, *, historical=False, policy=None, conn=None):
         # What is not experience is shown under its class, never as `explicit`. A caller without a
         # policy still gets the label: classification does not depend on what the read is for.
         found = (policy or ReadPolicy.load(self.engine, self.mind.scope, "audit")).classify(record)
-        with self.engine.db.connect() as conn:
+        if conn is not None:
             attribution = source_facts(conn, self.mind.scope.key(), record.get("source_ids", []), self.mind.clock())
+        else:
+            with self.engine.db.connect() as own_conn:
+                attribution = source_facts(own_conn, self.mind.scope.key(), record.get("source_ids", []), self.mind.clock())
         return {"id": record["id"], "revision": record["revision"], "text": record["content"],
                 "basis": record["confirmation"] if found.kind == "experience" else found.kind,
                 "facts": {"status": record["status"], "state_basis": "memory-record-validity", "valid_from": record["valid_from"], "valid_until": record.get("valid_until"),
@@ -1294,7 +1324,11 @@ class Contexts:
         if admission == "on" and not explicit_activity:
             for item in activities:
                 recalled_as(item, "graph")
-        view = self.mind.read(query=query)
+        view = (
+            self.mind.read(query=query)
+            if "read" in getattr(self.mind, "__dict__", {})
+            else self.mind.read_affect_light(query=query)
+        )
         dynamic = affect_projection(view)
         affect_item = {"id": "affect", "revision": view.get("revision", 1), "text": dumps(dynamic), "basis": "inferred"}
         habits = self.memory.habits.read()
@@ -1306,12 +1340,16 @@ class Contexts:
             state_ids.add(HABITS_ITEM)
         recall_started = time.monotonic()
         prefetched_graph = None
+        built_graph_items = {}
         if adaptive_deep:
             from .adaptive_recall import AdaptiveRecall
             recalled, recall_info = AdaptiveRecall(self).collect(query, mode="deep" if explicit and mode == "auto" else mode, history=history, provider=provider,
                 allow_model=allow_model and record, deadline=started + 150, policy=policy, owner_words=owner_words,
                 record=record, **({"admission": True} if gate else {}))
             items.extend(recalled)
+            for item in recalled:
+                if str(item.get("id", "")).startswith("graph_"):
+                    built_graph_items[item["id"]] = item
             if gate:
                 # The ranking's selection is the admission; the ranked tail is not (recall_admission).
                 deep_admission = recall_info.pop("admission")
@@ -1321,31 +1359,46 @@ class Contexts:
                                 else "constraint" if item["id"] in deep_admission["constraints"] else "deep")
         elif settings["graph_recall"] and (query or (intent or {}).get("exploration_id")):
             focus = (intent or {}).get("exploration_id")
+            graph = None
             if admission != "on":
                 graph = self.memory.graph.read(query=query, focus=focus,
                     limit=16 if settings["adaptive_recall"] else 40, hops=1 if settings["adaptive_recall"] else 2, policy=policy)
                 if query and not focus:
                     prefetched_graph = graph
                 selected_nodes = sorted(graph["nodes"], key=lambda n: n["kind"] != "finding")
-                items.extend(self.graph_item(n, graph["edges"], compact=not explicit, policy=policy) for n in selected_nodes[:8]
-                             if not n["needs_review"] and not (settings["adaptive_recall"] and host_envelope(n.get("text", ""))))
+                for n in selected_nodes[:8]:
+                    if not n["needs_review"] and not (settings["adaptive_recall"] and host_envelope(n.get("text", ""))):
+                        g_item = self.graph_item(n, graph["edges"], compact=not explicit, policy=policy)
+                        items.append(g_item)
+                        if not explicit:
+                            built_graph_items[n["id"]] = g_item
             if gate:
                 # What admission considers: the direct hits in lexical order, not findings first, and
                 # one neighbour of the best of them that has one (recall_admission). In shadow they are
                 # decided on and not injected.
-                direct = self.memory.graph.read(query=query, focus=focus, limit=16, hops=0, policy=policy)
+                if admission == "shadow" and graph is not None:
+                    direct = {"nodes": graph["nodes"][:16], "edges": graph["edges"]}
+                else:
+                    direct = self.memory.graph.read(query=query, focus=focus, limit=16, hops=0, policy=policy)
                 if query and not focus and prefetched_graph is None:
                     prefetched_graph = direct
                 seeds = [n for n in direct["nodes"] if not n["needs_review"]
                          and not (settings["adaptive_recall"] and host_envelope(n.get("text", "")))][:POOL["graph"]]
                 neighbour = self._first_neighbor(seeds, policy, {n["id"] for n in direct["nodes"]})
                 for n in seeds:
-                    item = recalled_as(self.graph_item(n, direct["edges"], compact=True, policy=policy),
-                                       "pinned" if n["id"] in {query, focus} else "graph")
+                    g_item = built_graph_items.get(n["id"])
+                    if g_item is None:
+                        g_item = self.graph_item(n, direct["edges"], compact=True, policy=policy)
+                        built_graph_items[n["id"]] = g_item
+                    item = recalled_as(g_item, "pinned" if n["id"] in {query, focus} else "graph")
                     if admission == "on":
                         items.append(item)
                 if neighbour is not None:
-                    item = recalled_as(self.graph_item(neighbour, [], compact=True, policy=policy), "neighbor")
+                    g_item = built_graph_items.get(neighbour["id"])
+                    if g_item is None:
+                        g_item = self.graph_item(neighbour, [], compact=True, policy=policy)
+                        built_graph_items[neighbour["id"]] = g_item
+                    item = recalled_as(g_item, "neighbor")
                     if admission == "on":
                         items.append(item)
         local_recall_seconds = time.monotonic() - recall_started
@@ -1365,10 +1418,15 @@ class Contexts:
                 items.append(impressions_item)
                 state_ids.add(IMPRESSIONS_ITEM)
         history_cache = {}
+        built_node_items = {}
         for kind, limit in (("work", 3), ("share", 5)):
             history_items = self.memory.history(kind, query=query, limit=limit)["items"]
             history_cache[kind] = history_items
-            items.extend(recalled_as(self.node_item(n, policy=policy), kind) for n in history_items if not n["needs_review"])
+            for n in history_items:
+                if not n["needs_review"]:
+                    n_item = self.node_item(n, policy=policy)
+                    built_node_items[n["id"]] = n_item
+                    items.append(recalled_as(n_item, kind))
         query_vector, query_index = None, None
         if query and not adaptive_deep:
             recall_started = time.monotonic()
@@ -1396,13 +1454,14 @@ class Contexts:
             eligible = [r for r in docs if valid(r, request, policy) is None and
                         not (settings["adaptive_recall"] and not policy.enabled and host_envelope(r["content"])) and
                         not (wechat_obs_ids and r.get("source_ids") and set(r["source_ids"]) <= wechat_obs_ids)]
-            for r in eligible[:24]:
-                items.append(recalled_as(self.record_item(r, historical=history, policy=policy),
-                                         "constraint" if (r.get("attributes") or {}).get("constraint")
-                                         else "exact" if r["id"] in {query, lookup} else "lexical"))
-                found = note_facts(r) if gate else None
-                if found:
-                    notes[r["id"]] = found
+            with self.engine.db.connect() as conn:
+                for r in eligible[:24]:
+                    items.append(recalled_as(self.record_item(r, historical=history, policy=policy, conn=conn),
+                                             "constraint" if (r.get("attributes") or {}).get("constraint")
+                                             else "exact" if r["id"] in {query, lookup} else "lexical"))
+                    found = note_facts(r) if gate else None
+                    if found:
+                        notes[r["id"]] = found
             local_recall_seconds += time.monotonic() - recall_started
         recall_info["local_recall_ms"] = round(local_recall_seconds * 1000, 3)
         if settings.get("manifests"):
@@ -1412,6 +1471,7 @@ class Contexts:
                 activity_focus=activity_focus, activity_recall=activity_recall,
                 activity_items=activities, gated=(admission == "on"),
                 graph_view=prefetched_graph, history_items=history_cache,
+                graph_items=built_graph_items, node_items=built_node_items,
             )
             if admission == "on":
                 manifest_direct_ids = {
@@ -1545,7 +1605,7 @@ class Contexts:
         if automatic_budget:
             # Relevance and paging select material; token accounting is not a lifetime
             # allowance. The native session owns pressure and compaction.
-            needed = tokens("\n".join(self._line(item) for item in selected)) + overhead
+            needed = tokens("\n".join(self._budget_line(item) for item in selected)) + overhead
             available = (runtime or {}).get("contextAvailableTokens")
             budget = min(needed, INJECTION_CEILING, max(0, available) if isinstance(available, int) else INJECTION_CEILING)
         remaining = 150 - (time.monotonic() - started)

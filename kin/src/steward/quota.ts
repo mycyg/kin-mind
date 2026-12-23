@@ -762,6 +762,38 @@ export function formatResetClock(resetAt: string | undefined, nowMs = Date.now()
   return `${target.getMonth() + 1}月${target.getDate()}日 ${hh}:${mm}`
 }
 
+const RESET_BUCKET_MS = 30 * 60_000
+
+function resetBucket(resetAt: string | undefined, nowMs: number): string {
+  if (!resetAt) return ''
+  const ms = Date.parse(resetAt)
+  if (!Number.isFinite(ms) || ms <= nowMs) return ''
+  return String(Math.round(ms / RESET_BUCKET_MS))
+}
+
+/**
+ * Coarse stability key for prompt-context caching: groups remaining % into 10% bands
+ * and rounds reset clocks to 30m buckets so 1% ticks do not churn `<system-reminder>`.
+ */
+export function quotaBandKey(quotas: readonly SpecialistQuota[], nowMs = Date.now()): string {
+  const parts: string[] = []
+  for (const q of quotas) {
+    if (q.state === 'not-applicable' || q.state === 'unknown' || q.stale) continue
+    const winKeys: string[] = []
+    for (const w of q.windows) {
+      if (w.stale || w.remainingPercent === undefined) continue
+      const label = w.window === 'other' && w.windowMinutes ? `other:${w.windowMinutes}` : w.window
+      const band = w.remainingPercent === 0 ? '0' : String(Math.floor(w.remainingPercent / 10))
+      winKeys.push(`${label}:${band}:${resetBucket(w.resetAt, nowMs)}`)
+    }
+    const lim = q.state === 'limited' ? `lim:${q.limitReason ?? ''}:${resetBucket(q.limitedUntil, nowMs)}` : ''
+    if (winKeys.length || lim) {
+      parts.push(`${q.specialistId}|${q.state}|${winKeys.join(',')}|${lim}`)
+    }
+  }
+  return parts.join(';')
+}
+
 /** Concise dynamic context block injected into Kin's Swarm commander prompt before each model step. */
 export function formatQuotaForKin(quotas: readonly SpecialistQuota[], nowMs = Date.now()): string {
   const lines: string[] = []

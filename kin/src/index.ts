@@ -46,6 +46,7 @@ declare module '@deepseek-ai/cordis' {
 /** What the KIN preset's per-session plugin uses. */
 export interface Kin {
   readonly replyTargets: KinModel['replyTargets']
+  readonly messageLinks?: ReadonlyMap<string, MessageLink>
   messageSources: KinModel['messageSources']
   linkMessage: ReturnType<typeof sourceIndex>['linkMessage']
   observed: ReturnType<typeof sourceIndex>['observed']
@@ -306,6 +307,14 @@ function strings(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string' && !!id) : []
 }
 
+function sameLink(a: MessageLink, b: MessageLink): boolean {
+  if (a.owner !== b.owner || a.observation !== b.observation || a.sourceId !== b.sourceId) return false
+  const ar = a.rests, br = b.rests
+  if (ar === br) return true
+  if (!ar || !br || ar.length !== br.length) return false
+  return ar.every((id, index) => id === br[index])
+}
+
 /** Message identities stay usable before Core acknowledges the observation, including across restarts. */
 export function sourceIndex({ model, mind, load, save, sensitiveRefs, ctx }: Pick<Host, 'model' | 'mind' | 'load' | 'save' | 'sensitiveRefs'> & { ctx?: Context },
   business: () => { sources: string[]; inputs: string[] }) {
@@ -314,7 +323,17 @@ export function sourceIndex({ model, mind, load, save, sensitiveRefs, ctx }: Pic
   const persist = () => save('message-sources.json', [...links])
   const linkMessage = (id: string, link: MessageLink) => {
     if (model.erased.has(id)) return
-    links.set(id, { ...links.get(id), ...link })
+    const prev = links.get(id)
+    const mergedRests = prev?.rests && link.rests
+      ? [...new Set([...prev.rests, ...link.rests])]
+      : link.rests ? [...new Set(link.rests)] : prev?.rests
+    const next: MessageLink = {
+      ...prev,
+      ...link,
+      ...(mergedRests !== undefined ? { rests: mergedRests } : {}),
+    }
+    if (prev && sameLink(prev, next)) return
+    links.set(id, next)
     persist()
     const observation = links.get(id)?.observation
     if (observation && link.sourceId) ctx?.get('kinContact')?.observed(id, observation, link.sourceId)
@@ -377,6 +396,7 @@ export function sourceIndex({ model, mind, load, save, sensitiveRefs, ctx }: Pic
       if (link?.owner) owners.add(id)
       if (link?.sourceId) sources.add(link.sourceId)
       if (link?.observation && !link.sourceId) observations.set(link.observation, id)
+      for (const parent of link?.rests ?? []) if (parent) sources.add(parent)
     }
     if (!sources.size && !owners.size) return []
     const result = await mind.call<{ deleted: string[]; assistant_source_ids?: Record<string, string> }>('deleted-sources', {
@@ -671,9 +691,10 @@ export function apply(ctx: Context, config: Config) {
   const mind = new Mind({ ...config, log })
   ctx.effect(() => () => mind.close(), 'kin mind process')
 
+  const COMPACT_FILES = new Set(['message-sources.json', 'erased.json'])
   const load = <T>(name: string, empty: T): T => loadJsonFile(file(name), empty, logError)
   const save = (name: string, value: unknown) => {
-    writeAtomic(file(name), JSON.stringify(value, null, 2) + '\n')
+    writeAtomic(file(name), (COMPACT_FILES.has(name) ? JSON.stringify(value) : JSON.stringify(value, null, 2)) + '\n')
   }
 
   if (!existsSync(file('persona.md'))) writeAtomic(file('persona.md'), DEFAULT_PERSONA)
@@ -907,8 +928,9 @@ export function apply(ctx: Context, config: Config) {
       const target = model.replyTargets.get(session.id)
       const current = target?.id === `note:${session.id}:${turn}:${step}`
       if (current || !model.messageLinks.has(message.id)) {
+        const directRests = target?.directSourceIds ?? target?.sourceIds ?? []
         const link = { observation: `${session.id}:${event.seq}`,
-          ...(current && { rests: [...new Set([...target.sourceIds ?? [], ...(target.inputId ? [target.inputId] : [])])] }) }
+          ...(current && { rests: [...new Set([...directRests, ...(target.inputId ? [target.inputId] : [])])] }) }
         if (current) linkMessage(message.id, link)
         else model.messageLinks.set(message.id, link)
       }
@@ -980,7 +1002,7 @@ export function apply(ctx: Context, config: Config) {
     nudge: () => heartbeat.nudge(),
     timeline,
     seen: () => seen,
-    linkMessage, messageSources: message => model.messageSources(message),
+    linkMessage, messageLinks: model.messageLinks, messageSources: message => model.messageSources(message),
     observed: sources.observed, verifySources: sources.verify,
     sensitiveRefs, onForgot, sensitiveSourceIds: model.sensitiveSourceIds,
     erased: model.erased,

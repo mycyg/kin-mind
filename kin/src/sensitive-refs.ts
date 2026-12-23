@@ -50,7 +50,8 @@ function ids(value: unknown): string[] {
 }
 function subset(all: readonly string[], protectedIds: readonly string[] | undefined): string[] {
   const selected = ids(protectedIds ?? all)
-  check(selected.every(id => all.includes(id)))
+  const allowed = new Set(all)
+  check(selected.every(id => allowed.has(id)))
   return selected
 }
 
@@ -61,8 +62,60 @@ function protectedSources(entry: CreationSources, all: string[]) {
 function protectedFileSources(dir: SensitiveDirEntry, file: SensitiveFileEntry) {
   if (file.sensitiveSourceIds !== undefined || file.sensitive !== undefined)
     return protectedSources(file, file.sourceIds)
-  return file.sourceIds.filter(id => dir.sensitiveSourceIds?.includes(id) ||
-    (dir.sensitive !== false && (!dir.sensitiveSourceIds || !dir.dirSourceIds.includes(id))))
+  const dirSensitive = dir.sensitiveSourceIds ? new Set(dir.sensitiveSourceIds) : undefined
+  const dirAll = new Set(dir.dirSourceIds)
+  return file.sourceIds.filter(id => dirSensitive?.has(id) ||
+    (dir.sensitive !== false && (!dirSensitive || !dirAll.has(id))))
+}
+
+interface StoredFileEntry extends Omit<SensitiveFileEntry, 'sourceIds'> {
+  sourceIds?: string[]
+  inheritsDirSources?: true
+  extraSourceIds?: string[]
+  inheritsDirSensitive?: true
+  extraSensitiveSourceIds?: string[]
+}
+
+/**
+ * Delta-normalize per-file source arrays against their parent directory before writing to disk.
+ * Files that share all directory sources store only `inheritsDirSources: true` + any `extraSourceIds`,
+ * while files with narrower per-artifact provenance retain their exact `sourceIds` array.
+ */
+function serializeCreationEntries(entries: readonly SensitiveDirEntry[]) {
+  return entries.map((dir) => {
+    const dirAllSet = new Set(dir.dirSourceIds)
+    const dirSens = protectedSources(dir, dir.dirSourceIds)
+    const dirSensSet = new Set(dirSens)
+    const files: Record<string, StoredFileEntry> = {}
+    for (const [key, file] of Object.entries(dir.files)) {
+      const { sourceIds, sensitiveSourceIds, ...rest } = file
+      const stored: StoredFileEntry = { ...rest }
+      const fileSet = new Set(sourceIds)
+      if (dir.dirSourceIds.length > 0 && dir.dirSourceIds.every((id) => fileSet.has(id))) {
+        stored.inheritsDirSources = true
+        const extra = sourceIds.filter((id) => !dirAllSet.has(id))
+        if (extra.length) stored.extraSourceIds = extra
+      } else {
+        stored.sourceIds = sourceIds
+      }
+      if (sensitiveSourceIds !== undefined) {
+        if (!sensitiveSourceIds.length) {
+          stored.sensitiveSourceIds = []
+        } else {
+          const fileSensSet = new Set(sensitiveSourceIds)
+          if (dirSens.length > 0 && dirSens.every((id) => fileSensSet.has(id))) {
+            stored.inheritsDirSensitive = true
+            const extraSens = sensitiveSourceIds.filter((id) => !dirSensSet.has(id))
+            if (extraSens.length) stored.extraSensitiveSourceIds = extraSens
+          } else {
+            stored.sensitiveSourceIds = [...sensitiveSourceIds]
+          }
+        }
+      }
+      files[key] = stored
+    }
+    return { ...dir, files }
+  })
 }
 
 function object(value: unknown): value is Record<string, unknown> {
@@ -134,6 +187,7 @@ export class SensitiveRefStore {
   private readonly known = new Set<string>()
   private readonly sensitive = new Set<string>()
   private readonly erased = new Set<string>()
+  private creationCache?: SensitiveDirEntry[]
 
   constructor(dataDir: string) {
     this.root = resolve(existsSync(dataDir) ? realpathSync(dataDir) : dataDir, 'swarm-state')
@@ -141,7 +195,7 @@ export class SensitiveRefStore {
     this.records = join(this.root, 'sensitive-refs')
     this.index = join(this.root, 'sensitive-creation-index.json')
     for (const record of this.allRefs()) this.remember(record.sourceIds, record.sensitiveSourceIds)
-    for (const dir of this.listCreationEntries()) this.rememberDir(dir)
+    for (const dir of this.loadCreationEntries()) this.rememberDir(dir)
   }
 
   private *allRefs() {
@@ -296,10 +350,11 @@ export class SensitiveRefStore {
 
   creationSources(target: string): string[] {
     const sensitivePath = target.split(sep).some(part => part.toLowerCase() === '.kin-sensitive')
-    const dir = this.listCreationEntries().find(entry => target.startsWith(entry.dirPath + sep))
+    const dir = this.loadCreationEntries().find(entry => target.startsWith(entry.dirPath + sep))
     const file = dir?.files[relative(dir.dirPath, target)]
+    const dirSet = dir ? new Set(dir.dirSourceIds) : undefined
     if (sensitivePath && (!dir || dir.sensitive === false || !file?.sourceIds.length ||
-        file.sourceIds.some(id => !dir.dirSourceIds.includes(id)))) throw new Error('作品已撤回')
+        file.sourceIds.some(id => !dirSet!.has(id)))) throw new Error('作品已撤回')
     if (!dir) return []
     if (dir.pending?.sensitiveSourceIds.length || (dir.pending && dir.sensitive !== false)) {
       throw new Error('作品正在整理，暂时无法预览')
@@ -313,38 +368,114 @@ export class SensitiveRefStore {
     return this.listCreationEntries().filter(dir => dir.sensitive !== false)
   }
 
-  listCreationEntries(): SensitiveDirEntry[] {
-    if (!existsSync(this.index)) return []
-    const entries = read(this.index)
-    check(Array.isArray(entries))
-    const seen = new Set<string>()
-    for (const dir of entries) {
-      check(object(dir) && typeof dir.dirPath === 'string' && resolve(dir.dirPath) === dir.dirPath
-        && !seen.has(dir.dirPath) && object(dir.files) && (dir.runId === undefined || typeof dir.runId === 'string'))
-      seen.add(dir.dirPath)
-      const all = ids(dir.dirSourceIds)
-      check(dir.sensitive === undefined || typeof dir.sensitive === 'boolean')
-      if (dir.sensitiveSourceIds !== undefined) subset(all, ids(dir.sensitiveSourceIds))
-      if (dir.root !== undefined) {
-        check(typeof dir.root === 'string' && typeof dir.planId === 'string' && typeof dir.stepId === 'string'
-          && dirname(dirname(dir.dirPath)) === (dir.sensitive === false ? dir.root : join(dir.root, '.kin-sensitive')))
-      }
-      if (dir.pending !== undefined) {
-        check(object(dir.pending) && typeof dir.pending.runId === 'string' && object(dir.pending.before) && dir.root)
-        subset(ids(dir.pending.sourceIds), ids(dir.pending.sensitiveSourceIds))
-      }
-      for (const [key, file] of Object.entries(dir.files)) {
-        check(object(file) && key === file.relativePath)
-        checkFile(dir.dirPath, file as unknown as SensitiveFileEntry)
-      }
+  private loadCreationEntries(): SensitiveDirEntry[] {
+    if (this.creationCache !== undefined) return this.creationCache
+    if (!existsSync(this.index)) {
+      this.creationCache = []
+      return this.creationCache
     }
-    return entries
+    const rawEntries = read(this.index)
+    check(Array.isArray(rawEntries))
+    const seen = new Set<string>()
+    const hydrated: SensitiveDirEntry[] = []
+    for (const rawDir of rawEntries) {
+      check(object(rawDir) && typeof rawDir.dirPath === 'string' && resolve(rawDir.dirPath) === rawDir.dirPath
+        && !seen.has(rawDir.dirPath) && object(rawDir.files) && (rawDir.runId === undefined || typeof rawDir.runId === 'string'))
+      seen.add(rawDir.dirPath)
+      const all = ids(rawDir.dirSourceIds)
+      check(rawDir.sensitive === undefined || typeof rawDir.sensitive === 'boolean')
+      const dirSensitive = rawDir.sensitiveSourceIds !== undefined ? subset(all, ids(rawDir.sensitiveSourceIds)) : undefined
+      if (rawDir.root !== undefined) {
+        check(typeof rawDir.root === 'string' && typeof rawDir.planId === 'string' && typeof rawDir.stepId === 'string'
+          && dirname(dirname(rawDir.dirPath)) === (rawDir.sensitive === false ? rawDir.root : join(rawDir.root, '.kin-sensitive')))
+      }
+      if (rawDir.pending !== undefined) {
+        check(object(rawDir.pending) && typeof rawDir.pending.runId === 'string' && object(rawDir.pending.before) && rawDir.root)
+        subset(ids(rawDir.pending.sourceIds), ids(rawDir.pending.sensitiveSourceIds))
+      }
+      const effectiveDirSens = protectedSources({ sensitive: rawDir.sensitive, sensitiveSourceIds: dirSensitive }, all)
+      const files: Record<string, SensitiveFileEntry> = {}
+      for (const [key, rawFile] of Object.entries(rawDir.files)) {
+        check(object(rawFile) && key === rawFile.relativePath)
+        const stored = rawFile as unknown as StoredFileEntry
+        const {
+          inheritsDirSources, extraSourceIds, inheritsDirSensitive, extraSensitiveSourceIds,
+          sourceIds: rawSourceIds, sensitiveSourceIds: rawSensIds, ...baseFile
+        } = stored
+        let fileSourceIds: string[]
+        if (rawSourceIds !== undefined) {
+          fileSourceIds = ids(rawSourceIds)
+        } else if (inheritsDirSources === true || extraSourceIds !== undefined) {
+          check(inheritsDirSources === undefined || inheritsDirSources === true)
+          const extra = extraSourceIds !== undefined ? ids(extraSourceIds) : []
+          fileSourceIds = ids([...all, ...extra])
+        } else {
+          check(false)
+        }
+        let fileSensIds: string[] | undefined
+        if (rawSensIds !== undefined) {
+          fileSensIds = ids(rawSensIds)
+        } else if (inheritsDirSensitive === true || extraSensitiveSourceIds !== undefined) {
+          check(inheritsDirSensitive === undefined || inheritsDirSensitive === true)
+          const extraSens = extraSensitiveSourceIds !== undefined ? ids(extraSensitiveSourceIds) : []
+          fileSensIds = ids([...effectiveDirSens, ...extraSens])
+        }
+        const entry: SensitiveFileEntry = {
+          ...baseFile,
+          sourceIds: fileSourceIds,
+          ...(fileSensIds !== undefined ? { sensitiveSourceIds: fileSensIds } : {}),
+        }
+        checkFile(rawDir.dirPath, entry)
+        files[key] = entry
+      }
+      hydrated.push({
+        ...(rawDir as unknown as SensitiveDirEntry),
+        dirSourceIds: all,
+        ...(dirSensitive !== undefined ? { sensitiveSourceIds: dirSensitive } : {}),
+        files,
+      })
+    }
+    this.creationCache = hydrated
+    return this.creationCache
+  }
+
+  private commitCreationEntries(entries: SensitiveDirEntry[]) {
+    if (entries.length) write(this.index, serializeCreationEntries(entries))
+    else rmSync(this.index, { force: true })
+    this.creationCache = entries
+  }
+
+  private cloneDirForWrite(dir: SensitiveDirEntry): SensitiveDirEntry {
+    return {
+      ...dir,
+      dirSourceIds: [...dir.dirSourceIds],
+      ...(dir.sensitiveSourceIds !== undefined ? { sensitiveSourceIds: [...dir.sensitiveSourceIds] } : {}),
+      ...(dir.pending ? {
+        pending: {
+          ...dir.pending,
+          before: { ...dir.pending.before },
+          sourceIds: [...dir.pending.sourceIds],
+          sensitiveSourceIds: [...dir.pending.sensitiveSourceIds],
+        },
+      } : {}),
+      files: { ...dir.files },
+    }
+  }
+
+  private stageEntries(targetDirPath?: string): SensitiveDirEntry[] {
+    const current = this.loadCreationEntries()
+    if (targetDirPath === undefined) return current.map((dir) => this.cloneDirForWrite(dir))
+    return current.map((dir) => (dir.dirPath === targetDirPath ? this.cloneDirForWrite(dir) : dir))
+  }
+
+  listCreationEntries(): SensitiveDirEntry[] {
+    return structuredClone(this.loadCreationEntries())
   }
 
   // A verified legacy receipt can predate both the index and a persisted tombstone.
   // Keep even withdrawn dependencies here so the startup purge can finish its work.
   restoreCreation(dirPath: string, location: CreationLocation, runId: string, sensitive: boolean, files: SensitiveFileEntry[]) {
-    const entries = this.listCreationEntries()
+    const entries = this.stageEntries(dirPath)
     let dir = entries.find(d => d.dirPath === dirPath)
     if (!dir) entries.push(dir = { dirPath, dirSourceIds: [], files: {}, sensitive })
     check(!dir.root && !dir.pending && (dir.sensitive !== false) === sensitive)
@@ -355,14 +486,14 @@ export class SensitiveRefStore {
       dir.files = { ...dir.files, [file.relativePath]: file }
       dir.dirSourceIds = ids([...dir.dirSourceIds, ...file.sourceIds])
     }
-    write(this.index, entries)
+    this.commitCreationEntries(entries)
     this.rememberDir(dir)
   }
 
   registerCreationDir(dirPath: string, sourceIds: readonly string[], runId?: string,
     opts: CreationSources & { location?: CreationLocation; begin?: boolean } = {}): void {
     check(isAbsolute(dirPath) && resolve(dirPath) === dirPath && (runId === undefined || typeof runId === 'string'))
-    const entries = this.listCreationEntries()
+    const entries = this.stageEntries(dirPath)
     let dir = entries.find(d => d.dirPath === dirPath)
     if (!dir) entries.push(dir = { dirPath, dirSourceIds: [], files: {}, sensitive: opts.sensitive ?? true })
     if (opts.sensitive !== undefined) check((dir.sensitive !== false) === opts.sensitive)
@@ -383,12 +514,12 @@ export class SensitiveRefStore {
     dir.runId = dir.pending?.runId ?? runId ?? dir.runId
     dir.sensitiveSourceIds = ids([...protectedSources(dir, dir.dirSourceIds), ...sensitive])
     dir.dirSourceIds = ids([...dir.dirSourceIds, ...all])
-    write(this.index, entries)
+    this.commitCreationEntries(entries)
     this.rememberDir(dir)
   }
 
   registerCreationFile(dirPath: string, entry: SensitiveFileEntry): void {
-    const entries = this.listCreationEntries()
+    const entries = this.stageEntries(dirPath)
     const dir = entries.find(d => d.dirPath === dirPath)
     check(dir)
     checkFile(dirPath, entry)
@@ -399,14 +530,14 @@ export class SensitiveRefStore {
     dir.files = { ...dir.files, [entry.relativePath]: { ...entry, sensitiveSourceIds, revision } }
     dir.sensitiveSourceIds = ids([...protectedSources(dir, dir.dirSourceIds), ...sensitiveSourceIds])
     dir.dirSourceIds = ids([...dir.dirSourceIds, ...entry.sourceIds])
-    write(this.index, entries)
+    this.commitCreationEntries(entries)
     this.rememberDir(dir)
   }
 
   // Ordinary helpers can write through the shell, including before a failed return.
   // The managed writer records the narrower dependency set at each write.
   finishCreation(dirPath: string, runId: string) {
-    const entries = this.listCreationEntries()
+    const entries = this.stageEntries(dirPath)
     const dir = entries.find(d => d.dirPath === dirPath)
     check(dir?.pending && dir.pending.runId === runId)
     const { before, sourceIds, sensitiveSourceIds } = dir.pending
@@ -425,7 +556,7 @@ export class SensitiveRefStore {
       dir.files[key] = { relativePath: key, absPath: join(dirPath, key), runId, revision, sourceIds, sensitiveSourceIds }
     }
     delete dir.pending
-    write(this.index, entries)
+    this.commitCreationEntries(entries)
     const withdrawn = dir.dirSourceIds.filter(id => this.erased.has(id))
     if (withdrawn.length) this.purgeBySources(withdrawn)
   }
@@ -441,7 +572,7 @@ export class SensitiveRefStore {
   }
 
   getCreationDirSources(dirPath: string): string[] {
-    return this.listCreationEntries().find(d => d.dirPath === dirPath)?.dirSourceIds ?? []
+    return [...(this.loadCreationEntries().find(d => d.dirPath === dirPath)?.dirSourceIds ?? [])]
   }
 
   purgeBySources(erasedIds: Iterable<string>) {
@@ -475,7 +606,7 @@ export class SensitiveRefStore {
       rmSync(join(this.records, record.id + '.json'))
       removedRefs.push(record.id)
     }
-    const entries = this.listCreationEntries()
+    const entries = this.stageEntries()
     // Indexed artifacts (including .json works) are user content, never source manifests.
     const indexed = new Set(entries.map(dir => existsSync(dir.dirPath) ? realpathSync(dir.dirPath) : dir.dirPath))
     for (const dir of [...entries]) {
@@ -499,8 +630,7 @@ export class SensitiveRefStore {
       }
       if (changed && !Object.keys(dir.files).length && (!local || empty(dir.dirPath))) entries.splice(entries.indexOf(dir), 1)
     }
-    if (entries.length) write(this.index, entries)
-    else rmSync(this.index, { force: true })
+    this.commitCreationEntries(entries)
 
     // Managed records are self-describing JSON or a <filename>.meta.json sidecar.
     const scan = (path: string) => {

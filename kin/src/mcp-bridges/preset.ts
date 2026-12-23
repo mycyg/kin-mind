@@ -14,11 +14,15 @@ export function qualifiedBridgeToolName(bridgeId: string, rawToolName: string): 
   return `ext_${safeBridge}_${safeTool}`.slice(0, 64)
 }
 
+const DISCOVERY_TTL_MS = 60_000
+
 export async function apply(ctx: Context) {
   const bridges = ctx.kinMcpBridges
   const published = new Map<string, BridgeToolSet>()
   let catalog = new Map<string, { id: string; revision: number; definition: ToolDefinition }>()
   let disposed = false
+  let lastSyncedAt = 0
+  let inflight: Promise<void> | undefined
   const disposeInclude = ctx.tools.include({
     get(name) {
       const entry = catalog.get(name)
@@ -69,7 +73,7 @@ export async function apply(ctx: Context) {
         name, rawName: tool.name, description: tool.description, inputSchema: tool.inputSchema,
         call: async (args, execution) => {
           const result = await bridges.callTool(id, tool.name, args, execution.signal, revision)
-          if (!bridges.isCurrent(id, revision)) await refresh()
+          if (!bridges.isCurrent(id, revision)) await refresh(true)
           return result
         },
       }))
@@ -78,15 +82,50 @@ export async function apply(ctx: Context) {
     catalog = next
   }
 
+  function isCatalogFresh(): boolean {
+    if (!lastSyncedAt || Date.now() - lastSyncedAt >= DISCOVERY_TTL_MS) return false
+    for (const [id, set] of published) {
+      if (!bridges.isCurrent(id, set.revision)) return false
+    }
+    const configs = bridges.listConfigs?.()
+    if (configs) {
+      for (const cfg of configs) {
+        if (cfg.enabled && !published.has(cfg.id)) return false
+      }
+    }
+    return true
+  }
+
   // Discovery is optional for Kin. A damaged config is reported by the host and
   // must leave both the preset and the settings reload route usable.
-  async function refresh() {
-    try { await sync() }
-    catch { ctx.logger?.('kin')?.warn('外部工具刷新失败，请检查桥接配置。') }
+  function refresh(force = false): Promise<void> {
+    if (!force && isCatalogFresh()) return Promise.resolve()
+    if (inflight && !force) return inflight
+    if (force) lastSyncedAt = 0
+    const run = (async () => {
+      try {
+        await sync()
+        if (!disposed) lastSyncedAt = Date.now()
+      } catch {
+        ctx.logger?.('kin')?.warn('外部工具刷新失败，请检查桥接配置。')
+      }
+    })()
+    inflight = run
+    return run.finally(() => { if (inflight === run) inflight = undefined })
   }
-  const unsubscribe = bridges.onReload(refresh)
-  ctx.on('agent/pre-step', async (_payload, next) => {
-    await refresh()
+  const unsubscribe = bridges.onReload(() => refresh(true))
+  ctx.on('agent/created', async () => {
+    await refresh(false)
+  })
+  ctx.on('agent/status', ({ status }) => {
+    if (status === 'running' && !isCatalogFresh()) void refresh(false)
+  })
+  ctx.on('agent/pre-step', async (payload, next) => {
+    if (inflight) {
+      await inflight
+    } else if (!isCatalogFresh() && (payload?.step === undefined || payload.step === 1)) {
+      await refresh(false)
+    }
     return next()
   }, { prepend: true })
   ctx.effect(() => () => {
@@ -96,5 +135,5 @@ export async function apply(ctx: Context) {
     published.clear()
     catalog.clear()
   }, 'kin mcp-bridges cleanup')
-  await refresh()
+  await refresh(true)
 }

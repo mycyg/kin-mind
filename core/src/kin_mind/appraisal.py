@@ -1134,9 +1134,47 @@ def _appraisal_context(context):
             memory_context["works"] = []
             memory_context["shares"] = []
         else:
+            works = []
+            for original_work in memory_context.get("works", []):
+                if not isinstance(original_work, dict):
+                    works.append(original_work)
+                    continue
+                work = {
+                    k: original_work[k]
+                    for k in ("id", "kind", "title", "summary", "text", "state", "status", "at", "last_at",
+                              "updated_at", "revision", "versions", "task_ids", "about_ids", "source_id",
+                              "created_by", "last_event", "needs_review", "instruction_authority", "share_coverage")
+                    if k in original_work
+                }
+                if isinstance(original_work.get("source_ids"), list):
+                    work["source_ids"] = original_work["source_ids"][-4:]
+                if isinstance(work.get("share_coverage"), dict):
+                    cov = work["share_coverage"]
+                    work["share_coverage"] = {
+                        k: cov[k]
+                        for k in ("state", "version", "last_shared_at", "shared", "total", "visibility",
+                                  "coverage_scope", "absence_means", "unsolicited_share_eligible",
+                                  "unsolicited_share_default")
+                        if k in cov
+                    }
+                    work["share_coverage"]["messages"] = [
+                        {k: d.get(k) for k in ("share_id", "bubble_id", "message_id", "mode")}
+                        for d in cov.get("deliveries", [])[:2]
+                    ]
+                works.append(work)
+            memory_context["works"] = works
             shares = []
             for original_share in memory_context.get("shares", []):
-                share = dict(original_share)
+                if not isinstance(original_share, dict):
+                    shares.append(original_share)
+                    continue
+                share = {
+                    k: v for k, v in original_share.items()
+                    if k not in {"content_references", "record_ids", "evidence", "shown_sources",
+                                 "evaluated_sources", "input_source_ids"}
+                }
+                if isinstance(share.get("source_ids"), list) and len(share["source_ids"]) > 4:
+                    share["source_ids"] = share["source_ids"][-4:]
                 receipt = share.pop("assessment_receipt", None)
                 if receipt:
                     # Per-request token accounting is durable audit data. Repeating
@@ -1170,10 +1208,10 @@ def _appraisal_context(context):
         for node in memory_context["graph_candidates"]:
             if node.get("title") == node.get("text"):
                 node.pop("title", None)
-            if historical_ctx:
-                for id_key in ("source_ids", "record_ids"):
-                    if isinstance(node.get(id_key), list) and len(node[id_key]) > 3:
-                        node[id_key] = node[id_key][-3:]
+            id_cap = 3 if historical_ctx else 6
+            for id_key in ("source_ids", "record_ids"):
+                if isinstance(node.get(id_key), list) and len(node[id_key]) > id_cap:
+                    node[id_key] = node[id_key][-id_cap:]
             if node.get("share_coverage"):
                 coverage=node["share_coverage"]
                 node["share_coverage"]={k:coverage[k] for k in ("state","version","last_shared_at","shared","total","visibility","coverage_scope","absence_means","unsolicited_share_eligible","unsolicited_share_default") if k in coverage}
@@ -1851,6 +1889,93 @@ _MEMORY_DELTA_ORDER = (
 
 _AUTONOMY_DELTA_ORDER = ("plans",)
 
+STRUCTURED_TRANSIENT_STATUSES = frozenset({429, 500, 502, 503, 504})
+# Tools that already own a durable queue/backoff or lease-renewing retry loop.
+_STRUCTURED_NO_AUTO_RETRY = frozenset({
+    "repair_appraisal", "submit_archive_memories", "submit_window_note", "review_creation_completion",
+})
+
+
+def _strip_cache_control(value):
+    if isinstance(value, list):
+        return [_strip_cache_control(item) for item in value]
+    if isinstance(value, dict):
+        return {k: _strip_cache_control(v) for k, v in value.items() if k != "cache_control"}
+    return value
+
+
+def apply_anthropic_cache_control(payload, *, max_breakpoints=4):
+    """Add up to `max_breakpoints` (<=4) Anthropic ephemeral cache_control breakpoints:
+      1. Static `system` content block list
+      2. Last tool definition (`tools[-1]`)
+      3. Stable user prefix `messages[0]["content"][0]` (when already marked)
+      4. Rolling breakpoint on the latest user turn's last block (`recall_rounds` / `block[1]`)"""
+    out = dict(payload)
+    budget = max(0, int(max_breakpoints))
+    marker = {"type": "ephemeral"}
+
+    system = out.get("system")
+    if budget > 0 and isinstance(system, str) and system:
+        out["system"] = [{"type": "text", "text": system, "cache_control": dict(marker)}]
+        budget -= 1
+    elif isinstance(system, list) and system:
+        sys_blocks = [_strip_cache_control(b) for b in system]
+        if budget > 0 and isinstance(sys_blocks[-1], dict):
+            sys_blocks[-1] = {**sys_blocks[-1], "cache_control": dict(marker)}
+            budget -= 1
+        out["system"] = sys_blocks
+
+    tools = out.get("tools")
+    if isinstance(tools, list) and tools:
+        tool_list = [_strip_cache_control(t) for t in tools]
+        if budget > 0 and isinstance(tool_list[-1], dict):
+            tool_list[-1] = {**tool_list[-1], "cache_control": dict(marker)}
+            budget -= 1
+        out["tools"] = tool_list
+
+    messages = out.get("messages")
+    if isinstance(messages, list) and messages:
+        had_block0_cache = (
+            isinstance(messages[0], dict)
+            and messages[0].get("role") == "user"
+            and isinstance(messages[0].get("content"), list)
+            and len(messages[0]["content"]) > 0
+            and isinstance(messages[0]["content"][0], dict)
+            and "cache_control" in messages[0]["content"][0]
+        )
+        cleaned = []
+        for msg in messages:
+            if isinstance(msg, dict) and msg.get("role") == "user" and isinstance(msg.get("content"), list):
+                cleaned.append({**msg, "content": [_strip_cache_control(b) for b in msg["content"]]})
+            else:
+                cleaned.append(msg)
+        if budget > 0 and had_block0_cache:
+            cleaned[0]["content"][0] = {**cleaned[0]["content"][0], "cache_control": dict(marker)}
+            budget -= 1
+        if budget > 0:
+            last_user_idx = next(
+                (i for i in range(len(cleaned) - 1, -1, -1)
+                 if isinstance(cleaned[i], dict) and cleaned[i].get("role") == "user"),
+                None,
+            )
+            if last_user_idx is not None:
+                content = cleaned[last_user_idx].get("content")
+                if last_user_idx > 0:
+                    if isinstance(content, list) and content and isinstance(content[-1], dict):
+                        content[-1] = {**content[-1], "cache_control": dict(marker)}
+                        budget -= 1
+                    elif isinstance(content, str) and content:
+                        cleaned[last_user_idx] = {
+                            **cleaned[last_user_idx],
+                            "content": [{"type": "text", "text": content, "cache_control": dict(marker)}],
+                        }
+                        budget -= 1
+                elif isinstance(content, list) and len(content) > 1 and isinstance(content[-1], dict):
+                    content[-1] = {**content[-1], "cache_control": dict(marker)}
+                    budget -= 1
+        out["messages"] = cleaned
+    return out
+
 
 class DeepSeek:
     def __init__(
@@ -1888,6 +2013,9 @@ class DeepSeek:
                 provider.provider_id = provider.wire_profile["provider"]
         return provider
 
+    def _anthropic_cache_enabled(self):
+        return bool(self.wire_profile and self.wire_profile.get("protocol") == "anthropic-messages")
+
     def _send(self, client, url, *, headers, json):
         if self.wire_profile:
             from .model_config import post
@@ -1901,7 +2029,7 @@ class DeepSeek:
         return body.get("model") == self.model
 
     def structured(self, name, schema, system, context, *, max_tokens=65536,
-                   judgment=None, depends_on=None, valid_for=None, preserve_order=False):
+                   judgment=None, depends_on=None, valid_for=None, preserve_order=False, retries=None):
         """Request a fresh structured result; validate the named tool result before commit."""
         if hasattr(self, "engine"):
             from eventmem.core.prompts import project_prompt
@@ -1933,18 +2061,45 @@ class DeepSeek:
             return attempts.record_call(self, name, outcome=outcome, model=body.get("model"),
                                         request_id=body.get("id"), elapsed_ms=elapsed(),
                                         usage=body.get("usage"), context_digest=request_digest, **extra)
-        try:
-            with request_client(self, self.timeout, name) as client:
-                response = self._send(client, self.endpoint + "/v1/messages",
-                    headers={"x-api-key": key, "anthropic-version": "2023-06-01"},
-                    json={"model": self.model, "max_tokens": max_tokens, "system": system,
-                          "messages": [{"role": "user", "content": _dumps_tiered(_OrderedMap(context)) if (preserve_order and isinstance(context, dict)) else dumps(context)}],
-                          "tools": [{"name": name, "description": tool_description, "input_schema": tool_schema}],
-                          "tool_choice": {"type": "auto"}, "thinking": {"type": "enabled"}, "output_config": {"effort": self.effort}})
+        payload = {
+            "model": self.model, "max_tokens": max_tokens, "system": system,
+            "messages": [{"role": "user", "content": _dumps_tiered(_OrderedMap(context)) if (preserve_order and isinstance(context, dict)) else dumps(context)}],
+            "tools": [{"name": name, "description": tool_description, "input_schema": tool_schema}],
+            "tool_choice": {"type": "auto"}, "thinking": {"type": "enabled"}, "output_config": {"effort": self.effort},
+        }
+        if self._anthropic_cache_enabled():
+            payload = apply_anthropic_cache_control(payload)
+        max_retries = (
+            0 if (retries is None and name in _STRUCTURED_NO_AUTO_RETRY)
+            else (1 if retries is None else min(2, max(0, int(retries))))
+        )
+        response = None
+        for attempt in range(max_retries + 1):
+            try:
+                with request_client(self, self.timeout, name) as client:
+                    response = self._send(client, self.endpoint + "/v1/messages",
+                        headers={"x-api-key": key, "anthropic-version": "2023-06-01"},
+                        json=payload)
+            except httpx.TimeoutException:
+                record("timeout")
+                raise RuntimeError("deepseek-timeout") from None
+            except httpx.HTTPError:
+                record("network-error")
+                if attempt < max_retries:
+                    if self.transport is None:
+                        time.sleep(0.25 * (attempt + 1))
+                    continue
+                raise RuntimeError("deepseek-network-error") from None
             if response.status_code != 200:
                 # A refused request still made one: it leaves a record with unknown usage.
                 record("http-" + str(response.status_code))
+                if response.status_code in STRUCTURED_TRANSIENT_STATUSES and attempt < max_retries:
+                    if self.transport is None:
+                        time.sleep(0.25 * (attempt + 1))
+                    continue
                 raise RuntimeError("deepseek-http-" + str(response.status_code))
+            break
+        try:
             body = response_body(response, record)
             if hasattr(self, "engine"):
                 self.engine.db.metric("structured_model_usage", 1, {"tool": name, "model": body.get("model"),
@@ -2175,12 +2330,15 @@ class DeepSeek:
         # turns go back exactly as they came: a thinking block is signed.
         messages = [{**message, "content": for_model(message["content"])} if message.get("role") == "user" else message
                     for message in messages]
+        payload = {"model": self.model, "max_tokens": APPRAISAL_MAX_OUTPUT, "system": system, "messages": messages,
+                   "tools": tools, "tool_choice": {"type": "auto"}, "thinking": {"type": "enabled"},
+                   "output_config": {"effort": self.effort}}
+        if self._anthropic_cache_enabled():
+            payload = apply_anthropic_cache_control(payload)
         with request_client(self, timeout, "submit_appraisal") as client:
             response = self._send(client, self.endpoint + "/v1/messages",
                 headers={"x-api-key": os.environ.get(self.key_env, ""), "anthropic-version": "2023-06-01"},
-                json={"model": self.model, "max_tokens": APPRAISAL_MAX_OUTPUT, "system": system, "messages": messages,
-                      "tools": tools, "tool_choice": {"type": "auto"}, "thinking": {"type": "enabled"},
-                      "output_config": {"effort": self.effort}})
+                json=payload)
         if response.status_code != 200:
             record("http-" + str(response.status_code))
             raise RuntimeError("deepseek-http-" + str(response.status_code))
@@ -2522,7 +2680,8 @@ class DeepSeek:
         """
         appraisal_receipt, self.failure_receipt = self.failure_receipt, None
         try:
-            fixed, receipt = self.structured("repair_session_advice", SessionAdvice, ADVICE_REPAIR_PROMPT, repair_input(advice, context, problem))
+            fixed, receipt = self.structured("repair_session_advice", SessionAdvice, ADVICE_REPAIR_PROMPT,
+                                             repair_input(advice, context, problem), max_tokens=16384)
         except Exception:
             failed = self.failure_receipt or {"provider": self.provider_id, "model": self.model, "reasoning": self.effort,
                                               "usage": None, "usage_status": "unknown", "outcome": "failed"}
@@ -2536,7 +2695,7 @@ class DeepSeek:
         fixed, receipt = self.structured("repair_sharing", SharingReview,
             "为 exploration_targets 中每个本次探索结果提交且仅提交一个分享/暂缓/不分享决定。保留证据来源、已分享状态和更正。其他探索是背景；不复述私有推理，不修改情绪或创建新任务。",
             {"clock": context.get("clock"), "targets": context["exploration_targets"], "previous_sharing": [s.model_dump() for s in proposal.sharing],
-             "results": [s for s in context["new_evidence"] if s["id"] in target_ids], "recent_dialogue": context.get("recent_dialogue", [])}, max_tokens=65536)
+             "results": [s for s in context["new_evidence"] if s["id"] in target_ids], "recent_dialogue": context.get("recent_dialogue", [])}, max_tokens=16384)
         return fixed.sharing, receipt
 
     def _sections(self, context):
@@ -3746,10 +3905,11 @@ class Appraisals:
                     frozen = data["frozen_memory_context"] = {k: v for k, v in frozen.items() if k != HABITS}
                 # The habits are 用户甲's own words, and a delete takes a habit's out of the store: they are
                 # read afresh at every attempt, never taken from a frozen context (CL8-MM-01).
-                memory_context = ({**frozen, HABITS: self.memory.habits.read()} if frozen else
-                                  (self.memory.semantic_context(event_limit=0, operational=True) if operational else self.memory.semantic_context())
-                                  if semantic_enabled and not maintenance else None)
                 historical = data.get("stimulus") in {"memory-backfill", "memory-enrichment"}
+                enrichment_only = data.get("stimulus") == "memory-enrichment"
+                memory_context = ({**frozen, HABITS: self.memory.habits.read()} if frozen else
+                                  (self.memory.semantic_context(event_limit=0, operational=True) if (operational or enrichment_only) else self.memory.semantic_context())
+                                  if semantic_enabled and not maintenance else None)
                 if memory_context and historical and not data.get("frozen_memory_context"):
                     memory_context["through_seq"] = memory_context["cursor"]
                     memory_context["pending_events"] = []
@@ -3759,15 +3919,24 @@ class Appraisals:
                         shares = {json.loads(r[0]).get("receipt", {}).get("share_id") for r in old} - {None}
                         memory_context["shares"] = [self.memory._get(conn, identifier) for identifier in shares]
                         historical_query = "\n".join(json.loads(r[0]).get("text", "") for r in old)
-                        # A historical appraisal reads the same way a current one does.
-                        graph = self.memory.graph.candidates(conn, historical_query)
+                        if enrichment_only:
+                            from eventmem.core.read_policy import ReadPolicy
+                            policy = ReadPolicy.load(self.engine, self.mind.scope, "experience_recall", conn=conn)
+                            graph = self.memory.graph.candidates(conn, historical_query, policy=policy)
+                            deferred = self.memory._deferred(conn, policy, historical_query, graph)
+                            if deferred is not None:
+                                memory_context["pending_deferrals"] = deferred
+                        else:
+                            # A historical appraisal reads the same way a current one does.
+                            graph = self.memory.graph.candidates(conn, historical_query)
                         for node in graph:
                             node["needs_review"] = not self.memory.graph.fresh(conn, node)
                             if node["kind"] in {"finding", "exploration", "work"}:
                                 node["share_coverage"] = self.memory.sharing.coverage(conn, node["id"])
-                        # The events the deferred routes name stay, as the memory context showed them (event_deferrals).
-                        named = {d["event_id"] for d in memory_context.get("pending_deferrals", []) if d.get("event_id")} - {n["id"] for n in graph}
-                        graph.extend(n for n in memory_context["graph_candidates"] if n["id"] in named)
+                        if not enrichment_only:
+                            # The events the deferred routes name stay, as the memory context showed them (event_deferrals).
+                            named = {d["event_id"] for d in memory_context.get("pending_deferrals", []) if d.get("event_id")} - {n["id"] for n in graph}
+                            graph.extend(n for n in memory_context["graph_candidates"] if n["id"] in named)
                         memory_context["graph_candidates"] = graph
                         if settings["event_continuation"] and settings["event_lifecycle"]:
                             # Each event with what it already holds, as a current assessment shows it (memory.show_continuation).
@@ -4959,6 +5128,12 @@ class Appraisals:
                     data[key] = data["result"][key]
             for field in ("error", "error_detail", "error_signature", "error_repeats", "transient_failures", "deletion_refusals", "reuse"):
                 data.pop(field, None)
+            if (isinstance(data.get("result"), dict) and isinstance(data["result"].get("proposal"), dict)
+                    and isinstance(data.get("proposed_result"), dict)):
+                # The full proposal is stored under result.proposal; keep only reason on
+                # proposed_result for completed-row callers instead of storing two full copies.
+                reason = data["proposed_result"].get("reason")
+                data["proposed_result"] = {"reason": reason} if reason is not None else {}
             state = "complete"
         except ModelAdmissionWait as error:
             if getattr(provider, "failure_receipt", None):

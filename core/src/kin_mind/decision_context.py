@@ -2,7 +2,7 @@
 
 import json
 
-from eventmem.core.db import Conflict, Missing, digest
+from eventmem.core.db import Conflict, Missing, digest, dumps
 
 
 PLAN_STATE_MEANINGS = {
@@ -75,6 +75,58 @@ def execution_brief(mind, *, question, evidence_ids, plan=None, step=None, shown
                 refs = _not_deleted_before(conn, refs, since)
         shown[:] = refs
     return brief
+
+
+_BRIEF_PROVENANCE_KEYS = frozenset({
+    "source_ids", "record_ids", "input_source_ids",
+    "shown_sources", "evaluated_sources", "runtime_source_ids",
+})
+_EVIDENCE_JSON_STRIP_KEYS = _BRIEF_PROVENANCE_KEYS | {"review_receipt"}
+
+
+def _strip_provenance_keys(value, keys):
+    if isinstance(value, list):
+        return [_strip_provenance_keys(item, keys) for item in value]
+    if isinstance(value, dict):
+        return {k: _strip_provenance_keys(v, keys) for k, v in value.items() if k not in keys}
+    return value
+
+
+def _contains_any_key(value, keys):
+    if isinstance(value, list):
+        return any(_contains_any_key(item, keys) for item in value)
+    if isinstance(value, dict):
+        return any(k in keys or _contains_any_key(v, keys) for k, v in value.items())
+    return False
+
+
+def model_brief(brief):
+    """Return a model-facing copy of an execution brief with bulky internal provenance arrays
+    stripped from work/share histories and JSON-encoded runtime evidence texts."""
+    if not isinstance(brief, dict):
+        return brief
+    out = dict(brief)
+    for section in ("work_history", "share_history"):
+        history = out.get(section)
+        if isinstance(history, dict) and isinstance(history.get("items"), list):
+            out[section] = {
+                **history,
+                "items": [_strip_provenance_keys(item, _BRIEF_PROVENANCE_KEYS) for item in history["items"]],
+            }
+    if isinstance(out.get("known_evidence"), list):
+        cleaned = []
+        for item in out["known_evidence"]:
+            if isinstance(item, dict) and isinstance(item.get("text"), str) and item["text"].lstrip().startswith("{"):
+                try:
+                    parsed = json.loads(item["text"])
+                except ValueError:
+                    parsed = None
+                if isinstance(parsed, dict) and _contains_any_key(parsed, _EVIDENCE_JSON_STRIP_KEYS):
+                    cleaned.append({**item, "text": dumps(_strip_provenance_keys(parsed, _EVIDENCE_JSON_STRIP_KEYS))})
+                    continue
+            cleaned.append(dict(item) if isinstance(item, dict) else item)
+        out["known_evidence"] = cleaned
+    return out
 
 
 def _not_deleted_before(conn, refs, mark):
@@ -294,7 +346,7 @@ def compact_plan(plan):
         step = {k:v for k,v in original.items() if k not in {"receipts", "decision", "delivery_artifacts"}}
         step["receipts"] = []
         for r in original.get("receipts", [])[-2:]:
-            value = {k:v for k,v in r.items() if k in {"id", "run_id", "state", "kind", "status", "verified", "source_id", "complete", "message_id", "reason", "waiting_reason", "summary", "phase", "verification_gaps", "resume_action", "checkpoint", "checkpoint_retained"}}
+            value = {k:v for k,v in r.items() if k in {"id", "run_id", "state", "kind", "status", "verified", "source_id", "complete", "message_id", "reason", "failure_code", "waiting_reason", "summary", "phase", "verification_gaps", "resume_action", "checkpoint", "checkpoint_retained"}}
             if r.get("review_gaps"):
                 value["verification_gaps"] = [*r.get("verification_gaps", []), *r["review_gaps"]]
             if r.get("completion_review"):

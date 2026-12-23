@@ -184,19 +184,32 @@ def _cosine(left, right):
     return dot / norm if norm else 0.0
 
 
+# Non-record derived recall nodes cached in `mind_recall_vectors` by `(model, dims, item_id, str(revision))`.
+# `mem_*` records live in LanceDB (`VectorIndex`); these node prefixes are all cleaned by `erasure.py:950`.
+_CACHEABLE_VECTOR_PREFIXES = ("graph_", "work_", "share_", "artifact_")
+
+
+def _valid_revision(rev):
+    return (isinstance(rev, int) and not isinstance(rev, bool)) or (isinstance(rev, str) and bool(rev))
+
+
+def _vector_cache_key(model, dims, item_id, rev):
+    return f"rev:{model}:{dims or 0}:{item_id}:{rev}"
+
+
 def _reuse_indexed_vectors(engine, scope, config, entries):
     """Reuse already-indexed LanceDB vectors or revision-keyed `mind_recall_vectors` by `(id, revision)`.
 
     Never reads or writes content-hash caches (`AGENTS.md`); keys strictly on `(item_id, revision)`.
     """
     dims = config.dimensions
-    wanted: dict[str, int] = {}
+    wanted: dict[str, int | str] = {}
     positions: dict[str, list[int]] = {}
     for idx, entry in enumerate(entries):
         if len(entry) < 3:
             continue
         item_id, _, rev = entry[0], entry[1], entry[2]
-        if not item_id or item_id == "query" or not isinstance(rev, int):
+        if not isinstance(item_id, str) or not item_id or item_id == "query" or not _valid_revision(rev):
             continue
         wanted[item_id] = rev
         positions.setdefault(item_id, []).append(idx)
@@ -204,11 +217,15 @@ def _reuse_indexed_vectors(engine, scope, config, entries):
         return {}
     reused: dict[int, array] = {}
     # 1. Try already-indexed LanceDB record vectors first (covers ~99.7% of indexed records).
-    index_id = _active_vector_index(engine, config)
+    int_wanted = {
+        item_id: rev for item_id, rev in wanted.items()
+        if isinstance(rev, int) and not isinstance(rev, bool)
+    }
+    index_id = _active_vector_index(engine, config) if int_wanted else None
     if index_id:
         try:
             from eventmem.core.vectors import VectorIndex
-            fetched = VectorIndex(engine, index_id).fetch(wanted, scope=scope)
+            fetched = VectorIndex(engine, index_id).fetch(int_wanted, scope=scope)
             for item_id, vec in fetched.items():
                 if dims and len(vec) != dims:
                     continue
@@ -217,11 +234,15 @@ def _reuse_indexed_vectors(engine, scope, config, entries):
                     reused[pos] = arr
         except Exception:  # noqa: BLE001 - fall back to HTTP embedding cleanly
             pass
-    # 2. For any remaining `(item_id, revision)` pairs, check read-only revision-keyed `mind_recall_vectors`.
+    # 2. For any remaining `(item_id, revision)` pairs (int or composite string revisions),
+    #    check revision-keyed `mind_recall_vectors`.
     remaining_ids = [item_id for item_id in wanted if any(pos not in reused for pos in positions[item_id])]
     if remaining_ids:
         try:
-            key_map = {f"rev:{config.model}:{dims or 0}:{item_id}:{wanted[item_id]}": item_id for item_id in remaining_ids}
+            key_map = {
+                _vector_cache_key(config.model, dims, item_id, wanted[item_id]): item_id
+                for item_id in remaining_ids
+            }
             marks = ",".join("?" for _ in key_map)
             with engine.db.connect() as conn:
                 if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (VECTORS,)).fetchone():
@@ -242,6 +263,42 @@ def _reuse_indexed_vectors(engine, scope, config, entries):
         except Exception:  # noqa: BLE001 - fall back to HTTP embedding cleanly
             pass
     return reused
+
+
+def _store_revision_vectors(engine, scope, config, items, mark):
+    """Persist revision-keyed vectors for non-record derived nodes without content hashes."""
+    if not items:
+        return
+    import sqlite3
+
+    from .erasure import deleted_since
+
+    dims = config.dimensions
+    now_ts = time.time()
+    try:
+        with engine.db.connect(write=True) as conn:
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (VECTORS,)).fetchone():
+                return
+            if mark is not None and deleted_since(conn, mark):
+                return
+            for item_id, rev, vec in items:
+                key = _vector_cache_key(config.model, dims, item_id, rev)
+                conn.execute(
+                    f"DELETE FROM {VECTORS} WHERE scope=? AND item_id=? AND key!=?",
+                    (scope, item_id, key),
+                )
+                conn.execute(
+                    f"INSERT OR REPLACE INTO {VECTORS} VALUES(?,?,?,?,?)",
+                    (scope, key, item_id, now_ts, vec.tobytes()),
+                )
+            conn.execute(
+                f"DELETE FROM {VECTORS} WHERE scope=? AND key IN ("
+                f"SELECT key FROM {VECTORS} WHERE scope=? ORDER BY at DESC, key DESC LIMIT -1 OFFSET ?)",
+                (scope, scope, VECTORS_KEPT),
+            )
+    except sqlite3.OperationalError:
+        # Vector caching is an optimization; a busy database never blocks recall.
+        pass
 
 
 def embed(engine, scope, entries, deadline):
@@ -269,6 +326,24 @@ def embed(engine, scope, entries, deadline):
     for idx, vec in reused.items():
         out[idx] = vec
     missing = [i for i in range(len(entries)) if out[i] is None]
+    cacheable = {
+        i for i in missing
+        if len(entries[i]) >= 3
+        and isinstance(entries[i][0], str)
+        and entries[i][0].startswith(_CACHEABLE_VECTOR_PREFIXES)
+        and _valid_revision(entries[i][2])
+    }
+    mark = None
+    if cacheable:
+        import sqlite3
+
+        from .erasure import tombstone_mark
+        try:
+            with engine.db.connect() as conn:
+                mark = tombstone_mark(conn)
+        except sqlite3.OperationalError:
+            mark = None
+    computed_cacheable = []
     for start in range(0, len(missing), BATCH):
         page = missing[start:start + BATCH]
         remaining = deadline - time.monotonic()
@@ -293,7 +368,12 @@ def embed(engine, scope, entries, deadline):
         if len(rows) != len(page):
             raise Unavailable("embedding-incomplete")
         for index, row in zip(page, rows):
-            out[index] = array("f", row["embedding"])
+            vec = array("f", row["embedding"])
+            out[index] = vec
+            if index in cacheable:
+                computed_cacheable.append((entries[index][0], entries[index][2], vec))
+    if computed_cacheable:
+        _store_revision_vectors(engine, scope, config, computed_cacheable, mark)
     return out, len(missing)
 
 

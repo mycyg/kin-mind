@@ -7,7 +7,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { admitEncodedImages, type ImageMediaType } from '@deepseek-ai/dsh-attachment'
 import {
-  BlockAssembler, ToolCallId, createAssistantMessage, createToolResultMessage,
+  BlockAssembler, ToolCallId, createAssistantMessage, createSystemMessage, createToolResultMessage,
   type ContentBlock, type GenerateOptions, type ReplayEnvelope, type RequestMessage, type ToolSchema,
 } from '@deepseek-ai/dsh-llm'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
@@ -236,10 +236,63 @@ function primaryReplayKey(blocks: readonly Block[]): string | undefined {
   return serialized.length <= 16_384 ? `b:${serialized}` : undefined
 }
 
+export interface AnthropicSystemBlock {
+  readonly type: 'text'
+  readonly text: string
+  readonly cache_control?: Record<string, unknown>
+}
+
+/**
+ * Normalize an Anthropic Messages `system` field (string or block array) while preserving the
+ * cache-control split between static cached prefix blocks and any trailing uncached blocks.
+ *
+ * DSH's `GenerateOptions.system` is strictly a string (both `dsh-llm-deepseek` and `dsh-llm-pi-ai`
+ * join `[options.system, ...]` with `\n\n`, and `pi-ai` automatically wraps `systemPrompt` with
+ * Anthropic `cache_control: { type: 'ephemeral' }`). Keeping only the cached prefix in `system`
+ * and placing uncached trailing system blocks into an in-history system message preserves prompt
+ * cache stability on both Anthropic and DeepSeek adapters without corrupting non-block adapters.
+ */
+export function normalizeAnthropicSystem(raw: unknown): {
+  system?: string
+  trailingSystem?: string
+  blocks?: AnthropicSystemBlock[]
+} {
+  if (typeof raw === 'string') return { system: raw }
+  if (!Array.isArray(raw)) return {}
+  const blocks: AnthropicSystemBlock[] = []
+  let lastCachedIndex = -1
+  for (const item of raw) {
+    const obj = asObject(item)
+    if (!obj) continue
+    if (obj.type !== undefined && obj.type !== 'text') continue
+    if (typeof obj.text !== 'string') continue
+    const cacheControl = asObject(obj.cache_control)
+    const block: AnthropicSystemBlock = {
+      type: 'text',
+      text: obj.text,
+      ...(cacheControl ? { cache_control: cacheControl } : {}),
+    }
+    if (cacheControl) lastCachedIndex = blocks.length
+    blocks.push(block)
+  }
+  if (!blocks.length) return {}
+  if (lastCachedIndex >= 0 && lastCachedIndex < blocks.length - 1) {
+    const cachedText = blocks.slice(0, lastCachedIndex + 1).map((b) => b.text).filter(Boolean).join('\n')
+    const trailingText = blocks.slice(lastCachedIndex + 1).map((b) => b.text).filter(Boolean).join('\n')
+    return {
+      ...(cachedText ? { system: cachedText } : {}),
+      ...(trailingText ? { trailingSystem: trailingText } : {}),
+      blocks,
+    }
+  }
+  const text = blocks.map((b) => b.text).join('\n')
+  return { system: text, blocks }
+}
+
 /** Core's Messages request as DSH sees a one-shot call. Thinking and replayState come back so multi-turn tool loops stay native. */
 async function translate(ctx: Context, lane: Lane, body: Block, replayCache: ReplayCache) {
-  const system = typeof body.system === 'string' ? body.system
-    : Array.isArray(body.system) ? body.system.map((block: Block) => block.text ?? '').join('\n') : undefined
+  const parsedSystem = normalizeAnthropicSystem(body.system)
+  let system = parsedSystem.system
   const messages: RequestMessage[] = []
   for (const message of body.messages ?? []) {
     const blocks: Block[] = typeof message.content === 'string' ? [{ type: 'text', text: message.content }] : message.content
@@ -282,6 +335,15 @@ async function translate(ctx: Context, lane: Lane, body: Block, replayCache: Rep
       }
     }
     if (content.length) messages.push({ role: 'user', content })
+  }
+  if (parsedSystem.trailingSystem) {
+    // Keep uncached trailing system blocks out of `options.system` when a leading user turn exists so
+    // the cached static prefix stays byte-identical across turns; otherwise merge safely into `system`.
+    if (messages.length > 0 && messages[0]?.role === 'user') {
+      messages.splice(1, 0, createSystemMessage(parsedSystem.trailingSystem))
+    } else {
+      system = [system, parsedSystem.trailingSystem].filter(Boolean).join('\n')
+    }
   }
   const tools: ToolSchema[] | undefined = body.tools?.map((tool: Block) => ({
     name: tool.name, description: tool.description ?? '', parameters: tool.input_schema,

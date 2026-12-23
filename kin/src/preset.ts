@@ -62,6 +62,12 @@ declare module '@deepseek-ai/dsh-llm' {
       readonly elsewhereIds?: readonly string[]
       /** Dedup keys of recalled memories emitted in this block, for cold-restart & same-window deduplication. */
       readonly memoryKeys?: readonly string[]
+      /** Calendar stretch-of-days hint emitted in this block, for cross-turn & cold-restart deduplication. */
+      readonly days?: string
+      /** Quiet/wait window hint emitted in this block, for cross-turn & cold-restart deduplication. */
+      readonly asked?: string
+      /** Omitted recall ids already surfaced in this block, preventing repeated standalone omission notices. */
+      readonly omittedIds?: readonly string[]
     }
   }
 }
@@ -116,9 +122,34 @@ export function filterElsewhere(
 
 const PHATIC_RE = /^(?:哈哈+|嘿嘿+|嘻嘻+|呵呵+|嗯+[啊呀呢]?|哦+[啊呀]?|好[的呀啊啦嘛哒]|行[的呀吧]?|收到|明白|了解|知道了|谢谢[你啦]?|晚安+|早安+|早啊?|拜拜+|在吗[？?]?|ok|okay|yes|yeah|yep|thx|thanks|haha+)[！!。.~～…，,\s？?]*$/i
 const FOLLOWUP_RE = /(?:^|[，,\s])(?:那|这|它|他|她|那个|这个|刚才|之前|后来|为什么|怎么[了啦回]|然后呢|所以呢|接着呢|还有吗|是吗|真的吗)/
+const ATTACHMENT_TAG_RE = /\[(?:图片|照片|语音|音频|视频|文件(?:[：:][^\]]*)?|附件(?:[：:][^\]]*)?|表情(?:包)?|贴纸|动画表情|image|audio|voice|video|file|sticker)\]/giu
+const LOCAL_PATH_RE = /(?<=^|[\s（(：:])(?:(?:~\/|\/(?:[^/\s"'<>|]+\/)+)[^\s"'<>|）)]+|[A-Za-z]:\\[^\s"'<>|）)]+)/g
+const STANDALONE_MEDIA_FILE_RE = /^(?:[^\s/\\]+\.(?:png|jpe?g|webp|gif|bmp|heic|mp4|mov|mp3|ogg|wav|m4a|amr|silk|pdf|docx?|xlsx?|pptx?|zip))$/iu
+const SPEAKER_ONLY_PREFIX_RE = /^[^：\n]{1,24}[：:]\s*$/
 
-function buildRecallQuery(agent: Agent, messages: readonly UserMessage[]): string {
-  const raw = messages.map(textOf).join('\n').trim()
+/**
+ * Strip attachment placeholder tags (`[图片]`, `[语音]`, `[文件：...]`) and local filesystem paths
+ * so image-only or file-only turns never query semantic recall with raw filenames/paths.
+ */
+export function sanitizeRecallText(text: string): string {
+  const cleanedLines: string[] = []
+  for (const rawLine of text.split(/\r?\n/)) {
+    let line = rawLine.trim()
+    if (!line) continue
+    // Strip optional speaker prefix when checking whether the remainder is purely an attachment stub.
+    const speakerMatch = /^([^：:\n]{1,24}[：:])\s*(.*)$/.exec(line)
+    const body = speakerMatch ? speakerMatch[2]! : line
+    const withoutTags = body.replace(ATTACHMENT_TAG_RE, ' ').replace(LOCAL_PATH_RE, ' ').trim()
+    if (!withoutTags || STANDALONE_MEDIA_FILE_RE.test(withoutTags)) continue
+    line = line.replace(ATTACHMENT_TAG_RE, ' ').replace(LOCAL_PATH_RE, ' ').replace(/\s+/g, ' ').trim()
+    if (!line || SPEAKER_ONLY_PREFIX_RE.test(line)) continue
+    cleanedLines.push(line)
+  }
+  return cleanedLines.join('\n').trim()
+}
+
+export function buildRecallQuery(agent: Agent, messages: readonly UserMessage[]): string {
+  const raw = sanitizeRecallText(messages.map(textOf).join('\n'))
   if (!raw || (raw.length <= 8 && PHATIC_RE.test(raw))) return ''
   // Very short banter (1-3 chars like "你先" / "切") without a question mark or follow-up marker does not
   // need semantic history expansion, avoiding pulling unrelated old memories from prior banter words.
@@ -133,8 +164,9 @@ function buildRecallQuery(agent: Agent, messages: readonly UserMessage[]): strin
         if (event.type === 'turn/start') inCurrentTurn = false
         continue
       }
-      const text = event.type === 'user/message' && spoken(event.data) ? textOf(event.data)
+      const rawText = event.type === 'user/message' && spoken(event.data) ? textOf(event.data)
         : event.type === 'assistant/message' ? textOf(event.data.message) : ''
+      const text = rawText ? sanitizeRecallText(rawText) : ''
       if (text) snippets.unshift(text.slice(0, 80))
     }
     const prior = snippets.join('\n').slice(0, 160).trim()
@@ -167,11 +199,19 @@ function recentWindowContext(session: Session): { sourceIds: string[]; memoryKey
         sourceIds.push(event.data.source.source)
       }
       const norm = textOf(event.data).replace(/\s*\r?\n+\s*/g, ' / ').trim().replace(/\s+/g, ' ')
-      if (norm) memoryKeys.push(`txt:${impressionDigest(norm)}`)
+      if (norm) {
+        memoryKeys.push(`txt:${impressionDigest(norm)}`)
+        const canonical = norm.toLowerCase().replace(/[\p{P}\p{S}\s]+/gu, '')
+        if (canonical) memoryKeys.push(`ntxt:${impressionDigest(canonical)}`)
+      }
     } else if (event.type === 'assistant/message') {
       spokenSeen += 1
       const norm = textOf(event.data.message).replace(/\s*\r?\n+\s*/g, ' / ').trim().replace(/\s+/g, ' ')
-      if (norm) memoryKeys.push(`txt:${impressionDigest(norm)}`)
+      if (norm) {
+        memoryKeys.push(`txt:${impressionDigest(norm)}`)
+        const canonical = norm.toLowerCase().replace(/[\p{P}\p{S}\s]+/gu, '')
+        if (canonical) memoryKeys.push(`ntxt:${impressionDigest(canonical)}`)
+      }
     }
   }
   return { sourceIds, memoryKeys }
@@ -215,11 +255,14 @@ export function apply(ctx: Context) {
 
   ctx.on('agent/request-error', async ({ failure }, next) => failure.code === 'REPLY_NOTE_SAVE_FAILED' ? undefined : next(), { prepend: true })
 
-  // Per-session deduplication for repeated mood/standing/impressions/memories/channel/elsewhere context blocks across turns.
+  // Per-session deduplication for repeated mood/standing/impressions/memories/channel/elsewhere/days/asked/omitted context blocks across turns.
   const feelings = new Map<string, string>()
   const standings = new Map<string, string>()
   const shownImpressions = new Map<string, Map<string, string>>()
   const shownMemories = new Map<string, Set<string>>()
+  const shownOmitted = new Map<string, Set<string>>()
+  const shownDays = new Map<string, string>()
+  const shownAsked = new Map<string, string>()
   const receiptsSeen = new Set<string>()
   const shownHere = new Set<string>()
   const shownElsewhere = new Map<string, Set<string>>()
@@ -235,6 +278,9 @@ export function apply(ctx: Context) {
     standing?: string
     impressions?: Record<string, string>
     memoryKeys?: string[]
+    omittedIds?: string[]
+    days?: string
+    asked?: string
     hasReceipt?: boolean
     here?: boolean
     elsewhereIds?: string[]
@@ -244,6 +290,9 @@ export function apply(ctx: Context) {
     standings.delete(id)
     shownImpressions.delete(id)
     shownMemories.delete(id)
+    shownOmitted.delete(id)
+    shownDays.delete(id)
+    shownAsked.delete(id)
     receiptsSeen.delete(id)
     shownHere.delete(id)
     shownElsewhere.delete(id)
@@ -262,9 +311,12 @@ export function apply(ctx: Context) {
     if (!hydratedSessions.has(session.id)) {
       const impressions = new Map<string, string>()
       const memoryKeys = new Set<string>()
+      const omittedIds = new Set<string>()
       const elsewhereIds = new Set<string>()
       let mood = ''
       let standing = ''
+      let days = ''
+      let asked = ''
       let here = false
       let hasReceipt = false
       let seenInviteAt: number | null = null
@@ -301,8 +353,15 @@ export function apply(ctx: Context) {
         }
         const needLegacy = source.mood === undefined || source.standing === undefined
           || source.here === undefined || source.elsewhereIds === undefined || source.memoryKeys === undefined
+          || source.asked === undefined
         const legacy = needLegacy ? extractLegacyContextHints(body) : undefined
         if (source.here || legacy?.here) here = true
+        if (typeof source.days === 'string' && source.days) days = source.days
+        if (typeof source.asked === 'string' && source.asked) asked = source.asked
+        else if (legacy?.asked) asked = legacy.asked
+        if (Array.isArray(source.omittedIds)) {
+          for (const id of source.omittedIds) if (typeof id === 'string' && id) omittedIds.add(id)
+        }
         if (typeof source.mood === 'string' && source.mood) mood = source.mood
         else if (legacy?.mood) mood = mergeMomentState(mood, legacy.mood)
         if (typeof source.standing === 'string' && source.standing) standing = mergeStandingState(standing, source.standing)
@@ -323,6 +382,9 @@ export function apply(ctx: Context) {
       }
       shownImpressions.set(session.id, impressions)
       if (memoryKeys.size) shownMemories.set(session.id, memoryKeys)
+      if (omittedIds.size) shownOmitted.set(session.id, omittedIds)
+      if (days) shownDays.set(session.id, days)
+      if (asked) shownAsked.set(session.id, asked)
       if (hasReceipt) receiptsSeen.add(session.id)
       if (mood) feelings.set(session.id, mood)
       if (standing) standings.set(session.id, standing)
@@ -336,6 +398,9 @@ export function apply(ctx: Context) {
       standing: standings.get(session.id) ?? '',
       impressions: shownImpressions.get(session.id) ?? new Map<string, string>(),
       memories: shownMemories.get(session.id),
+      omitted: shownOmitted.get(session.id),
+      days: shownDays.get(session.id) ?? '',
+      asked: shownAsked.get(session.id) ?? '',
       elsewhere: shownElsewhere.get(session.id),
     }
   }
@@ -391,6 +456,7 @@ export function apply(ctx: Context) {
       agent.session,
       id => kin.mind.call('private-notes', { identifier: id, limit: 1, semantic: false, ...scope }),
       stepId => kin.stepNotes?.get(stepId), kin.sensitiveRefs,
+      id => Boolean(kin.messageLinks?.get(id)?.rests),
     )
     if (step !== 1 && !said) {
       const noteContext = await noteRead()
@@ -408,6 +474,7 @@ export function apply(ctx: Context) {
     let standingEmitted = false
     let emittedImpressions: Record<string, string> | undefined
     let emittedMemoryKeys: string[] = []
+    let emittedOmittedIds: string[] = []
     let elsewhere: DialogueTurn[] = []
     let elsewhereSeenIds: string[] = []
     const recentInWindow = recentWindowContext(agent.session)
@@ -447,6 +514,7 @@ export function apply(ctx: Context) {
             shownStanding: hints.standing,
             shownImpressions: impressionsSeen,
             shownMemories: effectiveShownMemories,
+            shownOmitted: hints.omitted,
             impressionKey: impressionDigest,
             memoryKey: impressionDigest,
             ...(excludeSet ? { excludeSources: excludeSet } : {}),
@@ -468,6 +536,7 @@ export function apply(ctx: Context) {
             )
           }
           emittedMemoryKeys = rendered.emittedMemoryKeys
+          emittedOmittedIds = rendered.emittedOmittedIds
           rests = rendered.rests
           return rendered.text
         })
@@ -493,10 +562,14 @@ export function apply(ctx: Context) {
     // How the work she handed out from here has moved since she last heard (steward/work.ts), so she need not go and look.
     const work = ctx.get('kinSteward')?.brief(session)
     // The stretch of days she is in (a trip of the owner's, an exam week), as her calendar has it.
-    const days = step === 1 && ctx.get('kinCalendar')?.current()
+    const rawDays = (step === 1 && ctx.get('kinCalendar')?.current()) || ''
+    const days = rawDays && rawDays !== hints.days ? rawDays : ''
     // They asked her to leave them be for a while: she may be here on a reminder, and they may be the one to take it back.
     const wait = step === 1 && channel !== 'own' && ctx.get('kinContact')?.askedToWait(scope.recipient_person_id)
-    const asked = wait && `（对方说过先别打扰，到 ${wait} 为止。）`
+    const rawAsked = wait ? `（对方说过先别打扰，到 ${wait} 为止。）` : ''
+    const asked = rawAsked && rawAsked !== hints.asked ? rawAsked : ''
+    if (step === 1 && !rawDays && hints.days) shownDays.delete(session)
+    if (step === 1 && !rawAsked && hints.asked) shownAsked.delete(session)
     const continuity = elsewhere.length ? '和这个人在其他对话里最近的记录（按原时间）：\n'
       + elsewhere.map(turn => dialogueLine({ ...turn, text: turn.text.slice(0, 500) }, kin.nameOf(scope.recipient_person_id))).join('\n') : ''
     const dependencies = [...new Set([...rests, ...elsewhere.map(turn => turn.source_id)])]
@@ -519,8 +592,11 @@ export function apply(ctx: Context) {
         ...(recalled && moodEmitted && feeling ? { mood: feeling } : {}),
         ...(recalled && standingEmitted && standingText ? { standing: standingText } : {}),
         ...(needHere ? { here: true } : {}),
+        ...(days ? { days } : {}),
+        ...(asked ? { asked } : {}),
         ...(elsewhereSeenIds.length ? { elsewhereIds: elsewhereSeenIds } : {}),
         ...(recalled && emittedMemoryKeys.length ? { memoryKeys: emittedMemoryKeys } : {}),
+        ...(recalled && emittedOmittedIds.length ? { omittedIds: emittedOmittedIds } : {}),
       },
     })
     showing.set(session, {
@@ -529,6 +605,9 @@ export function apply(ctx: Context) {
       ...(standingText !== undefined ? { standing: standingText } : {}),
       ...(recalled && emittedImpressions ? { impressions: emittedImpressions } : {}),
       ...(recalled && emittedMemoryKeys.length ? { memoryKeys: emittedMemoryKeys } : {}),
+      ...(recalled && emittedOmittedIds.length ? { omittedIds: emittedOmittedIds } : {}),
+      ...(days ? { days } : {}),
+      ...(asked ? { asked } : {}),
       ...(recalled && receipt ? { hasReceipt: true } : {}),
       ...(needHere ? { here: true } : {}),
       ...(elsewhereSeenIds.length ? { elsewhereIds: elsewhereSeenIds } : {}),
@@ -577,6 +656,13 @@ export function apply(ctx: Context) {
         if (!seen) shownMemories.set(session.id, seen = new Set())
         for (const key of shown.memoryKeys) seen.add(key)
       }
+      if (shown.omittedIds?.length) {
+        let seen = shownOmitted.get(session.id)
+        if (!seen) shownOmitted.set(session.id, seen = new Set())
+        for (const id of shown.omittedIds) seen.add(id)
+      }
+      if (shown.days) shownDays.set(session.id, shown.days)
+      if (shown.asked) shownAsked.set(session.id, shown.asked)
       if (shown.hasReceipt) receiptsSeen.add(session.id)
       if (shown.here) shownHere.add(session.id)
       if (shown.elsewhereIds?.length) {

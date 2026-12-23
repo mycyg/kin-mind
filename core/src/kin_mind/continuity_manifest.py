@@ -31,7 +31,7 @@ class ContinuityManifest:
             contexts = Contexts(mind)
         self.ctx, self.mind, self.memory = contexts, mind, contexts.memory
 
-    def select(self, query='', *, tasks=(), pending=(), intent=None, limit=12, policy=None, activity_focus=None, activity_recall=False, activity_items=None, gated=False, graph_view=None, history_items=None):
+    def select(self, query='', *, tasks=(), pending=(), intent=None, limit=12, policy=None, activity_focus=None, activity_recall=False, activity_items=None, gated=False, graph_view=None, history_items=None, graph_items=None, node_items=None):
         """Bounded candidate expansion, with open matters independent of recency."""
         if policy is None:
             from eventmem.core.read_policy import ReadPolicy
@@ -112,7 +112,10 @@ class ContinuityManifest:
                 for row in conn.execute("SELECT DISTINCT n.data FROM mind_memory_nodes n, json_each(n.data,'$.task_ids') t WHERE n.scope=? AND n.kind='work' AND t.value=? ORDER BY n.updated_at DESC LIMIT 3", (self.mind.scope.key(), task_id)):
                     node = json.loads(row[0])
                     if self.memory._fresh(conn, node):
-                        items.append({**self.ctx.node_item(node, policy=policy), 'priority': -1})
+                        cached_node = node_items.get(node['id']) if node_items else None
+                        unit = ({**cached_node, 'facts': dict(cached_node.get('facts') or {})}
+                                if cached_node is not None else self.ctx.node_item(node, policy=policy))
+                        items.append({**unit, 'priority': -1})
                         focus_ids.append(node['id'])
         graph_nodes, graph_edges = {}, {}
         if settings['graph'] or settings['graph_recall']:
@@ -140,7 +143,9 @@ class ContinuityManifest:
                 related = any(e['subject'] in focus_ids or e['object'] in focus_ids for e in graph_edges.values() if node['id'] in {e['subject'], e['object']})
                 if not (match or related or node['id'] in focus_ids):
                     continue
-                unit = self.ctx.graph_item(node, list(graph_edges.values()), compact=True, policy=policy)
+                cached_graph = graph_items.get(node['id']) if graph_items else None
+                unit = ({**cached_graph, 'facts': dict(cached_graph.get('facts') or {})}
+                        if cached_graph is not None else self.ctx.graph_item(node, list(graph_edges.values()), compact=True, policy=policy))
                 unit['priority'] = 0 if node['id'] in focus_ids else 1 if node['kind'] in {'work','finding','thread'} else 3
                 items.append(unit)
         if query:
@@ -148,7 +153,10 @@ class ContinuityManifest:
                 fetched = history_items[kind] if (history_items is not None and kind in history_items) else self.memory.history(kind, query=query, limit=count)['items']
                 for node in fetched:
                     if not node['needs_review']:
-                        items.append({**self.ctx.node_item(node, policy=policy), 'priority': 1 if kind == 'work' else 2})
+                        cached_node = node_items.get(node['id']) if node_items else None
+                        unit = ({**cached_node, 'facts': dict(cached_node.get('facts') or {})}
+                                if cached_node is not None else self.ctx.node_item(node, policy=policy))
+                        items.append({**unit, 'priority': 1 if kind == 'work' else 2})
         # An observed file effect is available even before the journal drains.
         # This is a bounded operation record, never arbitrary tool output.
         for event in pending:

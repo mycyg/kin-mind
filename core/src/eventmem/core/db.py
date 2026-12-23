@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS sources(
  UNIQUE(namespace,source_key,version,scope));
 CREATE INDEX IF NOT EXISTS source_scope ON sources(scope, received_at);
 CREATE INDEX IF NOT EXISTS source_blob ON sources(blob);
+CREATE INDEX IF NOT EXISTS idx_sources_scope_ns_del_occ ON sources(scope, namespace, deleted, occurred_at DESC);
 CREATE TABLE IF NOT EXISTS records(
  id TEXT PRIMARY KEY, kind TEXT NOT NULL, scope TEXT NOT NULL, status TEXT NOT NULL,
  valid_from TEXT NOT NULL, valid_until TEXT, received_at TEXT NOT NULL, updated_at TEXT NOT NULL,
@@ -340,8 +341,18 @@ def _thread_pool():
     return _pool_local.owner.pool
 
 
+class _Connection(sqlite3.Connection):
+    """Weakref-capable connection subclass for per-connection read metadata caches."""
+
+
+_REAL_SQLITE_CONNECT = sqlite3.connect
+
+
 def _open_connection(path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(path, timeout=30, isolation_level=None)
+    if sqlite3.connect is _REAL_SQLITE_CONNECT:
+        conn = sqlite3.connect(path, timeout=30, isolation_level=None, factory=_Connection)
+    else:
+        conn = sqlite3.connect(path, timeout=30, isolation_level=None)
     try:
         conn.row_factory = sqlite3.Row
         # No table declares a foreign key; references are kept by engine.delete()'s own cascade.

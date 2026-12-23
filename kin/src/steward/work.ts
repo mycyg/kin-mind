@@ -82,6 +82,9 @@ interface Completion {
   artifacts?: Work['artifacts']
   gateVerdict?: Work['gateVerdict']
   gateSkipped?: boolean
+  gateReason?: string
+  failureCode?: string
+  failureReason?: string
   sourceIds?: string[]
 }
 
@@ -141,6 +144,10 @@ export interface Work {
   pendingCompletions?: Completion[]
   gateVerdict?: GateRunResult['verdict']
   gateSkipped?: boolean
+  gateReason?: string
+  failureCode?: string
+  failureReason?: string
+  autoGateRevisionRounds?: number
   roomCount?: number
   artifacts?: Array<{ path: string; bytes: number; sha256: string }>
 
@@ -194,6 +201,9 @@ export interface CreationWorkResult {
   files: string[]
   specialists: string[]
   gateVerdict?: Work['gateVerdict']
+  gateReason?: string
+  failureCode?: string
+  failureReason?: string
   model?: string
 }
 
@@ -246,14 +256,75 @@ const LEAD = '（这件活由你带队：能拆开并行做的部分，用 subag
 const MEMBER: Record<Crew['members'][number]['status'], string> = { running: '在做', inactive: '歇着', provisioning: '刚叫来', failed: '没叫来' }
 
 const sensitiveLabel = '微信相关任务'
+type FailureInfo = { code?: string; reason?: string }
+function normalizeFailureCode(code?: string): string | undefined {
+  if (typeof code !== 'string') return undefined
+  const clean = code.trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80)
+  return /^[a-z0-9][a-z0-9-]{0,79}$/.test(clean) ? clean : undefined
+}
+function conciseErrorText(text?: string, max = 320): string | undefined {
+  if (!text) return undefined
+  const clean = text.replace(/\x1b\[[0-9;]*m/g, '').replace(/\s+/g, ' ').trim()
+  if (!clean) return undefined
+  return clean.length > max ? clean.slice(0, max - 1) + '…' : clean
+}
+function isContextWindowExceeded(reason?: import('@deepseek-ai/dsh-session').TurnEndReason): boolean {
+  if (!reason || reason.kind !== 'error') return false
+  const err = (reason as { error?: { code?: string; message?: string } }).error
+  const code = err?.code ?? ''
+  const msg = err?.message ?? ''
+  return code === 'CONTEXT_WINDOW_EXCEEDED' || /context[_ -]?window[_ -]?exceeded/i.test(code) || /context window exceeded/i.test(msg)
+}
+function extractTurnFailure(reason?: import('@deepseek-ai/dsh-session').TurnEndReason): FailureInfo {
+  if (!reason) return {}
+  if (reason.kind === 'error') {
+    const err = (reason as { error?: { code?: string; message?: string } }).error
+    const rawCode = err?.code
+    const rawMsg = conciseErrorText(err?.message, 260)
+    if (isContextWindowExceeded(reason)) {
+      return {
+        code: 'context-window-exceeded',
+        reason: '上下文超出模型窗口上限（CONTEXT_WINDOW_EXCEEDED）' + (rawMsg && !/^CONTEXT_WINDOW_EXCEEDED$/i.test(rawMsg) ? `：${rawMsg}` : ''),
+      }
+    }
+    const code = normalizeFailureCode(rawCode) ?? 'native-run-error'
+    const label = rawCode && rawMsg && !rawMsg.includes(rawCode) ? `${rawCode}：${rawMsg}` : (rawMsg || rawCode || '模型执行出错')
+    return { code, reason: conciseErrorText(label, 320) }
+  }
+  if (reason.kind === 'max-tokens') {
+    return { code: 'max-tokens', reason: '单轮输出达到最大 token 上限，未能正常收尾' }
+  }
+  if (reason.kind === 'interrupted') {
+    return { code: 'interrupted', reason: '执行中途被中断，未能正常收尾' }
+  }
+  if (reason.kind === 'blocked') {
+    return { code: 'blocked', reason: '执行被策略或前置条件阻止' }
+  }
+  return {}
+}
+function isPoisonedContextSession(item: Work, session?: Session): boolean {
+  if (item.failureCode === 'context-window-exceeded') return true
+  if (!session) return false
+  const genEnd = lastTurn(session, item.genStartSeq ?? 0)
+  if (isContextWindowExceeded(genEnd?.reason)) return true
+  if (item.genStartSeq) {
+    const anyEnd = lastTurn(session, 0)
+    if (isContextWindowExceeded(anyEnd?.reason)) return true
+  }
+  return false
+}
 export function workView(item: Work): Work {
   const { id, session, folder, started, ended, state, scratch, creation, team, generation = 1, swarm, tainted,
-    gateVerdict, roomCount, labelRef, resultRef, files } = item
+    gateVerdict, gateReason, failureCode, failureReason, roomCount, labelRef, resultRef, files } = item
   return { id, session, folder, started, ended, state, scratch, creation, team, generation, swarm, tainted, gateVerdict, roomCount,
     seatStates: item.seatStates, allowedSpecialists: item.allowedSpecialists?.slice(), enableWorktrees: item.enableWorktrees, auditMode: item.auditMode,
     files: files?.slice(), ...(tainted ? { label: item.label === WITHDRAWN ? WITHDRAWN : sensitiveLabel,
-      labelRef: isKinRef(labelRef) ? labelRef : undefined, resultRef: isKinRef(resultRef) ? resultRef : undefined }
-      : { label: item.label, result: item.result, progress: item.progress, crew: item.crew }) }
+      labelRef: isKinRef(labelRef) ? labelRef : undefined, resultRef: isKinRef(resultRef) ? resultRef : undefined,
+      ...(item.label !== WITHDRAWN && failureCode ? { failureCode } : {}) }
+      : { label: item.label, result: item.result, progress: item.progress, crew: item.crew,
+        ...(failureCode ? { failureCode } : {}),
+        ...(failureReason ? { failureReason } : {}),
+        ...(gateReason ? { gateReason } : {}) }) }
 }
 
 function checkGeneration(item: Work, expected?: number) {
@@ -896,6 +967,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
   const freezeCompletion = (item: Work): Completion => ({
     generation: item.generation ?? 1, state: item.state, ended: item.ended!, result: item.result, resultRef: item.resultRef,
     files: item.files?.slice(), artifacts: item.artifacts?.slice(), gateVerdict: item.gateVerdict, gateSkipped: item.gateSkipped,
+    gateReason: item.gateReason, failureCode: item.failureCode, failureReason: item.failureReason,
     sourceIds: item.resultSources ?? dependencies(item), owed: item.owed,
   })
   const validResult = (item: Work, sources?: string[]) => !erased.has(item.id) &&
@@ -920,13 +992,20 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       if (result?.state === 'disabled') return
     }
     if (!validResult(item, sources)) return
-    const base = item.tainted ? completion.resultRef ?? label : completion.result || label
+    const failureNote = !item.tainted && (completion.state === 'failed' || completion.state === 'interrupted')
+      ? (completion.failureReason || completion.gateReason) : undefined
+    const base = item.tainted
+      ? completion.resultRef ?? label
+      : (completion.result
+        ? (failureNote ? `${completion.result}\n失败原因：${failureNote}` : completion.result)
+        : (failureNote ? `${label}（失败原因：${failureNote}）` : label))
     const files = completion.files ?? []
     const verified = completion.state === 'done' && status === 'completed' &&
       (item.swarm ? (completion.gateVerdict === 'passed' || completion.gateSkipped === true) : Boolean(completion.result?.trim() || files.length))
     return mind.call('runtime-event', {
       ...common, id: `work:${task_id}:result`, kind: 'task-result', operation_status: status, account_basis: 'model',
       verified, label, folder: item.folder,
+      ...(completion.failureCode ? { failure_code: completion.failureCode } : {}),
       text: files.length && !item.tainted ? `${base}\n产出的文件路径：${files.join('；')}` : base,
     })
   }
@@ -945,11 +1024,18 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
 
   /** How an ending is told to her. */
   const closing = (item: Work) => {
+    const cause = item.tainted ? undefined : (item.failureReason || item.gateReason)
     if (item.state === 'interrupted') {
-      return '因为 DSH 重启停在了半路，没有做完。要它接着做，用 kin_work_tell 跟它说一声；要不要接着做、要不要告诉对方，你来定。'
+      const why = cause ? `原因：${cause}。` : '因为 DSH 重启停在了半路，没有做完。'
+      return `${why}要它接着做，用 kin_work_tell 跟它说一声；要不要接着做、要不要告诉对方，你来定。`
     }
     const extra = item.files?.length ? '\n产出的文件路径：\n' + item.files.map((f) => `- ${f}`).join('\n') : ''
-    return `${SAID[item.state]}。${item.result ? `它最后说：\n${item.result}` : '它没留下话。'}${extra}`
+    const reasonLine = item.state === 'failed' && cause ? `原因：${cause}。` : ''
+    const retryHint = item.state === 'failed' && item.failureCode === 'context-window-exceeded'
+      ? '该会话上下文已超限，不能沿用旧会话；如需重试，请用 kin_background 或 kin_delegate 另起新帮手在同一工作区继续。'
+      : ''
+    const tail = item.result ? `它最后说：\n${item.result}` : (reasonLine ? '' : '它没留下话。')
+    return `${SAID[item.state]}。${reasonLine}${retryHint}${tail ? ((reasonLine || retryHint) ? '\n' : '') + tail : ''}${extra}`
   }
 
   // Move the same owed object into the frozen completion even when an attempt is in flight.
@@ -1158,11 +1244,14 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       if (stopping.has(id)) return
       if (item.deliveryError || item.gateFailed) {
         if (finalizing.has(key) || (item.gateFailed && agent?.status === 'running')) return
+        const failure: FailureInfo = item.gateFailed
+          ? { code: 'gate-failed', reason: item.gateReason || '门禁被多次拒绝或已放弃交付' }
+          : { code: 'delivery-error', reason: item.deliveryError }
         void drainWorkGeneration(item, 'work-stopped').then(() => {
           if (!active(item, gen)) return
           if (item.gateFailed && !stopping.has(id)) item.gateVerdict = 'failed'
-          finish(item, 'failed', [])
-        }).catch(error => { host.log(String(error)); if (active(item, gen)) finish(item, 'failed', []) })
+          finish(item, 'failed', [], undefined, failure)
+        }).catch(error => { host.log(String(error)); if (active(item, gen)) finish(item, 'failed', [], undefined, failure) })
         return
       }
       if (agent && item.pendingDelivery) {
@@ -1290,20 +1379,65 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
   const creationWaiters = new Map<string, () => void>()
   const pendingSlots = (item: Work) => orchestrator?.worktrees.list().filter(t =>
     t.workId === item.id && t.generation === (item.generation ?? 1) && t.role === 'slot') ?? []
-  const finish = (item: Work, status: string, files: string[], said?: string) => {
+  const finish = (item: Work, status: string, files: string[], said?: string, failure?: FailureInfo) => {
+    const gen = generationOf(item)
     if (stopping.has(item.id)) status = 'aborted'
     else if (status === 'completed' && item.swarm && !item.tainted && pendingSlots(item).length) {
       item.gateVerdict = 'failed'
+      item.gateReason ||= '存在未合并的独立工作树变更，门禁未通过'
+      failure ??= { code: 'unmerged-slot-worktrees', reason: item.gateReason }
       status = 'failed'
     } else if (item.gateVerdict && item.gateVerdict !== 'passed' && status === 'completed')
       status = item.gateVerdict === 'interrupted' ? 'interrupted' : 'failed'
+    const nextState = ENDINGS[status] ?? 'failed'
+    if (nextState === 'done' || nextState === 'stopped') {
+      delete item.failureCode
+      delete item.failureReason
+      if (!item.gateVerdict || item.gateVerdict === 'passed') delete item.gateReason
+    } else {
+      let code = failure?.code
+      let reason = failure?.reason
+      if (item.gateVerdict && item.gateVerdict !== 'passed') {
+        const gReason = item.gateReason
+        code ??= gReason?.startsWith('audit-') || gReason === 'invalid-audit-response' ? 'audit-failed'
+          : item.gateVerdict === 'needs_revision' ? 'audit-needs-revision'
+          : item.gateVerdict === 'worktree_merge_conflict' ? 'worktree-merge-conflict'
+          : 'gate-failed'
+        reason ??= gReason ? `复核未通过：${gReason}` : `复核未通过（${item.gateVerdict}）`
+      } else {
+        code ??= item.deliveryError ? 'delivery-error' : nextState === 'interrupted' ? 'interrupted' : 'native-run-error'
+        reason ??= item.deliveryError || (nextState === 'interrupted' ? '任务在执行中途被中断' : '执行未正常完成')
+      }
+      item.failureCode = normalizeFailureCode(code) ?? (nextState === 'interrupted' ? 'interrupted' : 'native-run-error')
+      item.failureReason = item.tainted ? undefined : conciseErrorText(reason, 400)
+      if (item.swarm && !item.tainted && orchestrator) {
+        const room = orchestrator.room(item.id)
+        if (room) {
+          const text = item.failureReason
+            ? (nextState === 'interrupted' ? `本轮执行中断：${item.failureReason}` : `本轮执行失败：${item.failureReason}`)
+            : (nextState === 'interrupted' ? '本轮执行中断。' : '本轮执行失败。')
+          const roomEvents = room.watch()
+          const lastEvent = roomEvents.findLast(e => e.generation === gen)
+          const alreadyPosted =
+            (lastEvent?.kind === 'status' && lastEvent.approval?.decision === 'deny') ||
+            roomEvents.some(e =>
+              e.generation === gen && e.kind === 'status' &&
+              (e.message === text || (item.gateReason && e.message.includes(item.gateReason.slice(0, 80)))))
+          if (!alreadyPosted) {
+            try {
+              room.speak({ runId: 'status_' + randomUUID(), generation: gen, specialistId: 'master', purpose: 'ordinary' }, text, [], 'status')
+            } catch (error) { host.log('work room status: ' + String(error)) }
+          }
+        }
+      }
+    }
     item.artifacts = files.map(path => {
       const bytes = readFileSync(path)
       return { path, bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') }
     })
     reset(item)
     orchestrator?.runner.clearWork?.(item.id)
-    item.state = ENDINGS[status] ?? 'failed'
+    item.state = nextState
     item.ended = new Date().toISOString()
     item.result = item.tainted ? undefined : said?.slice(0, 2000) || undefined
     item.files = files.length ? files : undefined
@@ -1334,6 +1468,10 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       const teamFailed = item.team && roster(item).some(member => member.status === 'failed') && !ending?.said.trim()
       let files = harvestFiles(item, session)
       const status = teamFailed ? 'failed' : ending?.reason.kind ?? 'unknown'
+      let failure: FailureInfo | undefined = teamFailed
+        ? { code: 'team-member-failed', reason: '团队成员执行失败且未产出结果' }
+        : extractTurnFailure(ending?.reason)
+      if (!failure.code && !failure.reason) failure = undefined
       const binding = bindings.get(item.id)
       const folder = canonicalPath(item.folder)
       if (binding && orchestrator && canEnterGating(item, gen) && status === 'completed') {
@@ -1373,7 +1511,35 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
           }
           if (!canCommitSettle(item, gen) || !sameTurn() || item.adjustment || item.gateFailed) return
           releaseGate()
+          releaseGate = undefined
           binding.onGate?.(gate)
+          if (gate.verdict === 'needs_revision' && (item.autoGateRevisionRounds ?? 0) < 1 && !stopping.has(item.id)) {
+            const lead = live(item.id)
+            const feedback = conciseErrorText(gate.reason || gate.auditReport, 1600)
+            if (lead && feedback) {
+              item.autoGateRevisionRounds = (item.autoGateRevisionRounds ?? 0) + 1
+              delete item.gateVerdict
+              delete item.gateReason
+              delete item.auditRunId
+              delete item.auditMode
+              approved.delete(item.id)
+              rootEnded.delete(key)
+              try {
+                binding.room.speak(
+                  { runId: 'status_' + randomUUID(), generation: gen, specialistId: 'master', purpose: 'ordinary' },
+                  `独立复核提出修改建议，已回传总指挥修正：${feedback.slice(0, 240)}`,
+                  [],
+                  'status',
+                )
+              } catch (error) { host.log('work room revision status: ' + String(error)) }
+              save()
+              lead.followup(createUserMessage({
+                content: [{ type: 'text', text: `自动独立复核未通过，提出以下修改建议。请核对并修改后重新收尾：\n${feedback}` }],
+                source: { kind: 'kin-steward', form: 'notice', summary: '独立复核要求修改' },
+              }))
+              return
+            }
+          }
           files = harvestFiles(item, session)
         }
       }
@@ -1386,6 +1552,8 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
           if (!canCommitSettle(item, gen)) return
           if (!changes || changes.length) {
             item.gateVerdict = 'failed'
+            item.gateReason = '存在未合并的独立工作树变更，门禁未通过'
+            failure = { code: 'unmerged-slot-worktrees', reason: item.gateReason }
             break
           }
           await orchestrator.worktrees.remove(slot.runId)
@@ -1398,13 +1566,22 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
           const regular = isRegularFile(target)
           return (c.targetType === 'file') !== regular || (regular && fileMark(target) !== c.targetSha256)
         })
-        if (invalid) item.gateVerdict = 'failed'
+        if (invalid) {
+          item.gateVerdict = 'failed'
+          item.gateReason = '已审核通过的文件在落盘后发生变化，核验失效'
+          failure = { code: 'gate-receipt-mismatch', reason: item.gateReason }
+        }
       }
-      if (sameTurn() && canCommitSettle(item, gen)) finish(item, status, files, ending?.said)
+      if (sameTurn() && canCommitSettle(item, gen)) finish(item, status, files, ending?.said, failure)
     }
     void finalize().catch(error => {
       host.log('work finalize: ' + String(error))
-      if (canCommitSettle(item, gen)) finish(item, 'failed', [])
+      if (canCommitSettle(item, gen)) {
+        finish(item, 'failed', [], undefined, {
+          code: 'finalize-error',
+          reason: conciseErrorText(error instanceof Error ? error.message : String(error)) ?? '任务收尾失败',
+        })
+      }
     }).finally(() => {
       releaseGate?.()
       finalizing.delete(key)
@@ -1816,7 +1993,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       } catch {
         if (!active(item, gen)) return
         if (!signal.aborted) host.log('sensitive work failed: ' + item.id)
-        finish(item, signal.aborted ? 'aborted' : 'failed', [])
+        finish(item, signal.aborted ? 'aborted' : 'failed', [], undefined, signal.aborted ? undefined : { code: 'sensitive-run-error' })
       }
     }
     const job = run().finally(() => { if (sensitiveJobs.get(item.id) === job) sensitiveJobs.delete(item.id) })
@@ -1851,6 +2028,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
         if (!check) {
           item.gateSkipped = true
           delete item.gateVerdict
+          delete item.gateReason
           delete item.auditRunId
           delete item.auditMode
           approved.delete(item.id)
@@ -1885,6 +2063,15 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
         item.gateVerdict = gate?.verdict
         item.auditRunId = gate?.auditRunId
         item.auditMode = gate?.auditMode
+        if (gate && gate.verdict !== 'passed') {
+          item.gateReason = conciseErrorText(gate.reason || gate.auditReport, 400)
+        } else {
+          delete item.gateReason
+          if (gate?.verdict === 'passed') {
+            delete item.failureCode
+            delete item.failureReason
+          }
+        }
         approved.delete(item.id)
         if (gate?.verdict === 'passed' && gate.receipt) {
           approved.set(item.id, gate.receipt)
@@ -2016,6 +2203,8 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
           delete item.result
           delete item.resultRef
           delete item.resultSources
+          delete item.failureReason
+          delete item.gateReason
           delete item.owed
           delete item.files
           delete item.artifacts
@@ -2069,6 +2258,10 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       delete item.launchSpec
       delete item.verifiedFiles
       delete item.gateVerdict
+      delete item.gateReason
+      delete item.failureCode
+      delete item.failureReason
+      delete item.autoGateRevisionRounds
       delete item.auditMode
       const exiting = drainWorkGeneration(item, 'source-erased')
       if (item.state === 'running') {
@@ -2332,6 +2525,9 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       if (item.scratch && !existsSync(item.folder)) mkdirSync(item.folder, { recursive: true, mode: 0o700 })
       const agent = item.tainted ? undefined : await agentOf(id)
       checkGeneration(item, opts?.expectedGeneration)
+      if (agent && isPoisonedContextSession(item, agent.session)) {
+        throw new BadRequestError('该帮手会话的上下文已超过模型窗口上限，无法沿用旧会话；请另起新任务在同一工作区继续。')
+      }
       const verifyProjectFolder = () => {
         if (item.scratch || item.creation) return
         let root: string
@@ -2379,6 +2575,10 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
         delete item.auditRunId
         delete item.gateVerdict
         delete item.gateSkipped
+        delete item.gateReason
+        delete item.failureCode
+        delete item.failureReason
+        delete item.autoGateRevisionRounds
         delete item.auditMode
         delete item.verifiedFiles
         approved.delete(id)
@@ -2480,7 +2680,10 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
         if (item.generation === generation && !erased.has(id) && item.state !== 'stopped') {
           // During rotation stop delegates settlement to us. Once bound, stop owns its own drain.
           if (rotating.has(id) && stopping.has(id)) finish(item, 'aborted', [])
-          else if (!stopping.has(id)) finish(item, 'failed', [])
+          else if (!stopping.has(id)) finish(item, 'failed', [], undefined, {
+            code: 'tell-failed',
+            reason: conciseErrorText(error instanceof Error ? error.message : String(error)),
+          })
         }
         throw error
       } finally {
@@ -2610,7 +2813,10 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
               let files: string[] = []
               try { files = harvestFiles(item, session) }
               catch (error) { host.log('work recovery: ' + String(error)) }
-              finish(item, 'interrupted', files)
+              finish(item, 'interrupted', files, undefined, {
+                code: 'interrupted',
+                reason: item.deliveryError || '进程重启导致任务中断',
+              })
             }
           } else await conclude(item)
           recoveredIds.add(item.id)
@@ -3049,12 +3255,12 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       .filter(w => w.creation && w.swarm && !w.tainted && w.state !== 'running' && !erased.has(w.id) && canonicalPath(w.folder) === folder)
       .sort((a, b) => (b.ended ?? b.started).localeCompare(a.ended ?? a.started))[0]
     let reused = false
-    let sessionId: string
-    let item: Work
-    let agent: Agent
-    if (prior) {
+    let sessionId!: string
+    let item!: Work
+    let agent!: Agent
+    if (prior && prior.failureCode !== 'context-window-exceeded') {
       const priorAgent = await agentOf(prior.id).catch(() => undefined)
-      if (priorAgent) {
+      if (priorAgent && !isPoisonedContextSession(prior, priorAgent.session)) {
         reused = true
         sessionId = prior.id
         item = prior
@@ -3075,6 +3281,10 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
         delete item.auditRunId
         delete item.gateVerdict
         delete item.gateSkipped
+        delete item.gateReason
+        delete item.failureCode
+        delete item.failureReason
+        delete item.autoGateRevisionRounds
         delete item.auditMode
         delete item.verifiedFiles
         delete item.result
@@ -3089,18 +3299,9 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
         item.state = 'running'
         item.started = new Date().toISOString()
         save()
-      } else {
-        const created = await controller().create({ cwd: folder, agentPreset: presets ? 'kin-swarm-master' : WORKER_PRESET })
-        sessionId = created.sessionId
-        item = {
-          id: sessionId, session: own.sessionId, label: req.label, folder, canonicalFolder: folder,
-          creation: true, generation: 1, swarm: true, masterRouteSnapshot, state: 'running', started: new Date().toISOString(),
-        }
-        ledger[sessionId] = item
-        save()
-        agent = await agentOf(sessionId)
       }
-    } else {
+    }
+    if (!reused) {
       const created = await controller().create({ cwd: folder, agentPreset: presets ? 'kin-swarm-master' : WORKER_PRESET })
       sessionId = created.sessionId
       item = {
@@ -3126,6 +3327,9 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
         files: item.files?.slice() ?? [],
         specialists,
         gateVerdict: item.gateVerdict,
+        gateReason: item.gateReason,
+        failureCode: item.failureCode,
+        failureReason: item.failureReason,
         model: masterRouteSnapshot?.model ?? 'kin/task',
       }
     }
@@ -3166,6 +3370,8 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
         if (reused) {
           item.state = 'failed'
           item.ended = new Date().toISOString()
+          item.failureCode = 'native-run-error'
+          item.failureReason = conciseErrorText(error instanceof Error ? error.message : String(error))
         } else {
           orchestrator.purgeWork(item.id)
           delete ledger[sessionId]

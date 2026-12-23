@@ -30,6 +30,94 @@ const REQUEST_EVIDENCE_TOOLS = new Set([
 ])
 const PLACEHOLDER_SOURCE = /^(?:current|this|now|本轮|当前|当前消息)$/i
 
+/** Bulk internal provenance array keys returned by Core `chat-tool` that stay index-only (never shown to the chat model). */
+const STRIP_PROVENANCE_ARRAY_KEYS = new Set([
+  'source_ids', 'record_ids', 'evaluated_sources', 'input_source_ids', 'shown_sources', 'runtime_source_ids',
+])
+/** Compact reference arrays kept in model-visible output while also harvested for derived erasure. */
+const COLLECT_PROVENANCE_ARRAY_KEYS = new Set(['rests_on', 'evidence_ids'])
+/** Scalar source/record identifiers kept in model-visible output while also harvested for derived erasure. */
+const COLLECT_PROVENANCE_SCALAR_KEYS = new Set(['source_id', 'artifact_source_id', 'record_id'])
+
+/** Nested object keys inside stripped provenance structures (e.g. `evaluated_sources` / `shown_sources` ref objects). */
+const STRIPPED_OBJECT_ID_KEYS = new Set(['source_id', 'record_id', 'artifact_source_id', 'id'])
+const STRIPPED_OBJECT_NESTED_KEYS = new Set([
+  ...STRIP_PROVENANCE_ARRAY_KEYS, ...COLLECT_PROVENANCE_ARRAY_KEYS, 'sources', 'refs', 'evidence',
+])
+
+function addStringId(target: Set<string>, value: unknown) {
+  if (typeof value === 'string' && value.trim()) target.add(value.trim())
+}
+
+function collectProvenanceIds(target: Set<string>, value: unknown) {
+  if (typeof value === 'string') {
+    addStringId(target, value)
+    return
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectProvenanceIds(target, item)
+    return
+  }
+  if (!value || typeof value !== 'object') return
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (STRIPPED_OBJECT_ID_KEYS.has(key)) {
+      addStringId(target, entry)
+    } else if (STRIPPED_OBJECT_NESTED_KEYS.has(key)) {
+      collectProvenanceIds(target, entry)
+    }
+  }
+}
+
+/**
+ * Extract internal provenance IDs from a Core `chat-tool` text payload for `kin.linkMessage()`
+ * and strip bulky provenance arrays from the JSON returned to the chat model.
+ */
+export function stripChatToolProvenance(text: string): { text: string; rests: string[] } {
+  const rests = new Set<string>()
+  const walk = (value: unknown): unknown => {
+    if (typeof value === 'string') {
+      const trimmed = value.trimStart()
+      if ((trimmed.startsWith('{') || trimmed.startsWith('['))
+        && (value.includes('"source_ids"') || value.includes('"record_ids"') || value.includes('"evaluated_sources"')
+          || value.includes('"input_source_ids"') || value.includes('"shown_sources"') || value.includes('"runtime_source_ids"'))) {
+        const nested = stripChatToolProvenance(value)
+        for (const id of nested.rests) rests.add(id)
+        return nested.text
+      }
+      return value
+    }
+    if (Array.isArray(value)) return value.map(walk)
+    if (!value || typeof value !== 'object') return value
+    const out: Record<string, unknown> = {}
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      if (STRIP_PROVENANCE_ARRAY_KEYS.has(key) && Array.isArray(entry)) {
+        collectProvenanceIds(rests, entry)
+        continue
+      }
+      if (COLLECT_PROVENANCE_ARRAY_KEYS.has(key) && Array.isArray(entry)) {
+        collectProvenanceIds(rests, entry)
+      } else if (COLLECT_PROVENANCE_SCALAR_KEYS.has(key)) {
+        addStringId(rests, entry)
+      }
+      out[key] = walk(entry)
+    }
+    return out
+  }
+  const trimmed = text.trimStart()
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      return { text: JSON.stringify(walk(JSON.parse(text))), rests: [...rests] }
+    } catch {
+      // Fall through to line-by-line JSONL handling.
+    }
+  }
+  const stripped = text.split('\n').map((line) => {
+    if (!/^[{[]/.test(line)) return line
+    try { return JSON.stringify(walk(JSON.parse(line))) } catch { return line }
+  }).join('\n')
+  return { text: stripped, rests: [...rests] }
+}
+
 function stripRequired(node: Record<string, unknown>, field: string) {
   if (Array.isArray(node.required)) node.required = node.required.filter((item) => item !== field)
 }
@@ -87,39 +175,54 @@ export async function apply(ctx: Context) {
   }
 
   // Core's own tools, as Core declares them, through DSH's MCP tool bridge; her resident mind runs each call.
-  // If Core was unreachable at preset mount, retry before turns once kinTalk.tools recovers.
+  // Register at startup and on turn/agent start (before ToolStep capture); only retry on step 1 if still empty.
   const registeredCoreTools = new Set<string>()
-  const ensureCoreTools = async () => {
-    for (const tool of await kinTalk.tools) {
-      if (registeredCoreTools.has(tool.name)) continue
-      registeredCoreTools.add(tool.name)
-      const inputSchema = prepareCoreToolSchema(tool.name, tool.inputSchema)
-      const validated = checkedTool(createMcpToolDefinition(ctx, {
-        name: tool.name, rawName: tool.name, description: tool.description, inputSchema,
-        // Core answers as an MCP server does: the result as text, or what was wrong with the call. Its times come
-        // with their local stamps, as her recall shows them.
-        call: async (args, execution) => {
-          const answer = await kin.mind.call('chat-tool', { name: tool.name, arguments: args, ...viewOf(execution.agent?.session.id) })
-          for (const block of answer.content ?? []) {
-            if (block.type !== 'text') continue
-            block.text = localTimes(block.text)
-          }
-          return answer
-        },
-      }))
-      ctx.tools.register({
-        ...validated,
-        execute: (args, execution) => {
-          const session = execution.agent?.session.id ?? ''
-          const fallback = kin.lastSources.get(session) ?? kin.replyTargets.get(session)?.inputId
-          return validated.execute(fillCurrentSource(tool.name, args, fallback), execution)
-        },
-      })
-    }
+  let loadingCoreTools: Promise<void> | undefined
+  const ensureCoreTools = () => {
+    if (registeredCoreTools.size) return Promise.resolve()
+    if (loadingCoreTools) return loadingCoreTools
+    loadingCoreTools = (async () => {
+      for (const tool of await kinTalk.tools) {
+        if (registeredCoreTools.has(tool.name)) continue
+        registeredCoreTools.add(tool.name)
+        const inputSchema = prepareCoreToolSchema(tool.name, tool.inputSchema)
+        const validated = checkedTool(createMcpToolDefinition(ctx, {
+          name: tool.name, rawName: tool.name, description: tool.description, inputSchema,
+          // Core answers as an MCP server does: the result as text, or what was wrong with the call.
+          // Strip bulky internal provenance arrays (registering them via `linkMessage` for erasure) and stamp local times.
+          call: async (args, execution) => {
+            const answer = await kin.mind.call('chat-tool', { name: tool.name, arguments: args, ...viewOf(execution.agent?.session.id) })
+            const collected = new Set<string>()
+            for (const block of answer.content ?? []) {
+              if (block.type !== 'text') continue
+              const { text: cleaned, rests } = stripChatToolProvenance(block.text)
+              for (const id of rests) collected.add(id)
+              block.text = localTimes(cleaned)
+            }
+            if (collected.size && execution.callId) {
+              kin.linkMessage?.(execution.callId, { rests: [...collected] })
+            }
+            return answer
+          },
+        }))
+        ctx.tools.register({
+          ...validated,
+          execute: (args, execution) => {
+            const session = execution.agent?.session.id ?? ''
+            const fallback = kin.lastSources.get(session) ?? kin.replyTargets.get(session)?.inputId
+            return validated.execute(fillCurrentSource(tool.name, args, fallback), execution)
+          },
+        })
+      }
+    })().finally(() => { loadingCoreTools = undefined })
+    return loadingCoreTools
   }
   await ensureCoreTools()
-  ctx.on('agent/pre-step', async (_payload, next) => {
+  ctx.on('agent/created', async () => {
     if (!registeredCoreTools.size) await ensureCoreTools()
+  })
+  ctx.on('agent/pre-step', async (payload, next) => {
+    if (!registeredCoreTools.size && (payload?.step === undefined || payload.step === 1)) await ensureCoreTools()
     return next()
   }, { prepend: true })
 
@@ -237,6 +340,8 @@ export async function apply(ctx: Context) {
         id: toolNoteId(stepId, exec.callId), group_id: inputId ?? exec.callId, ...(inputId ? { input_id: inputId } : {}),
         text: note?.text ?? args.text, ...(sources.size ? { source_ids: [...sources] } : {}), session: sessionId, ...viewOf(sessionId),
       })
+      const toolRests = [...new Set([...(note?.hydratedSourceIds ?? []), ...(inputId ? [inputId] : [])])]
+      if (toolRests.length && exec.callId) kin.linkMessage?.(exec.callId, { rests: toolRests })
       return '记下了。'
     },
   }))
@@ -269,6 +374,10 @@ export async function apply(ctx: Context) {
   // a completed silent turn records Core `reply-choice(silent)` best-effort so background review knows she
   // intentionally left it on read; messages she held for the next one go with it.
   ctx.on('agent/status', ({ agent, status }) => {
+    if (status === 'running') {
+      if (!registeredCoreTools.size) void ensureCoreTools().catch(warn('core tools not ready'))
+      return
+    }
     if (status !== 'idle') return
     const turn = lastTurn(agent)
     const reply = turn.findLast((event) => event.type === 'assistant/message' && textOf(event.data.message))

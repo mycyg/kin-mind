@@ -116,11 +116,12 @@ export function validateReadImagePath(args: { file_path: string }, boundary: Exe
 }
 
 export interface SearchRequest { path?: string; glob?: string; grep?: string }
+export interface SearchOptions { skipDirs?: ReadonlySet<string> }
 type SearchHit = { path: string; line?: number; text?: string; truncated?: true }
 
 // Build snapshots must be synchronous and complete. Interactive callers yield between blocks.
-export function workSearchFiles(args: SearchRequest, boundary: ExecutionBoundary, signal?: AbortSignal, mode: 'search' | 'baseline' = 'search') {
-  const scan = scanFiles(args, boundary, signal, mode)
+export function workSearchFiles(args: SearchRequest, boundary: ExecutionBoundary, signal?: AbortSignal, mode: 'search' | 'baseline' = 'search', options?: SearchOptions) {
+  const scan = scanFiles(args, boundary, signal, mode, options)
   let next = scan.next()
   while (!next.done) next = scan.next()
   return next.value
@@ -135,10 +136,10 @@ export async function interactiveSearch(args: SearchRequest, boundary: Execution
   }
 }
 
-function* scanFiles(args: SearchRequest, boundary: ExecutionBoundary, signal: AbortSignal | undefined, mode: 'search' | 'baseline'): Generator<void, SearchHit[]> {
+function* scanFiles(args: SearchRequest, boundary: ExecutionBoundary, signal: AbortSignal | undefined, mode: 'search' | 'baseline', options?: SearchOptions): Generator<void, SearchHit[]> {
   const root = guardedPath(boundary, args.path ?? '.')
   const hits: SearchHit[] = []
-  const skip = new Set(['node_modules', '.git', '.venv', '__pycache__'])
+  const skip = mode === 'search' ? new Set(['node_modules', '.git', '.venv', '__pycache__']) : options?.skipDirs
   const limit = 8 * 1024 * 1024
   const buffer = args.grep ? Buffer.allocUnsafe(64 * 1024) : undefined
   let remaining = 256 * 1024
@@ -215,7 +216,7 @@ function* scanFiles(args: SearchRequest, boundary: ExecutionBoundary, signal: Ab
       if (stopped) return
       if (mode === 'search' && ++visited % 64 === 0) yield
       signal?.throwIfAborted()
-      if (entry.isSymbolicLink() || (mode === 'search' && entry.isDirectory() && skip.has(entry.name))) continue
+      if (entry.isSymbolicLink() || (entry.isDirectory() && skip?.has(entry.name))) continue
       const file = join(dir, entry.name)
       const checked = isSafeReadablePath(file, boundary.readableRoots, boundary)
       if (!checked.ok || checked.realPath !== file) continue
