@@ -624,6 +624,110 @@ def build_pulse(store, *, max_events=6):
     return {"synced_at": store.meta("last_sync_at"), "active_events": active}
 
 
+_EXTRA_PLATFORM_ID = re.compile(r"wxid_[A-Za-z0-9_-]*|[0-9A-Za-z_-]*(?:@|%40)chatroom", re.IGNORECASE)
+
+
+def _clean_chat_text(value: str | None) -> str:
+    if not value:
+        return ""
+    return _EXTRA_PLATFORM_ID.sub("[已隐藏]", sanitize_platform_ids(str(value)))
+
+
+def _parse_instant(value: str | None) -> float | None:
+    if not value:
+        return None
+    try:
+        return _instant(value)
+    except (ValueError, TypeError):
+        return None
+
+
+def build_recent_chats(store, *, max_chats=6, owner_ids=(), now_ts=None):
+    """Compact activity index of authorized WeChat conversations (query + memory tiers only)."""
+    if max_chats <= 0:
+        return None
+    store.ensure_event_schema()
+    owners = {pid for pid in (owner_ids or ()) if isinstance(pid, str) and pid}
+    synced_at = store.meta("last_sync_at")
+    sync_ts = _parse_instant(synced_at)
+    if now_ts is not None:
+        anchor = float(now_ts)
+    else:
+        now = time.time()
+        anchor = max(now, sync_ts) if sync_ts is not None else now
+    cutoff_ts = int(anchor - 86400)
+    with store._connect() as db:
+        rows = db.execute(
+            """SELECT
+                c.internal_id,
+                c.display_name,
+                c.kind,
+                c.tier,
+                c.linked_person_id,
+                c.last_message_at,
+                (SELECT count(*) FROM wx_messages m WHERE m.conv_id=c.internal_id) AS message_count,
+                (SELECT count(*) FROM wx_messages m
+                 WHERE m.conv_id=c.internal_id AND m.create_time>=?) AS recent_count_24h,
+                (SELECT m.occurred_at FROM wx_messages m
+                 WHERE m.conv_id=c.internal_id ORDER BY m.create_time DESC LIMIT 1) AS latest_msg_at
+            FROM wx_conversations c
+            WHERE c.tier IN ('query','memory')
+              AND NOT EXISTS (
+                  SELECT 1 FROM wx_tombstones t
+                  WHERE t.kind='conversation' AND t.key=c.internal_id
+              )""",
+            (cutoff_ts,),
+        ).fetchall()
+    if not rows:
+        return None
+    candidates = []
+    for row in rows:
+        raw_last = row["last_message_at"]
+        msg_last = row["latest_msg_at"]
+        raw_ts = _parse_instant(raw_last)
+        msg_ts = _parse_instant(msg_last)
+        if raw_ts is not None and msg_ts is not None:
+            last_at, best_ts = (msg_last, msg_ts) if msg_ts >= raw_ts else (raw_last, raw_ts)
+        elif msg_last:
+            last_at, best_ts = msg_last, msg_ts
+        else:
+            last_at, best_ts = raw_last, raw_ts
+        linked = _clean_chat_text(row["linked_person_id"]).strip()
+        clean_name = _clean_chat_text(row["display_name"]).strip()[:60]
+        entry = {
+            "conv_id": _clean_chat_text(row["internal_id"]).strip(),
+            "name": clean_name,
+            "kind": _clean_chat_text(row["kind"]).strip(),
+            "tier": row["tier"],
+            "recent_count_24h": int(row["recent_count_24h"] or 0),
+        }
+        if linked:
+            entry["linked_person_id"] = linked
+        if last_at:
+            clean_last = _clean_chat_text(last_at).strip()
+            if clean_last:
+                entry["last_message_at"] = clean_last
+        candidates.append((entry, linked, best_ts, int(row["message_count"] or 0)))
+    active_or_owner = [
+        item for item in candidates
+        if item[0].get("last_message_at") or item[3] > 0 or (item[1] and item[1] in owners)
+    ]
+    pool = active_or_owner if active_or_owner else candidates
+    pool.sort(
+        key=lambda item: (
+            0 if (item[1] and item[1] in owners) else (1 if item[1] else 2),
+            0 if item[2] is not None else 1,
+            -(item[2] or 0.0),
+            item[0]["conv_id"],
+        )
+    )
+    selected = [item[0] for item in pool[:max_chats]]
+    if not selected:
+        return None
+    clean_synced = _clean_chat_text(synced_at).strip() if synced_at else None
+    return {"synced_at": clean_synced, "conversations": selected}
+
+
 def _compact(event, *, decisions=True):
     fields = (
         "event_id",

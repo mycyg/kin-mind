@@ -208,27 +208,38 @@ def dispatch_companion(engine, config, action, request):
                         pass
                 agenda={'wishes':status.get('desires',[]),'plans':AutonomousPlans(mind).read(limit=20)['plans'],
                         'interaction_timing':timing}
-                if person!=person_a and not is_group(person):
-                    turns=recent_dialogue(mind,exchanges=2,conversation=conversation)[-4:] if conversation else []
+                if person!=person_a:
+                    from .companions import is_owner
+                    group=is_group(person)
+                    if group:
+                        exchanges,max_turns,text_limit=3,6,260
+                    elif is_owner(engine,person,scope=scope):
+                        exchanges,max_turns,text_limit=4,8,260
+                    else:
+                        exchanges,max_turns,text_limit=2,4,240
+                    turns=recent_dialogue(mind,exchanges=exchanges,conversation=conversation)[-max_turns:] if conversation else []
                     if not turns:
-                        turns=recent_dialogue(mind,exchanges=2,recipient=person)[-4:]
+                        turns=recent_dialogue(mind,exchanges=exchanges,recipient=person)[-max_turns:]
                     agenda['recent_dialogue']=[
                         {k:v for k,v in {
-                            'role':t.get('role'),'text':str(t.get('text') or '')[:240],
-                            'at':t.get('occurred_at'),'speaker_person_id':t.get('speaker_person_id') or ('agent:kin' if t.get('role')=='assistant' else person),
+                            'role':t.get('role'),'text':str(t.get('text') or '')[:text_limit],
+                            'at':t.get('occurred_at'),
+                            'speaker_person_id':t.get('speaker_person_id') or ('agent:kin' if t.get('role')=='assistant' else (None if group else person)),
                             'channel':t.get('channel'),
+                            'source_id':t.get('source_id'),
                         }.items() if v is not None}
                         for t in turns if str(t.get('text') or '').strip()
                     ]
-                    related_concerns=[
-                        {k:c.get(k) for k in ('id','kind','topic','content','status','intensity','revision') if c.get(k) is not None}
-                        for c in (status.get('concerns') or [])
-                        if c.get('status') in {'active','easing'} and (
-                            c.get('target')==person or c.get('recipient_person_id')==person
-                        )
-                    ][:3]
-                    if related_concerns:
-                        agenda['concerns']=related_concerns
+                    if not group:
+                        related_concerns=[
+                            {k:c.get(k) for k in ('id','kind','topic','content','status','intensity','revision') if c.get(k) is not None}
+                            for c in (status.get('concerns') or [])
+                            if c.get('status') in {'active','easing'} and (
+                                c.get('target')==person or c.get('recipient_person_id')==person
+                            )
+                        ][:3]
+                        if related_concerns:
+                            agenda['concerns']=related_concerns
         return {**agenda,**({'quoted_messages':quotes} if quotes else {}),'person_id':person,'sources':views,'relationship':memory.relationship(person),
                 'contact_preferences':__import__('kin_mind.companions',fromlist=['contact_preference']).contact_preference(memory,person) if not is_group(person) else {},'preferences':preferences,'tasks':tasks,'kin_interests':kin_interests(engine,scope,memory,person),'sharing_candidates':select_sharing_topics(sharing_candidates(engine,scope,memory,person),preferences)}
     if action=='companion-output':

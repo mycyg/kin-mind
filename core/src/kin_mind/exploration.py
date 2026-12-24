@@ -316,7 +316,8 @@ class Explorations:
         self, executable, directory, agent_version, *, canceled=lambda: False,
         model=None, runner, brief=None, budget_seconds=1200, desire_id=None, web=None,
         workspace_roots=(), workspace_activity=None, workspace_writable=False,
-        wechat_events_pulse=None, wechat_archive_enabled=False, wechat_archive_dir=None,
+        wechat_events_pulse=None, wechat_recent_chats=None, wechat_archive_enabled=False,
+        wechat_archive_dir=None, external_context=None,
     ):
         from .actions import ActionEvents
         from .erasure import tombstone_mark
@@ -330,7 +331,17 @@ class Explorations:
         roots = [str(r) for r in (workspace_roots or ()) if str(r).strip()]
         has_wechat = bool(
             wechat_archive_enabled
-            or (isinstance(wechat_events_pulse, dict) and wechat_events_pulse.get("active_events"))
+            or (isinstance(wechat_events_pulse, dict) and isinstance(wechat_events_pulse.get("active_events"), list)
+                and wechat_events_pulse["active_events"])
+            or (isinstance(wechat_recent_chats, dict) and isinstance(wechat_recent_chats.get("conversations"), list)
+                and any(
+                    isinstance(c, dict)
+                    and c.get("tier") in {"query", "memory"}
+                    and isinstance(c.get("conv_id"), str)
+                    and c["conv_id"].strip()
+                    and not re.search(r"wxid_|@chatroom", c["conv_id"], flags=re.IGNORECASE)
+                    for c in wechat_recent_chats["conversations"]
+                ))
         )
         computer_available = bool(roots or has_wechat)
         actions = ActionEvents(self.mind)
@@ -428,8 +439,8 @@ class Explorations:
                     options["workspace_roots"] = roots
                     if workspace_writable:
                         options["workspace_writable"] = True
-                if wechat_archive_enabled:
-                    options["wechat_archive_enabled"] = True
+            if target in {"computer", "play"} and wechat_archive_enabled:
+                options["wechat_archive_enabled"] = True
             if getattr(runner, "wants_continuation", False):
                 # Explicit checkpoint continuation: a new attempt reads the previous
                 # one's recorded sources, gaps and partial findings. There is no
@@ -447,15 +458,42 @@ class Explorations:
                  **({"workspace_activity": workspace_activity} if isinstance(workspace_activity, dict) else {})}
                 if target == "computer" else {}
             )
+            archive_dir = Path(
+                wechat_archive_dir
+                or (self.engine.db.root.parent if self.engine.db.root.name == "db" else self.engine.db.root)
+            )
+            has_archive_db = (archive_dir / "wechat-archive.sqlite3").is_file()
+            if isinstance(external_context, dict) and external_context.get("items"):
+                from .appraisal import compact_external_context
+                ext = compact_external_context(external_context, max_items=10, max_chars=300)
+                if ext:
+                    mode_extra["external_context"] = ext
+            if target in {"computer", "play"} and isinstance(wechat_recent_chats, dict) and wechat_recent_chats.get("conversations"):
+                from .appraisal import compact_wechat_recent_chats
+                recent_chats = compact_wechat_recent_chats(wechat_recent_chats)
+                if recent_chats:
+                    if has_archive_db:
+                        from .wechat_archive.service import observe as observe_wechat
+                        observed_recent = observe_wechat(
+                            self.engine, self.mind.scope, recent_chats,
+                            session=eid, data_dir=wechat_archive_dir,
+                        )
+                        if observed_recent["source_ids"]:
+                            pulse_dependencies.append({
+                                "source_ids": observed_recent["source_ids"],
+                                "targets": [
+                                    c["conv_id"] for c in recent_chats["conversations"]
+                                    if isinstance(c, dict) and c.get("conv_id")
+                                ],
+                            })
+                            mode_extra["wechat_recent_chats"] = recent_chats
+                    else:
+                        mode_extra["wechat_recent_chats"] = recent_chats
             if target == "computer" and isinstance(wechat_events_pulse, dict) and wechat_events_pulse.get("active_events"):
                 from .appraisal import compact_wechat_pulse
                 pulse = compact_wechat_pulse(wechat_events_pulse)
                 if pulse:
-                    archive_dir = Path(
-                        wechat_archive_dir
-                        or (self.engine.db.root.parent if self.engine.db.root.name == "db" else self.engine.db.root)
-                    )
-                    if (archive_dir / "wechat-archive.sqlite3").is_file():
+                    if has_archive_db:
                         from .wechat_archive.service import observe as observe_wechat
                         observed_pulse = observe_wechat(
                             self.engine, self.mind.scope, {"pulse": pulse},

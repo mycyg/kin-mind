@@ -108,6 +108,8 @@ export class Heartbeat {
     private readonly pendingReviewRuns?: () => unknown[],
     /** Retry persisted partial calendar batches across primary and secondary/group reviews. */
     private readonly onRetryPendingCalendar?: () => Promise<void>,
+    /** Optional cached read-only authorized WeChat recent conversations index for review awareness. */
+    private readonly wechatRecentChatsSnapshot?: () => Record<string, unknown> | null | Promise<Record<string, unknown> | null>,
   ) {}
 
   /**
@@ -337,11 +339,20 @@ export class Heartbeat {
         const targets = await this.reviewTargets()
         const wechat = await this.wechatPulseSnapshot?.()
         const wechatEnabled = this.wechatArchiveEnabled?.() === true
+        const rawRecentChats = await Promise.resolve()
+          .then(() => this.wechatRecentChatsSnapshot?.() ?? null)
+          .catch((error: Error) => (this.log(`heartbeat wechat_recent_chats: ${error.message}`), null))
+        const recentChats = rawRecentChats
+          && Array.isArray((rawRecentChats as { conversations?: unknown[] }).conversations)
+          && (rawRecentChats as { conversations: unknown[] }).conversations.length > 0
+          ? rawRecentChats
+          : null
         const answer = await this.mind.run<Answer>('review', {
           unified_targets: targets,
           ...(workspace ? { workspace_activity: workspace } : {}),
           ...(external ? { external_context: external } : {}),
           ...(wechat ? { wechat_events_pulse: wechat } : {}),
+          ...(recentChats ? { wechat_recent_chats: recentChats } : {}),
           ...(wechatEnabled ? { wechat_archive_enabled: true } : {}),
         })
         this.note('review', answer)

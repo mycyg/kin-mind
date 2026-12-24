@@ -750,7 +750,13 @@ export function apply(ctx: Context, config: Config) {
       return Boolean(archive?.isEnabled() && archive?.hasAuthorizedConversations())
     },
     () => getPendingReviewRuns(),
-    () => ctx.get('kinCalendar')?.retryPendingChanges?.() ?? Promise.resolve())
+    () => ctx.get('kinCalendar')?.retryPendingChanges?.() ?? Promise.resolve(),
+    () => {
+      const archive = ctx.get('kinWechatArchive')
+      return archive?.isEnabled() && archive?.hasAuthorizedConversations()
+        ? (archive.recentChatsSnapshot?.() ?? null)
+        : null
+    })
   ctx.effect(() => () => heartbeat.close(), 'kin heartbeat')
 
   const RHYTHM_PRESETS = {

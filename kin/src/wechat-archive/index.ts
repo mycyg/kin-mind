@@ -71,6 +71,7 @@ export interface WeChatArchiveService {
   ready(): Promise<void>
   reload(): Promise<void>
   pulseSnapshot(): Promise<Record<string, unknown> | null>
+  recentChatsSnapshot?(): Promise<Record<string, unknown> | null>
   query(params: { op: ReadOp } & Record<string, unknown>): Promise<Row>
   issueScopedAccess(ownerId: string, opts?: { recordReceipts?: boolean }): Promise<WeChatAccess>
   prefetchContextMarkdown(query: string): Promise<string>
@@ -351,15 +352,28 @@ export function wechatArchive(host: Host, memory?: Map<string, string>) {
   let pulse: WeChatEventsPulse | null = null
   let pulseInvalidated = false
   let pulseRevision = 0
+  let recentChats: Record<string, unknown> | null = null
+  let recentChatsCached = false
+  let recentChatsRevision = -1
+  let recentChatsGeneration = 0
+  let recentChatsPending: Promise<Record<string, unknown> | null> | undefined
   let lastSync = 0
   let syncing: Promise<Row> | undefined
   let lastKey: string | undefined
   const listeners = new Set<() => void>()
   const notify = () => { for (const listener of listeners) listener() }
+  const clearRecentChats = () => {
+    recentChats = null
+    recentChatsCached = false
+    recentChatsRevision = -1
+    recentChatsGeneration++
+    recentChatsPending = undefined
+  }
   const clearPulse = () => {
     pulse = null
     pulseInvalidated = true
     pulseRevision++
+    clearRecentChats()
     syncing = undefined
     lastSync = 0
     server?.revokeAll()
@@ -581,6 +595,41 @@ export function wechatArchive(host: Host, memory?: Map<string, string>) {
         return null
       }
     },
+    async recentChatsSnapshot() {
+      try {
+        await gate.ready()
+        if (!config.enabled || !authorized) return null
+        const auth = await authorization()
+        if (auth.revision !== pulseRevision || !config.enabled || !authorized) return null
+        if (recentChatsCached && recentChatsRevision === auth.revision) return recentChats
+        if (recentChatsPending) return await recentChatsPending
+        const generation = recentChatsGeneration
+        const fetchTask = (async () => {
+          const res = await rpc('query', { op: 'recent_chats', limit: 6 }, auth)
+          if (auth.revision !== pulseRevision || generation !== recentChatsGeneration || !config.enabled || !authorized) {
+            return null
+          }
+          const raw = res?.recent_chats
+          const value = raw && typeof raw === 'object' && !Array.isArray(raw)
+            && Array.isArray((raw as Row).conversations) && (raw as Row).conversations.length
+            ? raw as Record<string, unknown>
+            : null
+          recentChats = value
+          recentChatsCached = true
+          recentChatsRevision = auth.revision
+          return value
+        })()
+        recentChatsPending = fetchTask
+        try {
+          return await fetchTask
+        } finally {
+          if (recentChatsPending === fetchTask) recentChatsPending = undefined
+        }
+      } catch (error) {
+        host.log('wechat recent_chats: ' + diagnostic(error, lastKey))
+        return null
+      }
+    },
     query,
     async issueScopedAccess(owner, opts) {
       const { revision } = await authorization()
@@ -623,6 +672,7 @@ export function wechatArchive(host: Host, memory?: Map<string, string>) {
       ensure(auth.revision)
       await status()
       await verify(auth.revision)
+      clearRecentChats()
       if (config.enabled && authorized) pulse = report.pulse ?? null
       return report
     }).finally(() => { if (syncing === running) syncing = undefined })

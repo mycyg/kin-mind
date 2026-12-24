@@ -81,6 +81,7 @@ REGISTRY = {
     "Something the model was shown has been deleted": ("runtime", "shown-deleted", "block"),
     "Referenced interaction changed during evaluation": ("runtime", "cited-evidence-changed", "reuse"),
     "Recent interaction source needs review": ("runtime", "reference-needs-review", "reuse"),
+    "Recipient dialogue source needs review": ("runtime", "reference-needs-review", "reuse"),
     "Referenced graph identity changed during evaluation": ("runtime", "graph-node-changed", "reuse"),
     "Event identity evidence changed during preparation": ("runtime", "context-changed-in-preparation", "reuse"),
     "Topic candidate evidence changed during preparation": ("runtime", "context-changed-in-preparation", "reuse"),

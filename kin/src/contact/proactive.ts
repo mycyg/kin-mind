@@ -514,7 +514,36 @@ export class Reaching {
       try {
         const due = await this.host.mind.call('review-due', scope)
         if (due.action !== true) continue
-        const answer = await this.host.mind.run<Answer>('review', { ...scope, unified_targets: await this.reviewTargets() })
+        const external = await Promise.resolve()
+          .then(() => this.host.ctx?.get?.('kinMcpBridges')?.backgroundSnapshot?.() ?? null)
+          .catch(() => null)
+        const rawArchive = this.host.ctx?.get?.('kinWechatArchive')
+        const archive = rawArchive?.isEnabled?.() ? rawArchive : undefined
+        const wechat = archive
+          ? await Promise.resolve().then(() => archive.pulseSnapshot?.() ?? null).catch(() => null)
+          : null
+        const wechatAuthorized = Boolean(archive?.hasAuthorizedConversations?.())
+        const rawRecentChats = wechatAuthorized
+          ? await Promise.resolve().then(() => archive?.recentChatsSnapshot?.() ?? null).catch(() => null)
+          : null
+        const unifiedTargets = await this.reviewTargets()
+        const archiveStillActive = Boolean(
+          archive && archive === this.host.ctx?.get?.('kinWechatArchive') && archive.isEnabled?.(),
+        )
+        const wechatEnabled = Boolean(archiveStillActive && archive?.hasAuthorizedConversations?.())
+        const recentChats = wechatEnabled && rawRecentChats
+          && Array.isArray((rawRecentChats as { conversations?: unknown[] }).conversations)
+          && (rawRecentChats as { conversations: unknown[] }).conversations.length > 0
+          ? rawRecentChats
+          : null
+        const answer = await this.host.mind.run<Answer>('review', {
+          ...scope,
+          unified_targets: unifiedTargets,
+          ...(external ? { external_context: external } : {}),
+          ...(archiveStillActive && wechat ? { wechat_events_pulse: wechat } : {}),
+          ...(recentChats ? { wechat_recent_chats: recentChats } : {}),
+          ...(wechatEnabled ? { wechat_archive_enabled: true } : {}),
+        })
         const changes = answer.state === 'complete' ? answer.result?.calendar_changes : undefined
         if (Array.isArray(changes) && changes.length) {
           const eventId = answer.result?.event_id ?? answer.id ?? `review:${entry.id}:${new Date().toISOString()}`

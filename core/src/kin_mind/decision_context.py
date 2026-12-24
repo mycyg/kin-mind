@@ -17,6 +17,71 @@ PLAN_STATE_MEANINGS = {
 }
 
 
+def _owners_recent_dialogue(mind, existing_recent):
+    """Compact recent turns from configured owners and active groups missing from `recent_dialogue`."""
+    from .companions import is_group, owner_ids
+    from .dialogue import recent_dialogue
+
+    seen_sources = {
+        t["source_id"] for t in existing_recent
+        if isinstance(t, dict) and isinstance(t.get("source_id"), str) and t["source_id"]
+    }
+    seen_ids = {
+        t["id"] for t in existing_recent
+        if isinstance(t, dict) and isinstance(t.get("id"), str) and t["id"]
+    }
+    groups = []
+    with mind.engine.db.connect() as conn:
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mind_runtime_events'").fetchone():
+            rows = conn.execute(
+                """SELECT json_extract(data,'$.recipient_person_id') AS rid
+                   FROM mind_runtime_events
+                   WHERE scope=?
+                     AND kind IN ('owner-message','assistant-message','delivery')
+                     AND json_extract(data,'$.recipient_person_id') LIKE 'group:%'
+                   GROUP BY rid
+                   ORDER BY MAX(julianday(occurred_at)) DESC, MAX(seq) DESC
+                   LIMIT 2""",
+                (mind.scope.key(),),
+            ).fetchall()
+            groups = [row[0] for row in rows if is_group(row[0])]
+    targets = list(dict.fromkeys([*owner_ids(mind), *groups]))
+    entries = []
+    for target in targets:
+        remaining = 8 - len(entries)
+        if remaining <= 0:
+            break
+        turns = recent_dialogue(mind, exchanges=3, recipient=target)[-3:]
+        missing = []
+        for turn in turns:
+            sid = turn.get("source_id")
+            eid = turn.get("id")
+            if (sid and sid in seen_sources) or (eid and eid in seen_ids):
+                continue
+            text = str(turn.get("text") or "")
+            if not text.strip():
+                continue
+            missing.append((turn, {
+                k: v for k, v in {
+                    "role": turn.get("role"),
+                    "text": text[:260],
+                    "occurred_at": turn.get("occurred_at"),
+                    "speaker_person_id": turn.get("speaker_person_id"),
+                    "recipient_person_id": turn.get("recipient_person_id") or target,
+                    "channel": turn.get("channel"),
+                    "source_id": sid,
+                }.items() if v is not None
+            }))
+        for turn, compact in missing[-remaining:]:
+            if turn.get("source_id"):
+                seen_sources.add(turn["source_id"])
+            if turn.get("id"):
+                seen_ids.add(turn["id"])
+            entries.append(compact)
+    entries.sort(key=lambda item: (item.get("occurred_at") or "", item.get("source_id") or ""))
+    return entries
+
+
 def execution_brief(mind, *, question, evidence_ids, plan=None, step=None, shown=None, since=None):
     """What an executor is given. `shown`, a list, receives every source the brief names -- its
     evidence at the versions read, the dialogue, earlier results and histories by id, the plan's
@@ -49,12 +114,15 @@ def execution_brief(mind, *, question, evidence_ids, plan=None, step=None, shown
             except (Missing, Conflict):
                 gaps.append({"id": identifier, "reason": "source-needs-review"})
     previous = Explorations(mind).recent(4)
+    recent = recent_dialogue(mind)
+    owners_recent = _owners_recent_dialogue(mind, recent)
     brief = {"question": question, "goal": plan.get("goal") if plan else question,
             "energy_context": current_energy,
             "motivation": plan.get("motivation") if plan else None,
             "completion": step.get("completion") if step else None,
             "known_evidence": evidence, "missing_or_uncertain": gaps,
-            "recent_dialogue": recent_dialogue(mind),
+            "recent_dialogue": recent,
+            **({"owners_recent_dialogue": owners_recent} if owners_recent else {}),
             "previous_explorations": [{k: v for k, v in e.items() if k in {"id", "state", "result", "created_at"} or (plan and step and k == "source_id")} for e in previous],
             "work_history": memory.history("work", query=question, limit=4),
             "share_history": memory.history("share", query=question, limit=4),
@@ -65,7 +133,8 @@ def execution_brief(mind, *, question, evidence_ids, plan=None, step=None, shown
         # An earlier exploration is shown by its result: the source that result was stored as. The
         # plan's goal and motivation and the step's goal and completion are Kin's words, written
         # from the plan's own evidence: shown by it (CL6-MM-03).
-        named = [brief["recent_dialogue"], brief["work_history"], brief["share_history"], brief["procedure_candidates"],
+        named = [brief["recent_dialogue"], *([brief["owners_recent_dialogue"]] if "owners_recent_dialogue" in brief else []),
+                 brief["work_history"], brief["share_history"], brief["procedure_candidates"],
                  [{"source_id": e["source_id"]} for e in previous if isinstance(e.get("source_id"), str)],
                  (plan or {}).get("evidence") or []]
         unique = {tuple(sorted(ref.items())): ref for ref in [*shown, *read, *sources_named(named)]}

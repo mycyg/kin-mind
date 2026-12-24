@@ -197,6 +197,7 @@ def _dispatch(config, action, request):
     mind.workspace_activity = request.get("workspace_activity") if isinstance(request.get("workspace_activity"), dict) else None
     mind.external_context = request.get("external_context") if isinstance(request.get("external_context"), dict) else None
     mind.wechat_events_pulse = request.get("wechat_events_pulse") if isinstance(request.get("wechat_events_pulse"), dict) else None
+    mind.wechat_recent_chats = request.get("wechat_recent_chats") if isinstance(request.get("wechat_recent_chats"), dict) else None
     workspace_roots = list(
         (mind.workspace_activity or {}).get("roots")
         or request.get("workspace_roots")
@@ -374,9 +375,21 @@ def _dispatch(config, action, request):
     if observation_file and Path(observation_file).exists():
         session_context = json.loads(Path(observation_file).read_text())
     from .dsh_executor import exploration_capabilities
+    has_wechat_recent = bool(
+        isinstance(mind.wechat_recent_chats, dict)
+        and isinstance(mind.wechat_recent_chats.get("conversations"), list)
+        and any(
+            isinstance(c, dict)
+            and c.get("tier") in {"query", "memory"}
+            and isinstance(c.get("conv_id"), str)
+            and c["conv_id"].strip()
+            and not re.search(r"wxid_|@chatroom", c["conv_id"], flags=re.IGNORECASE)
+            for c in mind.wechat_recent_chats["conversations"]
+        )
+    )
     jobs = Appraisals(mind, exploration_capabilities=exploration_capabilities(
         config, workspace_roots=workspace_roots, workspace_writable=workspace_writable,
-        wechat_archive_enabled=bool(request.get("wechat_archive_enabled") or mind.wechat_events_pulse),
+        wechat_archive_enabled=bool(request.get("wechat_archive_enabled") or mind.wechat_events_pulse or has_wechat_recent),
     ),
                       session_context=session_context)
     explorer = Explorations(mind)
@@ -1273,7 +1286,7 @@ def _dispatch(config, action, request):
         from .exploration_decision_archive import auto as archive_decisions
         archive_decisions(mind)
         review_computer_ok = None
-        if any(k in request for k in ("workspace_activity", "wechat_archive_enabled", "wechat_events_pulse", "computer_available")):
+        if any(k in request for k in ("workspace_activity", "wechat_archive_enabled", "wechat_events_pulse", "wechat_recent_chats", "computer_available")):
             ws = request.get("workspace_activity")
             pulse = request.get("wechat_events_pulse")
             review_computer_ok = bool(
@@ -1281,6 +1294,7 @@ def _dispatch(config, action, request):
                 or (isinstance(ws, dict) and ws.get("roots"))
                 or request.get("wechat_archive_enabled")
                 or (isinstance(pulse, dict) and pulse.get("active_events"))
+                or has_wechat_recent
             )
         if cadence.status(computer_available=review_computer_ok)["state"] == "ready":
             wake = Path(config["exploration_stop_file"]).parent / "mind-exploration-request.json"
@@ -1328,13 +1342,14 @@ def _dispatch(config, action, request):
         return DailyReview(mind).run(provider, config["agent_version"])
     if action == "prepare-exploration":
         prep_computer_ok = request.get("computer_available")
-        if prep_computer_ok is None and any(k in request for k in ("workspace_roots", "wechat_archive_enabled", "wechat_events_pulse")):
+        if prep_computer_ok is None and any(k in request for k in ("workspace_roots", "wechat_archive_enabled", "wechat_events_pulse", "wechat_recent_chats")):
             ws_roots = [str(r) for r in (request.get("workspace_roots") or ()) if str(r).strip()]
             pulse = request.get("wechat_events_pulse")
             prep_computer_ok = bool(
                 ws_roots
                 or request.get("wechat_archive_enabled")
                 or (isinstance(pulse, dict) and pulse.get("active_events"))
+                or has_wechat_recent
             )
         reservation = cadence.reserve(config["agent_version"], computer_available=prep_computer_ok)
         if reservation["state"] != "ready":
@@ -1386,9 +1401,11 @@ def _dispatch(config, action, request):
             workspace_roots=workspace_roots,
             workspace_activity=mind.workspace_activity,
             workspace_writable=workspace_writable,
-            wechat_archive_enabled=bool(request.get("wechat_archive_enabled")),
+            wechat_archive_enabled=bool(request.get("wechat_archive_enabled") or has_wechat_recent),
             wechat_archive_dir=config.get("wechat_archive_dir") or config.get("data_dir"),
             **({"wechat_events_pulse": mind.wechat_events_pulse} if mind.wechat_events_pulse else {}),
+            **({"wechat_recent_chats": mind.wechat_recent_chats} if mind.wechat_recent_chats else {}),
+            **({"external_context": mind.external_context} if mind.external_context else {}),
         )
     if action == "contact-gate":
         return mind.observe_contact_gate(request)

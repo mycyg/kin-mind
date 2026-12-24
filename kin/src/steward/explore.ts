@@ -108,11 +108,27 @@ export function exploring(host: Host, run: Helpers, skillsDir?: string): Outing 
     const watchCfg = readWatchConfig()
     const workspaceActivity = scanWorkspaceActivity(watchCfg, { blockedDirs: [canonicalPath(host.config.dataDir)] })
     const archive = host.ctx.get?.('kinWechatArchive')
-    const wechat = await archive?.pulseSnapshot()
-    const archiveActive = archive === host.ctx.get?.('kinWechatArchive') && archive?.isEnabled()
+    const wechat = await Promise.resolve().then(() => archive?.pulseSnapshot?.() ?? null).catch(() => null)
+    const archiveActiveBefore = Boolean(archive && archive === host.ctx.get?.('kinWechatArchive') && archive.isEnabled())
+    const wechatArchiveEnabledBefore = Boolean(archiveActiveBefore && archive?.hasAuthorizedConversations())
+    const rawRecentChats = wechatArchiveEnabledBefore
+      ? await Promise.resolve().then(() => archive?.recentChatsSnapshot?.() ?? null).catch(() => null)
+      : null
+    const external = await Promise.resolve()
+      .then(() => host.ctx.get?.('kinMcpBridges')?.backgroundSnapshot?.() ?? null)
+      .catch(() => null)
+    const archiveActive = Boolean(archive && archive === host.ctx.get?.('kinWechatArchive') && archive.isEnabled())
     const wechatArchiveEnabled = Boolean(archiveActive && archive?.hasAuthorizedConversations())
+    const recentChats = wechatArchiveEnabled && rawRecentChats
+      && Array.isArray((rawRecentChats as { conversations?: unknown[] }).conversations)
+      && (rawRecentChats as { conversations: unknown[] }).conversations.length > 0
+      ? rawRecentChats
+      : null
     const computerAvailable = Boolean(
-      workspaceActivity?.roots.length || wechatArchiveEnabled || (wechat && archiveActive && (wechat as { active_events?: unknown[] }).active_events?.length),
+      workspaceActivity?.roots.length
+      || wechatArchiveEnabled
+      || (wechat && archiveActive && (wechat as { active_events?: unknown[] }).active_events?.length)
+      || Boolean(recentChats && wechatArchiveEnabled && (recentChats as { conversations?: unknown[] }).conversations?.length),
     )
     // Nothing ready to explore after all (a wake can outlive the question it was for): an idle minute.
     const context = await host.mind.run('prepare-exploration', { computer_available: computerAvailable })
@@ -129,7 +145,9 @@ export function exploring(host: Host, run: Helpers, skillsDir?: string): Outing 
       }
       const result = await host.mind.run('explore', {
         ...(wechat && archiveActive ? { wechat_events_pulse: wechat } : {}),
+        ...(recentChats && wechatArchiveEnabled ? { wechat_recent_chats: recentChats } : {}),
         ...(wechatArchiveEnabled ? { wechat_archive_enabled: true } : {}),
+        ...(external ? { external_context: external } : {}),
         brief: context.brief, desire_id: context.desire.id, budget_seconds: budgetSeconds,
         ...(workspaceActivity?.roots.length ? {
           workspace_roots: workspaceActivity.roots,

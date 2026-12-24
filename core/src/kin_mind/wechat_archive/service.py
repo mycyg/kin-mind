@@ -22,6 +22,7 @@ from .events import (
     WeChatVectorIndex,
     build_episodes_for_conversation,
     build_pulse,
+    build_recent_chats,
     consolidate_events,
     eventize_pending_episodes,
     get_event_detail,
@@ -751,7 +752,8 @@ def _lookup(store, data_dir, request, options, start, end, limit, *, engine=None
 def query(data_dir, request, *, engine=None):
     directory = Path(data_dir)
     if not (directory / "wechat-archive.sqlite3").is_file():
-        empty = {"pulse": {"pulse": None}, "list": {"conversations": []}, "events": {"events": []},
+        empty = {"pulse": {"pulse": None}, "recent_chats": {"recent_chats": None},
+                 "list": {"conversations": []}, "events": {"events": []},
                  "file_context": {"events": [], "matches": []}, "event_detail": {"event": None},
                  "search": {"hits": [], "history_scanned": False},
                  "thread": {"messages": [], "conv_id": request.get("conv_id"), "history_scanned": False}}
@@ -765,6 +767,8 @@ def query(data_dir, request, *, engine=None):
     if request.get("record_observation") is True:
         with _archive_lock(directory, shared=True, engine=engine):
             result = _query(store, directory, request, engine)
+            if request.get("op") == "recent_chats" and not result.get("recent_chats"):
+                return {**result, "source_ids": [], "observations": []}
             scope = Scope.model_validate(_options(request.get("config"))["_scope"])
             receipt = _observe(engine, scope, result, session=request.get("run_id") or "host")
             return {**result, **receipt}
@@ -777,11 +781,27 @@ def query(data_dir, request, *, engine=None):
 def _query(store, data_dir, request, engine):
     options = _options(request.get("config"))
     op = request["op"]
-    limit = max(0, int(request.get("limit", {"thread": 40, "search": 30, "pulse": 6}.get(op, 20))))
+    limit = max(0, int(request.get("limit", {"thread": 40, "search": 30, "pulse": 6, "recent_chats": 6}.get(op, 20))))
     conv = request.get("conv_id")
     start, end = _bound(request.get("start"), options), _bound(request.get("end"), options, end=True)
     if op == "pulse":
         result = {"pulse": build_pulse(store, max_events=limit)}
+    elif op == "recent_chats":
+        capped = min(12, limit)
+        owners = ()
+        if engine is not None:
+            try:
+                from kin_mind.companions import owner_ids as resolve_owner_ids
+                raw_scope = options.get("_scope")
+                scope_obj = (
+                    raw_scope
+                    if raw_scope is None or isinstance(raw_scope, (str, Scope))
+                    else Scope.model_validate(raw_scope)
+                )
+                owners = tuple(resolve_owner_ids(engine, scope=scope_obj))
+            except Exception:
+                owners = ()
+        result = {"recent_chats": build_recent_chats(store, max_chats=capped, owner_ids=owners)}
     elif op == "list":
         rows = store.list_conversations(include_off=request.get("include_off") is True)
         result = {"conversations": [_conversation(c) for c in rows]}
@@ -941,7 +961,8 @@ def _observe(engine, scope, result, *, session, store=None, active_events_only=F
                         seen_messages.add((cid, mid))
             children = {k: v for k, v in item.items() if isinstance(v, (list, dict))
                         and k in {"messages", "hits", "matches", "events", "conversations", "active_events",
-                                  "file", "context", "pulse", "event", "results", "items", "observations", "result"}}
+                                  "file", "context", "pulse", "recent_chats", "event", "results", "items",
+                                  "observations", "result"}}
             if children:
                 for child in children.values():
                     collect(child, keys)
