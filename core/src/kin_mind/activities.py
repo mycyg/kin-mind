@@ -5,8 +5,11 @@ imagining, never a finding or evidence for events in the world.
 """
 from __future__ import annotations
 
+import ipaddress
 import json
+import re
 from contextlib import nullcontext
+from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
 
 from eventmem.core.db import Conflict, Missing, dumps
 
@@ -235,3 +238,350 @@ def context_item(entry):
             "basis": entry["basis"], "facts": facts, "read_depth": entry["detail"],
             **({"checkpoint_dependency": entry["checkpoint_dependency"]} if entry.get("checkpoint_dependency") else {}),
             **{key: entry[key] for key in ("source_ids", "record_ids", "dependencies", "activity_dependency", "historical")}}
+
+
+_TRAILING_PUNCT = ".,;:'\"<>。，、；：！？）》】」』”’"
+_CLOSING_PAIRS = {")": "(", "]": "[", "}": "{"}
+_DISALLOWED_HOST_SUFFIXES = (".localhost", ".local", ".internal", ".localdomain", ".home.arpa")
+_DISALLOWED_ASSET_SUFFIXES = (".js", ".mjs", ".cjs", ".css", ".json", ".map", ".xml")
+_YOUTUBE_OEMBED_HOSTS = frozenset({"youtube.com", "www.youtube.com", "m.youtube.com"})
+_JINA_PROXY_HOST = "r.jina.ai"
+_JINA_ENCODED_SCHEME = re.compile(r"^https?%3a%2f%2f", re.IGNORECASE)
+_JINA_DOUBLE_PCT = re.compile(r"%25([0-9A-Fa-f]{2})")
+_DNS_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_DNS_TLD = re.compile(r"^(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})$")
+
+
+def _strip_trailing_punctuation(url: str) -> str:
+    while url:
+        last = url[-1]
+        if last in _TRAILING_PUNCT:
+            url = url[:-1]
+            continue
+        opener = _CLOSING_PAIRS.get(last)
+        if opener and url.count(last) > url.count(opener):
+            url = url[:-1]
+            continue
+        break
+    return url
+
+
+def _valid_public_host(host: str) -> bool:
+    if not host or "%" in host:
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        return not (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_unspecified
+            or ip.is_reserved
+            or ip.is_multicast
+            or not ip.is_global
+        )
+    cleaned = host[:-1] if host.endswith(".") else host
+    if not cleaned or len(cleaned) > 253 or "." not in cleaned:
+        return False
+    try:
+        ascii_host = cleaned.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return False
+    if ascii_host == "localhost" or ascii_host.endswith(_DISALLOWED_HOST_SUFFIXES):
+        return False
+    labels = ascii_host.split(".")
+    if len(labels) < 2 or not all(_DNS_LABEL.fullmatch(label) for label in labels):
+        return False
+    return bool(_DNS_TLD.fullmatch(labels[-1]))
+
+
+def clean_shareable_url(raw: str) -> str | None:
+    """Sanitize a candidate exploration citation into a public http(s) URL, or None."""
+    if not isinstance(raw, str):
+        return None
+    from .erasure import ERASED
+
+    if ERASED in raw:
+        return None
+    url = _strip_trailing_punctuation(raw.strip())
+    if not url or len(url) > 2048:
+        return None
+    for _ in range(5):
+        if not url or len(url) > 2048:
+            return None
+        if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url):
+            return None
+        if ERASED in url or ERASED in unquote(url):
+            return None
+        try:
+            parsed = urlsplit(url)
+        except ValueError:
+            return None
+        scheme = parsed.scheme.lower()
+        if scheme not in ("http", "https"):
+            return None
+        if (
+            not parsed.netloc
+            or "@" in parsed.netloc
+            or "\\" in parsed.netloc
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            return None
+        try:
+            port = parsed.port
+        except ValueError:
+            return None
+        if port == 0:
+            return None
+        host = parsed.hostname
+        if not host:
+            return None
+        host_clean = host[:-1] if host.endswith(".") else host
+        if host_clean == _JINA_PROXY_HOST:
+            remainder = parsed.path.lstrip("/")
+            if parsed.query:
+                remainder = f"{remainder}?{parsed.query}"
+            if parsed.fragment:
+                remainder = f"{remainder}#{parsed.fragment}"
+            if _JINA_ENCODED_SCHEME.match(remainder):
+                remainder = unquote(remainder)
+            else:
+                remainder = _JINA_DOUBLE_PCT.sub(r"%\1", remainder)
+            url = _strip_trailing_punctuation(remainder.strip())
+            continue
+        path_lower = unquote(parsed.path).rstrip("/").lower()
+        if host_clean in _YOUTUBE_OEMBED_HOSTS and path_lower == "/oembed":
+            targets = parse_qs(parsed.query, keep_blank_values=False).get("url")
+            if not targets or not targets[0].strip():
+                return None
+            url = _strip_trailing_punctuation(targets[0].strip())
+            continue
+        if not _valid_public_host(host):
+            return None
+        if path_lower.endswith(_DISALLOWED_ASSET_SUFFIXES) or path_lower == "/oembed" or path_lower.endswith("/oembed"):
+            return None
+        host_part = f"[{host_clean}]" if ":" in host_clean else host_clean
+        default_port = 80 if scheme == "http" else 443
+        netloc = f"{host_part}:{port}" if port is not None and port != default_port else host_part
+        return urlunsplit((scheme, netloc, parsed.path, parsed.query, parsed.fragment))
+    return None
+
+
+def _normalize_id_list(values) -> list[str]:
+    if not isinstance(values, (list, tuple)):
+        return []
+    return list(dict.fromkeys(v.strip() for v in values if isinstance(v, str) and v.strip()))
+
+
+def _dedup_url_key(cleaned: str) -> str:
+    parsed = urlsplit(cleaned)
+    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path or "/", parsed.query, parsed.fragment))
+
+
+def _exploration_topic(run_data: dict | None, result: dict, erased_marker: str, unnamed_mark: str) -> str:
+    if isinstance(run_data, dict) and not run_data.get(unnamed_mark):
+        brief = run_data.get("selected_brief")
+        if isinstance(brief, str):
+            brief = " ".join(brief.split()).strip()
+            if brief and erased_marker not in brief:
+                return brief[:200]
+    topic = result.get("topic")
+    if isinstance(topic, str):
+        topic = " ".join(topic.split()).strip()
+        if topic and erased_marker not in topic:
+            return topic[:200]
+    tags = result.get("topic_tags")
+    if isinstance(tags, list):
+        clean_tags = [
+            " ".join(tag.split()).strip()
+            for tag in tags
+            if isinstance(tag, str) and tag.strip() and erased_marker not in tag
+        ]
+        if clean_tags:
+            return "、".join(clean_tags[:4])[:200]
+    return ""
+
+
+def exploration_links(mind, *, exploration_ids=None, source_ids=None, limit=24, conn=None):
+    """Extract sanitized public web URLs from live, non-deleted exploration report blobs.
+
+    Reads report JSON from source blobs (never `sources.metadata`) and never exposes `receipt`.
+    """
+    from .companion_view import ACTIVE_VIEW
+    from .erasure import ERASED, UNNAMED_MARK, tombstoned
+
+    exp_ids = _normalize_id_list(exploration_ids)
+    src_ids = _normalize_id_list(source_ids)
+    if not exp_ids and not src_ids:
+        return {"links": [], "source_ids": []}
+    if isinstance(limit, bool) or limit is None:
+        cap = 24
+    else:
+        try:
+            cap = int(limit)
+        except (TypeError, ValueError):
+            cap = 24
+    cap = max(1, min(50, cap))
+
+    scope_key = mind.scope.key()
+    view = ACTIVE_VIEW.get()
+    resolved_rows = []
+    seen_source_ids: set[str] = set()
+
+    with _connection(mind, conn) as connection:
+        has_runs = bool(connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='mind_explorations'"
+        ).fetchone())
+        has_tombstones = bool(connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tombstones'"
+        ).fetchone())
+
+        def _load_run(eid: str) -> dict | None:
+            if not has_runs or not eid:
+                return None
+            run = connection.execute(
+                "SELECT data FROM mind_explorations WHERE scope=? AND id=?",
+                (scope_key, eid),
+            ).fetchone()
+            if not run:
+                return None
+            try:
+                parsed = json.loads(run[0])
+            except (TypeError, ValueError):
+                return None
+            return parsed if isinstance(parsed, dict) else None
+
+        def _live_source_by_id(sid: str):
+            return connection.execute(
+                "SELECT id,source_key,occurred_at,blob FROM sources "
+                "WHERE scope=? AND namespace=? AND id=? AND deleted=0",
+                (scope_key, KINDS["exploration"], sid),
+            ).fetchone()
+
+        def _live_source_by_key(eid: str):
+            return connection.execute(
+                "SELECT id,source_key,occurred_at,blob FROM sources "
+                "WHERE scope=? AND namespace=? AND deleted=0 AND source_key=? "
+                "ORDER BY received_at DESC,rowid DESC LIMIT 1",
+                (scope_key, KINDS["exploration"], eid),
+            ).fetchone()
+
+        def _add_row(row, run_data: dict | None, exploration_id: str):
+            if not row:
+                return
+            sid = row["id"]
+            if sid in seen_source_ids:
+                return
+            root = connection.execute(
+                "SELECT r.id FROM records r JOIN evidence e ON e.record_id=r.id "
+                "WHERE e.source_id=? AND r.scope=? AND r.deleted=0 AND r.parent_id IS NULL "
+                "ORDER BY r.rowid LIMIT 1",
+                (sid, scope_key),
+            ).fetchone()
+            if not root:
+                return
+            if has_tombstones and tombstoned(connection, [sid, root["id"]]):
+                return
+            if view is not None and view.visible_id(sid, connection) is False:
+                return
+            seen_source_ids.add(sid)
+            resolved_rows.append((row, run_data, exploration_id))
+
+        for eid in exp_ids:
+            run_data = _load_run(eid)
+            pointer = run_data.get("source_id") if isinstance(run_data, dict) else None
+            if isinstance(pointer, str) and pointer:
+                row = _live_source_by_id(pointer)
+            else:
+                row = _live_source_by_key(eid)
+            if not row:
+                continue
+            resolved_eid = row["source_key"] or eid
+            if run_data is None and resolved_eid != eid:
+                run_data = _load_run(resolved_eid)
+            if isinstance(run_data, dict) and run_data.get("source_id") not in (None, row["id"]):
+                run_data = None
+            _add_row(row, run_data, resolved_eid)
+
+        for sid in src_ids:
+            row = _live_source_by_id(sid)
+            if not row:
+                continue
+            resolved_eid = row["source_key"]
+            run_data = _load_run(resolved_eid)
+            if isinstance(run_data, dict) and run_data.get("source_id") not in (None, row["id"]):
+                run_data = None
+            _add_row(row, run_data, resolved_eid)
+
+    links = []
+    seen_urls: set[str] = set()
+    contributing_sources: list[str] = []
+    contributing_seen: set[str] = set()
+
+    for row, run_data, exploration_id in resolved_rows:
+        if len(links) >= cap:
+            break
+        blob = row["blob"]
+        if not blob:
+            continue
+        try:
+            raw_text = (mind.engine.db.blobs / blob).read_text()
+            report = json.loads(raw_text)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(report, dict):
+            continue
+        result = report.get("result")
+        if not isinstance(result, dict):
+            continue
+        sources = result.get("sources")
+        if not isinstance(sources, list):
+            continue
+        topic = _exploration_topic(run_data, result, ERASED, UNNAMED_MARK)
+        sid = row["id"]
+        occurred_at = row["occurred_at"]
+        for item in sources:
+            if len(links) >= cap:
+                break
+            if not isinstance(item, dict):
+                continue
+            raw_url = item.get("url")
+            if not isinstance(raw_url, str) or ERASED in raw_url:
+                continue
+            raw_title = item.get("title")
+            if raw_title is not None:
+                if not isinstance(raw_title, str) or ERASED in raw_title:
+                    continue
+                title = " ".join(raw_title.split()).strip()[:200]
+            else:
+                title = ""
+            cleaned = clean_shareable_url(raw_url)
+            if not cleaned:
+                continue
+            dedup = _dedup_url_key(cleaned)
+            if dedup in seen_urls:
+                continue
+            seen_urls.add(dedup)
+            if not title:
+                title = topic or (urlsplit(cleaned).hostname or cleaned)
+            entry = {
+                "url": cleaned,
+                "title": title,
+                "exploration_id": exploration_id,
+                "source_id": sid,
+                "occurred_at": occurred_at,
+            }
+            if topic:
+                entry["topic"] = topic
+            links.append(entry)
+            if sid not in contributing_seen:
+                contributing_seen.add(sid)
+                contributing_sources.append(sid)
+
+    return {"links": links, "source_ids": contributing_sources}

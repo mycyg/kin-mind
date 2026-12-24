@@ -11,8 +11,9 @@ import type { Part } from '../channels/transport.js'
 import type { Answer } from '../heartbeat.js'
 import type { Host } from '../index.js'
 import type { Deliveries, Delivery } from './deliveries.js'
-import { draft, type AttachableFile, type Decision } from './draft.js'
+import { draft, type AttachableFile, type Decision, type ShareableLink } from './draft.js'
 import { isDesktopServableFile, validateSendFile } from './index.js'
+import { cleanShareableUrl, rankShareableLinks, unwrapProxyUrlsInText } from './links.js'
 import { isGroup, nameOf, OWNER, type Group, type People, type Person } from './people.js'
 import { asked, budget, day, hold, quiet, type Activity, type Hold, type Rules } from './rules.js'
 import { fileOf, type Conversations } from './conversations.js'
@@ -237,6 +238,7 @@ export class Reaching {
       const candidates = place ? await this.collectAttachableFiles(target.id, place, attempt) : new Map<string, CandidateFile>()
       const offeredFiles = [...candidates.values()].map((entry) => entry.file)
       const offeredSourceIds = [...new Set([...candidates.values()].flatMap((entry) => entry.sourceIds))]
+      const { links: offeredLinks, sourceIds: offeredLinkSourceIds, byUrl: linkSourcesByUrl } = await this.collectShareableLinks(target.id, place, attempt)
 
       let decision: Decision, shown: string[]
       try {
@@ -245,6 +247,7 @@ export class Reaching {
           scope: { channel: place?.channel ?? 'app', recipient_person_id: target.id, conversation_key: place?.key ?? 'app' },
           wishes: offered(attempt), unknown: attempt.unconfirmed,
           ...(offeredFiles.length ? { files: offeredFiles } : {}),
+          ...(offeredLinks.length ? { links: offeredLinks } : {}),
         }))
       } catch (error) {
         this.failed(target.id)
@@ -252,6 +255,7 @@ export class Reaching {
       }
       this.note(target.id, { failures: undefined })
       if (decision.action === 'send') {
+        decision.bubbles = decision.bubbles.map(unwrapProxyUrlsInText)
         const today = day(this.rules(), new Date())
         const priors = this.deliveries.list().filter(row => row.kind === 'contact' && row.recipient === target.id
           && (row.acceptedAt ?? row.at) > epoch
@@ -281,7 +285,7 @@ export class Reaching {
       const chosen = decision.desire_ids ? { desire_ids: decision.desire_ids } : {}
       const text = decision.bubbles.join('\n\n')
       const checked = await call('check', { attempt_id: attempt.id, owner_epoch: epoch, ...chosen, ...(text ? { text } : {}) })
-      read = { shown_ids: [...new Set([...shown, ...offeredSourceIds])] }
+      read = { shown_ids: [...new Set([...shown, ...offeredSourceIds, ...offeredLinkSourceIds])] }
       if (checked.reason === 'desire-not-offered') {
         return cancel('draft-failed', { ...read, failure: { category: 'model-output', stage: 'contact-draft-output', code: 'contact-draft-unknown-desire', retry_condition: 'deepseek-decision' } })
       }
@@ -339,6 +343,11 @@ export class Reaching {
       const chosenFiles: Array<{ part: Part; sourceIds: string[] }> = []
       const chosenPathSet = new Set<string>()
       const attachmentSources = new Set<string>()
+      for (const [url, sids] of linkSourcesByUrl) {
+        if (text.includes(url)) {
+          for (const sid of sids) attachmentSources.add(sid)
+        }
+      }
       const attachFile = async (rawPath: string, sourceIds: string[], label?: string) => {
         if (sourceIds.length && this.deliveries.erased(sourceIds)) return
         try {
@@ -475,7 +484,7 @@ export class Reaching {
     const delivery = this.deliveries.open({
       id: `chime:${place.key}:${stillPresent.at(-1)!.id}`, kind: 'chime', key: place.key, recipient: group.id,
       transport: place.channel, to: place.address, parts: [
-        ...decision.bubbles.map((bubble) => ({ text: bubble })),
+        ...decision.bubbles.map((bubble) => ({ text: unwrapProxyUrlsInText(bubble) })),
         ...(pickedSticker && stickerFile ? [{ file: stickerFile, kind: 'image' as const, stickerId: pickedSticker.id, label: pickedSticker.description }] : []),
       ],
     })
@@ -628,6 +637,124 @@ export class Reaching {
       }
     }
     return found
+  }
+
+  private async collectShareableLinks(
+    recipientId: string,
+    place: Place | undefined,
+    attempt: { desires?: Record<string, unknown>[]; desire?: Record<string, unknown> },
+  ): Promise<{ links: ShareableLink[]; sourceIds: string[]; byUrl: Map<string, string[]> }> {
+    const empty = { links: [] as ShareableLink[], sourceIds: [] as string[], byUrl: new Map<string, string[]>() }
+    const wishes = (attempt.desires ?? [attempt.desire]).filter((w): w is Record<string, unknown> => Boolean(w && typeof w === 'object'))
+    if (!wishes.length) return empty
+    const explorationIds = new Set<string>()
+    const sourceIds = new Set<string>()
+    const addSourceId = (value: unknown) => {
+      if (typeof value !== 'string') return
+      const id = value.trim()
+      if (!id || this.deliveries?.erased?.([id])) return
+      sourceIds.add(id)
+    }
+    const addExplorationId = (value: unknown) => {
+      if (typeof value !== 'string') return
+      const id = value.trim()
+      if (id) explorationIds.add(id)
+    }
+    for (const wish of wishes) {
+      addExplorationId(wish.exploration_id)
+      const activityRef = wish.activity_ref
+      if (activityRef && typeof activityRef === 'object' && !Array.isArray(activityRef)) {
+        const ref = activityRef as Record<string, unknown>
+        if (ref.kind === 'exploration') addExplorationId(ref.id)
+        if (!ref.kind || ref.kind === 'exploration') addSourceId(ref.source_id)
+      }
+      if (Array.isArray(wish.evidence)) {
+        for (const ev of wish.evidence) {
+          if (typeof ev === 'string') {
+            addSourceId(ev)
+          } else if (ev && typeof ev === 'object' && !Array.isArray(ev)) {
+            const ref = ev as Record<string, unknown>
+            if (ref.erased === true) continue
+            if (typeof ref.source_id === 'string' && ref.source_id.trim()) {
+              addSourceId(ref.source_id)
+            } else if (ref.namespace === 'kin-exploration') {
+              addExplorationId(ref.source_key)
+            }
+          }
+        }
+      }
+      if (Array.isArray(wish.source_ids)) {
+        for (const sid of wish.source_ids) addSourceId(sid)
+      }
+      if (Array.isArray(wish.evidence_ids)) {
+        for (const sid of wish.evidence_ids) addSourceId(sid)
+      }
+    }
+    if (!explorationIds.size && !sourceIds.size) return empty
+    const res = await this.host.mind.call<{
+      links?: Array<{
+        url?: string
+        title?: string
+        exploration_id?: string
+        source_id?: string
+        topic?: string
+        occurred_at?: string
+      }>
+      source_ids?: string[]
+    }>('exploration-links', {
+      exploration_ids: [...explorationIds],
+      source_ids: [...sourceIds],
+      limit: 24,
+      recipient_person_id: recipientId,
+      conversation_key: place?.key ?? 'app',
+    }).catch(() => undefined)
+    if (!Array.isArray(res?.links) || !res.links.length) return empty
+    const candidates: Array<{ url: string; title?: string; topic?: string; source_id?: string }> = []
+    for (const item of res.links) {
+      if (!item || typeof item !== 'object' || typeof item.url !== 'string') continue
+      const sid = typeof item.source_id === 'string' && item.source_id.trim() ? item.source_id.trim() : undefined
+      if (sid && this.deliveries?.erased?.([sid])) continue
+      const cleaned = cleanShareableUrl(item.url)
+      if (!cleaned) continue
+      candidates.push({
+        url: cleaned,
+        ...(typeof item.title === 'string' ? { title: item.title } : {}),
+        ...(typeof item.topic === 'string' && item.topic.trim() ? { topic: item.topic.trim() } : {}),
+        ...(sid ? { source_id: sid } : {}),
+      })
+    }
+    if (!candidates.length) return empty
+    const queryText = wishes
+      .map((wish) => [wish.topic, wish.content].filter((v): v is string => typeof v === 'string' && Boolean(v.trim())).join(' '))
+      .filter(Boolean)
+      .join('\n')
+    const ranked = rankShareableLinks(candidates, queryText, 8)
+    if (!ranked.length) return empty
+    const shownSources = new Set<string>()
+    const byUrl = new Map<string, string[]>()
+    let missingPerLinkSource = false
+    for (const item of ranked) {
+      if (item.source_id) {
+        shownSources.add(item.source_id)
+        byUrl.set(item.url, [item.source_id])
+      } else {
+        missingPerLinkSource = true
+      }
+    }
+    if (missingPerLinkSource && Array.isArray(res.source_ids)) {
+      const fallbackSources = res.source_ids
+        .filter((sid): sid is string => typeof sid === 'string' && Boolean(sid.trim()) && !this.deliveries?.erased?.([sid.trim()]))
+        .map((sid) => sid.trim())
+      for (const sid of fallbackSources) shownSources.add(sid)
+      for (const item of ranked) {
+        if (!byUrl.has(item.url) && fallbackSources.length) byUrl.set(item.url, fallbackSources)
+      }
+    }
+    return {
+      links: ranked.map(({ url, title, topic }) => ({ url, title, ...(topic ? { topic } : {}) })),
+      sourceIds: [...shownSources],
+      byUrl,
+    }
   }
 
   private who(target: Person | Group) {

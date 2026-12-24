@@ -1,4 +1,5 @@
 /** Turn Core's `memory-context` answer into a short block the model reads like a note to itself. */
+import { cleanShareableUrl } from './contact/links.js'
 
 export interface Dimension {
   label: string
@@ -144,12 +145,35 @@ interface PersonImpressionsPayload {
   people?: PersonImpressionEntry[]
 }
 
+function isUrlSourceList(value: unknown): value is Record<string, unknown>[] {
+  return Array.isArray(value) && value.some((entry) => Boolean(entry && typeof entry === 'object' && !Array.isArray(entry) && typeof (entry as Record<string, unknown>).url === 'string'))
+}
+
+function formatWebSources(entries: Record<string, unknown>[]): string[] {
+  const seen = new Set<string>()
+  const formatted: string[] = []
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+    const cleaned = typeof entry.url === 'string' ? cleanShareableUrl(entry.url) : null
+    if (!cleaned || seen.has(cleaned)) continue
+    const title = typeof entry.title === 'string' ? entry.title.trim() : ''
+    if (title.includes('[已删除]')) continue
+    seen.add(cleaned)
+    formatted.push(title ? `${title} ${cleaned}` : cleaned)
+  }
+  return formatted.length ? [`来源：${formatted.join(' / ')}`] : []
+}
+
 /** The strings a value holds: those under a key that names words (and bare ones in a list), or with `any` every string. */
 function strings(value: unknown, any = false): string[] {
   if (typeof value === 'string') return any && value.trim() ? [value.trim()] : []
   if (Array.isArray(value)) return value.flatMap((entry) => strings(entry, any || typeof entry === 'string'))
   if (!value || typeof value !== 'object') return []
-  return Object.entries(value).flatMap(([key, entry]) => strings(entry, any || ['text', 'content', 'title', 'summary', 'instruction', 'goal', 'topic', 'path'].includes(key)))
+  return Object.entries(value).flatMap(([key, entry]) => {
+    if (key === 'receipt') return []
+    if (key === 'sources' && isUrlSourceList(entry)) return formatWebSources(entry)
+    return strings(entry, any || ['text', 'content', 'title', 'summary', 'instruction', 'goal', 'topic', 'path'].includes(key))
+  })
 }
 
 /** The words of a value whose shape is not one read here, so nothing Core gave is dropped unseen: its texts, else every string in it. */

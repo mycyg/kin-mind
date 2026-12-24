@@ -87,7 +87,7 @@ MODEL_FACING = frozenset({"memory-context", "read", "ingest", "state-overview", 
 # names, which its delivery record carries; the others are given the view instead.
 RECIPIENT_ACTIONS = frozenset({"ingest", "observe", "memory-context", "read", "runtime-event", "review-due", "review",
                                "candidate", "contact-gate", "reconsider", "claim", "check", "settle", "sharing-preflight",
-                               "private-notes", "private-note-save", "chat-tool", "reply-choice"})
+                               "private-notes", "private-note-save", "chat-tool", "reply-choice", "exploration-links"})
 
 
 def dispatch(config, action, request):
@@ -260,6 +260,14 @@ def _dispatch(config, action, request):
         # model, executor or embedding service asked (operational_status.liveness_read).
         from .operational_status import liveness_read
         return liveness_read(mind, request.get("part"))
+    if action == "exploration-links":
+        from .activities import exploration_links
+        return exploration_links(
+            mind,
+            exploration_ids=request.get("exploration_ids"),
+            source_ids=request.get("source_ids"),
+            limit=request.get("limit", 24),
+        )
     if action.startswith("plan-") or action in {"autonomous-plans", "manage-autonomous-plan", "procedure-memory"}:
         from .plans import AutonomousPlans
         from .procedures import Procedures
@@ -1516,7 +1524,7 @@ RESIDENT_ACTIONS = frozenset({
     # The DSH plugin's per-turn context and its home page reads. The plugin asks for `mode: light`
     # context, which never calls a model, so these stay short like the rest of this set.
     "ensure-initialized", "memory-context", "state-overview", "autonomous-plans", "graph", "graph-detail", "graph-revise", "event-thread",
-    "persona-save", "work-history", "share-history", "creations", "diary", "diary-reply", "dreams", "explorations", "letters", "letter-read", "seal-letter", "anniversaries", "configure-memory", "memory-config",
+    "persona-save", "work-history", "share-history", "creations", "diary", "diary-reply", "dreams", "explorations", "exploration-links", "letters", "letter-read", "seal-letter", "anniversaries", "configure-memory", "memory-config",
     "traits", "trait-revoke",
     # Her chat tools (chat_tools: plans, store reads and writes, no model) and the owner's choices on her page.
     "chat-tools", "chat-tool", "owner-habit", "compact-db", "concern-archive",

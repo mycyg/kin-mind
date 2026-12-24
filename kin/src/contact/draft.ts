@@ -30,6 +30,12 @@ export interface AttachableFile {
   finished_at?: string
 }
 
+export interface ShareableLink {
+  url: string
+  title: string
+  topic?: string
+}
+
 export interface Decision {
   action: 'send' | 'wait' | 'abandon'
   bubbles: string[]
@@ -57,6 +63,8 @@ export interface Occasion {
   group?: string[]
   /** Host-verified creation/artifact files that may be attached directly if she wants to share them. */
   files?: AttachableFile[]
+  /** Host-verified original public URLs from related explorations that she may optionally share as bare links. */
+  links?: ShareableLink[]
 }
 
 const WAIT = { min: 300, max: 259_200 }
@@ -66,7 +74,7 @@ export const INSTRUCTIONS = `眼下没人在等你回话。下面有你此刻的
 
 想发就用平时发微信的口吻，轻快、短促（通常一两条短气泡，每句几字到三四十字就够，别写成小作文）。可以吐槽、开玩笑、撒娇、聊刚做过的梦、逛到的趣事、做的小作品，或者就她最近折腾的工作丢一句建议或毒舌调侃；不必总落回重复的起居打卡。日常小不适或随口关心问过一两次、或隔了一两天对方已照常聊别的，就自然翻篇别反复追问；提往事时留意原时间，别把前天的事说成今天早上。
 眼下没特别想说的或时机不对，选 wait（condition 可填 time 配 retry_after_seconds，或 owner_reply / new_evidence / review）；真不想做了就 abandon。
-如果分享了带 activity_ref 的出门发现/活动或 finding（unit_id、version），send 里可附可选 "references"；想顺手配一张表情包可加可选 "sticker" 写表情意思；如果下面列出了可随手附发的手作产物且你想一起发给对方看，可加可选 "files" 数组（只填列表里给出的 path，最多 3 个），没用到就不写。
+如果分享了带 activity_ref 的出门发现/活动或 finding（unit_id、version），send 里可附可选 "references"；想顺手配一张表情包可加可选 "sticker" 写表情意思；如果下面列出了可随手附发的手作产物且你想一起发给对方看，可加可选 "files" 数组（只填列表里给出的 path，最多 3 个），没用到就不写。如果聊到出门逛到的具体趣事、文章或视频且下面列出了核验过的原始链接，想让对方顺手点开看上下文时可以把对应裸链接单独换行放进气泡里（微信和飞书发纯文本，别套 Markdown 括号，也别编列表外的网址）。
 
 最后只输出一个 JSON 对象：
 {"action":"send","bubbles":["……"],"desire_ids":["回应的愿望 id，不写表示全部"],"references":[{"activity_ref":{}}],"sticker":"可选表情意思","files":["可选手作产物路径"]}
@@ -126,6 +134,10 @@ export async function draft(host: Host, occasion: Occasion): Promise<{ decision:
       kind: item.kind,
       ...(item.creation_title ? { creation_title: item.creation_title } : {}),
       ...(item.finished_at ? { finished_at: stamp(item.finished_at) } : {}),
+    }))) : '',
+    occasion.links?.length ? '这次提到的探索里核验过的原始链接（仅当你聊到对应具体帖子、文章、教程或视频、想让对方能顺手点开看上下文时，直接把对应的裸链接单独换行放进气泡里；别套 Markdown 括号，也别编列表外的网址；纯闲聊或没合适出处就不带）：' + JSON.stringify(occasion.links.map((item) => ({
+      title: item.title,
+      url: item.url,
     }))) : '',
     occasion.unknown?.length ? '结果还没确认的消息（可能已经送到，会按原来的编号核对，不要换个说法再发一遍）：' + JSON.stringify(occasion.unknown) : '',
     occasion.group?.length ? '群里的新消息：\n' + occasion.group.join('\n') : '',
