@@ -27,6 +27,31 @@ export function boundConversationsOutput(raw: string, maxChars = DEFAULT_CONVERS
   const lines = raw.split('\n')
   const hasFooter = lines.length > 1 && lines[lines.length - 1]!.startsWith(CONVERSATIONS_FOOTER_PREFIX)
   const footer = hasFooter ? lines.pop()! : ''
+  const assemble = (parts: string[], note = '') =>
+    [parts.join('\n\n'), note, footer].filter(Boolean).join('\n')
+
+  // Attachment-only listings (`attachments: true`) are newest-first: trim from the bottom so newest paths stay intact.
+  if (lines[0]?.includes('附件（完整本机路径）：')) {
+    const heading = lines[0]!
+    const body = lines.slice(1)
+    const kept: string[] = []
+    let omitted = 0
+    for (let i = 0; i < body.length; i++) {
+      const candidate = [...kept, body[i]!]
+      const tailCount = body.length - candidate.length
+      const hint = tailCount > 0 ? `…（其余 ${tailCount} 条较早附件已省略，请加 query 关键词缩小范围）` : ''
+      if (assemble([[heading, ...candidate, hint].filter(Boolean).join('\n')]).length <= maxChars) {
+        kept.push(body[i]!)
+      } else {
+        omitted = body.length - kept.length
+        break
+      }
+    }
+    const tail = omitted > 0 ? `…（其余 ${omitted} 条较早附件已省略，请加 query 关键词缩小范围）` : ''
+    const out = assemble([[heading, ...kept, tail].filter(Boolean).join('\n')])
+    if (out.length <= maxChars) return out
+  }
+
   const blocks = lines.join('\n').split('\n\n')
 
   // First pass: trim long attachment lists per conversation, keeping the newest items.
@@ -39,10 +64,8 @@ export function boundConversationsOutput(raw: string, maxChars = DEFAULT_CONVERS
     if (attLines.length <= MAX_ATTACHMENTS_WHEN_TRIMMED) return block
     const kept = attLines.slice(0, MAX_ATTACHMENTS_WHEN_TRIMMED)
     const omitted = attLines.length - kept.length
-    return `${head}${marker}${kept.join('\n')}\n…（其余 ${omitted} 条较早附件已省略，可用 query 搜索）`
+    return `${head}${marker}${kept.join('\n')}\n…（其余 ${omitted} 条较早附件已省略，可用 attachments: true 或 query 搜索）`
   })
-  const assemble = (parts: string[], note = '') =>
-    [parts.join('\n\n'), note, footer].filter(Boolean).join('\n')
   const afterAttachments = assemble(trimmedAttachments)
   if (afterAttachments.length <= maxChars) return afterAttachments
 
@@ -123,7 +146,8 @@ export function apply(ctx: Context) {
 
   ctx.tools.register(defineTool({
     name: 'kin_send_file',
-    description: '把本机上的图片或文件发给对方。默认发到你现在这段对话里，也可以填收件人或指定渠道（微信、飞书）。微信上只有对方点名要时才发普通文件和视频，图片正常发。',
+    description: '把本机上的图片或文件发给对方。默认发到你现在这段对话里，也可以填收件人或指定渠道（微信、飞书）。微信上只有对方点名要时才发普通文件和视频，图片正常发。'
+      + '若要发以前收发或生成过的文件但手头没有完整路径，先用 kin_conversations(attachments=true, who?, query?)、kin_wechat_file_context、read_work_history 或 kin_recall 查到准确路径再发，不要猜路径。',
     parameters: {
       path: { type: 'string', required: true, description: '本机文件的完整路径' },
       to: { type: 'string', description: '发给哪个人或群；不填就发到当前对话' },
@@ -163,7 +187,7 @@ export function apply(ctx: Context) {
   ctx.tools.register(defineTool({
     name: 'kin_sticker_save',
     description: '把对方发来的好玩梗图或表情包收进你的表情库，以后聊天斗图时就能用 kin_sticker 发出来。'
-      + 'file 填这张图在本机的路径（从本轮收到的图片附件或 kin_conversations 附件路径里拿），再写一句画面/意思和几个标签。',
+      + 'file 填这张图在本机的路径（从本轮收到的图片附件，或 kin_conversations(who=..., attachments=true) 里拿完整路径），再写一句画面/意思和几个标签。',
     parameters: {
       file: { type: 'string', required: true, description: '图片本机文件路径（png/jpg/webp/gif）' },
       description: { type: 'string', required: true, description: '一句话描述画面和它表达的意思' },
@@ -178,18 +202,21 @@ export function apply(ctx: Context) {
 
   ctx.tools.register(defineTool({
     name: 'kin_conversations',
-    description: '看看你在别处的对话：不填 who 就列出都有哪些（谁、在哪、最近什么时候说过话）；填一个人或群的名字，就看最近谁说了什么、收到/发出/生成或跨对话转寄过哪些文件及其本机路径和状态。'
-      + '要翻更早聊过的事或找以前的图片/文件，可以传 query 关键词搜索整段会话历史，或加大 limit。看过的别处聊天自己心里有数就行，说不说、说多少由你拿主意，别人嘱咐别外传的替对方守着。',
+    description: '看看你在别处的对话：不填 who 就列出都有哪些（谁、在哪、最近什么时候说过话）；填一个人或群的名字，就看最近谁说了什么，以及异常投递和最近几条文件/图片的本机路径。'
+      + '要查更早收发或生成过的文件完整本机路径，传 attachments: true（可填 who 查某人，也可省略 who 跨全部对话搜索，配合 query 按文件名或备注过滤，不掺入闲聊正文）。'
+      + '要翻更早聊过的事也可以传 query 关键词搜索整段会话历史，或加大 limit。看过的别处聊天自己心里有数就行，说不说、说多少由你拿主意，别人嘱咐别外传的替对方守着。',
     parameters: {
-      who: { type: 'string', description: '人或群的名字' },
+      who: { type: 'string', description: '人或群的名字；attachments: true 时可省略以跨所有对话搜索附件' },
       query: { type: 'string', description: '可选：按关键词在整段历史对话和附件里搜索（找更早的图片、文件或某件事时填）' },
-      limit: { type: 'integer', description: `最多返回多少条对话，默认 ${DEFAULT_CONVERSATIONS_LIMIT}，最多 60` },
+      limit: { type: 'integer', description: `最多返回多少条（默认对话 ${DEFAULT_CONVERSATIONS_LIMIT} 条、附件模式 30 条，最多 60）` },
+      attachments: { type: 'boolean', description: '填 true 仅查经手附件的完整本机路径清单（不混入闲聊正文），支持省略 who 跨全部对话搜旧文件' },
     },
     output: answer,
     execute: async (args, exec) => {
-      const effectiveLimit = args.who && args.limit === undefined ? DEFAULT_CONVERSATIONS_LIMIT : args.limit
-      const raw = await contact.look(exec.agent?.session.id ?? '', args.who, args.query, effectiveLimit)
-      const explicitDetail = Boolean(args.query?.trim()) || (typeof args.limit === 'number' && args.limit > DEFAULT_CONVERSATIONS_LIMIT)
+      const isAttachMode = args.attachments === true
+      const effectiveLimit = !isAttachMode && args.who && args.limit === undefined ? DEFAULT_CONVERSATIONS_LIMIT : args.limit
+      const raw = await contact.look(exec.agent?.session.id ?? '', args.who, args.query, effectiveLimit, isAttachMode)
+      const explicitDetail = isAttachMode || Boolean(args.query?.trim()) || (typeof args.limit === 'number' && args.limit > DEFAULT_CONVERSATIONS_LIMIT)
       return boundConversationsOutput(raw, explicitDetail ? EXPLICIT_CONVERSATIONS_MAX_CHARS : DEFAULT_CONVERSATIONS_MAX_CHARS)
     },
   }))

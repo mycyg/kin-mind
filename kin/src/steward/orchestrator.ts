@@ -30,7 +30,7 @@ import { admitEncodedImages } from '@deepseek-ai/dsh-attachment'
 import { ReasoningEffortId, type ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
+import { AgentToolRegistry, NativeToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 import { defineTool, type ToolDefinition, type ToolExecution, type ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { z } from 'zod'
 import { probe } from '../models.js'
@@ -1392,6 +1392,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
         (resume && (erasable || args.ephemeral || (args.useWorktree && !prior?.worktreeRunId))) || (args.needsApproval && backend === 'dsh-route')) return result
       if (recoveryState === 'conflict') return { ...result, health: 'recovery-conflict' }
       let permanentFailure = false
+      let announced = false
       let resolvedPrompt = refs?.resolveText(args.prompt).text ?? args.prompt
       try {
         current(b)
@@ -1582,7 +1583,8 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
             t.started()
             run?.running()
           }
-          if (!audit && args.purpose !== 'polish' && !erasable && !relay && !args.fromOwner) {
+          const announce = () => {
+            if (announced || audit || args.purpose === 'polish' || erasable || relay || args.fromOwner) return
             const followUpMarker = args.prompt.includes('\n只执行以下补充指令\n')
               ? '\n只执行以下补充指令\n'
               : args.prompt.includes('\nExecute only the following follow-up instruction\n')
@@ -1597,10 +1599,15 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
               const dispatchRunId = runId()
               b.recordSources?.(dispatchRunId, ids)
               room.speak({ runId: dispatchRunId, generation, specialistId: 'master', purpose: 'ordinary' }, '@' + id + ' ' + snippet)
+              announced = true
             }
           }
           let req: SpecialistRequest = { ...limits, workId, generation, runId: rid,
-            approvedMode: profile.approvalMode, onHealth: h => { if (h === 'running') started() },
+            approvedMode: profile.approvalMode, onHealth: h => {
+              // External CLIs acquire their own workspace lock before reporting 'starting'.
+              if (h === 'starting') announce()
+              if (h === 'running') started()
+            },
             onCliEvent: event => quota.observe(profile, event),
             onLockControl: run && (lock => { if (run.key.runId === rid) run.onLockControl(lock) }),
             onParkControl: run && (clock => { if (run.key.runId === rid) run.onParkControl(clock) }),
@@ -1613,6 +1620,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
             const changes = write && (deps.synthetic || backend === 'dsh-route') ? trackCandidates(boundary, args.candidatePaths) : undefined
             if (write || args.purpose === 'polish') recordWrite(workId, generation, id)
             beforeStart()
+            if (deps.synthetic || backend === 'dsh-route') announce()
             if (deps.synthetic) started()
             const response = await runSpecialist(services, req)
             return changes ? { ...response, changedPaths: changes() } : response
@@ -1684,6 +1692,13 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
         const errMsg = message(error)
         result.stderr = errMsg === 'workspace-changed' ? errMsg : erasable ? result.health : errMsg
       } finally { tickets.delete(rid) }
+      if (announced && result.health !== 'completed' && result.health !== 'work-stopped' &&
+          result.stderr !== 'generation-changed' && !erasable && !sensitive(b.boundary)) {
+        const statusId = runId()
+        b.recordSources?.(statusId, ids)
+        room.speak({ runId: statusId, generation, specialistId: 'master', purpose: 'ordinary' },
+          `${id} 本次执行未完成（${result.health}）`, [], 'status')
+      }
       let worktreeDiscarded = false
       if (result.worktreeRunId && !prior?.worktreeRunId && result.health !== 'completed' && result.health !== 'recovery-conflict' &&
           !worktrees.list().some(t => t.runId === result.worktreeRunId && t.preserve)) {
@@ -2435,6 +2450,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
     const hasTools = typeof (context as { inject?: unknown }).inject === 'function' || !!cordisService(context, 'tools')
     if (!hasTools) return () => {}
     const mounted = new Map<Agent, () => void>()
+    const childToolFilters = new WeakMap<Agent, (name: string) => boolean>()
     const preset = (agent: Agent) => cordisService(context, 'agentPresets')?.composedPreset?.(agent.ctx) ?? agent.session.header.agentPreset
     function mount(agent: Agent) {
       const child = children.get(agent.session.id)
@@ -2454,10 +2470,27 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
       const local = ['read', 'read_image', 'todo', 'todo_write']
       if (child.boundary.network && !child.boundary.strictIsolation) local.push('web_search', 'web_fetch')
       if (child.write) local.push('edit', 'write')
-      const dispose = agentTools.restrict({ allow: [...allow, ...local.filter(n => inherited.includes(n))] })
+      const allowed = [...allow, ...local.filter(n => inherited.includes(n))]
+      const admits = (name: string) => allowed.includes(name) || !!collaborations.get(child.runId)?.local.has(name)
+      childToolFilters.set(agent, admits)
+      // restrict only masks inherited tools. Host plugins can register directly on this agent.
+      const dispose = agentTools.restrict({ allow: allowed })
+      let disposeRoot: (() => void) | undefined
+      if (typeof agentTools.setRoot === 'function') {
+        const root = new NativeToolRegistry()
+        try {
+          disposeRoot = agentTools.setRoot({
+            register: root.register.bind(root),
+            include: root.include.bind(root),
+            get: (name, scope) => admits(name) ? root.get(name, scope) : undefined,
+            getAll: scope => root.getAll(scope).filter(tool => admits(tool.name)),
+          })
+        } catch (error) { host.log('swarm child tool root: ' + message(error)) }
+      }
       mounted.set(agent, () => {
         collaborations.get(child.runId)?.revoke()
-        registry.set(agent, []); dispose(); mounted.delete(agent)
+        childToolFilters.delete(agent)
+        registry.set(agent, []); disposeRoot?.(); dispose(); mounted.delete(agent)
       })
       try { mountLocal(agent, child) } catch (error) { mounted.get(agent)?.(); throw error }
     }
@@ -2549,6 +2582,13 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
       context.on('agent/created', ({ agent }) => { mount(agent); return undefined }),
       context.on('agent/status', ({ agent, status }) => { if (status === 'running') mount(agent) }),
       context.on('agent/disposed', ({ agent }) => { releaseStep(agent.session); mounted.get(agent)?.() }),
+      context.on('agent/request', async ({ agent }, next) => {
+        const request = await next()
+        // DSH normally captures declarations from the root. Some hosts also pass tools here.
+        if (!children.has(agent.session.id) || !('tools' in request) || !Array.isArray(request.tools)) return request
+        const admits = childToolFilters.get(agent)
+        return { ...request, tools: request.tools.filter(tool => admits?.(tool.name)) }
+      }, { prepend: true }),
       context.on('system-prompt/assemble', async (_, { session }, next) => {
         const result = await next()
         if (session && (children.has(session.id) || session.header.agentPreset === isolated ||

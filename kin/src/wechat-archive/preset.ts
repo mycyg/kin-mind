@@ -2,7 +2,10 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { DEFAULT_OWNER_NAME, OWNER } from '../contact/people.js'
+import { compactArchiveResult } from './compact.js'
 import { citableLocator, type WeChatArchiveService } from './index.js'
+
+export { compactArchiveResult } from './compact.js'
 
 export const name = 'kin-wechat-archive'
 export const inject = ['kin', 'kinWechatArchive', 'tools', 'systemPrompt']
@@ -146,8 +149,11 @@ export function apply(ctx: Context) {
     }
     const locator = citableLocator(queryParams, result)
     const payload = locator ? { locator, ...result } : result
+    const compacted = compactArchiveResult(params.op, payload, {
+      detailHint: '以上为事件摘要，传 event_id 可看单个事件的完整 timeline 进展',
+    })
     const explicitDetail = params.op === 'event_detail' || (explicitLimit && defaultLimit !== undefined && Number(params.limit) > defaultLimit)
-    return boundWechatResult(params.op, payload, explicitDetail ? EXPLICIT_WECHAT_MAX_CHARS : DEFAULT_WECHAT_MAX_CHARS, {
+    return boundWechatResult(params.op, compacted, explicitDetail ? EXPLICIT_WECHAT_MAX_CHARS : DEFAULT_WECHAT_MAX_CHARS, {
       centered: Boolean(params.around_msg_id),
     })
   }

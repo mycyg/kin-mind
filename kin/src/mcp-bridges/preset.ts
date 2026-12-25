@@ -4,6 +4,9 @@ import { createMcpToolDefinition } from '@deepseek-ai/dsh-mcp-client'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { BridgeToolSet } from './index.js'
 import { checkedTool } from '../tool-arguments.js'
+import { minifyMcpJsonResult } from './minify.js'
+
+export { minifyMcpJsonResult } from './minify.js'
 
 export const name = 'kin-mcp-bridges'
 export const inject = ['kin', 'kinMcpBridges', 'tools']
@@ -78,7 +81,7 @@ export async function apply(ctx: Context) {
           call: async (args, execution) => {
             const result = await bridges.callTool(id, tool.name, args, execution.signal, revision)
             if (!bridges.isCurrent(id, revision)) await refresh(true)
-            return result
+            return minifyMcpJsonResult(result)
           },
         }))
       next.set(name, { id, revision, rawName: tool.name, definition })

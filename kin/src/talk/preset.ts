@@ -12,7 +12,10 @@ import type {} from '../index.js'
 import { checkedTool } from '../tool-arguments.js'
 import { localTimes } from '../render.js'
 import { heard, lastTurn, textOf } from '../turn.js'
+import { compactChatToolOutput } from './compact.js'
 import type {} from './index.js'
+
+export { compactChatToolOutput } from './compact.js'
 
 export const name = 'kin-talk'
 export const inject = ['kin', 'kinTalk', 'tools']
@@ -350,7 +353,10 @@ export async function apply(ctx: Context) {
               if (block.type !== 'text') continue
               const { text: cleaned, rests } = stripChatToolProvenance(block.text)
               for (const id of rests) collected.add(id)
-              block.text = boundChatToolOutput(tool.name, localTimes(cleaned), args)
+              const compacted = compactChatToolOutput(tool.name, localTimes(cleaned), effectiveArgs, {
+                planListHint: '列表为摘要视图，传 identifier 查看单个计划的完整回执与历史',
+              })
+              block.text = boundChatToolOutput(tool.name, compacted, args)
             }
             if (collected.size && execution.callId) {
               kin.linkMessage?.(execution.callId, { rests: [...collected] })

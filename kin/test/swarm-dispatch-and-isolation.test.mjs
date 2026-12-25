@@ -1,0 +1,184 @@
+import { after, test } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { build } from 'esbuild'
+import { Context } from '@deepseek-ai/cordis'
+import { createScope } from '@deepseek-ai/dsh-scope'
+import { ToolsService, defineTool } from '@deepseek-ai/dsh-tools'
+import { NativeToolRegistry, ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
+import { createTestSession } from './helpers/session.mjs'
+
+process.env.KIN_SWARM_DISABLE_CLI_DISCOVERY = '1'
+const root = resolve(import.meta.dirname, '..')
+const tmp = realpathSync(mkdtempSync(join(root, '.test-dispatch-')))
+after(() => rmSync(tmp, { recursive: true, force: true }))
+const outfile = join(tmp, 'swarm.mjs')
+await build({ stdin: { resolveDir: join(root, 'src'), loader: 'ts', contents: [
+  "export { createOrchestrator } from './steward/orchestrator.ts'",
+  "export { HostProcessRunner } from './steward/backends.ts'",
+  "export { SensitiveRefStore } from './sensitive-refs.ts'",
+].join('\n') }, outfile, platform: 'node', format: 'esm', bundle: true, packages: 'external',
+  define: { 'process.env.KIN_SWARM_DISABLE_EXTERNAL_EXEC': '"0"' } })
+const { createOrchestrator, HostProcessRunner, SensitiveRefStore } = await import(pathToFileURL(outfile).href)
+
+const args = { specialistId: 'task', prompt: 'inspect sample' }
+const failure = { health: 'failed', code: 1, stdout: '', stderr: 'backend error' }
+function fixture(synthetic) {
+  const dir = mkdtempSync(join(tmp, 'case-'))
+  const dataDir = join(dir, 'data'), workspaceRoot = join(dir, 'project')
+  mkdirSync(dataDir)
+  mkdirSync(workspaceRoot)
+  const hooks = {}
+  const ctx = {
+    get: key => ctx[key],
+    on(name, fn) { (hooks[name] ??= []).push(fn); return () => {} },
+  }
+  const config = { swarmEnabled: true, specialistMcp: true, specialistPeerAsk: 'via-kin' }
+  const host = { ctx, config: { dataDir }, sensitiveRefs: new SensitiveRefStore(dataDir),
+    load: (key, fallback) => key === 'orchestrator.json' ? config : fallback, log() {} }
+  // Exercise the CLI's own workspace lock, replacing only the process launch.
+  const runner = new HostProcessRunner(dataDir, {})
+  const [launch] = Object.getOwnPropertySymbols(HostProcessRunner.prototype)
+  const launches = []
+  runner[launch] = async req => { launches.push(req); return failure }
+  const api = createOrchestrator(host, { runner, synthetic })
+  const abort = new AbortController()
+  const boundary = { workspaceRoot, dataDir, writableRoots: [workspaceRoot], readableRoots: [workspaceRoot],
+    network: true, allowShell: true, allowExternalEffects: true, strictIsolation: false, writeScope: 'workspace-sandbox' }
+  const b = { workId: 'work', generation: 1, room: api.createRoom('work', 1), boundary,
+    isCurrent: () => true, signal: abort.signal, sourceIds: () => [] }
+  return { api, b, ctx, hooks, runner, launches, abort }
+}
+
+for (const specialistId of ['task', 'neon']) {
+  test('parked workspace rejects ' + specialistId + ' before any announcement', async () => {
+    const { api, b, runner, launches } = fixture()
+    const write = { ...args, specialistId, write: true }
+    await runner.locks.withLock(b.boundary.workspaceRoot, async () => {
+      const result = await api.runSpecialistTool(b, write)
+      assert.equal(result.stderr, 'workspace-parked')
+      assert.deepEqual(launches, [])
+      assert.deepEqual(b.room.watch(), [])
+    }, b.signal, control => control.park('owner'))
+    if (specialistId === 'neon') {
+      await api.runSpecialistTool(b, write)
+      assert.equal(launches.length, 1)
+      assert.deepEqual(b.room.watch().map(e => e.kind), ['speech', 'status'])
+    }
+  })
+}
+
+test('an announced failure gets a separate, source-linked master status', async () => {
+  const { api, b } = fixture(async () => failure)
+  const sources = new Map()
+  b.recordSources = (id, ids) => sources.set(id, ids)
+  const result = await api.runSpecialistTool(b, { ...args, dependencyIds: ['source'] })
+  assert.equal(result.health, 'failed')
+  const events = b.room.watch()
+  assert.deepEqual(events.map(e => e.kind), ['speech', 'status'])
+  const [dispatch, status] = events
+  assert.match(dispatch.message, /^@task /)
+  assert.equal(status.specialistId, 'master')
+  assert.match(status.message, /task.*failed/)
+  assert.equal(new Set([result.runId, dispatch.runId, status.runId]).size, 3)
+  assert.deepEqual(sources.get(status.runId), ['source'])
+})
+
+test('a thrown backend error reports the health without publishing diagnostics', async () => {
+  const { api, b } = fixture(async () => { throw Error('sample diagnostic') })
+  const result = await api.runSpecialistTool(b, args)
+  assert.equal(result.stderr, 'sample diagnostic')
+  const status = b.room.watch().at(-1)
+  assert.equal(status.kind, 'status')
+  assert.match(status.message, /task.*failed/)
+  assert.doesNotMatch(status.message, /sample diagnostic/)
+})
+
+test('work abort and generation change leave no extra failure status', async () => {
+  for (const reason of ['work-stopped', 'generation-changed']) {
+    const { api, b, abort } = fixture(async () => { abort.abort(Error(reason)); return failure })
+    assert.equal((await api.runSpecialistTool(b, args)).health, reason)
+    assert.deepEqual(b.room.watch().map(e => e.kind), ['speech'])
+  }
+})
+
+test('CLI transport retry resumes the same run without repeating the dispatch', async () => {
+  const attempts = []
+  const { api, b } = fixture(async req => {
+    attempts.push([req.runId, req.resume])
+    return req.resume ? { health: 'completed', code: 0, stderr: '', stdout: 'done' }
+      : { ...failure, nativeId: 'session', stderr: 'ECONNRESET' }
+  })
+  const result = await api.runSpecialistTool(b, { ...args, specialistId: 'neon' })
+  assert.equal(result.health, 'completed')
+  assert.deepEqual(attempts, [[result.runId, undefined], [result.runId, 'session']])
+  assert.deepEqual(b.room.watch().map(e => e.message), ['@neon inspect sample', 'done'])
+})
+
+const tool = name => defineTool({ name, description: name, parameters: {},
+  output: { schema: { type: 'string' }, render: (_args, text) => [{ type: 'text', text }] },
+  execute: async () => 'ok' })
+
+for (const timing of ['before', 'after']) {
+  test('isolated tools exclude host registrations ' + timing + ' mount and keep collaboration', async t => {
+    const { api, b, ctx, hooks } = fixture()
+    const services = new Context()
+    let projectTools
+    services.provide('systemPrompt', { tools(provider) { projectTools = provider } })
+    new ToolsService(services)
+    services.tools.setRoot(new NativeToolRegistry())
+    const inherited = ['read', 'read_image', 'todo', 'todo_write', 'write', 'edit', 'web_search', 'web_fetch']
+    for (const name of [...inherited, 'other_tool']) services.tools.register(tool(name))
+    const createAgent = (id, header) => {
+      const agent = { session: createTestSession(id, undefined, header) }
+      const scope = createScope(services, agent)
+      agent.ctx = scope.ctx
+      t.after(() => scope.dispose())
+      return agent
+    }
+    const master = createAgent(b.workId, { agentPreset: 'kin-swarm-master' })
+    Object.assign(ctx, { tools: services.tools, agents: new Map([[b.workId, master]]),
+      sandboxPolicy: { overrideOf: () => 'workspace-write' }, approval: { overrideOf: () => 'ask' },
+      agentPresets: { resolve: async id => ({ id }) } })
+    t.after(api.registerMasterTools(ctx, id => id === b.workId ? b : undefined))
+    for (const hook of hooks['agent/created']) hook({ agent: master })
+    const expected = [...inherited, 'work_search_files', 'ask_kin', 'peer_ask', 'report_step', 'read_output'].sort()
+    let exposed, declared, requested, sections, lookup
+    ctx.subagents = { async startActivation({ childId, agentPreset }) {
+      const agent = createAgent(childId, { parentSession: b.workId, agentPreset })
+      const tools = agent.ctx.tools
+      if (timing === 'before') tools.register(tool('cua_run_code'))
+      for (const hook of hooks['agent/created']) hook({ agent })
+      if (timing === 'after') tools.register(tool('cua_run_code'))
+      exposed = tools.getAll(agent).map(t => t.name).sort()
+      lookup = tools.get('cua_run_code', agent)
+      const { schemas } = projectTools({ scope: agent, toolStep: ToolStep.capture(services.tools, agent) })
+      declared = schemas.map(t => t.name).sort()
+      const request = await (hooks['agent/request'] ?? []).reduceRight((next, hook) => () => hook({ agent }, next),
+        async () => ({ tools: [...schemas, { name: 'cua_run_code' }, { name: 'other_tool' }] }))()
+      requested = request.tools.map(t => t.name).sort()
+      const assembly = await hooks['system-prompt/assemble'][0]({}, { session: agent.session }, async () => ({
+        sections: [agentPreset, 'computer-use:dsh-cua'].map(name => ({ name })), variables: {} }))
+      sections = assembly.sections.map(s => s.name)
+      for (const name of expected) assert.equal(typeof tools.get(name, agent)?.execute, 'function', name)
+      const progress = await tools.get('report_step', agent).execute({ text: 'checked' }, { agent, signal: b.signal, callId: 'step' })
+      assert.equal(JSON.parse(progress).accepted, true)
+      return { result: Promise.resolve({ stopReason: 'completed', output: [] }), dispose() {
+        for (const hook of hooks['agent/disposed']) hook({ agent })
+      } }
+    } }
+    const name = 'work_call_specialist'
+    const input = { ...args, write: true }
+    const result = JSON.parse(await master.ctx.tools.get(name, master).execute(input,
+      { agent: master, name, arguments: input, signal: b.signal, callId: 'dispatch' }))
+    assert.equal(result.health, 'completed', result.reason)
+    assert.deepEqual(exposed, expected)
+    assert.equal(lookup, undefined)
+    assert.deepEqual(declared, expected)
+    assert.deepEqual(requested, expected)
+    assert.deepEqual(sections, ['kin-swarm-isolated'])
+    assert.ok(master.ctx.tools.get('other_tool', master))
+  })
+}

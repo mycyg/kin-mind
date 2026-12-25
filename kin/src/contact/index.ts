@@ -62,8 +62,8 @@ export interface ContactService {
   sticker(sessionId: string, callId: string, meaning: string): Promise<string>
   /** Save a received image/meme into her meme library so she can reuse it later. */
   saveSticker(sessionId: string, input: { file: string; description: string; tags?: string[]; emotions?: string[]; contexts?: string[]; ocr?: string }): string
-  /** Her other conversations from the one she is in (look.ts): all of them, or what was said and shared with `who`. */
-  look(sessionId: string, who?: string, query?: string, limit?: number): Promise<string>
+  /** Her other conversations from the one she is in (look.ts): all of them, what was said with `who`, or full attachment paths (`attachments: true`). */
+  look(sessionId: string, who?: string, query?: string, limit?: number, attachments?: boolean): Promise<string>
   /** The people and groups she can tell things to. */
   names(): string[]
   /** Add/remove a person's nickname/title or context-specific way to refer to them in front of another person/group. */
@@ -795,7 +795,7 @@ export function contact(host: Host) {
       const until = asked(activity(recipient))
       return until && clock(until)
     },
-    look: (sessionId, who, query, limit) => look(host, people, sessionId, who, deliveries.list(), query, limit),
+    look: (sessionId, who, query, limit, attachments) => look(host, people, sessionId, who, deliveries.list(), query, limit, attachments),
     names: () => everyone().map(nameOf),
     updateCallnames(input) {
       const { people: next, summary } = mutateCallnames(people, input)
