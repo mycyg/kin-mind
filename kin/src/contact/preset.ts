@@ -15,6 +15,80 @@ export const inject = ['kinContact', 'tools']
 /** Each of these tools answers her in a few words: how it went. */
 const answer = { schema: { type: 'string' } as const, render: (_args: unknown, value: string) => [{ type: 'text' as const, text: value }] }
 
+const DEFAULT_CONVERSATIONS_LIMIT = 12
+const DEFAULT_CONVERSATIONS_MAX_CHARS = 6_000
+const EXPLICIT_CONVERSATIONS_MAX_CHARS = 10_000
+const MAX_ATTACHMENTS_WHEN_TRIMMED = 6
+const CONVERSATIONS_FOOTER_PREFIX = '谁在哪说了什么你心里清楚；'
+
+/** Trim oversized `kin_conversations` output without losing the newest messages or privacy footer. */
+export function boundConversationsOutput(raw: string, maxChars = DEFAULT_CONVERSATIONS_MAX_CHARS): string {
+  if (raw.length <= maxChars) return raw
+  const lines = raw.split('\n')
+  const hasFooter = lines.length > 1 && lines[lines.length - 1]!.startsWith(CONVERSATIONS_FOOTER_PREFIX)
+  const footer = hasFooter ? lines.pop()! : ''
+  const blocks = lines.join('\n').split('\n\n')
+
+  // First pass: trim long attachment lists per conversation, keeping the newest items.
+  const trimmedAttachments = blocks.map((block) => {
+    const marker = '\n经手的附件：\n'
+    const idx = block.indexOf(marker)
+    if (idx < 0) return block
+    const head = block.slice(0, idx)
+    const attLines = block.slice(idx + marker.length).split('\n')
+    if (attLines.length <= MAX_ATTACHMENTS_WHEN_TRIMMED) return block
+    const kept = attLines.slice(0, MAX_ATTACHMENTS_WHEN_TRIMMED)
+    const omitted = attLines.length - kept.length
+    return `${head}${marker}${kept.join('\n')}\n…（其余 ${omitted} 条较早附件已省略，可用 query 搜索）`
+  })
+  const assemble = (parts: string[], note = '') =>
+    [parts.join('\n\n'), note, footer].filter(Boolean).join('\n')
+  const afterAttachments = assemble(trimmedAttachments)
+  if (afterAttachments.length <= maxChars) return afterAttachments
+
+  // Second pass: drop oldest dialogue bullets from the top of each conversation block (keeping newest at bottom).
+  const note = '（较早对话已省略，可传 query 关键词或指定 limit 查看）'
+  const overhead = footer.length + note.length + Math.max(0, trimmedAttachments.length - 1) * 2 + 4
+  const perBlockBudget = Math.max(400, Math.floor((maxChars - overhead) / Math.max(1, trimmedAttachments.length)))
+  const trimmedBlocks = trimmedAttachments.map((block) => {
+    if (block.length <= perBlockBudget) return block
+    const marker = '\n经手的附件：\n'
+    const attIdx = block.indexOf(marker)
+    const dialoguePart = attIdx >= 0 ? block.slice(0, attIdx) : block
+    const attPart = attIdx >= 0 ? block.slice(attIdx) : ''
+    const dialogueLines = dialoguePart.split('\n')
+    const heading = dialogueLines.shift() ?? ''
+    // Group wrapped lines with their leading `- ` bullet so we never orphan continuation lines.
+    const entries: string[] = []
+    for (const line of dialogueLines) {
+      if (line.startsWith('- ') || !entries.length) entries.push(line)
+      else entries[entries.length - 1] += `\n${line}`
+    }
+    const keptAtt = attPart.length > Math.floor(perBlockBudget * 0.4)
+      ? attPart.split('\n').slice(0, 4).join('\n') + '\n…（更多附件可用 query 搜索）'
+      : attPart
+    const bodyBudget = Math.max(160, perBlockBudget - heading.length - keptAtt.length - 24)
+    const keptEntries: string[] = []
+    let used = 0
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const entry = entries[i]!
+      const cost = entry.length + (keptEntries.length ? 1 : 0)
+      if (keptEntries.length && used + cost > bodyBudget) break
+      keptEntries.unshift(entry)
+      used += cost
+    }
+    const dropped = entries.length - keptEntries.length
+    const prefix = dropped > 0 ? `…（已省略更早 ${dropped} 条）\n` : ''
+    return `${heading}\n${prefix}${keptEntries.join('\n')}${keptAtt}`
+  })
+  const afterDialogue = assemble(trimmedBlocks, note)
+  if (afterDialogue.length <= maxChars) return afterDialogue
+
+  // Hard safety cap while keeping the footer intact.
+  const keepHead = Math.max(200, maxChars - footer.length - note.length - 16)
+  return assemble([afterDialogue.slice(0, keepHead).trimEnd() + '…'], note)
+}
+
 export function apply(ctx: Context) {
   const contact = ctx.kinContact
   ctx.on('agent/status', ({ agent, status }) => contact.status(agent.session.id, status === 'running'))
@@ -109,9 +183,14 @@ export function apply(ctx: Context) {
     parameters: {
       who: { type: 'string', description: '人或群的名字' },
       query: { type: 'string', description: '可选：按关键词在整段历史对话和附件里搜索（找更早的图片、文件或某件事时填）' },
-      limit: { type: 'integer', description: '最多返回多少条对话，默认 20，最多 60' },
+      limit: { type: 'integer', description: `最多返回多少条对话，默认 ${DEFAULT_CONVERSATIONS_LIMIT}，最多 60` },
     },
     output: answer,
-    execute: (args, exec) => contact.look(exec.agent?.session.id ?? '', args.who, args.query, args.limit),
+    execute: async (args, exec) => {
+      const effectiveLimit = args.who && args.limit === undefined ? DEFAULT_CONVERSATIONS_LIMIT : args.limit
+      const raw = await contact.look(exec.agent?.session.id ?? '', args.who, args.query, effectiveLimit)
+      const explicitDetail = Boolean(args.query?.trim()) || (typeof args.limit === 'number' && args.limit > DEFAULT_CONVERSATIONS_LIMIT)
+      return boundConversationsOutput(raw, explicitDetail ? EXPLICIT_CONVERSATIONS_MAX_CHARS : DEFAULT_CONVERSATIONS_MAX_CHARS)
+    },
   }))
 }

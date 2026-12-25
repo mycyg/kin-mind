@@ -507,12 +507,96 @@ function wordsOf(item: ContextItem): string {
 /** What a memory is when it is not something that happened or was said, as she is told it. */
 const KNOWING: Record<string, string> = { imagined: '（做过的梦）', internal_thought: '（自己当时的想法）' }
 
+const IMPRESSIONS_HEADER = '你心里对大家的大致印象（具体细节记不清就用 kin_recall 查）：'
+const MINOR_IMPRESSION_MIN_CHARS = 80
+const MINOR_IMPRESSION_DICE = 0.85
+const MINOR_IMPRESSION_LEN_DIFF = 0.15
+const MINOR_IMPRESSION_MAX_LEN_DIFF = 24
+const MINOR_IMPRESSION_MAX_CHANGED_BIGRAMS = 40
+
+function normalizeImpressionText(text: string): string {
+  return text.replace(/[\p{P}\p{S}\s]+/gu, '').toLowerCase()
+}
+
+/**
+ * Suppress in-window re-injection of long person-impression cards when a routine background refresh
+ * only made minor wording/punctuation tweaks; short cards, substantive changes, post-compaction
+ * windows, and post-erasure windows still emit immediately.
+ */
+export function isMinorImpressionEdit(prev: string, next: string): boolean {
+  const a = normalizeImpressionText(prev)
+  const b = normalizeImpressionText(next)
+  if (a === b) return true
+  if (Math.min(a.length, b.length) < MINOR_IMPRESSION_MIN_CHARS) return false
+  const lenDiff = Math.abs(a.length - b.length)
+  if (lenDiff > MINOR_IMPRESSION_MAX_LEN_DIFF) return false
+  const maxLen = Math.max(a.length, b.length)
+  if (lenDiff / maxLen >= MINOR_IMPRESSION_LEN_DIFF) return false
+  const counts = new Map<string, number>()
+  const aBigrams = a.length - 1
+  const bBigrams = b.length - 1
+  for (let i = 0; i < aBigrams; i++) {
+    const bg = a.slice(i, i + 2)
+    counts.set(bg, (counts.get(bg) ?? 0) + 1)
+  }
+  let shared = 0
+  for (let i = 0; i < bBigrams; i++) {
+    const bg = b.slice(i, i + 2)
+    const remaining = counts.get(bg)
+    if (remaining && remaining > 0) {
+      shared += 1
+      counts.set(bg, remaining - 1)
+    }
+  }
+  const changedBigrams = aBigrams + bBigrams - 2 * shared
+  if (changedBigrams > MINOR_IMPRESSION_MAX_CHANGED_BIGRAMS) return false
+  return (2 * shared) / (aBigrams + bBigrams) >= MINOR_IMPRESSION_DICE
+}
+
+/** Extract rendered per-person impression texts previously emitted inside a `kin-context` block. */
+export function extractRenderedImpressions(blockText: string): string[] {
+  const results: string[] = []
+  let inSection = false
+  let current: string[] | null = null
+  const flush = () => {
+    if (!current) return
+    const text = current.join('\n').trim()
+    if (text) results.push(text)
+    current = null
+  }
+  for (const line of blockText.split('\n')) {
+    if (!inSection) {
+      if (line === IMPRESSIONS_HEADER) inSection = true
+      continue
+    }
+    if (
+      line === '想起来的事：'
+      || line.startsWith('想起来的事（')
+      || /^（(?:还有|有) \d+ 条相关记忆未展开/.test(line)
+      || line.startsWith('和这个人在其他对话里最近的记录')
+      || line === '你交给帮手的活，眼下：'
+    ) {
+      flush()
+      break
+    }
+    if (/^【[^】]+】$/.test(line)) {
+      flush()
+      current = []
+      continue
+    }
+    if (current) current.push(line)
+  }
+  flush()
+  return results
+}
+
 /** Extract and deduplicate per-person standing impressions separately from traits/mood, keeping emitted erasure refs. */
 function extractPersonImpressions(
   items: ContextItem[],
   name: Names,
   shownImpressions?: ReadonlyMap<string, string>,
   impressionKey?: (rendered: string) => string,
+  shownImpressionTexts?: ReadonlyMap<string, string>,
 ) {
   const personImpressions = new Map<string, string>()
   const emittedImpressions = new Map<string, string>()
@@ -533,7 +617,8 @@ function extractPersonImpressions(
       personImpressions.set(personId, rendered)
       const prev = shownImpressions?.get(personId)
       const key = impressionKey ? impressionKey(rendered) : rendered
-      if (prev !== undefined && (prev === rendered || prev === key)) continue
+      const prevText = shownImpressionTexts?.get(personId) ?? (!impressionKey ? prev : undefined)
+      if (prev !== undefined && (prev === rendered || prev === key || (prevText !== undefined && isMinorImpressionEdit(prevText, rendered)))) continue
       if (seenEmitted.has(personId)) continue
       seenEmitted.add(personId)
       itemEmitted.push(entry)
@@ -553,7 +638,7 @@ function extractPersonImpressions(
     }
   }
   const impressionText = emittedBlocks.length
-    ? '你心里对大家的大致印象（具体细节记不清就用 kin_recall 查）：\n' + emittedBlocks.join('\n')
+    ? `${IMPRESSIONS_HEADER}\n` + emittedBlocks.join('\n')
     : ''
   return { impressionText, personImpressions, emittedImpressions, emittedRestsByItem }
 }
@@ -594,11 +679,12 @@ function memoryEpisodeKeys(memory: Memory): string[] {
 }
 
 export function renderContext(answer: Answer, dimensions: Record<string, Dimension>, name: Names,
-  { now = Date.now(), shown, shownStanding, shownImpressions, shownMemories, shownOmitted, impressionKey, memoryKey, ids, excludeSources, refreshMomentSlots }: {
+  { now = Date.now(), shown, shownStanding, shownImpressions, shownImpressionTexts, shownMemories, shownOmitted, impressionKey, memoryKey, ids, excludeSources, refreshMomentSlots }: {
     now?: number
     shown?: string
     shownStanding?: string
     shownImpressions?: ReadonlyMap<string, string>
+    shownImpressionTexts?: ReadonlyMap<string, string>
     shownMemories?: ReadonlySet<string>
     shownOmitted?: ReadonlySet<string>
     impressionKey?: (rendered: string) => string
@@ -617,7 +703,7 @@ export function renderContext(answer: Answer, dimensions: Record<string, Dimensi
   const standingText = currentStanding.map((entry) => entry.text).join('\n')
   const feeling = [moodLine, standingText].filter(Boolean).join('\n')
   const { impressionText, personImpressions, emittedImpressions, emittedRestsByItem } = extractPersonImpressions(
-    items, name, shownImpressions, impressionKey,
+    items, name, shownImpressions, impressionKey, shownImpressionTexts,
   )
   let moodEmitted = moodLine
   let moodState = moodLine

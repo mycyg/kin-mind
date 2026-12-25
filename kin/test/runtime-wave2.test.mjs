@@ -24,6 +24,7 @@ let heartbeatMod
 let helpersMod
 let indexMod
 let logMod
+let modelBudgetMod
 let modelHistoryMod
 let modelOutputMod
 let modelsMod
@@ -49,6 +50,7 @@ before(async () => {
       join(kinRoot, 'src/steward/helpers.ts'),
       join(kinRoot, 'src/index.ts'),
       join(kinRoot, 'src/log.ts'),
+      join(kinRoot, 'src/model-budget.ts'),
       join(kinRoot, 'src/model-history.ts'),
       join(kinRoot, 'src/model-output.ts'),
       join(kinRoot, 'src/models.ts'),
@@ -76,6 +78,7 @@ before(async () => {
   helpersMod = await import(pathToFileURL(join(outDir, 'steward/helpers.js')).href)
   indexMod = await import(pathToFileURL(join(outDir, 'index.js')).href)
   logMod = await import(pathToFileURL(join(outDir, 'log.js')).href)
+  modelBudgetMod = await import(pathToFileURL(join(outDir, 'model-budget.js')).href)
   modelHistoryMod = await import(pathToFileURL(join(outDir, 'model-history.js')).href)
   modelOutputMod = await import(pathToFileURL(join(outDir, 'model-output.js')).href)
   modelsMod = await import(pathToFileURL(join(outDir, 'models.js')).href)
@@ -1119,6 +1122,12 @@ if (args.includes('worker')) {
       const modelsRes = await dispatch('/api/kin/models', 'POST', { lane: 'chat', routes: [{ provider: 'p1', model: 'm1' }] })
       assert.equal(modelsRes.status, 200)
       assert.equal(adapter.cooling.size, 0, 'POST /api/kin/models must clear model cooldowns')
+
+      // GET /api/kin/settings exposes idle compaction thresholds dynamically from model-budget.ts
+      const settingsRes = await dispatch('/api/kin/settings', 'GET')
+      assert.equal(settingsRes.status, 200)
+      assert.equal(settingsRes.json.models.budget.idleCompactAt, modelBudgetMod.IDLE_COMPACT_TOKENS)
+      assert.equal(settingsRes.json.models.budget.idleCompactMs, modelBudgetMod.IDLE_COMPACT_MS)
     } finally {
       for (const dispose of cleanups) {
         try { dispose() } catch {}

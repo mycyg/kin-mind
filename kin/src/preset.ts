@@ -8,8 +8,10 @@ import type {} from '@deepseek-ai/dsh-attachment'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-compaction'
 import { createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
+import { scopeOf } from '@deepseek-ai/dsh-scope'
 import { SessionSeq, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { NativeToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 import { createHash } from 'node:crypto'
 import { existsSync, statSync } from 'node:fs'
 import type {} from './index.js'
@@ -25,7 +27,7 @@ import { MindError } from './mind.js'
 import { noteSources, noteText, replyNoteContext, type PrivateNote } from './reply-context.js'
 import { replyInstruction } from './reply-output.js'
 import { PROVIDER } from './models.js'
-import { RECALL, extractLegacyContextHints, mergeMomentState, mergeStandingState, renderContext, stamp, when } from './render.js'
+import { RECALL, extractLegacyContextHints, extractRenderedImpressions, mergeMomentState, mergeStandingState, renderContext, stamp, when } from './render.js'
 import * as steward from './steward/preset.js'
 import * as talk from './talk/preset.js'
 import { attachmentPathsOf, spoken, textOf, typed } from './turn.js'
@@ -75,12 +77,27 @@ declare module '@deepseek-ai/dsh-llm' {
 export const name = 'kin-preset'
 export const inject = ['kin', 'agents', 'systemPrompt', 'tools']
 
+/** Host-global / agent-injected non-chat tools hidden from `preset-kin` chat sessions (other presets untouched). */
+export const HIDDEN_HOST_TOOLS = new Set([
+  'cua',
+  'cua_run_code',
+  'chatgpt_connectors_search',
+  'chatgpt_connectors_describe',
+  'chatgpt_connectors_call',
+  'codex_subscription_preferences',
+  'load_workspace_dependencies',
+])
+
+/** Host-injected non-chat system prompt sections stripped from `preset-kin` chat sessions only. */
+export const HIDDEN_PROMPT_SECTIONS = new Set(['computer-use:dsh-cua'])
+
 /** How she keeps someone company while she works: a word first, and what is said meanwhile reaches her mid-turn. */
 const PRESENCE = '回话要快而轻：日常闲聊一轮直接说完就结束，有心情想记就顺手写进回复 JSON 的 private_note，不必另调 kin_note。'
   + '闲聊不必有来必答：对方明显收话（嗯、好、哈哈、晚安、去忙了）、随手丢表情包、你犯懒不想接，或者闹小别扭想晾对方一会儿时，直接交 action:"silent" 已读不回（心里话照样可写进 private_note），或用 kin_reply 选 later 过会儿再回都很自然；正经提问、交代的事或紧急情况照常回。'
   + '上下文里的「此刻的状态」「想起来的事」「刚才心里记的」和「你心里对大家的大致印象」都是给你自己心里有数的参考，自然接着聊就行、分清自己想的和对方亲口说的；想翻更早旧事或别处对话再用 kin_recall 或 kin_conversations。'
   + '逗嘴、撒娇或吐槽时可以顺手配 kin_sticker 或 kin_voice；提醒、周期与日程用 kin_remind / kin_cycle / kin_daily_plan / kin_routine / kin_calendar_mark。'
   + '手头若有外部状态工具（ext_*），聊起近况、作息、在忙什么或想顺手瞄一眼时可以按需调用；注意核对返回里的同步时间与日期，别把旧记录或暂无同步当成此刻。'
+  + '需要同时查几件互不依赖的事（如别处对话、日程、提醒、微信记录或手机/家居等外部状态）时，在同一轮里并行发出多个只读工具调用，别一个个串行慢查。'
   + '做事中途对方又说话，会在下一步前送到你面前，照常回应、该改主意就改。'
 
 const impressionDigest = (text: string) => createHash('sha256').update(text).digest('hex').slice(0, 16)
@@ -120,8 +137,15 @@ export function filterElsewhere(
   return { turns: kept, seenIds }
 }
 
-const PHATIC_RE = /^(?:哈哈+|嘿嘿+|嘻嘻+|呵呵+|嗯+[啊呀呢]?|哦+[啊呀]?|好[的呀啊啦嘛哒]|行[的呀吧]?|收到|明白|了解|知道了|谢谢[你啦]?|晚安+|早安+|早啊?|拜拜+|在吗[？?]?|ok|okay|yes|yeah|yep|thx|thanks|haha+)[！!。.~～…，,\s？?]*$/i
+const PHATIC_RE = /^(?:哈哈+|嘿嘿+|嘻嘻+|呵呵+|嗯+[啊呀呢嗯]*|哦+[啊呀哦]*|啊+[哈呀啊]*|好[的呀啊啦嘛哒嘞呢哦]*|行[的呀吧啦]*|可以[呀啊啦的呢]*|收到|明白[啦了]?|了解[啦了]?|知道了[呀啊啦]?|没问题|没事[儿呀啊啦]?|没关系|谢谢[你啦呀]?|不客气|辛苦[啦了]|晚安+[呀啊安]*|早安+[呀啊]*|早[呀啊安]?|拜拜+[呀啦]?|再见|在吗[？?]?|笑死[我了]*|好玩|厉害|牛[啊呀逼]*|绝了|太好了|真棒[呀啊]?|真不错|乖[啦呀]?|抱抱[你呀]?|亲亲[你呀]?|贴贴|摸摸[头呀]?|蹭蹭|爱你[呀哟]?|想你[啦呀]?|加油[呀啊]?|ok(?:ay)?|yes|yeah|yep|yup|thx|thanks|haha+|hehe+|lol|lmao|nice|cool|good\s*(?:night|morning)|gn|gm)[！!。.~～…，,\s？?]*$/i
+const EMOJI_OR_PUNCT_RE = /^[\p{P}\p{S}\s\p{Emoji_Presentation}\uFE0F\u200D]+$/u
 const FOLLOWUP_RE = /(?:^|[，,\s])(?:那|这|它|他|她|那个|这个|刚才|之前|后来|为什么|怎么[了啦回]|然后呢|所以呢|接着呢|还有吗|是吗|真的吗)/
+
+function isPhaticRecallText(text: string): boolean {
+  const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
+  if (!lines.length) return true
+  return lines.every((line) => EMOJI_OR_PUNCT_RE.test(line) || (line.length <= 12 && PHATIC_RE.test(line)))
+}
 const ATTACHMENT_TAG_RE = /\[(?:图片|照片|语音|音频|视频|文件(?:[：:][^\]]*)?|附件(?:[：:][^\]]*)?|表情(?:包)?|贴纸|动画表情|image|audio|voice|video|file|sticker)\]/giu
 const LOCAL_PATH_RE = /(?<=^|[\s（(：:])(?:(?:~\/|\/(?:[^/\s"'<>|]+\/)+)[^\s"'<>|）)]+|[A-Za-z]:\\[^\s"'<>|）)]+)/g
 const STANDALONE_MEDIA_FILE_RE = /^(?:[^\s/\\]+\.(?:png|jpe?g|webp|gif|bmp|heic|mp4|mov|mp3|ogg|wav|m4a|amr|silk|pdf|docx?|xlsx?|pptx?|zip))$/iu
@@ -150,7 +174,7 @@ export function sanitizeRecallText(text: string): string {
 
 export function buildRecallQuery(agent: Agent, messages: readonly UserMessage[]): string {
   const raw = sanitizeRecallText(messages.map(textOf).join('\n'))
-  if (!raw || (raw.length <= 8 && PHATIC_RE.test(raw))) return ''
+  if (!raw || isPhaticRecallText(raw)) return ''
   // Very short banter (1-3 chars like "你先" / "切") without a question mark or follow-up marker does not
   // need semantic history expansion, avoiding pulling unrelated old memories from prior banter words.
   if (raw.length <= 3 && !/^(?:mem|src|graph)_/.test(raw) && !FOLLOWUP_RE.test(raw) && !/[？?]/.test(raw)) return ''
@@ -167,7 +191,7 @@ export function buildRecallQuery(agent: Agent, messages: readonly UserMessage[])
       const rawText = event.type === 'user/message' && spoken(event.data) ? textOf(event.data)
         : event.type === 'assistant/message' ? textOf(event.data.message) : ''
       const text = rawText ? sanitizeRecallText(rawText) : ''
-      if (text) snippets.unshift(text.slice(0, 80))
+      if (text && !isPhaticRecallText(text)) snippets.unshift(text.slice(0, 80))
     }
     const prior = snippets.join('\n').slice(0, 160).trim()
     if (prior) return `${raw}\n${prior}`
@@ -244,6 +268,34 @@ export function apply(ctx: Context) {
   ctx.effect(() => ctx.systemPrompt.section({ name: 'kin-presence', order: ctx.systemPrompt.getSectionOrder('TOOL_SUBAGENT'), text: PRESENCE }),
     'kin presence guide')
 
+  // Scope-local filter for `preset-kin` chat sessions: hides host-global non-chat tools and agent-scoped CUA
+  // tool/prompt bloat without affecting `standard`, `kin-crew`, or `kin-swarm-*` presets (and keeping `codex_image_generate`).
+  if (scopeOf(ctx) !== undefined) {
+    if (typeof ctx.tools.setRoot === 'function') {
+      try {
+        const root = new NativeToolRegistry()
+        ctx.tools.setRoot({
+          register: root.register.bind(root),
+          include: root.include.bind(root),
+          get: (toolName, scope) => (HIDDEN_HOST_TOOLS.has(toolName) ? undefined : root.get(toolName, scope)),
+          getAll: (scope) => root.getAll(scope).filter((tool) => !HIDDEN_HOST_TOOLS.has(tool.name)),
+        })
+      } catch {
+        ctx.tools.restrict?.({ deny: [...HIDDEN_HOST_TOOLS] })
+      }
+    } else {
+      ctx.tools.restrict?.({ deny: [...HIDDEN_HOST_TOOLS] })
+    }
+    ctx.on('system-prompt/assemble', async (assembly, _context, next) => {
+      const result = await next()
+      if (!result.sections.some((section) => HIDDEN_PROMPT_SECTIONS.has(section.name))) return result
+      return {
+        ...result,
+        sections: result.sections.filter((section) => !HIDDEN_PROMPT_SECTIONS.has(section.name)),
+      }
+    })
+  }
+
   ctx.effect(() => ctx.systemPrompt.section({ name: 'kin-reply-envelope', order: ctx.systemPrompt.getSectionOrder('STRUCTURED_OUTPUT'), text: () => replyInstruction(kin.nameOf(OWNER)) }), 'kin reply envelope')
   // DSH persists pre-step messages. Keep this snapshot on the request only.
   const resumes = new Map<string, UserMessage>()
@@ -274,6 +326,7 @@ export function apply(ctx: Context) {
   const feelings = new Map<string, string>()
   const standings = new Map<string, string>()
   const shownImpressions = new Map<string, Map<string, string>>()
+  const shownImpressionTexts = new Map<string, Map<string, string>>()
   const shownMemories = new Map<string, Set<string>>()
   const shownOmitted = new Map<string, Set<string>>()
   const shownDays = new Map<string, string>()
@@ -292,6 +345,7 @@ export function apply(ctx: Context) {
     feeling?: string
     standing?: string
     impressions?: Record<string, string>
+    impressionTexts?: Record<string, string>
     memoryKeys?: string[]
     omittedIds?: string[]
     days?: string
@@ -304,6 +358,7 @@ export function apply(ctx: Context) {
     feelings.delete(id)
     standings.delete(id)
     shownImpressions.delete(id)
+    shownImpressionTexts.delete(id)
     shownMemories.delete(id)
     shownOmitted.delete(id)
     shownDays.delete(id)
@@ -326,6 +381,7 @@ export function apply(ctx: Context) {
   const hydrateSessionHints = (session: Session) => {
     if (!hydratedSessions.has(session.id)) {
       const impressions = new Map<string, string>()
+      const impressionTexts = new Map<string, string>()
       const memoryKeys = new Set<string>()
       const omittedIds = new Set<string>()
       const elsewhereIds = new Set<string>()
@@ -363,8 +419,15 @@ export function apply(ctx: Context) {
           turnsSinceInvite = 0
         }
         if (source.impressions) {
+          const renderedBlocks = extractRenderedImpressions(body)
+          const byDigest = new Map<string, string>()
+          for (const rendered of renderedBlocks) byDigest.set(impressionDigest(rendered), rendered)
           for (const [personId, digest] of Object.entries(source.impressions)) {
-            if (typeof digest === 'string' && digest) impressions.set(personId, digest)
+            if (typeof digest !== 'string' || !digest) continue
+            impressions.set(personId, digest)
+            const matched = byDigest.get(digest)
+            if (matched) impressionTexts.set(personId, matched)
+            else impressionTexts.delete(personId)
           }
         }
         const needLegacy = source.mood === undefined || source.standing === undefined
@@ -397,6 +460,7 @@ export function apply(ctx: Context) {
         }
       }
       shownImpressions.set(session.id, impressions)
+      if (impressionTexts.size) shownImpressionTexts.set(session.id, impressionTexts)
       if (memoryKeys.size) shownMemories.set(session.id, memoryKeys)
       if (omittedIds.size) shownOmitted.set(session.id, omittedIds)
       if (days) shownDays.set(session.id, days)
@@ -413,6 +477,7 @@ export function apply(ctx: Context) {
       feeling: feelings.get(session.id) ?? '',
       standing: standings.get(session.id) ?? '',
       impressions: shownImpressions.get(session.id) ?? new Map<string, string>(),
+      impressionTexts: shownImpressionTexts.get(session.id),
       memories: shownMemories.get(session.id),
       omitted: shownOmitted.get(session.id),
       days: shownDays.get(session.id) ?? '',
@@ -491,6 +556,7 @@ export function apply(ctx: Context) {
     let standingText: string | undefined
     let standingEmitted = false
     let emittedImpressions: Record<string, string> | undefined
+    let emittedImpressionTexts: Record<string, string> | undefined
     let emittedMemoryKeys: string[] = []
     let emittedOmittedIds: string[] = []
     let elsewhere: DialogueTurn[] = []
@@ -508,7 +574,7 @@ export function apply(ctx: Context) {
       : hints.memories
     const impressionsSeen = hints.impressions
     const seenElsewhere = hints.elsewhere
-    const recallBudget = impressionsSeen.size && standings.has(session) && receiptsSeen.has(session) ? 3200 : 6000
+    const recallBudget = impressionsSeen.size && standings.has(session) && receiptsSeen.has(session) ? 1800 : 4000
     const [noteContext, recalled] = await Promise.all([
       noteRead(),
       kin.mind.call('memory-context', { query, purpose: 'chat', mode: 'light', budget: recallBudget, session, ...scope,
@@ -531,6 +597,7 @@ export function apply(ctx: Context) {
             shown: hints.feeling,
             shownStanding: hints.standing,
             shownImpressions: impressionsSeen,
+            ...(hints.impressionTexts ? { shownImpressionTexts: hints.impressionTexts } : {}),
             shownMemories: effectiveShownMemories,
             shownOmitted: hints.omitted,
             impressionKey: impressionDigest,
@@ -552,6 +619,7 @@ export function apply(ctx: Context) {
             emittedImpressions = Object.fromEntries(
               [...rendered.emittedImpressions.entries()].map(([personId, text]) => [personId, impressionDigest(text)]),
             )
+            emittedImpressionTexts = Object.fromEntries(rendered.emittedImpressions.entries())
           }
           emittedMemoryKeys = rendered.emittedMemoryKeys
           emittedOmittedIds = rendered.emittedOmittedIds
@@ -622,6 +690,7 @@ export function apply(ctx: Context) {
       ...(feeling !== undefined ? { feeling } : {}),
       ...(standingText !== undefined ? { standing: standingText } : {}),
       ...(recalled && emittedImpressions ? { impressions: emittedImpressions } : {}),
+      ...(recalled && emittedImpressionTexts ? { impressionTexts: emittedImpressionTexts } : {}),
       ...(recalled && emittedMemoryKeys.length ? { memoryKeys: emittedMemoryKeys } : {}),
       ...(recalled && emittedOmittedIds.length ? { omittedIds: emittedOmittedIds } : {}),
       ...(days ? { days } : {}),
@@ -668,6 +737,11 @@ export function apply(ctx: Context) {
         let seen = shownImpressions.get(session.id)
         if (!seen) shownImpressions.set(session.id, seen = new Map())
         for (const [personId, digest] of Object.entries(shown.impressions)) seen.set(personId, digest)
+      }
+      if (shown.impressionTexts) {
+        let seen = shownImpressionTexts.get(session.id)
+        if (!seen) shownImpressionTexts.set(session.id, seen = new Map())
+        for (const [personId, text] of Object.entries(shown.impressionTexts)) seen.set(personId, text)
       }
       if (shown.memoryKeys?.length) {
         let seen = shownMemories.get(session.id)
@@ -868,6 +942,7 @@ export function apply(ctx: Context) {
           shown: hints.feeling,
           shownStanding: hints.standing,
           shownImpressions: hints.impressions,
+          ...(hints.impressionTexts ? { shownImpressionTexts: hints.impressionTexts } : {}),
           impressionKey: impressionDigest,
         } : {}),
       })

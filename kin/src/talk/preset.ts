@@ -165,6 +165,158 @@ export function fillCurrentSource(toolName: string, args: unknown, currentSource
   return args
 }
 
+const DEFAULT_PLANS_LIMIT = 6
+const DEFAULT_HISTORY_BUDGET = 1200
+const DEFAULT_CHAT_TOOL_MAX_CHARS = 10_000
+const EXPLICIT_CHAT_TOOL_MAX_CHARS = 16_000
+
+/** Apply tighter default page/budget bounds on bulk Core read tools without overriding explicit caller arguments. */
+export function applyChatToolDefaults(toolName: string, args: unknown): unknown {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return args
+  const record = args as Record<string, unknown>
+  if (toolName === 'read_autonomous_plans') {
+    if (!record.identifier && record.limit === undefined) return { ...record, limit: DEFAULT_PLANS_LIMIT }
+  } else if (toolName === 'read_work_history' || toolName === 'read_share_history') {
+    if (!record.identifier && record.budget === undefined) return { ...record, budget: DEFAULT_HISTORY_BUDGET }
+  }
+  return args
+}
+
+function compactPlanForBudget(plan: unknown): unknown {
+  if (!plan || typeof plan !== 'object' || Array.isArray(plan)) return plan
+  const copy: Record<string, unknown> = { ...(plan as Record<string, unknown>) }
+  if (Array.isArray(copy.history) && copy.history.length > 2) {
+    copy.history_omitted = copy.history.length - 2
+    copy.history = copy.history.slice(-2)
+  }
+  if (Array.isArray(copy.steps)) {
+    copy.steps = copy.steps.map((step) => {
+      if (!step || typeof step !== 'object' || Array.isArray(step)) return step
+      const s: Record<string, unknown> = { ...(step as Record<string, unknown>) }
+      if (Array.isArray(s.receipts) && s.receipts.length > 2) {
+        s.receipts_omitted = s.receipts.length - 2
+        s.receipts = s.receipts.slice(-2)
+      }
+      return s
+    })
+  }
+  return copy
+}
+
+function hasExplicitLargeRequest(toolName: string, args: unknown): boolean {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return false
+  const record = args as Record<string, unknown>
+  if (typeof record.identifier === 'string' && record.identifier.trim()) return true
+  if (toolName === 'read_autonomous_plans') {
+    return record.history === true || (typeof record.limit === 'number' && record.limit > DEFAULT_PLANS_LIMIT)
+  }
+  if (toolName === 'read_work_history' || toolName === 'read_share_history') {
+    return typeof record.budget === 'number' && record.budget > DEFAULT_HISTORY_BUDGET
+  }
+  return false
+}
+
+/**
+ * Bound oversized Core `chat-tool` text payloads after provenance extraction and local-time stamping,
+ * preserving valid JSON and explicit pagination hints (`cursor` / `identifier`).
+ */
+export function boundChatToolOutput(toolName: string, text: string, args?: unknown, maxCharsOverride?: number): string {
+  const maxChars = maxCharsOverride ?? (hasExplicitLargeRequest(toolName, args) ? EXPLICIT_CHAT_TOOL_MAX_CHARS : DEFAULT_CHAT_TOOL_MAX_CHARS)
+  if (text.length <= maxChars) return text
+
+  const trimmed = text.trimStart()
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(text) as Record<string, unknown>
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        if (toolName === 'read_autonomous_plans' && Array.isArray(parsed.plans)) {
+          const baseCursor = typeof (args as Record<string, unknown> | undefined)?.cursor === 'number'
+            ? Math.max(0, Math.trunc((args as Record<string, unknown>).cursor as number))
+            : 0
+          const compactedPlans = parsed.plans.map(compactPlanForBudget)
+          const compactObj: Record<string, unknown> = { ...parsed, plans: compactedPlans }
+          let serialized = JSON.stringify(compactObj)
+          if (serialized.length <= maxChars) return serialized
+          if ('state_meanings' in compactObj) {
+            delete compactObj.state_meanings
+            serialized = JSON.stringify(compactObj)
+            if (serialized.length <= maxChars) return serialized
+          }
+          const kept = [...compactedPlans]
+          let omitted = 0
+          while (kept.length > 1) {
+            kept.pop()
+            omitted += 1
+            const candidate = {
+              ...compactObj,
+              plans: kept,
+              truncated: true,
+              omitted_plans: omitted,
+              next_cursor: baseCursor + kept.length,
+              hint: '计划列表过长已截断，可用 cursor 翻页或传 identifier 查看单个计划详情',
+            }
+            const out = JSON.stringify(candidate)
+            if (out.length <= maxChars) return out
+          }
+        }
+        const textField = typeof parsed.rendered_text === 'string' ? 'rendered_text'
+          : typeof parsed.text === 'string' ? 'text' : undefined
+        if (textField) {
+          const body = parsed[textField] as string
+          const shell = {
+            ...parsed,
+            [textField]: '',
+            truncated: true,
+            hint: '结果过长已截断，可用 cursor 翻页或传 identifier 查看单条详情',
+          }
+          const avail = maxChars - JSON.stringify(shell).length - 64
+          if (avail > 200 && body.length > avail) {
+            const cut = body.slice(0, avail)
+            const nl = cut.lastIndexOf('\n')
+            const keptBody = (nl > Math.floor(avail * 0.5) ? cut.slice(0, nl) : cut).trimEnd()
+            const candidate = { ...shell, [textField]: `${keptBody}\n…（其余已截断）` }
+            const out = JSON.stringify(candidate)
+            if (out.length <= maxChars) return out
+          }
+        }
+      }
+      return serializeBoundedPreview(
+        {
+          truncated: true,
+          original_chars: text.length,
+          hint: '结果过长已截断，请使用 cursor 翻页、缩小查询或传 identifier 查看单条详情',
+        },
+        text,
+        maxChars,
+      )
+    } catch {
+      // Fall through to plain-text truncation.
+    }
+  }
+  const suffix = `\n…（结果过长已截断，原长 ${text.length} 字，请分页或缩小范围）`
+  const keep = Math.max(0, maxChars - suffix.length)
+  return `${text.slice(0, keep).trimEnd()}${suffix}`
+}
+
+function serializeBoundedPreview(shell: Record<string, unknown>, source: string, maxChars: number): string {
+  const empty = JSON.stringify({ ...shell, preview: '' })
+  if (empty.length >= maxChars) return empty
+  let lo = 0
+  let hi = Math.min(source.length, maxChars)
+  let best = empty
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1
+    const candidate = JSON.stringify({ ...shell, preview: source.slice(0, mid) })
+    if (candidate.length <= maxChars) {
+      best = candidate
+      lo = mid + 1
+    } else {
+      hi = mid - 1
+    }
+  }
+  return best
+}
+
 export async function apply(ctx: Context) {
   const { kin, kinTalk } = ctx
   const warn = (what: string) => (error: Error) => ctx.logger('kin').warn('%s: %s', what, error.message)
@@ -191,13 +343,14 @@ export async function apply(ctx: Context) {
           // Core answers as an MCP server does: the result as text, or what was wrong with the call.
           // Strip bulky internal provenance arrays (registering them via `linkMessage` for erasure) and stamp local times.
           call: async (args, execution) => {
-            const answer = await kin.mind.call('chat-tool', { name: tool.name, arguments: args, ...viewOf(execution.agent?.session.id) })
+            const effectiveArgs = applyChatToolDefaults(tool.name, args)
+            const answer = await kin.mind.call('chat-tool', { name: tool.name, arguments: effectiveArgs, ...viewOf(execution.agent?.session.id) })
             const collected = new Set<string>()
             for (const block of answer.content ?? []) {
               if (block.type !== 'text') continue
               const { text: cleaned, rests } = stripChatToolProvenance(block.text)
               for (const id of rests) collected.add(id)
-              block.text = localTimes(cleaned)
+              block.text = boundChatToolOutput(tool.name, localTimes(cleaned), args)
             }
             if (collected.size && execution.callId) {
               kin.linkMessage?.(execution.callId, { rests: [...collected] })

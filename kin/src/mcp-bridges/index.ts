@@ -106,6 +106,7 @@ export interface McpBridges {
   ready(): Promise<void>
   isCurrent(id: string, revision: number): boolean
   isActive(id: string): boolean
+  isRetryDeferred?(id: string): boolean
   discoverAll(): Promise<BridgeToolSet[]>
   callTool(bridgeId: string, toolName: string, args: unknown, signal?: AbortSignal, revision?: number): Promise<RawMcpCallResult>
   backgroundSnapshot(): Promise<ExternalContextSnapshot | null>
@@ -120,6 +121,7 @@ const DEFAULT_BG_TTL_SEC = 300
 const BG_SOFT_TIMEOUT_MS = 6_500
 const BG_STALE_MAX_MS = 30 * 60_000
 const RETRY_BACKOFF_MS = 5_000
+const RETRY_BACKOFF_MAX_MS = 60_000
 const MCP_PROTOCOL_VERSION = '2025-03-26'
 
 /** Normalize a SHA-256 cert fingerprint (colon/plain hex or `sha256/<base64>`) to a 32-byte Buffer. */
@@ -482,6 +484,7 @@ interface BridgeClientState {
   initialized: boolean
   bgFailures?: number
   bgRetryAt?: number
+  discoveryFailures?: number
   initializing?: Promise<string | undefined>
   tools?: RemoteMcpTool[]
   discovering?: Promise<RemoteMcpTool[]>
@@ -489,6 +492,17 @@ interface BridgeClientState {
   retryAfter: number
   bgCache?: { fetchedAt: number; items: BackgroundContextItem[] }
   polling?: Promise<BackgroundContextItem[]>
+}
+
+function withoutUndefined(value: object): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined))
+}
+
+function sameToolList(a: readonly RemoteMcpTool[], b: readonly RemoteMcpTool[]): boolean {
+  if (a.length !== b.length) return false
+  const byName = (list: readonly RemoteMcpTool[]) =>
+    [...list].sort((x, y) => x.name < y.name ? -1 : x.name > y.name ? 1 : 0)
+  return isDeepStrictEqual(byName(a), byName(b))
 }
 
 class RpcError extends Error {}
@@ -526,7 +540,22 @@ export class StreamableMcpClient {
   }
 
   isCurrent(id: string, revision: number) {
-    return this.states.get(id)?.revision === revision
+    return this.states.get(id)?.revision === revision &&
+      this.getConfigs().some(b => b.id === id && b.enabled)
+  }
+
+  isRetryDeferred(id: string) {
+    const state = this.states.get(id)
+    return Boolean(state && !state.tools && this.now() < state.retryAfter)
+  }
+
+  hasDiscoveredTools(id: string) {
+    return this.states.get(id)?.tools !== undefined
+  }
+
+  private backoffDiscovery(state: BridgeClientState) {
+    state.discoveryFailures = (state.discoveryFailures ?? 0) + 1
+    state.retryAfter = this.now() + Math.min(RETRY_BACKOFF_MAX_MS, RETRY_BACKOFF_MS * 2 ** (state.discoveryFailures - 1))
   }
 
   private newState(id: string): BridgeClientState {
@@ -568,7 +597,7 @@ export class StreamableMcpClient {
       }
       return
     }
-    if (state.connection && !isDeepStrictEqual(state.connection, connection)) state = this.newState(id)
+    if (state.connection && !isDeepStrictEqual(withoutUndefined(state.connection), withoutUndefined(connection))) state = this.newState(id)
     if (!state.connection) {
       state.connection = connection
       state.lastError = undefined
@@ -620,6 +649,8 @@ export class StreamableMcpClient {
           const rejected = this.newState(bridge.id)
           rejected.connection = bridge
           rejected.lastError = reason
+          rejected.discoveryFailures = state.discoveryFailures
+          this.backoffDiscovery(rejected)
           if (state.polling) {
             rejected.bgFailures = state.bgFailures
             this.backoffBackground(rejected)
@@ -657,8 +688,8 @@ export class StreamableMcpClient {
   }
 
   private async discover(state: BridgeClientState, force: boolean): Promise<RemoteMcpTool[]> {
-    if (state.discovering) return state.discovering
     if (!force && state.tools) return state.tools
+    if (state.discovering) return state.discovering
     if (!force && this.now() < state.retryAfter) return []
     const task = this.listTools(state).finally(() => {
       if (state.discovering === task) state.discovering = undefined
@@ -699,16 +730,17 @@ export class StreamableMcpClient {
         })
       }
       const filtered = filterBridgeTools(parsed, bridge)
-      if (st.tools && !isDeepStrictEqual(st.tools, filtered)) st.revision = ++this.revision
+      if (st.tools && !sameToolList(st.tools, filtered)) st.revision = ++this.revision
       st.tools = filtered
       st.lastError = undefined
+      st.discoveryFailures = 0
       st.retryAfter = 0
       return filtered
     } catch (error) {
       st.initialized = false
       st.sessionId = undefined
       st.lastError = (error as Error).message
-      st.retryAfter = this.now() + RETRY_BACKOFF_MS
+      this.backoffDiscovery(st)
       this.log(`mcp-bridge ${bridge.id} discovery failed: ${st.lastError}`)
       return []
     }
@@ -723,6 +755,10 @@ export class StreamableMcpClient {
 
   async discoverAll(force = false): Promise<BridgeToolSet[]> {
     const active = this.getConfigs().filter(b => b.enabled)
+    const activeIds = new Set(active.map(b => b.id))
+    for (const id of [...this.states.keys()]) {
+      if (!activeIds.has(id)) this.reset(id)
+    }
     const results = await Promise.all(active.map(async ({ id }) => {
       const state = await this.authorize(id)
       if (!state) return
@@ -755,6 +791,8 @@ export class StreamableMcpClient {
         if (!this.isCurrent(bridgeId, state.revision)) return failed('调用结果未知。' + retryMessage)
         if (result?.isError === true) return failed('外部工具执行失败，请检查参数与授权。')
         state.lastError = undefined
+        state.discoveryFailures = 0
+        state.retryAfter = 0
         if (!Array.isArray(result?.content)) throw new RpcError('外部工具响应缺少内容。')
         const content = result.content as RawMcpCallResult['content']
         return { content: content.length ? content : [{ type: 'text', text: '调用完成，无返回内容。' }] }
@@ -862,7 +900,7 @@ export class StreamableMcpClient {
 
   statuses(): BridgeRuntimeStatus[] {
     return this.listConfigs().map(bridge => {
-      const st = this.states.get(bridge.id)
+      const st = bridge.enabled ? this.states.get(bridge.id) : undefined
       const toolNames = (st?.tools ?? []).map(t => t.name)
       return {
         id: bridge.id, url: bridge.url, scope: bridge.scope, enabled: bridge.enabled,
@@ -926,10 +964,25 @@ export function mcpBridges(host: Host, memory?: Map<string, string>) {
   const store = new CredentialStore(host.ctx, memory, host.log)
   let configs: SavedBridge[] = []
   const listeners = new Set<() => void | Promise<void>>()
-  const client = new StreamableMcpClient(() => configs, host.log, fetch, Date.now, store)
+  const client = new StreamableMcpClient(() => configs, host.log, fetch, () => Date.now(), store)
+  const sameRow = (a: SavedBridge | undefined, b: SavedBridge | undefined) =>
+    Boolean(a && b && isDeepStrictEqual(withoutUndefined(a), withoutUndefined(b)))
   const commit = (next: SavedBridge[], id?: string) => {
+    const previous = configs
     configs = next
-    client.reset(id)
+    if (id !== undefined) {
+      const prevRow = previous.find(b => b.id === id)
+      const nextRow = next.find(b => b.id === id)
+      if (!sameRow(prevRow, nextRow) || !client.hasDiscoveredTools(id)) client.reset(id)
+      return
+    }
+    const prevById = new Map(previous.map(b => [b.id, b]))
+    const nextById = new Map(next.map(b => [b.id, b]))
+    for (const key of new Set([...prevById.keys(), ...nextById.keys()])) {
+      if (!sameRow(prevById.get(key), nextById.get(key)) || !client.hasDiscoveredTools(key)) {
+        client.reset(key)
+      }
+    }
   }
   const gate = credentialGate(async () => {
     configs = []
@@ -963,6 +1016,7 @@ export function mcpBridges(host: Host, memory?: Map<string, string>) {
     listConfigs: () => client.listConfigs(),
     isActive: id => configs.some(b => b.id === id && b.enabled),
     isCurrent: (id, revision) => client.isCurrent(id, revision),
+    isRetryDeferred: id => client.isRetryDeferred(id),
     async discoverAll() { await gate.ready(); return client.discoverAll() },
     async callTool(id, name, args, signal, revision) {
       await gate.ready()

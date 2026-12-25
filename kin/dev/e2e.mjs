@@ -107,8 +107,8 @@ const checks = {
     const work = mock.requests.filter((r) => JSON.stringify(r.body).includes('帮我看看这个目录') && r.body?.tools?.length)
     return kin.length > 0 && kin.every((r) => effort(r) === 'low') && work.every((r) => effort(r) !== 'low')
   })(),
-  'KIN has exactly the native job and todo controls': kinTools.length > 0 && isDeepStrictEqual(
-    kinTools.filter(name => /^(todo_|job_)/.test(name)).sort(), ['job_kill', 'job_list', 'job_output', 'todo_write']),
+  'KIN carries no coding/job/todo/terminal/schedule bloat': kinTools.length > 0 && isDeepStrictEqual(
+    kinTools.filter(name => /^(?:bash|pwsh|write|edit|apply_patch|glob|grep|todo_|job_|schedule_|terminal_|user_terminal_|.*_goal|exit_plan_mode|ask_user_question|cordis_inspect|present|plugin_manager|workflow|subagent_fork|list_subagent_models|skill)$/.test(name)).sort(), []),
   'mood said once while unchanged': kinEvents.filter((e) => e.source === 'kin-context' && e.text.includes('你此刻的感受')).length === 1,
   // Her heartbeat: Core's own review reaches the task lane through the bridge, with her persona, and commits.
   // A round completed (`done`); the latest one may already be waiting again, the minute being short at the dev pace.

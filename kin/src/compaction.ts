@@ -105,6 +105,19 @@ function pruneToolResults(ctx: Context, session: Session): boolean {
   return session.surface.replaceGeneration > before
 }
 
+/** Skip futile idle compaction when the non-system surface has nothing new beyond a single checkpoint. */
+function hasCompactableIdleHistory(session: Session): boolean {
+  const nodes = session.surface.nodes
+  const firstIdx = nodes.length && session.eventAt(nodes[0])?.type === 'system/message' ? 1 : 0
+  const count = nodes.length - firstIdx
+  if (count <= 1) return false
+  if (count === 2) {
+    const first = session.eventAt(nodes[firstIdx])
+    if (first?.type === 'user/message' && first.data.source?.kind === 'compact-checkpoint') return false
+  }
+  return true
+}
+
 /** Render one transcript message cleanly without JSON.stringify double-escaping overhead. */
 export function formatCompactionMessage(message: Message): string {
   const header = message.role === 'tool'
@@ -219,9 +232,12 @@ export default class KinCompactionEngine extends BasicCompactionEngine {
           if (Date.now() - lastActivityMs(agent.session) < idleCompactMs - 200) return scheduleIdleCheck(agent)
           void (async () => {
             try {
-              pruneToolResults(this.ctx, agent.session)
+              const pruned = pruneToolResults(this.ctx, agent.session)
               const current = this.ctx.tokenMeter?.measure(agent.session, agent.session.requestHeader()).totalTokens ?? 0
-              if (current <= idleCompactTokens) return
+              if (current <= idleCompactTokens || !hasCompactableIdleHistory(agent.session)) {
+                if (pruned) await this.ctx.sessions?.flush?.(agent.session)
+                return
+              }
               await this.compactNow(agent, lifecycle.signal)
             } catch {
               // User resumed, agent busy, or transient summarization failure: active pressure guard still protects turns.

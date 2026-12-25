@@ -1824,6 +1824,21 @@ for (const reduced of [true, false]) test('model reorder respects reduced motion
   await f.flush()
 })
 
+test('settings budget hint formats idle compaction threshold and duration dynamically with 1h/168k defaults', async t => {
+  const f = await settings(t)
+  const cases = [
+    [{ inputWindow: 648_000, compactAt: 583_200, idleCompactAt: 168_000, idleCompactMs: 60 * 60_000, outputBudget: 128_000, headroom: 32_768 }, /会话静置满 1 小时且超过 168,000 tokens 时/],
+    [{ inputWindow: 648_000, compactAt: 583_200, idleCompactAt: 64_000, idleCompactMs: 30 * 60_000, outputBudget: 128_000, headroom: 32_768 }, /会话静置满 30 分钟且超过 64,000 tokens 时/],
+    [{ inputWindow: 648_000, compactAt: 583_200, outputBudget: 128_000, headroom: 32_768 }, /会话静置满 1 小时且超过 168,000 tokens 时/],
+  ]
+  for (const [budget, expected] of cases) {
+    f.routes['api/kin/settings'].models.budget = budget
+    f.routes['api/kin/settings?refresh=1'] = f.routes['api/kin/settings']
+    await f.click('刷新模型目录')
+    assert.match(text(f.tree), expected)
+  }
+})
+
 
 test('a pending launch remains busy across Dock changes and resolves into the live Studio exactly once', async t => {
   const result = Promise.withResolvers()

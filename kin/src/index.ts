@@ -27,7 +27,7 @@ import { Heartbeat } from './heartbeat.js'
 import { createRotatingLog } from './log.js'
 import { mcpBridges } from './mcp-bridges/index.js'
 import { Mind, MindError } from './mind.js'
-import { CONTEXT_WINDOW, IDLE_COMPACT_TOKENS, PRESSURE_RATIO, HEADROOM_TOKENS, OUTPUT_BUDGET } from './model-budget.js'
+import { CONTEXT_WINDOW, IDLE_COMPACT_MS, IDLE_COMPACT_TOKENS, PRESSURE_RATIO, HEADROOM_TOKENS, OUTPUT_BUDGET } from './model-budget.js'
 import { KinModel, LANES, PROVIDER, type Lane, type MessageLink, type Route } from './models.js'
 import { KIN, memoriesOf, RECALL, type Dimension } from './render.js'
 import { DEFAULT_PERSONA, personaText } from './persona.js'
@@ -1991,6 +1991,7 @@ export function apply(ctx: Context, config: Config) {
           budget: {
             inputWindow: CONTEXT_WINDOW, compactAt: Math.floor(CONTEXT_WINDOW * PRESSURE_RATIO),
             idleCompactAt: IDLE_COMPACT_TOKENS,
+            idleCompactMs: IDLE_COMPACT_MS,
             outputBudget: OUTPUT_BUDGET, headroom: HEADROOM_TOKENS,
           },
           lanes: Object.fromEntries(LANES.map((lane) => [lane, {

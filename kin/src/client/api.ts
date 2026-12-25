@@ -706,7 +706,7 @@ export interface Settings {
   persona: string
   features: Partial<Record<Feature, boolean>>
   models: {
-    budget?: { inputWindow: number; compactAt: number; idleCompactAt?: number; outputBudget: number; headroom: number }
+    budget?: { inputWindow: number; compactAt: number; idleCompactAt?: number; idleCompactMs?: number; outputBudget: number; headroom: number }
     lanes: { chat: LaneState; task: LaneState }
     catalog: { id: string; name: string; models: { id: string; name: string; reasoning?: { efforts: { id: string; name: string }[] } }[] }[]
   }

@@ -19,9 +19,10 @@ const DISCOVERY_TTL_MS = 60_000
 export async function apply(ctx: Context) {
   const bridges = ctx.kinMcpBridges
   const published = new Map<string, BridgeToolSet>()
-  let catalog = new Map<string, { id: string; revision: number; definition: ToolDefinition }>()
+  let catalog = new Map<string, { id: string; revision: number; rawName: string; definition: ToolDefinition }>()
   let disposed = false
   let lastSyncedAt = 0
+  let refreshGen = 0
   let inflight: Promise<void> | undefined
   const disposeInclude = ctx.tools.include({
     get(name) {
@@ -69,15 +70,18 @@ export async function apply(ctx: Context) {
         } while (reserved.has(name) || next.has(name))
         ctx.logger?.('kin')?.warn('外部工具 %s/%s 与 %s 重名，已发布为 %s', id, tool.name, base, name)
       }
-      const definition = checkedTool(createMcpToolDefinition(ctx, {
-        name, rawName: tool.name, description: tool.description, inputSchema: tool.inputSchema,
-        call: async (args, execution) => {
-          const result = await bridges.callTool(id, tool.name, args, execution.signal, revision)
-          if (!bridges.isCurrent(id, revision)) await refresh(true)
-          return result
-        },
-      }))
-      next.set(name, { id, revision, definition })
+      const existing = catalog.get(name)
+      const definition = existing && existing.id === id && existing.revision === revision && existing.rawName === tool.name
+        ? existing.definition
+        : checkedTool(createMcpToolDefinition(ctx, {
+          name, rawName: tool.name, description: tool.description, inputSchema: tool.inputSchema,
+          call: async (args, execution) => {
+            const result = await bridges.callTool(id, tool.name, args, execution.signal, revision)
+            if (!bridges.isCurrent(id, revision)) await refresh(true)
+            return result
+          },
+        }))
+      next.set(name, { id, revision, rawName: tool.name, definition })
     }
     catalog = next
   }
@@ -89,8 +93,14 @@ export async function apply(ctx: Context) {
     }
     const configs = bridges.listConfigs?.()
     if (configs) {
+      const statuses = bridges.statuses?.()
+      const statusById = statuses ? new Map(statuses.map(s => [s.id, s])) : undefined
       for (const cfg of configs) {
-        if (cfg.enabled && !published.has(cfg.id)) return false
+        if (!cfg.enabled || published.has(cfg.id)) continue
+        const st = statusById?.get(cfg.id)
+        if (st?.connected && st.toolCount === 0) continue
+        if (bridges.isRetryDeferred?.(cfg.id)) continue
+        return false
       }
     }
     return true
@@ -102,10 +112,11 @@ export async function apply(ctx: Context) {
     if (!force && isCatalogFresh()) return Promise.resolve()
     if (inflight && !force) return inflight
     if (force) lastSyncedAt = 0
+    const gen = ++refreshGen
     const run = (async () => {
       try {
         await sync()
-        if (!disposed) lastSyncedAt = Date.now()
+        if (!disposed && gen === refreshGen) lastSyncedAt = Date.now()
       } catch {
         ctx.logger?.('kin')?.warn('外部工具刷新失败，请检查桥接配置。')
       }

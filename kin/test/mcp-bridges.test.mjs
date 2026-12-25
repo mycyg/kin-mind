@@ -967,3 +967,360 @@ it('continues discovery beyond one thousand advancing cursors', async () => {
   })
   assert.deepEqual((await client.discoverAll())[0].tools.map(t => t.name), ['last'])
 })
+
+describe('catalog stability across transient bridge outages vs auth/config revocation', () => {
+  it('keeps discovered tools pinned across TTL refreshes, timeouts, disconnects, and 503s while returning unreachable errors', async t => {
+    let now = 1_000_000
+    t.mock.method(Date, 'now', () => now)
+    const f = fixture(t, [{ id: 'meter', url: 'https://one.invalid' }])
+    await f.mount()
+    const initialDef = f.registry.get(tool)
+    assert.ok(initialDef)
+    assert.equal((await initialDef.execute({}, {})).content[0].text, 'response mock-1')
+
+    // Transient disconnect on tools/call -> unknown outcome error, tool stays pinned in catalog.
+    f.remote.failure = () => { throw Error('ECONNRESET') }
+    await assert.rejects(() => initialDef.execute({}, {}), /结果未知/)
+    assert.equal(f.registry.get(tool), initialDef)
+    assert.deepEqual(f.registry.getAll(), [initialDef])
+
+    // Subsequent call while offline -> clear unreachable error, tool stays pinned in catalog.
+    const offlineRes = await f.service.callTool('meter', 'read', {})
+    assert.equal(offlineRes.isError, true)
+    assert.match(offlineRes.content[0].text, /暂时不可达/)
+    assert.equal(f.registry.get(tool), initialDef)
+
+    // TTL expires while server times out or returns 503 -> pre-step refresh must NOT evict tool.
+    now += 65_000
+    f.remote.failure = () => { throw new DOMException('aborted', 'TimeoutError') }
+    await f.step()
+    assert.equal(f.registry.get(tool), initialDef)
+    assert.deepEqual(f.registry.getAll(), [initialDef])
+    const timeoutRes = await f.service.callTool('meter', 'read', {})
+    assert.equal(timeoutRes.isError, true)
+    assert.match(timeoutRes.content[0].text, /暂时不可达/)
+    assert.equal(f.registry.get(tool), initialDef)
+
+    now += 65_000
+    f.remote.failure = () => new Response('upstream unavailable', { status: 503 })
+    await f.step()
+    assert.equal(f.registry.get(tool), initialDef)
+    const unavailableRes = await f.service.callTool('meter', 'read', {})
+    assert.equal(unavailableRes.isError, true)
+    assert.match(unavailableRes.content[0].text, /暂时不可达/)
+    assert.equal(f.registry.get(tool), initialDef)
+
+    // Server recovers -> same pinned catalog entry succeeds without ever flapping out.
+    f.remote.failure = undefined
+    now += 65_000
+    await f.step()
+    assert.equal(f.registry.get(tool), initialDef)
+    assert.equal((await initialDef.execute({}, {})).content[0].text, 'response mock-2')
+  })
+
+  it('retains last-known-good tools across transient forced re-discovery, ignores tool reordering, and updates on genuine schema changes', async () => {
+    const configs = bridgesMod.normalizeBridges([{ id: 'demo', url: 'https://demo.invalid', enabled: true }])
+    let mode = 'normal'
+    let pauseList = null
+    const client = new bridgesMod.StreamableMcpClient(() => configs, () => {}, async (_, init) => {
+      const { id, method } = JSON.parse(init.body)
+      if (id === undefined) return new Response(null, { status: 202 })
+      if (method === 'tools/list' && pauseList) await pauseList()
+      if (mode === 'disconnect') throw Error('socket hang up')
+      if (mode === '503') return new Response('unavailable', { status: 503 })
+      if (method === 'initialize') return Response.json({ jsonrpc: '2.0', id, result: {} })
+      if (method === 'tools/list') {
+        const tools = mode === 'reordered'
+          ? [
+            { name: 'beta', description: 'b', inputSchema: { type: 'object', properties: {} } },
+            { name: 'alpha', description: 'a', inputSchema: { type: 'object', properties: {} } },
+          ]
+          : mode === 'changed'
+            ? [
+              { name: 'alpha', description: 'a v2', inputSchema: { type: 'object', properties: { n: { type: 'integer' } } } },
+              { name: 'beta', description: 'b', inputSchema: { type: 'object', properties: {} } },
+            ]
+            : [
+              { name: 'alpha', description: 'a', inputSchema: { type: 'object', properties: {} } },
+              { name: 'beta', description: 'b', inputSchema: { type: 'object', properties: {} } },
+            ]
+        return Response.json({ jsonrpc: '2.0', id, result: { tools } })
+      }
+      return Response.json({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: 'ok' }] } })
+    })
+
+    let registry
+    const listeners = new Map()
+    await presetMod.apply({
+      kinMcpBridges: {
+        listConfigs: () => client.listConfigs(),
+        statuses: () => client.statuses(),
+        isRetryDeferred: id => client.isRetryDeferred(id),
+        isCurrent: (id, rev) => client.isCurrent(id, rev),
+        discoverAll: () => client.discoverAll(false),
+        callTool: (id, name, args, signal, rev) => client.callTool(id, name, args, signal, undefined, rev),
+        onReload: () => () => {},
+      },
+      tools: { include(value) { registry = value; return () => {} } },
+      on: (ev, fn) => { listeners.set(ev, fn); return () => {} },
+      effect() {},
+    })
+    const alphaDef = registry.get('ext_demo_alpha')
+    const betaDef = registry.get('ext_demo_beta')
+    assert.ok(alphaDef && betaDef)
+    const [initialSet] = await client.discoverAll(false)
+
+    // Reordered identical tool list must NOT bump revision or rebuild catalog.
+    mode = 'reordered'
+    const [reorderedSet] = await client.discoverAll(true)
+    assert.equal(reorderedSet.revision, initialSet.revision)
+    await listeners.get('agent/pre-step')({ step: 1 }, () => undefined)
+    assert.equal(registry.get('ext_demo_alpha'), alphaDef)
+    assert.equal(registry.get('ext_demo_beta'), betaDef)
+
+    // Forced discovery failure must NOT evict tools, even for concurrent non-forced discoverAll().
+    const started = Promise.withResolvers(), release = Promise.withResolvers()
+    pauseList = () => { pauseList = null; started.resolve(); return release.promise }
+    mode = 'disconnect'
+    const forced = client.discoverAll(true)
+    await started.promise
+    const concurrent = await client.discoverAll(false)
+    assert.deepEqual(concurrent[0].tools.map(t => t.name), ['beta', 'alpha'])
+    release.resolve()
+    assert.deepEqual(await forced, [])
+    assert.equal(client.isCurrent('demo', initialSet.revision), true)
+    assert.equal(registry.get('ext_demo_alpha'), alphaDef)
+    assert.equal(registry.get('ext_demo_beta'), betaDef)
+
+    // Genuine schema change on successful tools/list bumps revision and updates catalog.
+    mode = 'changed'
+    const [changedSet] = await client.discoverAll(true)
+    assert.notEqual(changedSet.revision, initialSet.revision)
+    assert.equal(client.isCurrent('demo', initialSet.revision), false)
+    await listeners.get('agent/pre-step')({ step: 1 }, () => undefined)
+    const updatedAlpha = registry.get('ext_demo_alpha')
+    assert.ok(updatedAlpha && updatedAlpha !== alphaDef)
+    assert.equal(updatedAlpha.parameters.properties.n.type, 'integer')
+
+    // Direct disable immediately invalidates isCurrent() and prunes state on discoverAll().
+    configs[0].enabled = false
+    assert.equal(client.isCurrent('demo', changedSet.revision), false)
+    assert.deepEqual(registry.getAll(), [])
+    assert.deepEqual(await client.discoverAll(false), [])
+  })
+
+  it('revokes tools immediately on 401/403 auth rejection and backs off repeated rejected probes', async t => {
+    let now = 2_000_000
+    t.mock.method(Date, 'now', () => now)
+    const f = fixture(t, [{ id: 'meter', url: 'https://one.invalid' }])
+    await f.mount()
+    assert.ok(f.registry.get(tool))
+
+    // 401 during tools/call immediately evicts tool and avoids spamming another 401 during backoff.
+    f.remote.failure = () => new Response('unauthorized', { status: 401 })
+    const reqsBefore401 = f.requests.length
+    await assert.rejects(() => f.registry.get(tool).execute({}, {}), /401/)
+    assert.equal(f.registry.get(tool), undefined)
+    assert.deepEqual(f.registry.getAll(), [])
+    assert.equal(f.requests.length, reqsBefore401 + 1)
+    await f.step()
+    assert.equal(f.requests.length, reqsBefore401 + 1, 'rejected bridge stays in backoff instead of hammering 401s')
+
+    // Explicit reload recovers once server accepts credentials again.
+    f.remote.failure = undefined
+    await f.reload()
+    assert.ok(f.registry.get(tool))
+
+    // 403 during tools/call also revokes immediately.
+    f.remote.failure = () => new Response('forbidden', { status: 403 })
+    await assert.rejects(() => f.registry.get(tool).execute({}, {}), /403/)
+    assert.equal(f.registry.get(tool), undefined)
+    assert.deepEqual(f.registry.getAll(), [])
+  })
+
+  it('keeps unchanged bridges pinned across bulk config saves while revoking modified, disabled, or removed bridges', async t => {
+    const f = fixture(t, [
+      { id: 'alpha', url: 'https://alpha.invalid' },
+      { id: 'beta', url: 'https://beta.invalid' },
+    ])
+    await f.mount()
+    const alphaTool = 'ext_alpha_read'
+    const betaTool = 'ext_beta_read'
+    const alphaDef = f.registry.get(alphaTool)
+    assert.ok(alphaDef)
+    assert.ok(f.registry.get(betaTool))
+
+    // Alpha is transiently offline while beta's denyTools changes in a bulk save.
+    f.remote.failure = () => { throw Error('alpha offline') }
+    await f.save({
+      bridges: [
+        { id: 'alpha', url: 'https://alpha.invalid', enabled: true },
+        { id: 'beta', url: 'https://beta.invalid', enabled: true, denyTools: ['read'] },
+      ],
+    })
+    assert.equal(f.registry.get(alphaTool), alphaDef, 'unchanged offline bridge must stay pinned in catalog')
+    assert.equal(f.registry.get(betaTool), undefined, 'denied tool on edited bridge must be revoked')
+
+    // Disabling or removing beta still leaves unchanged offline alpha pinned.
+    await f.save({
+      bridges: [
+        { id: 'alpha', url: 'https://alpha.invalid', enabled: true },
+        { id: 'beta', url: 'https://beta.invalid', enabled: true, allowTools: ['other_only'] },
+      ],
+    })
+    assert.equal(f.registry.get(alphaTool), alphaDef)
+    assert.equal(f.registry.get(betaTool), undefined, 'allowTools change must revoke non-allowed tools')
+
+    await f.save({
+      bridges: [
+        { id: 'alpha', url: 'https://alpha.invalid', enabled: true },
+        { id: 'beta', url: 'https://beta.invalid', enabled: true, tlsPinSha256: 'a'.repeat(64) },
+      ],
+    })
+    assert.equal(f.registry.get(alphaTool), alphaDef)
+    assert.equal(f.registry.get(betaTool), undefined, 'tlsPinSha256 change must reset and revoke prior revision')
+
+    await f.save({
+      bridges: [
+        { id: 'alpha', url: 'https://alpha.invalid', enabled: true },
+        { id: 'beta', url: 'https://beta.invalid', enabled: false },
+      ],
+    })
+    assert.equal(f.registry.get(alphaTool), alphaDef)
+    assert.equal(f.registry.get(betaTool), undefined)
+
+    await f.save({
+      bridges: [
+        { id: 'alpha', url: 'https://alpha.invalid', enabled: true },
+      ],
+    })
+    assert.equal(f.registry.get(alphaTool), alphaDef)
+    assert.deepEqual(f.registry.getAll(), [alphaDef])
+  })
+
+  it('keeps preset catalog pinned when discoverAll transiently throws or omits a current bridge, then revokes on explicit reload', async t => {
+    let now = 4_000_000
+    t.mock.method(Date, 'now', () => now)
+    let mode = 'ok'
+    let rev = 1
+    let reloadListener
+    let registry
+    const listeners = new Map()
+    await presetMod.apply({
+      kinMcpBridges: {
+        listConfigs: () => [{ id: 'demo', enabled: true }],
+        isCurrent: (id, r) => id === 'demo' && r === rev,
+        discoverAll: async () => {
+          if (mode === 'throw') throw Error('transient gateway timeout')
+          if (mode === 'empty') return []
+          return [{
+            bridge: { id: 'demo' },
+            revision: rev,
+            tools: [{ name: 'ping', description: 'ping', inputSchema: { type: 'object', properties: {} } }],
+          }]
+        },
+        callTool: async () => ({ content: [{ type: 'text', text: 'pong' }] }),
+        onReload: fn => { reloadListener = fn; return () => {} },
+      },
+      tools: { include(value) { registry = value; return () => {} } },
+      on: (ev, fn) => { listeners.set(ev, fn); return () => {} },
+      effect() {},
+      logger: () => ({ warn() {} }),
+    })
+    const initialDef = registry.get('ext_demo_ping')
+    assert.ok(initialDef)
+
+    // Transient throw after TTL -> pinned tool remains in catalog.
+    mode = 'throw'
+    now += 65_000
+    await listeners.get('agent/pre-step')({ step: 1 }, () => undefined)
+    assert.equal(registry.get('ext_demo_ping'), initialDef)
+
+    // Transient empty result while isCurrent is still true -> pinned tool remains in catalog.
+    mode = 'empty'
+    now += 65_000
+    await listeners.get('agent/pre-step')({ step: 1 }, () => undefined)
+    assert.equal(registry.get('ext_demo_ping'), initialDef)
+
+    // Explicit reload with invalidated revision -> tool is immediately revoked.
+    rev = 2
+    await reloadListener()
+    assert.equal(registry.get('ext_demo_ping'), undefined)
+    assert.deepEqual(registry.getAll(), [])
+  })
+
+  it('backs off unreachable boot discovery exponentially and treats empty-tool bridges as fresh', async t => {
+    let now = 3_000_000
+    t.mock.method(Date, 'now', () => now)
+    let emptyLists = 0
+    let flakyLists = 0
+    let flakyOnline = false
+    const configs = bridgesMod.normalizeBridges([
+      { id: 'empty', url: 'https://empty.invalid', enabled: true },
+      { id: 'flaky', url: 'https://flaky.invalid', enabled: true },
+    ])
+    const client = new bridgesMod.StreamableMcpClient(() => configs, () => {}, async (url, init) => {
+      const { id, method } = JSON.parse(init.body)
+      if (id === undefined) return new Response(null, { status: 202 })
+      if (String(url).includes('empty.invalid')) {
+        if (method === 'initialize') return Response.json({ jsonrpc: '2.0', id, result: {} })
+        emptyLists++
+        return Response.json({ jsonrpc: '2.0', id, result: { tools: [] } })
+      }
+      if (!flakyOnline) {
+        if (method === 'initialize') flakyLists++
+        throw Error('offline')
+      }
+      if (method === 'initialize') return Response.json({ jsonrpc: '2.0', id, result: {} })
+      flakyLists++
+      return Response.json({
+        jsonrpc: '2.0', id,
+        result: { tools: [{ name: 'ping', description: 'ping', inputSchema: { type: 'object', properties: {} } }] },
+      })
+    }, () => now)
+
+    let registry
+    const listeners = new Map()
+    await presetMod.apply({
+      kinMcpBridges: {
+        listConfigs: () => client.listConfigs(),
+        statuses: () => client.statuses(),
+        isRetryDeferred: id => client.isRetryDeferred(id),
+        isCurrent: (id, rev) => client.isCurrent(id, rev),
+        discoverAll: () => client.discoverAll(false),
+        callTool: (id, name, args, signal, rev) => client.callTool(id, name, args, signal, undefined, rev),
+        onReload: () => () => {},
+      },
+      tools: { include(value) { registry = value; return () => {} } },
+      on: (ev, fn) => { listeners.set(ev, fn); return () => {} },
+      effect() {},
+    })
+    assert.equal(emptyLists, 1)
+    assert.equal(flakyLists, 1)
+
+    // Within 5s first backoff window -> pre-step does NOT re-probe flaky or empty.
+    const preStep = listeners.get('agent/pre-step')
+    now += 4_000
+    await preStep({ step: 1 }, () => undefined)
+    assert.equal(flakyLists, 1)
+    assert.equal(emptyLists, 1)
+
+    // Past 5s -> retries once and backs off to 10s.
+    now += 1_500
+    await preStep({ step: 1 }, () => undefined)
+    assert.equal(flakyLists, 2)
+    now += 9_000
+    await preStep({ step: 1 }, () => undefined)
+    assert.equal(flakyLists, 2, 'second failure must back off for 10s')
+
+    // Once flaky comes online and backoff elapses -> discovers cleanly, and empty stays fresh.
+    flakyOnline = true
+    now += 2_000
+    await preStep({ step: 1 }, () => undefined)
+    assert.ok(registry.get('ext_flaky_ping'))
+    const listsAfterDiscovery = emptyLists
+    now += 5_000
+    await preStep({ step: 1 }, () => undefined)
+    assert.equal(emptyLists, listsAfterDiscovery)
+  })
+})

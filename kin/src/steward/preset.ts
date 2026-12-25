@@ -115,17 +115,19 @@ export function apply(ctx: Context) {
       const items = steward.list()
       const shown = [...items.filter((item) => item.state === 'running'), ...items.filter((item) => item.state !== 'running').slice(0, 8)]
       if (!shown.length) return '现在没有交给帮手的活。'
-      return shown.map((item) => {
+      const lines = shown.map((item) => {
         const cause = item.failureReason || item.gateReason
         const note = item.state === 'running'
-          ? (item.progress ? `，最近：${item.progress}` : '') + (item.crew ? `；${crewWords(item.crew)}` : '')
+          ? (item.progress ? `，最近：${item.progress.slice(0, 240)}` : '') + (item.crew ? `；${crewWords(item.crew).slice(0, 400)}` : '')
           : [
               (item.state === 'failed' || item.state === 'interrupted') && cause ? `，原因：${cause.slice(0, 200)}` : '',
               item.result ? `，结果：${item.result.slice(0, 300)}` : '',
             ].join('')
         return `- 「${item.label}」在 ${item.folder}：${STATES[item.state]}（${item.started} 开始${item.ended ? `，${item.ended} 结束` : ''}）${note}；帮手 ${item.id}`
           + (item.seatStates?.length ? '，可用席位 ' + item.seatStates.map(s => s.specialistId + ' ' + s.mode + ' seatRev=' + s.seatRev).join('、') : '')
-      }).join('\n')
+      })
+      const output = lines.join('\n')
+      return output.length > 6_000 ? `${output.slice(0, 5_940).trimEnd()}…\n（列表过长已截断）` : output
     },
   }))
 

@@ -37,6 +37,12 @@ const EFFORTS: Record<string, string> = {
   off: '不想', none: '不想', minimal: '极简', low: '少想', medium: '想一想', high: '多想', xhigh: '极深想', max: '使劲想',
 }
 
+function formatIdleDuration(ms: number | undefined): string {
+  const valid = typeof ms === 'number' && Number.isFinite(ms) && ms > 0 ? ms : 60 * 60_000
+  const minutes = Math.max(1, Math.round(valid / 60_000))
+  return minutes % 60 === 0 ? `${minutes / 60} 小时` : `${minutes} 分钟`
+}
+
 const FEATURES: { key: Feature; title: string; hint: string; defaultOn?: boolean }[] = [
   { key: 'dreams', title: '会做梦', hint: '安静的夜里她也许会做个梦，第二天还记得' },
   { key: 'diary_replies', title: '日记可以回复', hint: '你可以在她的日记下面回她，她会读到' },
@@ -155,7 +161,7 @@ export function Settings({ tabRequest, appearance, onAppearanceChange, onAppeara
             <p className="kin-hint">每条线按顺序试：开始回复前超时或报错，就换下一个。拖动排序；模型的密钥和地址在 DSH 的设置里配。</p>
             {data.models.budget && (
               <p className="kin-hint">
-                上下文预算 {data.models.budget.inputWindow.toLocaleString()} tokens，活跃对话约 {data.models.budget.compactAt.toLocaleString()} 时压缩（90%，保护热缓存）；会话静置满 1 小时且超过 {(data.models.budget.idleCompactAt ?? 256_000).toLocaleString()} tokens 时，由后台做事线自动静默压缩。回复空间另行预留；模型实际容量较小时会提前压缩。
+                上下文预算 {data.models.budget.inputWindow.toLocaleString()} tokens，活跃对话约 {data.models.budget.compactAt.toLocaleString()} 时压缩（90%，保护热缓存）；会话静置满 {formatIdleDuration(data.models.budget.idleCompactMs)}且超过 {(data.models.budget.idleCompactAt ?? 168_000).toLocaleString()} tokens 时，由后台做事线自动静默压缩。回复空间另行预留；模型实际容量较小时会提前压缩。
               </p>
             )}
             {LANES.map((lane) => (
