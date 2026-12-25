@@ -232,12 +232,12 @@ export default class KinCompactionEngine extends BasicCompactionEngine {
           if (Date.now() - lastActivityMs(agent.session) < idleCompactMs - 200) return scheduleIdleCheck(agent)
           void (async () => {
             try {
-              const pruned = pruneToolResults(this.ctx, agent.session)
+              // Never call `pruneToolResults` while idle: DSH v4 forbids `tool/result` surface
+              // replacements outside an open turn (`tool/result is outside an open turn`), which
+              // corrupts the durable session log on restart. Idle compaction goes straight to
+              // `compactNow` (`turn: null` checkpoint), while in-turn overflow recovery still prunes.
               const current = this.ctx.tokenMeter?.measure(agent.session, agent.session.requestHeader()).totalTokens ?? 0
-              if (current <= idleCompactTokens || !hasCompactableIdleHistory(agent.session)) {
-                if (pruned) await this.ctx.sessions?.flush?.(agent.session)
-                return
-              }
+              if (current <= idleCompactTokens || !hasCompactableIdleHistory(agent.session)) return
               await this.compactNow(agent, lifecycle.signal)
             } catch {
               // User resumed, agent busy, or transient summarization failure: active pressure guard still protects turns.

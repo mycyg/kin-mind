@@ -16,7 +16,8 @@ import {
   createUserMessage,
 } from '@deepseek-ai/dsh-llm'
 import { createScope } from '@deepseek-ai/dsh-scope'
-import { SessionId } from '@deepseek-ai/dsh-session'
+import { KNOWN_SESSION_EVENT_TYPES, SessionId } from '@deepseek-ai/dsh-session'
+import { assertReleasedV4Relationships } from '@deepseek-ai/dsh-session-format-v3-to-v4'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import ToolsService, { defineTool } from '@deepseek-ai/dsh-tools'
@@ -177,17 +178,18 @@ describe('1. Idle compaction thresholds and cache-safe idle timer', () => {
     return { engine, meter, upstreamCalls, getFlushes: () => flushes, emit, dispose }
   }
 
-  it('prunes oversized tool results on idle, flushes without LLM summarization when below threshold, and compacts when still above', async () => {
+  it('compacts over-threshold idle sessions via compactNow without writing tool/result outside an open turn (DSH v4 valid)', async () => {
     const h = makeIdleHarness({ idleCompactTokens: 800, idleCompactMs: 40 })
     try {
-      // Case A: pruning alone brings total <= 800 -> flushes session, 0 LLM calls.
-      const sPruneOnly = makeSession(SessionId('s-idle-prune-only'))
-      sPruneOnly.append('system/message', { message: createSystemMessage('sys') }, APPEND)
-      sPruneOnly.append('turn/start', { turn: 1 })
-      sPruneOnly.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'check data' }] }), APPEND)
+      // Case A: oversized tool result while idle -> must NOT emit compaction/prune or tool/result
+      // replacement outside an open turn (which corrupts DSH v4 logs on resume); compacts cleanly via kin/task.
+      const sWithTool = makeSession(SessionId('s-idle-tool-v4-safe'))
+      sWithTool.append('turn/start', { turn: 1 })
+      sWithTool.append('step/start', { turn: 1, step: 1 })
+      sWithTool.append('system/message', { turn: 1, step: 1, message: createSystemMessage('sys') }, APPEND)
+      sWithTool.append('user/message', createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'check data' }] }), APPEND)
       const callId = ToolCallId('call_idle_big')
-      sPruneOnly.append('step/start', { turn: 1, step: 1 })
-      sPruneOnly.append('assistant/message', {
+      sWithTool.append('assistant/message', {
         turn: 1,
         step: 1,
         message: createAssistantMessage({
@@ -195,33 +197,37 @@ describe('1. Idle compaction thresholds and cache-safe idle timer', () => {
           source: { provider: 'kin', model: 'chat' },
         }),
       }, APPEND)
-      sPruneOnly.append('tool/result', {
+      sWithTool.append('tool/call', { turn: 1, step: 1, callId, name: 'read_doc', arguments: '{}' })
+      sWithTool.append('tool/result', {
         turn: 1,
         step: 1,
         message: createToolResultMessage({ callId, isError: false, content: [{ type: 'text', text: 'Z'.repeat(6000) }] }),
       }, APPEND)
-      sPruneOnly.append('step/end', { turn: 1, step: 1, reason: 'completed' })
-      sPruneOnly.append('turn/end', { turn: 1, reason: 'completed' })
+      sWithTool.append('step/end', { turn: 1, step: 1, reason: 'completed' })
+      sWithTool.append('turn/end', { turn: 1, reason: 'completed' })
 
       const agentA = {
-        session: sPruneOnly,
+        session: sWithTool,
         status: 'idle',
         options: { provider: 'kin', model: 'chat' },
         runMaintenance: (fn) => fn(new AbortController().signal),
       }
-      const genBefore = sPruneOnly.surface.replaceGeneration
       h.emit('agent/status', { agent: agentA, status: 'idle' })
-      await new Promise((r) => setTimeout(r, 120))
-      assert.ok(sPruneOnly.surface.replaceGeneration > genBefore, 'idle timer must prune oversized tool result')
-      assert.equal(h.upstreamCalls.length, 0, 'must not call summarizer once pruning brings total below threshold')
-      assert.ok(h.getFlushes() >= 1, 'prune-only idle reduction must flush durable session')
+      await new Promise((r) => setTimeout(r, 140))
+      const eventsA = sWithTool.snapshotEvents()
+      assert.equal(eventsA.some((ev) => ev.type === 'compaction/prune'), false, 'idle compaction must not write compaction/prune outside an open turn')
+      assert.equal(h.upstreamCalls.length, 1, 'idle compaction must summarize over-threshold session via compactNow')
+      assert.doesNotThrow(
+        () => assertReleasedV4Relationships({ header: { version: 4 }, events: eventsA }, KNOWN_SESSION_EVENT_TYPES),
+        'idle-compacted session log must pass DSH v4 lifecycle validation on resume',
+      )
 
-      // Case B: still above threshold after pruning -> runs compactNow on kin/task.
+      // Case B: over-threshold dialogue without tool results -> also commits a valid DSH v4 checkpoint.
       const sCompact = makeSession(SessionId('s-idle-compact'))
-      sCompact.append('system/message', { message: createSystemMessage('sys') }, APPEND)
       sCompact.append('turn/start', { turn: 1 })
-      sCompact.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'discussion detail '.repeat(260) }] }), APPEND)
       sCompact.append('step/start', { turn: 1, step: 1 })
+      sCompact.append('system/message', { turn: 1, step: 1, message: createSystemMessage('sys') }, APPEND)
+      sCompact.append('user/message', createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'discussion detail '.repeat(260) }] }), APPEND)
       sCompact.append('assistant/message', {
         turn: 1,
         step: 1,
@@ -241,12 +247,16 @@ describe('1. Idle compaction thresholds and cache-safe idle timer', () => {
       }
       h.emit('agent/status', { agent: agentB, status: 'idle' })
       await new Promise((r) => setTimeout(r, 140))
-      assert.equal(h.upstreamCalls.length, 1, 'idle timer must compact over-threshold session via kin/task')
+      assert.equal(h.upstreamCalls.length, 2, 'idle timer must compact over-threshold session via kin/task')
       const hasCheckpoint = sCompact.surface.nodes.some((seq) => {
         const ev = sCompact.eventAt(seq)
         return ev?.type === 'user/message' && ev.data.source?.kind === 'compact-checkpoint'
       })
       assert.equal(hasCheckpoint, true, 'idle compaction must commit a checkpoint on surface')
+      assert.doesNotThrow(
+        () => assertReleasedV4Relationships({ header: { version: 4 }, events: sCompact.snapshotEvents() }, KNOWN_SESSION_EVENT_TYPES),
+        'idle-compacted dialogue session must pass DSH v4 lifecycle validation',
+      )
     } finally {
       h.dispose()
     }

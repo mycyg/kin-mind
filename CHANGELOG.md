@@ -1,3 +1,9 @@
+## 2026-12-25 — Fix Idle Compaction DSH v4 Log Corruption (`compaction/prune` Outside Open Turn)
+
+- **Prevent idle compaction from pruning `tool/result` outside an open turn** (`kin/src/compaction.ts`, `kin/test/context-budget-and-bounds.test.mjs`):
+  - Remove `pruneToolResults` from the idle compaction timer (`agent.status === 'idle'`), because DSH v4 lifecycle validation (`assertReleasedV4Relationships`) rejects `tool/result` surface replacements outside an open turn (`SessionFormatError: tool/result is outside an open turn`), which previously broke session resume on restart while in-turn overflow compaction (`compactIfNeeded`) continues to prune safely.
+  - Add a DSH v4 lifecycle validation regression assertion (`assertReleasedV4Relationships`) on idle-compacted sessions containing oversized tool results.
+
 ## 2026-12-25 — Automatic Memory Emergence Relevance, Budget Compaction, Oversized Excerpting, and Apple MPS Stability
 
 - **Budget accounting compaction, query-centered oversized excerpting, and admission priority** (`core/src/kin_mind/{budget_excerpt,context,adaptive_recall}.py`, `core/tests/business/{test_budget_excerpt,test_memory_emergence_integration}.py`):
