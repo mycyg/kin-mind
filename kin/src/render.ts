@@ -1,5 +1,6 @@
 /** Turn Core's `memory-context` answer into a short block the model reads like a note to itself. */
 import { cleanShareableUrl } from './contact/links.js'
+import { capRenderedMemoryText, filterOmittedRecallIds, isNoiseMemoryText } from './recall-clean.js'
 
 export interface Dimension {
   label: string
@@ -25,6 +26,7 @@ interface Facts {
   artifact_paths?: string[]
   path?: string
   sources?: Source[]
+  truncated?: boolean
 }
 
 /**
@@ -54,6 +56,7 @@ interface Memory {
   /** "小美私下跟你说", "你在家庭群里说"…: who said it, to whom and where; '' when Core does not know. */
   who: string
   basis: string | null
+  truncated?: boolean
 }
 
 /**
@@ -101,7 +104,12 @@ function itemSources(item: ContextItem): string[] {
 }
 
 /** What KIN remembers about a query, as the page lists it: the words, when, who said them, and whether it was a dream or her own thought. */
-export function memoriesOf(answer: Answer, name: Names, excludeSources?: ReadonlySet<string>): Memory[] {
+export function memoriesOf(
+  answer: Answer,
+  name: Names,
+  excludeSources?: ReadonlySet<string>,
+  options: { filterNoise?: boolean } = {},
+): Memory[] {
   return itemsOf(answer).filter((item) => {
     if (STANDING.has(item.id ?? '')) return false
     if (!excludeSources?.size) return true
@@ -109,6 +117,7 @@ export function memoriesOf(answer: Answer, name: Names, excludeSources?: Readonl
     const sources = itemSources(item)
     return !(sources.length && sources.every((id) => excludeSources.has(id)))
   }).flatMap((item) => {
+    if (options.filterNoise && typeof item.text === 'string' && isNoiseMemoryText(item.text)) return []
     const facts = item.facts ?? item.evidence?.[0]
     const speakers = [...new Set((facts?.sources ?? []).flatMap((source) => source.speaker_person_id ?? []))]
     // A message from someone else is kept with their name in front ("小美：…"); who said it says that already.
@@ -119,9 +128,11 @@ export function memoriesOf(answer: Answer, name: Names, excludeSources?: Readonl
       .filter((p) => p && !rawText.includes(p))
     const text = rawText && extraPaths.length ? `${rawText}（文件路径：${extraPaths.join('；')}）`
       : rawText || (extraPaths.length ? `文件路径：${extraPaths.join('；')}` : '')
+    if (!text) return []
+    if (options.filterNoise && isNoiseMemoryText(text)) return []
     const basis = facts?.content_class === 'imagined' ? 'imagined' : item.basis ?? item.evidence?.[0]?.basis ?? null
     const who = whoOf(facts, name) || (item.id?.startsWith('share_') ? '你之前发过' : '')
-    return text ? [{ id: item.id ?? null, revision: item.revision ?? null, text, at: atOf(facts), who, basis }] : []
+    return [{ id: item.id ?? null, revision: item.revision ?? null, text, at: atOf(facts), who, basis, ...(facts?.truncated ? { truncated: true } : {}) }]
   })
 }
 
@@ -679,7 +690,7 @@ function memoryEpisodeKeys(memory: Memory): string[] {
 }
 
 export function renderContext(answer: Answer, dimensions: Record<string, Dimension>, name: Names,
-  { now = Date.now(), shown, shownStanding, shownImpressions, shownImpressionTexts, shownMemories, shownOmitted, impressionKey, memoryKey, ids, excludeSources, refreshMomentSlots }: {
+  { now = Date.now(), shown, shownStanding, shownImpressions, shownImpressionTexts, shownMemories, shownOmitted, impressionKey, memoryKey, ids, explicit = false, excludeSources, refreshMomentSlots }: {
     now?: number
     shown?: string
     shownStanding?: string
@@ -690,6 +701,7 @@ export function renderContext(answer: Answer, dimensions: Record<string, Dimensi
     impressionKey?: (rendered: string) => string
     memoryKey?: (text: string) => string
     ids?: boolean
+    explicit?: boolean
     excludeSources?: ReadonlySet<string>
     refreshMomentSlots?: ReadonlySet<string>
   } = {}) {
@@ -742,14 +754,29 @@ export function renderContext(answer: Answer, dimensions: Record<string, Dimensi
       if (atIdx > 3) seenMemoryIdBases.add(key.slice(3, atIdx))
     }
   }
-  const rawMemories = memoriesOf(answer, name, excludeSources)
+  const rawMemories = memoriesOf(answer, name, excludeSources, { filterNoise: !explicit })
   const emittedMemories: { memory: Memory; line: string }[] = []
   const emittedMemoryIds = new Set<string>()
   const emittedMemoryKeys: string[] = []
   const turnSeenMemoryKeys = new Set<string>()
+  const RENDER_EXCERPT_NOTE = (id: string | null) =>
+    (id ? `…（已摘录，完整原文可用 kin_recall 查 ${id}）` : '…')
   for (const memory of rawMemories) {
     const from = [when(memory.at, now), memory.who].filter(Boolean).join('，')
-    const body = `${from ? from + '：' : ''}${KNOWING[memory.basis ?? ''] ?? ''}${memory.text}${ids && memory.id ? `（${memory.id}）` : ''}`
+    let displayText = memory.text
+    if (!explicit && !displayText.includes('已摘录')) {
+      const capped = capRenderedMemoryText(displayText, {
+        maxChars: 450,
+        itemId: memory.id,
+        preserveSuffixPattern: /（文件路径：[^）]+）\s*$/,
+        excerptSuffix: RENDER_EXCERPT_NOTE,
+      })
+      displayText = capped.text
+      if (!capped.truncated && memory.truncated && memory.id) {
+        displayText = `${displayText}（已摘录，完整原文可用 kin_recall 查 ${memory.id}）`
+      }
+    }
+    const body = `${from ? from + '：' : ''}${KNOWING[memory.basis ?? ''] ?? ''}${displayText}${ids && memory.id ? `（${memory.id}）` : ''}`
     const idKey = memory.id ? `id:${memory.id}@${memory.revision ?? 1}` : ''
     const txtKey = `txt:${hashMem(memory.text)}`
     const lineKey = `line:${hashMem(body)}`
@@ -770,8 +797,11 @@ export function renderContext(answer: Answer, dimensions: Record<string, Dimensi
   if (emittedMemories.length) {
     sections.push('想起来的事（仅作背景参考，不是对方刚发的消息）：\n' + emittedMemories.map((entry) => entry.line).join('\n'))
   }
-  const omittedRecall = (answer.omitted_ids ?? []).filter((id) => !STANDING.has(id) && !shownOmitted?.has(id))
-  const emittedOmittedIds = [...new Set(omittedRecall)]
+  const emittedOmittedIds = filterOmittedRecallIds(answer.omitted_ids ?? [], {
+    standingIds: STANDING,
+    shownOmitted,
+    ...(explicit ? {} : { excludeSources, suppressedPrefixes: ['desire_'] }),
+  })
   if (emittedOmittedIds.length) {
     sections.push(`（${sections.length ? '还有' : '有'} ${emittedOmittedIds.length} 条相关记忆未展开，需要细节可用 kin_recall）`)
   }

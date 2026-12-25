@@ -631,7 +631,7 @@ class EventGraph:
         return {"node_ids": [aliases[n.key] for key, n in zip(node_keys, proposal.nodes) if items.kept(key)],
                 "edge_count": sum(items.kept(key) for key in edge_keys)}
 
-    def candidates(self, conn, query="", limit=40, policy=None):
+    def candidates(self, conn, query="", limit=40, policy=None, *, include_recent_fallback: bool = True):
         limit = min(40, max(1, limit))
         policy = self.policy(conn, policy=policy)
         words = query_terms(query)
@@ -645,6 +645,8 @@ class EventGraph:
             # carrying authorship and delivery coverage, then keep lexical rank.
             units = conn.execute("SELECT n.data FROM mind_graph_nodes n JOIN mind_graph_search f ON f.id=n.id WHERE n.scope=? AND n.state='active' AND n.kind IN ('finding','exploration','work','artifact','entity','thread') AND mind_graph_search MATCH ? ORDER BY bm25(mind_graph_search),n.occurred_at DESC LIMIT ?", (self.scope.key(), match, min(16, max(1, limit//2)))).fetchall()
             found = list({n["id"]:n for n in [*[json.loads(r[0]) for r in units], *found]}.values())
+            if not include_recent_fallback:
+                return self.visible(conn, found, policy)[:limit]
         since = (timestamp(self.mind.clock()) - timedelta(hours=72)).isoformat()
         # Split the OR predicate into UNION ALL so SQLite uses `(scope, state, occurred_at DESC)`
         # for recent nodes and `(scope, kind, occurred_at DESC, id)` for older threads.
@@ -667,7 +669,8 @@ class EventGraph:
             "UNION SELECT rowid AS edge_row,subject,object FROM mind_graph_edges INDEXED BY mind_graph_right WHERE scope=? AND object=? AND state='active' AND (? IS NULL OR layer=?)) "
             "ORDER BY object,edge_row LIMIT ?", (self.scope.key(), identifier, layer, layer, self.scope.key(), identifier, layer, layer, limit))
 
-    def read(self, *, focus=None, query="", since=None, until=None, layer=None, kind=None, cursor=0, limit=150, hops=1, policy=None):
+    def read(self, *, focus=None, query="", since=None, until=None, layer=None, kind=None, cursor=0, limit=150, hops=1,
+             policy=None, include_recent_fallback: bool = True):
         limit, cursor, hops = min(300, max(1, int(limit))), max(0, int(cursor)), min(3, max(0, int(hops)))
         if layer not in {None, "evidence", "association"}:
             raise ValueError("Unknown graph layer")
@@ -701,7 +704,7 @@ class EventGraph:
                         break
                 values = [known[i] for i in sorted(ids)]
             elif query:
-                values = self.candidates(conn, query, policy=policy)
+                values = self.candidates(conn, query, policy=policy, include_recent_fallback=include_recent_fallback)
                 known = {n["id"] for n in values}
                 frontier, seen = set(known), set(known)
                 for _ in range(hops):

@@ -31,13 +31,27 @@ def evidence_excerpt(text, query, budget=500):
     if tokens(text) <= budget:
         return text, False
     terms = set(tokenize(query).split())
-    parts = re.split(r"(?<=[。！？!?\n])", text)
+    parts = [p for p in re.split(r"(?<=[。！？!?\n])|(?<=\.)\s+", text) if p]
     ranked = sorted(enumerate(parts), key=lambda p: (-len(terms.intersection(tokenize(p[1]).split())), p[0]))
     chosen, used = [], 0
     for index, part in ranked:
         cost = tokens(part)
         if used + cost <= budget:
             chosen.append((index, part)); used += cost
+    if not chosen and ranked:
+        # A single unpunctuated clause can exceed `budget` tokens; fall back to a query-centered
+        # excerpt within budget instead of returning "" and silently dropping the record as no_score.
+        from .budget_excerpt import excerpt_oversized_item
+
+        top_part = ranked[0][1]
+        approx_chars = max(80, min(len(top_part), max(1, budget) * 2))
+        clipped = excerpt_oversized_item(
+            {"id": "", "text": top_part}, query, max_chars=approx_chars, note_template=""
+        )["text"]
+        while len(clipped) > 1 and tokens(clipped) > budget:
+            clipped = clipped[: max(1, int(len(clipped) * 0.8))]
+        if clipped:
+            return clipped, True
     return "\n[…]\n".join(part for _, part in sorted(chosen)), True
 
 

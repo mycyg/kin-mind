@@ -3,8 +3,8 @@
 
 **What it gates.** Only what the host injects on its own before a chat reply or a proactive draft
 (`Contexts.build(automatic=True)`, purpose chat or proactive), and only the recall items of it: the
-lexical records, the graph nodes and the one neighbour, the works and the shares, the deep pool.
-Host runtime, intent, habits, affect, the trait ledger, constraint records, the manifests and an
+lexical records, graph nodes and one neighbour, works, shares, ordinary desires and the deep pool.
+Host runtime, intent, habits, affect, the trait ledger, constraint records, active matters and an
 item named by its exact id are never gated. Explicit reads (purpose read, the MCP tools, the
 console's recall lab) are not touched at all.
 
@@ -44,6 +44,7 @@ from array import array
 from collections import Counter
 
 from eventmem.core.db import Conflict, Missing, digest, dumps
+from eventmem.core.ranking_helpers import format_rerank_document
 
 SETTING = "recall_admission"
 MODES = ("off", "shadow", "on")
@@ -53,12 +54,12 @@ PURPOSES = frozenset({"chat", "proactive"})
 EXEMPT_ROUTES = frozenset({"constraint", "exact", "pinned"})
 # How many candidates of each route are scored at most, in the order the lane found them. One
 # beyond is dropped as `pool`: never scored, never admitted.
-POOL = {"lexical": 12, "graph": 8, "neighbor": 1, "work": 3, "share": 5, "deep": 40}
+POOL = {"lexical": 20, "graph": 8, "neighbor": 1, "work": 3, "share": 5, "desire": 2, "deep": 40}
 DEFAULT_THRESHOLD = 0.55
-DEFAULT_RERANK_THRESHOLD = 0.5
-DEFAULT_QUOTA = 4
+DEFAULT_RERANK_THRESHOLD = 0.60
+DEFAULT_QUOTA = 6
 DEFAULT_TIMEOUT_MS = 3000
-TOP_RERANK = 8
+TOP_RERANK = 12
 QUOTA_RANGE = (1, 16)
 TIMEOUT_RANGE = (200, 20000)
 OBSERVATIONS_KEPT = 500
@@ -169,6 +170,21 @@ def _plain(text):
         walk(value)
         return "\n".join(words)
     return text
+
+
+def _rerank_doc(item, excerpt):
+    facts = item.get("facts") or {}
+    sources = facts.get("sources") or []
+    src0 = sources[0] if sources and isinstance(sources[0], dict) else {}
+    occurred_at = (
+        src0.get("source_at")
+        or facts.get("occurred_at")
+        or facts.get("valid_from")
+        or facts.get("created_at")
+    )
+    raw_speaker = src0.get("speaker_person_id") or facts.get("speaker_person_id")
+    speaker = "小光" if raw_speaker == "person:person_a" else "Kin" if raw_speaker == "agent:kin" else None
+    return format_rerank_document(excerpt, occurred_at=occurred_at, speaker=speaker, max_chars=SCORE_CHARS)
 
 
 def score_text(item, query):
@@ -587,7 +603,10 @@ class Admission:
                             else:
                                 try:
                                     r_scores = rerank(
-                                        self.engine, query, [text_by_id[it["id"]] for it in top_items], rerank_deadline,
+                                        self.engine,
+                                        query,
+                                        [_rerank_doc(it, text_by_id[it["id"]]) for it in top_items],
+                                        rerank_deadline,
                                     )
                                     r_thresh = float(settings.get("recall_rerank_threshold", DEFAULT_RERANK_THRESHOLD))
                                     cap = max(0.0, round(r_thresh - 0.0001, 4))

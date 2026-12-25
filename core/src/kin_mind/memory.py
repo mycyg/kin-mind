@@ -26,6 +26,7 @@ from .computer import redact
 from .dialogue import recent_dialogue
 from .graph import EventGraph, GraphAssessment, query_terms
 from .habits import ConversationHabits
+from .recall_admission import DEFAULT_QUOTA, DEFAULT_RERANK_THRESHOLD
 from .sharing import CoverageAssessment, ShareLedger
 from .state import timestamp
 
@@ -235,9 +236,9 @@ DEFAULTS = {"native_window_context": False, "records": False, "semantic": False,
             # scored at the threshold, at most `quota` items. `recall_quiet_marks` makes an automatic
             # context skip what 用户甲 marked "不主动提起"; `context_usage_hint` adds the usage sentence to
             # the automatic context's envelope (context.CONTEXT_USAGE_HINT). Off, each is as before.
-            "recall_admission": "off", "recall_admission_threshold": 0.55, "recall_admission_quota": 4,
+            "recall_admission": "off", "recall_admission_threshold": 0.55, "recall_admission_quota": DEFAULT_QUOTA,
             "recall_admission_timeout_ms": 3000, "recall_quiet_marks": False, "context_usage_hint": False,
-            "recall_reranker": False, "recall_rerank_threshold": 0.5,
+            "recall_reranker": False, "recall_rerank_threshold": DEFAULT_RERANK_THRESHOLD,
             # Charged appraisal attempts before a job is quarantined for repair.
             "max_charged_attempts": 5,
             # The most one DeepSeek appraisal request may hold, in tokens. None: the appraisal's own

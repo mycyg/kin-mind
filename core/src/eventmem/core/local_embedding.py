@@ -8,7 +8,6 @@ import re
 import secrets
 import subprocess
 import sys
-import threading
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -186,14 +185,38 @@ def ensure_started(root, endpoint, model):
             raise LocalEmbeddingUnavailable("Local embedding service did not become ready within 30 s")
 
 
-def create_app(root, loader=None, rerank_loader=None):
+def create_app(root, loader=None, rerank_loader=None, device=None):
     from fastapi import FastAPI, Header, HTTPException
     from pydantic import BaseModel, Field
 
+    from .ranking_helpers import device_lock_pair, serialized_inference
+
     app = FastAPI()
     token(root)
-    embed_guard = threading.Lock()
-    rerank_guard = threading.Lock()
+
+    def _detect_device():
+        if device is not None:
+            return device
+        if loader is not None and rerank_loader is not None:
+            return "cpu"
+        try:
+            import torch
+
+            return "mps" if torch.backends.mps.is_available() else "cpu"
+        except Exception:  # noqa: BLE001
+            return "cpu"
+
+    active_device = _detect_device()
+    embed_guard, rerank_guard = device_lock_pair(active_device, active_device)
+    is_mps = str(active_device or "").strip().lower().startswith("mps")
+
+    def _sync_mps():
+        import torch
+
+        if torch.backends.mps.is_available():
+            torch.mps.synchronize()
+
+    mps_sync = _sync_mps if is_mps else None
     state = {"model": None, "reranker": None}
     from .integrity import loaded_revision
 
@@ -309,9 +332,9 @@ def create_app(root, loader=None, rerank_loader=None):
             encoded_texts = [QUERY_INSTRUCTION + text for text in texts]
         else:
             encoded_texts = texts
-        # Serialize embedding model loads/inference independently from the reranker so
-        # embedding and reranking do not block each other behind a single lock.
-        with embed_guard:
+        # Share one lock on Apple MPS so embedding and reranking never concurrently encode to
+        # the same Metal command buffer; non-MPS backends keep independent locks.
+        with serialized_inference(embed_guard, sync_fn=mps_sync):
             try:
                 if state["model"] is None:
                     state["model"] = (loader or load)()
@@ -356,7 +379,7 @@ def create_app(root, loader=None, rerank_loader=None):
             or any(not doc.strip() or len(doc) > 16000 for doc in request.documents)
         ):
             raise HTTPException(400, "Expected 1-16 nonempty documents of at most 16000 characters")
-        with rerank_guard:
+        with serialized_inference(rerank_guard, sync_fn=mps_sync):
             try:
                 if state["reranker"] is None:
                     state["reranker"] = (rerank_loader or load_reranker)()

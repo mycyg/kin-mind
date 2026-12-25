@@ -17,7 +17,7 @@ from .graph import query_terms
 from .state import timestamp
 
 FIELDS = ('content', 'topic', 'target', 'status', 'kind', 'completion', 'reason', 'owner_request', 'concern_ids', 'expires_at', 'activity_ref', 'created_at', 'updated_at')
-# Generic conversational/temporal words that should not falsely pull an unrelated old concern into live chat.
+# Generic conversational/temporal words should not surface unrelated concerns or desires.
 CONCERN_FILLER_TERMS = frozenset({
     '今天', '昨天', '明天', '昨晚', '今晚', '现在', '刚才', '最近', '平时',
     '什么', '怎么', '干嘛', '一下', '这个', '那个', '没有', '知道', '觉得', '聊天', '聊',
@@ -53,15 +53,14 @@ class ContinuityManifest:
             now_dt = timestamp(now_iso)
             if now_dt.tzinfo is None:
                 now_dt = now_dt.replace(tzinfo=timezone.utc)
-            concern_query_terms = {t for t in terms if len(t) >= 2 and t not in CONCERN_FILLER_TERMS}
+            meaningful_terms = {t for t in terms if len(t) >= 2 and t not in CONCERN_FILLER_TERMS}
             entry_terms = {}
-            def overlap(entry, *, kind='concerns'):
+            def overlap(entry):
                 # One tokenization per entry per select: the sort key and the priority
                 # test below ask the same question of the same topic+content.
                 if entry['id'] not in entry_terms:
                     entry_terms[entry['id']] = set(query_terms(entry.get('topic', '') + ' ' + entry.get('content', '')))
-                active_terms = concern_query_terms if kind == 'concerns' else terms
-                return bool(active_terms & entry_terms[entry['id']])
+                return bool(meaningful_terms & entry_terms[entry['id']])
             def strength_of(entry, kind):
                 if kind == 'concerns' and entry.get('assessed_at') and entry.get('half_life_hours'):
                     try:
@@ -89,13 +88,13 @@ class ContinuityManifest:
                             continue
                     active.append(d)
                 active.sort(key=lambda d: (
-                    not overlap(d, kind=kind),
+                    not overlap(d),
                     -strength_of(d, kind),
                     -(timestamp(d['updated_at']).timestamp() if isinstance(d.get('updated_at'), str) else 0.0),
                     d['id'],
                 ))
                 for entry in active[:3 if kind == 'concerns' else 2]:
-                    matched = overlap(entry, kind=kind)
+                    matched = overlap(entry)
                     if gated and entry['id'] not in active_matters and not matched:
                         continue
                     if not self.ctx._references_available(conn, entry.get('evidence', [])):

@@ -14,6 +14,7 @@ from pathlib import Path
 
 from .db import Conflict, Missing, dumps, tokenize
 from .models import RecallRequest, Scope, now
+from .ranking_helpers import recency_rrf_boost
 from .read_policy import ReadPolicy
 
 log = logging.getLogger("eventmem.retrieval")
@@ -534,6 +535,8 @@ def candidates(engine, request, *, full_lexical=False, policy=None):
             ranks[rid] += data["importance"] * 0.002
             if data["kind"] in scenario_policy.get("preferred_kinds", []):
                 ranks[rid] += 0.001
+            item_ts = data.get("occurred_at") or data.get("valid_from") or data.get("updated_at")
+            ranks[rid] += recency_rrf_boost(item_ts, request.at or now())
     ordered = sorted(
         ranks,
         key=lambda rid: (

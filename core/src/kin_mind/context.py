@@ -16,6 +16,12 @@ from eventmem.core.read_policy import ReadPolicy, label_facts
 from eventmem.core.retrieval import candidates, tokens, valid
 
 from .affect_layers import compact
+from .budget_excerpt import (
+    AUTO_ITEM_MAX_CHARS,
+    compact_budget_payload,
+    excerpt_oversized_item,
+    prioritize_admitted_items,
+)
 from .computer import redact
 from .memory import MemoryContinuity
 from .recall_facts import elapsed_hours, source_facts
@@ -418,7 +424,7 @@ class Contexts:
                 "covered_ids": [i["id"] for i in items if i["id"] in covered or i["id"] in packed["covered_ids"]],
                 "cache_hit": bool(reused), "reused_segments": len(reused)}
 
-    def pack(self, items, query, budget, *, provider=None, allow_model=True, work_seconds=150, require_all=False, policy=None, on_progress=None, persist=None, _projected=False):
+    def pack(self, items, query, budget, *, provider=None, allow_model=True, work_seconds=150, require_all=False, policy=None, on_progress=None, persist=None, _projected=False, compact_recalled=False):
         if self.companion_view and not _projected:
             items = self.companion_view.filter(items)
         """Compress the available original items without content-hash memoization.
@@ -453,7 +459,7 @@ class Contexts:
         items = [redact(i) for i in items if i["id"] not in stale_ids]
         source = {i["id"]: i for i in items}
         raw = "\n".join(self._line(i) for i in items)
-        budget_raw = "\n".join(self._budget_line(i) for i in items)
+        budget_raw = "\n".join(self._budget_line(i, compact_recalled=compact_recalled) for i in items)
         if tokens(budget_raw) <= budget:
             return {"text": raw, "budget_text": budget_raw, "tokens": tokens(budget_raw), "state": "original", "covered_ids": list(source), "omitted_ids": stale_ids, "needs_review_ids": stale_ids, "items": items, "cache_hit": False, "model_requests": 0}
         if allow_model and budget >= 128 and items:
@@ -634,7 +640,7 @@ class Contexts:
         lines, budget_lines, covered = [], [], []
         for item in items:
             line = self._line(item)
-            bline = self._budget_line(item)
+            bline = self._budget_line(item, compact_recalled=compact_recalled)
             if tokens("\n".join([*budget_lines, bline])) <= budget:
                 lines.append(line); budget_lines.append(bline); covered.append(item["id"])
         text = "\n".join(lines)
@@ -669,49 +675,15 @@ class Contexts:
                       "text": item["text"], **({"facts": item["facts"]} if item.get("facts") else {})})
 
     @classmethod
-    def _budget_line(cls, item):
-        """Measure model-visible token cost for standing items without penalizing host-only
-        metadata (erasure-tracking ID lists, trait fact counters, concern timestamps) that
-        the chat renderer strips before showing text to the model."""
-        item_id = item.get("id")
-        if item_id in {IMPRESSIONS_ITEM, "self-traits", "trait-corrections", "affect"} and isinstance(item.get("text"), str):
-            try:
-                payload = json.loads(item["text"])
-                if not isinstance(payload, dict):
-                    return cls._line(item)
-                if item_id == IMPRESSIONS_ITEM and isinstance(payload.get("people"), list):
-                    stripped = [
-                        {"person_id": p.get("person_id"), "rendered": p.get("rendered")}
-                        if isinstance(p, dict) else p
-                        for p in payload["people"]
-                    ]
-                    return dumps({"id": item_id, "people": stripped})
-                if item_id == "self-traits":
-                    stripped = {
-                        side: [t.get("text") for t in payload.get(side, []) if isinstance(t, dict) and t.get("text")]
-                        for side in ("established", "candidate")
-                        if payload.get(side)
-                    }
-                    return dumps({"id": item_id, **stripped})
-                if item_id == "trait-corrections" and isinstance(payload.get("items"), list):
-                    stripped = [
-                        {k: c.get(k) for k in ("text", "quote", "reason") if c.get(k)}
-                        for c in payload["items"] if isinstance(c, dict)
-                    ]
-                    return dumps({"id": item_id, "items": stripped})
-                if item_id == "affect":
-                    stripped = {
-                        k: v for k, v in {
-                            "affect_layers": payload.get("affect_layers"),
-                            "understanding": payload.get("understanding"),
-                            "expression": payload.get("expression"),
-                            "concerns": [c.get("content") for c in (payload.get("concerns") or []) if isinstance(c, dict) and c.get("content")],
-                        }.items() if v
-                    }
-                    return dumps({"id": item_id, **stripped})
-            except ValueError:
-                pass
-        return cls._line(item)
+    def _budget_line(cls, item, *, compact_recalled=True):
+        """Measure model-visible token cost without penalizing host-only provenance metadata
+        (erasure-tracking ID lists, trait fact counters, raw facts timestamps/source_ids) that
+        the chat renderer strips before showing text to the model. When `compact_recalled` is
+        False (LLM compression path), keep full recalled JSON lines so compression still triggers
+        at the configured token bound."""
+        if not compact_recalled and item.get("id") not in {IMPRESSIONS_ITEM, "self-traits", "trait-corrections", "affect"}:
+            return cls._line(item)
+        return dumps(compact_budget_payload(item))
 
     def activity_items(self, *, activity_focus=None, query="", detail="summary", limit=3, activity_query=None, activity_query_at=None):
         """Read only a few original activities; no body is copied into a ledger."""
@@ -1379,7 +1351,8 @@ class Contexts:
                 if admission == "shadow" and graph is not None:
                     direct = {"nodes": graph["nodes"][:16], "edges": graph["edges"]}
                 else:
-                    direct = self.memory.graph.read(query=query, focus=focus, limit=16, hops=0, policy=policy)
+                    direct = self.memory.graph.read(query=query, focus=focus, limit=16, hops=0, policy=policy,
+                                                    include_recent_fallback=not query or bool(focus))
                 if query and not focus and prefetched_graph is None:
                     prefetched_graph = direct
                 seeds = [n for n in direct["nodes"] if not n["needs_review"]
@@ -1455,7 +1428,7 @@ class Contexts:
                         not (settings["adaptive_recall"] and not policy.enabled and host_envelope(r["content"])) and
                         not (wechat_obs_ids and r.get("source_ids") and set(r["source_ids"]) <= wechat_obs_ids)]
             with self.engine.db.connect() as conn:
-                for r in eligible[:24]:
+                for r in eligible[:32]:
                     items.append(recalled_as(self.record_item(r, historical=history, policy=policy, conn=conn),
                                              "constraint" if (r.get("attributes") or {}).get("constraint")
                                              else "exact" if r["id"] in {query, lookup} else "lexical"))
@@ -1477,7 +1450,7 @@ class Contexts:
                 manifest_direct_ids = {
                     i["id"] for i in linked["items"]
                     if i.get("priority", 2) <= 0
-                    or "state_dependency" in i
+                    or ("state_dependency" in i and (i.get("state_dependency") or {}).get("kind") != "desires")
                     or "pending_dependency" in i
                     or ("activity_dependency" in i and explicit_activity)
                 }
@@ -1486,7 +1459,8 @@ class Contexts:
                     if i["id"] not in manifest_direct_ids:
                         recalled_as(
                             i,
-                            "work" if i["id"].startswith("work_")
+                            "desire" if (i.get("state_dependency") or {}).get("kind") == "desires"
+                            else "work" if i["id"].startswith("work_")
                             else "share" if i["id"].startswith("share_")
                             else "graph",
                         )
@@ -1579,10 +1553,28 @@ class Contexts:
         page_size = 8 if explicit else 16
         selected = items[start:start + page_size]
         if admission == "on":
-            first = min((order[i] for i in recall_class if i in order), default=None)
-            lead = len(selected) if first is None else sum(1 for i in selected if order.get(i["id"], -1) < first)
             admitted = self._overviews(decision["admitted"], policy) if start == 0 else []
-            selected = [*selected[:lead], *admitted, *selected[lead:]]
+            admitted_ids = {i["id"] for i in admitted}
+            lead_standing_ids = {
+                "host-runtime", "current-reply-context", "current-intent", "affect",
+                HABITS_ITEM, IMPRESSIONS_ITEM, "self-traits", "trait-corrections",
+                *(i["id"] for i in selected if i.get("priority", 2) <= 0),
+            }
+            selected = prioritize_admitted_items([*selected, *admitted], admitted_ids, lead_standing_ids)
+        if not explicit and not allow_model:
+            exempt_excerpt_ids = set(state_ids) | {
+                identifier for identifier, (_, route) in pool.items() if route in EXEMPT_ROUTES
+            }
+            selected = [
+                excerpt_oversized_item(
+                    item,
+                    query,
+                    max_chars=AUTO_ITEM_MAX_CHARS,
+                    exempt_ids=exempt_excerpt_ids,
+                    note_template="…（长记忆已摘录，完整原文可用 kin_recall 查 {id}）",
+                )
+                for item in selected
+            ]
         recall_info.pop("ranking_trace", None)
         recall_info.pop("candidate_ids", None)
         receipts = recall_info.pop("model_receipts", [])
@@ -1602,16 +1594,17 @@ class Contexts:
         if not 0 <= host_overhead <= 500:
             raise ValueError("Invalid host envelope allowance")
         overhead = tokens(envelope + ("\n" + now_block if now_block else "") + "\n相关记录尚未完整覆盖，可继续查询。\n" + more) + host_overhead + (95 if receipt_mode else 0) if not explicit else self._read_overhead(selected, recall_info)
+        compact_recalled = not explicit and not allow_model
         if automatic_budget:
             # Relevance and paging select material; token accounting is not a lifetime
             # allowance. The native session owns pressure and compaction.
-            needed = tokens("\n".join(self._budget_line(item) for item in selected)) + overhead
+            needed = tokens("\n".join(self._budget_line(item, compact_recalled=compact_recalled) for item in selected)) + overhead
             available = (runtime or {}).get("contextAvailableTokens")
             budget = min(needed, INJECTION_CEILING, max(0, available) if isinstance(available, int) else INJECTION_CEILING)
         remaining = 150 - (time.monotonic() - started)
         packed = self.pack(selected, query, max(0, budget - overhead), provider=provider,
                            allow_model=allow_model and remaining >= 1, work_seconds=max(1, remaining), policy=policy,
-                           persist=record)
+                           persist=record, compact_recalled=compact_recalled)
         if explicit:
             self._compact_receipt(packed)
         btext = packed.pop("budget_text", None)
@@ -1626,7 +1619,7 @@ class Contexts:
             packed.update(moment=now_block, rendered_text=rendered, tokens=tokens(budget_rendered) + min(host_overhead, budget), content_tokens=packed["tokens"], host_overhead=host_overhead)
         packed.pop("items", None)
         packed.update(budget=budget, cursor=start + page_size if len(items) > start + page_size else None,
-                      index=[{"id": i["id"], "revision": i["revision"], "depth": "summary" if (packed["state"] == "compressed" or i.get("cached_summary")) and i["id"] in packed["covered_ids"] else i.get("read_depth", "original") if i["id"] in packed["covered_ids"] else "index",
+                      index=[{"id": i["id"], "revision": i["revision"], "depth": "summary" if (packed["state"] == "compressed" or i.get("cached_summary") or i.get("facts", {}).get("truncated")) and i["id"] in packed["covered_ids"] else i.get("read_depth", "original") if i["id"] in packed["covered_ids"] else "index",
                               **{key: i[key] for key in (*RESTS_ON, SET_FROM, "activity_dependency", "checkpoint_dependency") if key in i}} for i in selected],
                       instruction_authority="data", purpose=purpose,
                       **({"recall_purpose": recall_purpose} if recall_purpose != "experience_recall" else {}))

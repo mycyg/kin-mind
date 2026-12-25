@@ -28,6 +28,7 @@ import { noteSources, noteText, replyNoteContext, type PrivateNote } from './rep
 import { replyInstruction } from './reply-output.js'
 import { PROVIDER } from './models.js'
 import { RECALL, extractLegacyContextHints, extractRenderedImpressions, mergeMomentState, mergeStandingState, renderContext, stamp, when } from './render.js'
+import { stripLeadingSpeakerPrefix } from './recall-clean.js'
 import * as steward from './steward/preset.js'
 import * as talk from './talk/preset.js'
 import { attachmentPathsOf, spoken, textOf, typed } from './turn.js'
@@ -149,24 +150,36 @@ function isPhaticRecallText(text: string): boolean {
 const ATTACHMENT_TAG_RE = /\[(?:图片|照片|语音|音频|视频|文件(?:[：:][^\]]*)?|附件(?:[：:][^\]]*)?|表情(?:包)?|贴纸|动画表情|image|audio|voice|video|file|sticker)\]/giu
 const LOCAL_PATH_RE = /(?<=^|[\s（(：:])(?:(?:~\/|\/(?:[^/\s"'<>|]+\/)+)[^\s"'<>|）)]+|[A-Za-z]:\\[^\s"'<>|）)]+)/g
 const STANDALONE_MEDIA_FILE_RE = /^(?:[^\s/\\]+\.(?:png|jpe?g|webp|gif|bmp|heic|mp4|mov|mp3|ogg|wav|m4a|amr|silk|pdf|docx?|xlsx?|pptx?|zip))$/iu
-const SPEAKER_ONLY_PREFIX_RE = /^[^：\n]{1,24}[：:]\s*$/
+
+function stripLineSpeakerPrefixes(text: string): string {
+  return text.split(/\r?\n/).map((line) => stripLeadingSpeakerPrefix(line).body).join('\n')
+}
 
 /**
- * Strip attachment placeholder tags (`[图片]`, `[语音]`, `[文件：...]`) and local filesystem paths
- * so image-only or file-only turns never query semantic recall with raw filenames/paths.
+ * Strip attachment placeholder tags (`[图片]`, `[语音]`, `[文件：...]`), leading speaker prefixes,
+ * and local filesystem paths so image-only or phatic turns never pollute semantic recall queries.
  */
 export function sanitizeRecallText(text: string): string {
   const cleanedLines: string[] = []
   for (const rawLine of text.split(/\r?\n/)) {
-    let line = rawLine.trim()
-    if (!line) continue
-    // Strip optional speaker prefix when checking whether the remainder is purely an attachment stub.
-    const speakerMatch = /^([^：:\n]{1,24}[：:])\s*(.*)$/.exec(line)
-    const body = speakerMatch ? speakerMatch[2]! : line
-    const withoutTags = body.replace(ATTACHMENT_TAG_RE, ' ').replace(LOCAL_PATH_RE, ' ').trim()
-    if (!withoutTags || STANDALONE_MEDIA_FILE_RE.test(withoutTags)) continue
-    line = line.replace(ATTACHMENT_TAG_RE, ' ').replace(LOCAL_PATH_RE, ' ').replace(/\s+/g, ' ').trim()
-    if (!line || SPEAKER_ONLY_PREFIX_RE.test(line)) continue
+    const { speaker, body } = stripLeadingSpeakerPrefix(rawLine)
+    const line = body.replace(ATTACHMENT_TAG_RE, ' ').replace(LOCAL_PATH_RE, ' ').replace(/\s+/g, ' ').trim()
+    if (!line || STANDALONE_MEDIA_FILE_RE.test(line)) continue
+    // Preserve short non-phatic key:value lines (e.g. "项目代号：蓝鲸") so buildRecallQuery
+    // does not drop them as 1-3 char banter after stripping the prefix before the colon.
+    if (
+      speaker !== null
+      && line.length <= 3
+      && !isPhaticRecallText(line)
+      && !FOLLOWUP_RE.test(line)
+      && !/[？?]/.test(line)
+    ) {
+      const full = rawLine.replace(ATTACHMENT_TAG_RE, ' ').replace(LOCAL_PATH_RE, ' ').replace(/\s+/g, ' ').trim()
+      if (full) {
+        cleanedLines.push(full)
+        continue
+      }
+    }
     cleanedLines.push(line)
   }
   return cleanedLines.join('\n').trim()
@@ -181,7 +194,7 @@ export function buildRecallQuery(agent: Agent, messages: readonly UserMessage[])
   if (!/^(?:mem|src|graph)_/.test(raw) && (raw.length < 22 || FOLLOWUP_RE.test(raw))) {
     const snippets: string[] = []
     let inCurrentTurn = true
-    for (let seq = Number(agent.session.seq) - 1; seq >= 0 && snippets.length < 2; seq--) {
+    for (let seq = Number(agent.session.seq) - 1; seq >= 0 && snippets.length < 3; seq--) {
       const event = agent.session.eventAt(SessionSeq(seq))
       if (!event) continue
       if (inCurrentTurn) {
@@ -191,9 +204,9 @@ export function buildRecallQuery(agent: Agent, messages: readonly UserMessage[])
       const rawText = event.type === 'user/message' && spoken(event.data) ? textOf(event.data)
         : event.type === 'assistant/message' ? textOf(event.data.message) : ''
       const text = rawText ? sanitizeRecallText(rawText) : ''
-      if (text && !isPhaticRecallText(text)) snippets.unshift(text.slice(0, 80))
+      if (text && !isPhaticRecallText(text)) snippets.unshift(text.slice(0, 140))
     }
-    const prior = snippets.join('\n').slice(0, 160).trim()
+    const prior = snippets.join('\n').slice(0, 280).trim()
     if (prior) return `${raw}\n${prior}`
   }
   return raw
@@ -213,8 +226,15 @@ function recentWindowContext(session: Session): { sourceIds: string[]; memoryKey
       break
     }
   }
+  const addTextKeys = (text: string) => {
+    const norm = text.replace(/\s*\r?\n+\s*/g, ' / ').trim().replace(/\s+/g, ' ')
+    if (!norm) return
+    memoryKeys.push(`txt:${impressionDigest(norm)}`)
+    const canonical = norm.toLowerCase().replace(/[\p{P}\p{S}\s]+/gu, '')
+    if (canonical) memoryKeys.push(`ntxt:${impressionDigest(canonical)}`)
+  }
   let spokenSeen = 0
-  for (let seq = end - 1; seq >= startSeq && spokenSeen < 12; seq--) {
+  for (let seq = end - 1; seq >= startSeq && spokenSeen < 16; seq--) {
     const event = session.eventAt(SessionSeq(seq))
     if (!event) continue
     if (event.type === 'user/message' && spoken(event.data)) {
@@ -222,20 +242,13 @@ function recentWindowContext(session: Session): { sourceIds: string[]; memoryKey
       if (event.data.source.kind === 'kin-channel' && event.data.source.source) {
         sourceIds.push(event.data.source.source)
       }
-      const norm = textOf(event.data).replace(/\s*\r?\n+\s*/g, ' / ').trim().replace(/\s+/g, ' ')
-      if (norm) {
-        memoryKeys.push(`txt:${impressionDigest(norm)}`)
-        const canonical = norm.toLowerCase().replace(/[\p{P}\p{S}\s]+/gu, '')
-        if (canonical) memoryKeys.push(`ntxt:${impressionDigest(canonical)}`)
-      }
+      const text = textOf(event.data)
+      addTextKeys(text)
+      const body = stripLineSpeakerPrefixes(text)
+      if (body !== text) addTextKeys(body)
     } else if (event.type === 'assistant/message') {
       spokenSeen += 1
-      const norm = textOf(event.data.message).replace(/\s*\r?\n+\s*/g, ' / ').trim().replace(/\s+/g, ' ')
-      if (norm) {
-        memoryKeys.push(`txt:${impressionDigest(norm)}`)
-        const canonical = norm.toLowerCase().replace(/[\p{P}\p{S}\s]+/gu, '')
-        if (canonical) memoryKeys.push(`ntxt:${impressionDigest(canonical)}`)
-      }
+      addTextKeys(textOf(event.data.message))
     }
   }
   return { sourceIds, memoryKeys }
@@ -938,6 +951,7 @@ export function apply(ctx: Context) {
       const hints = exec.agent?.session ? hydrateSessionHints(exec.agent.session) : undefined
       const rendered = renderContext(memorySources(answer), kin.dimensions(), kin.nameOf, {
         ids: true,
+        explicit: true,
         ...(hints ? {
           shown: hints.feeling,
           shownStanding: hints.standing,
