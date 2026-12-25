@@ -1051,9 +1051,11 @@ describe('P1-11 error-resilient othersReview, P1-12 persisted calendar retries, 
 
     // P1-12: partial applyChanges persists pendingBatches in calendar.json!
     failSecond = true
+    const tomorrow = new Date(Date.now() + 24 * 3600_000)
+    const futureAt = `${tomorrow.getFullYear()}-${String(tomorrow.getMonth() + 1).padStart(2, '0')}-${String(tomorrow.getDate()).padStart(2, '0')}T10:00`
     const r1 = await cal1.applyChanges('ev-restart-1', [
       { kind: 'daily_plan', action: 'add', text: '事项一', day: '2026-12-22' },
-      { kind: 'reminder', action: 'add', text: '稍后提醒', at: '2026-12-25T10:00' },
+      { kind: 'reminder', action: 'add', text: '稍后提醒', at: futureAt },
     ])
     assert.equal(r1.applied, 1)
     assert.equal(r1.errors.length, 1)

@@ -25,6 +25,7 @@ import { keepVoiceFile } from '../channels/voice.js'
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { Address, Inbound, Part, Transport } from '../channels/transport.js'
 import type { Conversation, Host } from '../index.js'
+import { spoken } from '../turn.js'
 import { isKinRef, KIN_REF_PREFIX } from '../sensitive-refs.js'
 import { PART_WORDS, type Deliveries, type Delivery, type ManagedMedia } from './deliveries.js'
 import { isGroup, nameOf, OWNER, ownerOf, placeOf, type People } from './people.js'
@@ -57,6 +58,38 @@ const BACKLOG = 40
 const MAX_IMAGES = 8
 /** Per-image size cap before reading into memory for attachment storage. */
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024
+
+const REPLY_WINDOW_MS = 10 * 60_000
+const MIN_REPLY_LENGTH = 12
+
+/** Sørensen–Dice over character pairs, counting repeated pairs only as often as both replies contain them. */
+export function isNearDuplicateReply(prev: string, next: string, threshold = 0.7): boolean {
+  const chars = (text: string) => [...text.trim().replace(/\s+/g, ' ')]
+  const a = chars(prev), b = chars(next)
+  if (Math.min(a.length, b.length) < MIN_REPLY_LENGTH) return false
+  const pairs = new Map<string, number>()
+  for (let i = 1; i < a.length; i++) {
+    const pair = a[i - 1] + a[i]
+    pairs.set(pair, (pairs.get(pair) ?? 0) + 1)
+  }
+  let overlap = 0
+  for (let i = 1; i < b.length; i++) {
+    const pair = b[i - 1] + b[i]
+    const count = pairs.get(pair) ?? 0
+    if (!count) continue
+    pairs.set(pair, count - 1)
+    overlap++
+  }
+  return 2 * overlap / (a.length + b.length - 2) >= threshold
+}
+
+function lastUserSeq(session: Session, seq: number) {
+  for (let at = seq - 1; at >= 0; at--) {
+    const event = session.eventAt(SessionSeq(at))
+    if (event?.type === 'user/message' && spoken(event.data)) return at
+  }
+  return -1
+}
 
 /** One heard message, as she will read it and as Core keeps it, and the pictures that came with it. */
 interface Heard {
@@ -108,6 +141,7 @@ export class Conversations {
   /** Arrivals still being taken in, by chat. */
   private readonly arrivals = new Map<string, Promise<void>>()
   private readonly sending = new Map<string, Promise<unknown>>()
+  private readonly lastReplies = new Map<string, { text: string; at: number; userSeq: number; delivery: Delivery }>()
   private readonly recovering = new Map<string, Delivery[]>()
   /** What she is writing right now, by session. */
   private readonly writing = new Map<string, Writing>()
@@ -198,6 +232,7 @@ export class Conversations {
     this.timers.delete(key)
     this.flushAgain.delete(key)
     this.handed.delete(key)
+    for (const [id, reply] of this.lastReplies) if (reply.delivery.key === key) this.lastReplies.delete(id)
     const had = Boolean(this.inbox.bursts[key]?.length || this.inbox.backlogs[key]?.length)
     delete this.inbox.bursts[key]
     delete this.inbox.backlogs[key]
@@ -215,6 +250,7 @@ export class Conversations {
     this.closed = true
     for (const timer of this.timers.values()) clearTimeout(timer)
     this.timers.clear()
+    this.lastReplies.clear()
     this.flushAgain.clear()
     clearTimeout(this.retaking)
     clearTimeout(this.attachmentRetry)
@@ -359,6 +395,7 @@ export class Conversations {
       recipient_person_id: recipient.id, conversation_key: key, conversation_kind: group ? 'group' : 'p2p',
       ...(speaker ? { speaker_person_id: speaker.id } : {}),
     })
+    this.host.ctx.get('kin')?.linkMessage?.(mark, { owner: true, sourceId: remembered.source_id })
     for (const [idx, file] of (message.files ?? []).entries()) {
       if (file.kind === 'voice') continue
       let regular = false
@@ -544,6 +581,9 @@ export class Conversations {
 
   eraseDeleted(ids: readonly string[]) {
     const deleted = new Set(ids)
+    for (const [id, { delivery }] of this.lastReplies) {
+      if (delivery.erased || deleted.has(delivery.id) || delivery.sourceIds?.some(source => deleted.has(source))) this.lastReplies.delete(id)
+    }
     const keep = (heard: Heard) => !deleted.has(heard.source) && !deleted.has(heard.id)
     for (const list of [this.inbox.bursts, this.inbox.backlogs]) {
       for (const key of Object.keys(list)) list[key] = list[key]!.filter(keep)
@@ -582,7 +622,10 @@ export class Conversations {
       this.rest(session.id)
       const id = `reply:${session.id}:live:${Number(session.seq)}`
       // A session position names one step; a delivery already under it is not this one's to add to.
-      if (!this.channelConversation(session.id) || this.deliveries().get(id)) return
+      const found = this.channelConversation(session.id)
+      if (!found || this.deliveries().get(id)) return
+      // Wait for the whole follow-up before comparing it. Its first bubble cannot be recalled.
+      if (this.sending.has(found[0]) || this.recentReply(session.id, lastUserSeq(session, Number(session.seq)))) return
       this.writing.set(session.id, { turn: frame.turn, step: frame.step, attempt: frame.attemptId, id, blocks: new Map(), out: 0 })
       return
     }
@@ -739,7 +782,7 @@ export class Conversations {
       // What went out as she wrote is how the message begins: the rest follows in the same delivery.
       if (live && same === live.parts.length && !live.withdrawn) {
         this.deliveries().linkReply(live, sourceIds)
-        if (parts.length > same) this.go(session, key, this.deliveries().extend(live.id, parts.slice(same)))
+        if (parts.length > same) this.go(session, key, this.deliveries().extend(live.id, parts.slice(same)), seq)
         continue
       }
       // Written again differently after a broken attempt: nothing more of the old words goes, and the message
@@ -755,17 +798,31 @@ export class Conversations {
         transport: conversation.channel, to: conversation.address!, parts: parts.slice(same), sourceIds,
         ...(this.host.model?.sensitiveSourceIds?.has(session.id)
           ? { sensitiveSourceIds: [...this.host.model.sensitiveSourceIds.get(session.id)!] } : {}), ...(notBefore ? { notBefore } : {}),
-      }))
+      }), seq)
     }
     this.forwarded[session.id] = end
     this.host.save('forwarded.json', this.forwarded)
   }
 
-  /** One conversation's messages go in the order she said them. */
-  private go(session: Session, key: string, delivery: Delivery) {
+  private recentReply(sessionId: string, userSeq: number) {
+    const last = this.lastReplies.get(sessionId)
+    if (last && last.userSeq === userSeq && Date.now() - last.at < REPLY_WINDOW_MS && !last.delivery.erased) return last
+  }
+
+  /** Check in send order, including when two completed answers reached forward() together. */
+  private go(session: Session, key: string, delivery: Delivery, seq = Number(session.seq)) {
+    const userSeq = lastUserSeq(session, seq)
     void this.queue(key, async () => {
+      const last = this.recentReply(session.id, userSeq)
+      if (last && !delivery.written && isNearDuplicateReply(last.text, delivery.parts.map(wordsIn).join('\n\n'))
+          && this.deliveries().discard(delivery.id)) return
       const sent = await this.deliveries().send(delivery.id)
-      if (sent.sent[0]?.state === 'accepted') this.host.timeline.landed(session.id)
+      if (sent.sent[0]?.state !== 'accepted') return
+      this.host.timeline.landed(session.id)
+      if (sent.erased || this.closed) return
+      const text = sent.parts.filter((_, i) => sent.sent[i]?.state === 'accepted').map(wordsIn).join('\n\n')
+      if ([...text].length < MIN_REPLY_LENGTH) this.lastReplies.delete(session.id)
+      else this.lastReplies.set(session.id, { text, at: Date.now(), userSeq, delivery: sent })
     }).catch(() => {})
   }
 

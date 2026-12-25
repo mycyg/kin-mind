@@ -96,7 +96,10 @@ export function health(host: Host) {
     return () => clearInterval(timer)
   }, 'kin health watch')
 
+  const footprints = (limit: number) => host.rearview
+    ? { recent: host.rearview.recent(limit), stats: host.rearview.stats() } : undefined
   const view = () => ({
+    rearview: footprints(8),
     frozen: state.frozen,
     problems: Object.values(state.problems)
       .sort((a, b) => (a.level === b.level ? a.since.localeCompare(b.since) : a.level === 'error' ? -1 : 1)),
@@ -116,6 +119,10 @@ export function health(host: Host) {
   })
 
   host.route('/api/kin/health', { GET: async () => view() }, { allowBeforeReady: true })
+  host.route('/api/kin/health/rearview', { GET: async () => footprints(30) }, { allowBeforeReady: true })
+  host.route('/api/kin/health/rearview/export', {
+    GET: async () => ({ snapshot: host.rearview?.exportSanitizedSnapshot({ limit: 500 }) ?? '' }),
+  }, { allowBeforeReady: true })
   host.route('/api/kin/health/check', {
     POST: async () => {
       const needsDaily = Object.values(state.problems).some((problem) => problem.from === 'daily') || state.days.at(-1)?.ok === false

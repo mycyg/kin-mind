@@ -379,7 +379,7 @@ export function channels(host: Host) {
     const effectiveVoice = speech ?? (hasKey ? { provider: 'deepseek' as const, voiceId: 'stella', ffmpeg: ffmpegPath() } : null)
     return {
       wechat: wechat ? { baseUrl: wechat.baseUrl, cdnBaseUrl: wechat.cdnBaseUrl, userId: wechat.userId ?? null, status: status('wechat') } : null,
-      feishu: feishu ? { appId: feishu.appId, domain: feishu.domain, status: status('feishu') } : null,
+      feishu: feishu ? { appId: feishu.appId, domain: feishu.domain, replyInThread: feishu.replyInThread === true, status: status('feishu') } : null,
       voice: effectiveVoice,
       hearing: hearing
         ? { python: hearing.python, ...(hearing.model ? { model: hearing.model } : {}), ...(hearing.ffmpeg ? { ffmpeg: hearing.ffmpeg } : {}) }
@@ -408,11 +408,11 @@ export function channels(host: Host) {
   })
   host.route('/api/kin/channels/feishu', {
     POST: async (request) => {
-      const { appId, appSecret, domain } = await host.body<FeishuAccount>(request)
+      const { appId, appSecret, domain, replyInThread = accounts.feishu?.replyInThread } = await host.body<FeishuAccount>(request)
       // A secret left empty keeps the one already saved.
       const secret = appSecret?.trim() || accounts.feishu?.appSecret
       if (!appId?.trim() || !secret || !address(domain)) throw new Error('App ID、App Secret 和地址都要填')
-      accounts.feishu = { appId: appId.trim(), appSecret: secret, domain: domain.trim() }
+      accounts.feishu = { appId: appId.trim(), appSecret: secret, domain: domain.trim(), replyInThread: replyInThread === true }
       save()
       await open('feishu')
       return view()

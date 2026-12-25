@@ -1,3 +1,4 @@
+import { DirtyWorktreeError, gitRemoveWorktreeSafe, sweepIdleWorktrees } from './worktree-hygiene.js'
 import { spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { chmodSync, closeSync, constants, fchmodSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync,
@@ -846,6 +847,36 @@ export class WorktreeManager {
       this.save(r)
       throw Error(conflict, { cause: error })
     }
+  }
+  // Idle housekeeping is separate from transaction teardown. Keep protected and in-flight trees.
+  async sweepIdle(activity: (row: WorktreeRecord) => { active: boolean; ended?: string }) {
+    const rows = this.list().filter(r => r.state === 'active' && !r.preserve && !r.commitId)
+    return sweepIdleWorktrees({
+      candidates: () => rows.map(r => {
+        const { active, ended } = activity(r)
+        const dir = stat(r.wtDir)
+        return { id: r.runId, path: r.wtDir, parentPath: r.canonicalRepoRoot, active,
+          createdAt: dir?.birthtimeMs ?? 0, lastActiveAt: Math.max(dir?.mtimeMs ?? 0, ended ? Date.parse(ended) : 0) }
+      }),
+      exists: path => !!stat(path),
+      removeWorktree: async (parent, path) => {
+        const row = rows.find(r => r.wtDir === path)!
+        await this.locked([path], row.gitCommonDir, async () => {
+          const r = this.get(row.runId)
+          requireThat(isDeepStrictEqual(row, r) && !activity(r).active, 'worktree-busy')
+          this.processes.assertIdle(path)
+          assertIdentity(r, this.external(r))
+          // Git would silently discard ignored, untracked files as well.
+          if (git(target(r), ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z']).length)
+            throw new DirtyWorktreeError('worktree contains ignored files')
+          await gitRemoveWorktreeSafe(parent, path)
+        })
+      },
+      retire: id => {
+        const r = this.get(id)
+        if (!stat(r.wtDir) && !activity(r).active && r.state === 'active' && !r.preserve && !r.commitId) this.save(r, true)
+      },
+    })
   }
   remove(runId: string) {
     const r = this.get(runId)

@@ -10,6 +10,7 @@
  * - a reply on a platform goes out paragraph by paragraph as she writes it: one delivery for the step she is
  *   writing, each finished paragraph its next part (`extend`), and the finished message finds it by that step.
  */
+import { WeChat } from '../channels/wechat.js'
 import { Store } from '../channels/store.js'
 import type { Address, Part, Sent, Transport } from '../channels/transport.js'
 import { randomUUID } from 'node:crypto'
@@ -322,6 +323,11 @@ export class Deliveries {
     }
     const requests = new Set([...gone, ...affected])
     this.eraseRequests(requests)
+    if (requests.size) {
+      const wechat = this.transportOf('wechat')
+      if (wechat?.eraseRequests) wechat.eraseRequests(requests)
+      else if (this.host.file) WeChat.eraseOfflineRequests(this.host.file(join('channels', 'wechat')), requests)
+    }
     this.save()
     if (this.media.some(item => item.withdrawn)) this.host.save(MEDIA, this.media)
     this.cleanup()

@@ -9,7 +9,7 @@ type State = 'connected' | 'connecting' | 'login-required' | 'stopped' | 'failed
 interface Status { state: State; reason?: string; qr?: string }
 interface Data {
   wechat: { baseUrl: string; cdnBaseUrl: string; userId: string | null; status: Status } | null
-  feishu: { appId: string; domain: string; status: Status } | null
+  feishu: { appId: string; domain: string; replyInThread?: boolean; status: Status } | null
   voice: { provider?: 'deepseek' | 'local'; voiceId?: string; python?: string; model?: string; ffmpeg?: string; voice?: string; referenceAudio?: string; referenceText?: string } | null
   hearing?: { python?: string; model?: string; ffmpeg?: string } | null
   hasDeepSeekKey?: boolean
@@ -90,6 +90,19 @@ function WeChat({ data, onChange }: { data: Data['wechat']; onChange: () => void
 function Feishu({ data, onChange }: { data: Data['feishu']; onChange: () => void }) {
   const [editing, setEditing] = useState(false)
   const [problem, setProblem] = useState<string>()
+  const [threaded, setThreaded] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const replyInThread = data ? data.replyInThread === true : threaded
+  const toggle = async () => {
+    if (!data) return setThreaded(!threaded)
+    setSaving(true)
+    try {
+      await api('api/kin/channels/feishu', { appId: data.appId, domain: data.domain, replyInThread: !replyInThread })
+      setProblem(undefined)
+      await onChange()
+    } catch (error) { setProblem((error as Error).message) }
+    finally { setSaving(false) }
+  }
   return (
     <div className="kin-channel">
       <Head title="飞书" status={data?.status}
@@ -111,11 +124,16 @@ function Feishu({ data, onChange }: { data: Data['feishu']; onChange: () => void
             initial={{ appId: data?.appId ?? '', appSecret: '', domain: data?.domain ?? '' }}
             action={data ? '保存并重连' : '连上飞书'}
             onEditing={setEditing}
-            submit={(values) => api('api/kin/channels/feishu', values).then(() => { setProblem(undefined); onChange() })}
+            submit={(values) => api('api/kin/channels/feishu', { ...values, replyInThread }).then(() => { setProblem(undefined); onChange() })}
           />
           {data ? <button type="button" className="kin-link" onClick={() => setEditing(false)}>收起</button> : null}
         </>
       )}
+      <div className="kin-switch-row">
+        <p>群聊在话题内回复</p>
+        <button type="button" className="kin-switch" role="switch" aria-label="群聊在话题内回复"
+          aria-checked={replyInThread} disabled={saving} onClick={toggle} />
+      </div>
       {problem ? <p className="kin-error">{problem}</p> : null}
     </div>
   )

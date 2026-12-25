@@ -743,10 +743,25 @@ def erase(conn, records, sources, at, *, write=True, again=False, stopped=False)
     # A sealed entry that is, or rests on, what goes goes whole: its words were never in the store,
     # and nothing of it is left to open (sealed.py).
     from .sealed import erase as erase_sealed
-    sealed = erase_sealed(conn, ids, write=write)
+    counts = {"sealed_entries": erase_sealed(conn, ids, write=write)}
+    if ids:
+        from .chronology import erase_temporal_facts
+        from .embed_resilience import erase_vector_items
+        from .memory_sleep import erase_sleep_records
+
+        matches = "IN (SELECT value FROM json_each(:ids))"
+        for table, purge, predicate in (
+            ("mind_temporal_facts", erase_temporal_facts, f"source_id {matches}"),
+            ("mind_vector_items", erase_vector_items, f"item_id {matches}"),
+            ("mind_sleep_archive", erase_sleep_records,
+             f"original_id {matches} OR EXISTS (SELECT 1 FROM json_each(source_ids_json) WHERE value {matches})"),
+        ):
+            if _table(conn, table):
+                counts[table] = purge(conn, ids) if write else conn.execute(
+                    f"SELECT COUNT(*) FROM {table} WHERE {predicate}", {"ids": json.dumps(list(ids))}
+                ).fetchone()[0]
     from .judgment_cache import invalidate
     if not ids or not _table(conn, "mind_state"):
-        counts = {"sealed_entries": sealed}
         if ids:
             counts["judgment_cache"] = invalidate(conn, ids, write=write)
             (counts["recall_observations"], counts["recall_quiet"],
@@ -757,7 +772,8 @@ def erase(conn, records, sources, at, *, write=True, again=False, stopped=False)
     deferred = _deferred_ids(conn, ids)
     deferred.update(c["desire_id"] for c in links.values() if c.get("desire_id") and _field_cites(c, "reason", ids))
     touched = touched | deferred
-    counts, nodes, changed = {"graph": graph, "sealed_entries": sealed}, set(), {}
+    counts["graph"] = graph
+    nodes, changed = set(), {}
     counts["mind_event_digests"] = _erase_digests(conn, ids, affected_events, erased_nodes, at, write=write)
     if _table(conn, "mind_event_deferrals"):
         from .event_deferrals import forget

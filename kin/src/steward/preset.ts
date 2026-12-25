@@ -44,6 +44,11 @@ const STATES: Record<Work['state'], string> = { running: '在做', done: '做完
 // Each tool answers her in a line of text.
 const text = { schema: { type: 'string' as const }, render: (_args: unknown, value: string) => [{ type: 'text' as const, text: value }] }
 
+function sourceMessageId(agent: Agent) {
+  const event = lastTurn(agent).findLast(e => e.type === 'user/message' && spoken(e.data))
+  return event?.type === 'user/message' ? event.data.id : undefined
+}
+
 export function apply(ctx: Context) {
   const steward = ctx.kinSteward
   const owner = () => ctx.get?.('kin')?.nameOf?.(OWNER) || DEFAULT_OWNER_NAME
@@ -73,7 +78,7 @@ export function apply(ctx: Context) {
     async execute(args, exec) {
       const team = args.team === true
       const agent = exec.agent!
-      const work = await steward.delegate({ session: agent.session.id, label: args.title, task: args.task, folder: args.folder, team, swarm: args.swarm, wechatQuery: args.wechat_query, seedFiles: args.seed_files })
+      const work = await steward.delegate({ session: agent.session.id, sourceMessageId: sourceMessageId(agent), label: args.title, task: args.task, folder: args.folder, team, swarm: args.swarm, wechatQuery: args.wechat_query, seedFiles: args.seed_files })
       if (spokeOnlyAsyncHandoff(agent)) exec.concludeTurn()
       return `交给帮手了（帮手 ${work.id}，在 ${work.folder}）。`
         + (work.team ? '它带队，会自己叫队友分头做。' : team ? '这个 DSH 里帮手队没起来，这件活由它一个人做。' : '')
@@ -95,7 +100,7 @@ export function apply(ctx: Context) {
     async execute(args, exec) {
       const team = args.team === true
       const agent = exec.agent!
-      const work = await steward.background({ session: agent.session.id, label: args.title, task: args.task, team, swarm: args.swarm, wechatQuery: args.wechat_query, seedFiles: args.seed_files })
+      const work = await steward.background({ session: agent.session.id, sourceMessageId: sourceMessageId(agent), label: args.title, task: args.task, team, swarm: args.swarm, wechatQuery: args.wechat_query, seedFiles: args.seed_files })
       if (spokeOnlyAsyncHandoff(agent)) exec.concludeTurn()
       return `交给后台异步去查了（帮手 ${work.id}），做完会把结果送回这段对话。`
     },

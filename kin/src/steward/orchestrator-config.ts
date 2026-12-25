@@ -14,6 +14,7 @@ export type ApprovalMode = z.infer<typeof approvalMode>
 const reserved = new Set(['master', 'owner', 'kin', 'kin-approver', 'system', 'all'])
 export const SpecialistProfile = z.strictObject({
   id: internalId.refine(id => !reserved.has(id.toLowerCase()), '专家编号与系统身份冲突'),
+  displayName: z.string().optional(),
   enabled: z.boolean(), backend, binaryPath: z.string().min(1).optional(),
   approvalMode: approvalMode.default('auto'),
   model: z.string().trim().min(1), reasoningEffort: z.string().optional(),
@@ -41,6 +42,7 @@ export const OrchestratorConfig = z.strictObject({
   swarmEnabled: z.boolean().default(false), enableGitWorktrees: z.boolean().default(true),
   specialistMcp: z.boolean().default(false),
   specialistPeerAsk: z.enum(['off', 'via-kin']).default('off') satisfies z.ZodType<PeerMode>,
+  autoCleanupWorktrees: z.boolean().default(false),
   swarmSentinel: z.boolean().default(false),
   kinHostReadAccess: z.enum(['off', 'workspace-watch', 'full-home']).default('off'),
   wechatBrokerMode: z.enum(['strict', 'brokered']).default('strict'),

@@ -165,12 +165,12 @@ export async function preview(file: string, bytes: Uint8Array) {
 /** One platform answer to a request, or the error that stood in for it. */
 export type Answer = { status: number; body: any; text: string } | { error: Error }
 
-export async function call(url: string, init: RequestInit, timeoutMs: number): Promise<Answer> {
+export async function call(url: string, init: RequestInit, timeoutMs: number, parse = JSON.parse): Promise<Answer> {
   try {
     const response = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) })
     const text = await response.text()
     let body: any
-    try { body = JSON.parse(text) } catch { /* an answer nobody can read proves nothing */ }
+    try { body = parse(text) } catch { /* an answer nobody can read proves nothing */ }
     return { status: response.status, body, text }
   } catch (error) {
     return { error: error as Error }

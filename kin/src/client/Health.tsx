@@ -5,11 +5,14 @@
  */
 import { useState } from 'react'
 import { api, useApi } from './api.js'
+import { copyText } from './RichText.js'
+import type { RearviewEntry, RearviewStats } from '../health/rearview.js'
 import { StaleBanner } from './StaleBanner.js'
 import { ago, clock, day } from './time.js'
 
 interface Problem { key: string; level: 'error' | 'warn'; title: string; detail?: string; todo?: string; since: string }
 interface View {
+  rearview?: { recent: RearviewEntry[]; stats: RearviewStats }
   frozen: { since: string } | null
   problems: Problem[]
   resolved: { title: string; since: string; until: string }[]
@@ -52,7 +55,7 @@ export function Health() {
       </section>
     )
   }
-  const { frozen, problems, resolved, checked, days, now, replies } = data
+  const { frozen, problems, resolved, checked, days, now, replies, rearview } = data
   const errors = problems.filter((p) => p.level === 'error').length
   const [latest] = days
   const streak = days.findIndex((d) => d.ok)
@@ -124,6 +127,7 @@ export function Health() {
           </ul>
         </details>
       ) : null}
+      {rearview && <Rearview {...rearview} />}
       {resolved.length ? (
         <details className="kin-health-past">
           <summary>最近好了的 {resolved.length} 件</summary>
@@ -150,6 +154,28 @@ export function HealthNote({ openHealth }: { openHealth?: () => void } = {}) {
         ? <button type="button" className="kin-link kin-health-note" onClick={openHealth}>{line}</button>
         : <span className="kin-health-note">{line}</span>}
     </>
+  )
+}
+
+function Rearview({ recent, stats }: NonNullable<View['rearview']>) {
+  const [notice, setNotice] = useState('')
+  const copy = async () => {
+    try {
+      const { snapshot } = await api<{ snapshot: string }>(`${ROUTE}/rearview/export`)
+      setNotice(!snapshot ? '暂无足迹' : await copyText(snapshot) ? '已复制' : '复制失败')
+    } catch (error) { setNotice((error as Error).message) }
+  }
+  return (
+    <details className="kin-health-past">
+      <summary>倒后镜足迹（Rearview）<span className="kin-dim">共 {stats.total} · ✓ {stats.ok} · ? {stats.unknown} · ! {stats.fail}</span></summary>
+      <ul className="kin-list">
+        {recent.slice(0, 5).map(entry => (
+          <li key={entry.id}><span className="kin-dim">{when(entry.at)}</span>　{entry.chain}　{entry.receipt}</li>
+        ))}
+      </ul>
+      <button type="button" className="kin-link" onClick={copy}>复制脱敏诊断快照</button>
+      <span role="status" className="kin-dim"> {notice}</span>
+    </details>
   )
 }
 

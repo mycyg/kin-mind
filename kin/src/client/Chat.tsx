@@ -12,10 +12,12 @@ import type { PromptContentPart } from '@deepseek-ai/dsh-api-session-controller/
 import type { FileAttachmentRef, ImageAttachmentLimits, ImageAttachmentRef, ImageMediaType } from '@deepseek-ai/dsh-attachment/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { answerText } from '../model-output.js'
+import { stripInternalMarkers } from '../compaction-text.js'
 import { extractClientKinRefs, replaceSensitiveRefs, useApi, useSensitiveRefs, type ElsewhereTurn } from './api.js'
 import { ArrowDown, Check, ChevronDown, Close, Copy, Expand, Headphones, Heart, Helper, Pause, Play, Stop } from './icons.js'
 import { Orb } from './Orb.js'
 import { copyText, RichText } from './RichText.js'
+import { isTurnCompletionEvent, sendKeyOf } from './threadLedger.js'
 import { SecondOpinion } from './SecondOpinion.js'
 import type { OpinionSelection } from '../steward/swarm-contracts.js'
 import { clock, day } from './time.js'
@@ -632,7 +634,7 @@ function CopyMsgBtn({ text }: { text: string }) {
   return (
     <button type="button" className="kin-msg-copy" aria-label={copied ? '已复制消息' : '复制消息'} title={copied ? '已复制' : '复制'}
       onClick={() => {
-        void copyText(text).then((ok) => {
+        void copyText(stripInternalMarkers(text)).then((ok) => {
           if (!ok) return
           setCopied(true)
           if (timer.current !== undefined) window.clearTimeout(timer.current)
@@ -1010,7 +1012,7 @@ function assemble(entries: readonly SessionEventLikeEntry[], pending: readonly P
       // A message sent from here keeps the key of its echo, so its bubble (and a picture's preview) stays put as it settles.
       if (source.rpcId) settled.add(source.rpcId)
       add({
-        kind: 'me', key: source.rpcId ? 'r' + source.rpcId : 'e' + event.seq, text, pictures, files, at,
+        kind: 'me', key: sendKeyOf({ id: 'e' + event.seq, optimisticId: source.rpcId && 'r' + source.rpcId }), text, pictures, files, at,
         via: source.channel ? CHANNELS[source.channel.split(':')[0]!] : undefined,
       })
     } else if (event.type === 'assistant/message') {
@@ -1404,7 +1406,8 @@ export function VoiceCompanion({ ready, running, latestKinKey, latestKinText, la
       return
     }
     const token = sessionTokenRef.current
-    const hasNewReply = Boolean(!running && latestKinKey && latestKinText?.trim() && latestKinKey !== pendingSinceRef.current)
+    const hasNewReply = Boolean(isTurnCompletionEvent({ generating: running })
+      && latestKinKey && latestKinText?.trim() && latestKinKey !== pendingSinceRef.current)
     if (hasNewReply) {
       clearThinkingTimer()
       pendingSinceRef.current = latestKinKey

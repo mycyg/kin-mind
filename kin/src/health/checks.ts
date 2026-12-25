@@ -46,6 +46,7 @@ interface Facts {
 /** Every five minutes: is she up, and is her work moving. */
 export async function watch(host: Host): Promise<Finding[]> {
   const { mind, heartbeat, model, config, ctx } = host
+  host.rearview?.settleStale()
   const found: Finding[] = []
   let facts: Facts | undefined
   try {
@@ -56,6 +57,12 @@ export async function watch(host: Host): Promise<Finding[]> {
       todo: '常驻进程会自己重启。一直这样就看 DSH 日志里 kin 的报错，多半是 Python 环境（core/.venv）出了问题',
     })
   }
+  try {
+    const status = await mind.call<{ degraded?: boolean; notice?: string }>('embed-status', {})
+    if (status?.degraded === true && status.notice) found.push({
+      key: 'embed-status', level: 'warn', title: '记忆的语义检索能力下降', detail: status.notice,
+    })
+  } catch { /* Older minds do not expose embed-status. */ }
   // Frozen, her heartbeat and memory worker rest on purpose.
   if (!heartbeat.frozen) found.push(...beating(heartbeat), ...worker(mind))
   found.push(...await bridge(mind), ...models(model), ...rounds(heartbeat))

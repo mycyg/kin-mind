@@ -90,6 +90,121 @@ RECIPIENT_ACTIONS = frozenset({"ingest", "observe", "memory-context", "read", "r
                                "private-notes", "private-note-save", "chat-tool", "reply-choice", "exploration-links"})
 
 
+def _sleep_items(conn, config):
+    from .erasure import ERASED
+    from .memory import search_text
+
+    scope = Scope.model_validate(config.get("scope", {})).key()
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    items = {}
+    for table in ("mind_memory_nodes", "records"):
+        if table not in tables:
+            continue
+        active = " AND deleted=0 AND status='active'" if table == "records" else ""
+        for identifier, raw in conn.execute(
+            f"SELECT id,data FROM {table} WHERE scope=? AND json_valid(data){active}", (scope,)
+        ):
+            data = json.loads(raw)
+            if not isinstance(data, dict) or data.get("state") == "deleted":
+                continue
+            content = data.get("content") or search_text(data).strip()
+            if not isinstance(content, str) or not content.strip() or content == ERASED:
+                continue
+            sources = data.get("source_ids") or []
+            if not isinstance(sources, list) or not all(isinstance(s, str) for s in sources):
+                continue
+            items[identifier] = {
+                "id": identifier, "content": content, "source_ids": sources,
+                "sent_at": data.get("sent_at") or data.get("first_at") or data.get("valid_from"),
+                "durability": "temporary" if data.get("valid_until") else data.get("durability"),
+                "expires_at": data.get("valid_until") or data.get("expires_at"),
+                "importance": data.get("importance"), "access_count": data.get("access_count"),
+                "revision": data.get("revision"), "embedding": data.get("embedding"),
+            }
+    if items and {"mind_recall_vectors", "settings"} <= tables:
+        _sleep_vectors(conn, scope, items)
+    return list(items.values())
+
+
+def _sleep_vectors(conn, scope, items):
+    """Only reuse vectors for this model and the exact revision being considered."""
+    from array import array
+
+    from .recall_admission import _vector_cache_key
+
+    role = conn.execute(
+        "SELECT json_extract(data,'$.embedding.model'),json_extract(data,'$.embedding.dimensions') "
+        "FROM settings WHERE key='models' AND json_valid(data)"
+    ).fetchone()
+    if not role or not role[0]:
+        return
+    model, dims = role
+    for key, identifier, blob in conn.execute(
+        "SELECT key,item_id,vector FROM mind_recall_vectors WHERE scope=?", (scope,)
+    ):
+        item = items.get(identifier)
+        if not item or key != _vector_cache_key(model, dims, identifier, item["revision"]):
+            continue
+        if isinstance(blob, bytes) and len(blob) % 4 == 0 and (not dims or len(blob) == 4 * dims):
+            item["embedding"] = array("f", blob)
+
+
+_MEMORY_ACTIONS = frozenset({
+    "memory-sleep-preview", "memory-sleep-run", "memory-sleep-restore",
+    "embed-status", "temporal-facts-query", "temporal-facts-upsert",
+})
+
+
+def run_action(config, action, request):
+    from . import chronology, embed_resilience, memory_sleep
+
+    if action not in _MEMORY_ACTIONS:
+        raise ValueError("Unknown memory action")
+    root = Path(config["root"])
+    if action == "memory-sleep-preview":
+        import sqlite3
+        from contextlib import closing
+
+        from eventmem.core.repair import ReadOnlyStore
+
+        # Even opening Engine initializes a store. Keep preview's schema off disk.
+        db = ReadOnlyStore(root / "memory.sqlite3", immutable_if_idle=True)
+        items = []
+        if db.path.exists():
+            with db.connect() as conn:
+                items = _sleep_items(conn, config)
+        with closing(sqlite3.connect(":memory:")) as conn:
+            memory_sleep.ensure_sleep_schema(conn)
+            return memory_sleep.preview_sleep_cycle(conn, items, **request)
+
+    db = Engine(root).db
+    if action == "embed-status":
+        from .operational_status import embedding_service
+
+        with db.connect(write=True) as conn:
+            embed_resilience.ensure_embed_resilience_schema(conn)
+        with db.connect() as conn:
+            try:
+                service = embedding_service(conn, db.root)
+            except (ImportError, OSError, ValueError) as error:
+                service = {"reason": type(error).__name__}
+            return embed_resilience.embedder_status(
+                conn, embedder_available=bool(service.get("ours") and service.get("loaded")),
+                last_error=service.get("reason"),
+            )
+    with db.connect(write=action != "temporal-facts-query") as conn:
+        if action in {"memory-sleep-run", "memory-sleep-restore"}:
+            memory_sleep.ensure_sleep_schema(conn)
+            if action == "memory-sleep-restore":
+                return {"restored": memory_sleep.restore_archived(conn, request["archive_id"])}
+            items = _sleep_items(conn, config)
+            return memory_sleep.run_sleep_cycle(conn, items, **request)
+        chronology.ensure_temporal_schema(conn)
+        if action == "temporal-facts-query":
+            return chronology.query_temporal_facts(conn, **request)
+        return chronology.upsert_temporal_facts(conn, **request)
+
+
 def dispatch(config, action, request):
     result = _dispatch(config, action, request)
     if action in MODEL_FACING:
@@ -99,6 +214,8 @@ def dispatch(config, action, request):
 
 
 def _dispatch(config, action, request):
+    if action in _MEMORY_ACTIONS:
+        return run_action(config, action, request)
     if action == "model-lease":
         # The fallback of the lease routes. Answered before any engine opens, so a busy
         # database costs the caller two seconds and never the engine's thirty.
@@ -1530,6 +1647,7 @@ UNDO_ACTIONS = (MIGRATION_ACTION, "slim-evidence-refs")
 # no long executor. Exploration, creation's completion review, memory preparation and every
 # request that may take a native review keep their own process, executor and lease.
 RESIDENT_ACTIONS = frozenset({
+    *_MEMORY_ACTIONS,
     "private-note-save", "private-notes",
     "reply-status", "reply-choices", "ingest", "runtime-event", "observe", "read", "candidate", "contact-gate", "reconsider", "claim",
     "check", "settle", "energy-configure", "energy-activity", "plan-started", "plan-claim", "plan-renew", "plan-interrupt", "plan-deferral", "model-lease",

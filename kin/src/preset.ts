@@ -245,10 +245,25 @@ export function apply(ctx: Context) {
     'kin presence guide')
 
   ctx.effect(() => ctx.systemPrompt.section({ name: 'kin-reply-envelope', order: ctx.systemPrompt.getSectionOrder('STRUCTURED_OUTPUT'), text: () => replyInstruction(kin.nameOf(OWNER)) }), 'kin reply envelope')
+  // DSH persists pre-step messages. Keep this snapshot on the request only.
+  const resumes = new Map<string, UserMessage>()
+  const takeResume = (session: string) => {
+    const text = kin.pendingCompactionResume?.get(session)
+    if (!text) return
+    kin.pendingCompactionResume?.delete(session)
+    return createUserMessage({
+      source: { kind: 'kin-context', form: 'snapshot', sections: [{ name: 'kin-resume', text }] },
+      content: [{ type: 'text', text }],
+    })
+  }
   ctx.on('agent/request', async ({ agent, turn, step, signal }, next) => {
     const request = await next()
+    // Overflow retries re-enter agent/request without another pre-step.
+    const resume = takeResume(agent.session.id) ?? resumes.get(agent.session.id)
+    resumes.delete(agent.session.id)
     kin.replyTargets.set(agent.session.id, {
       id: `note:${agent.session.id}:${turn}:${step}`, sessionId: agent.session.id, signal,
+      ...(resume ? { resume } : {}),
     })
     return request
   })
@@ -301,6 +316,7 @@ export function apply(ctx: Context) {
   }
 
   if (kin.onForgot) ctx.effect(() => kin.onForgot(() => {
+    resumes.clear()
     for (const id of hydratedSessions) resetSessionHints(id)
     showing.clear()
   }), 'kin recall cache')
@@ -450,6 +466,8 @@ export function apply(ctx: Context) {
     if (checkedBeforeNext) await forget(agent.session).catch(warn('deleted memories not checked'))
     const decision = await next()
     if (decision.kind === 'reject' || signal.aborted) return decision
+    const resume = takeResume(agent.session.id)
+    if (resume) resumes.set(agent.session.id, resume)
     const { channel, ...scope } = kin.scopeOf(agent.session.id)
     const said = decision.messages.some(spoken)
     const noteRead = () => replyNoteContext(
@@ -682,6 +700,8 @@ export function apply(ctx: Context) {
     if (status === 'running') agent.model.select({ provider: PROVIDER, model: 'chat' })
     kin.replying(agent.session.id, status === 'running')
     if (status !== 'idle') return
+    resumes.delete(agent.session.id)
+    kin.pendingCompactionResume?.delete(agent.session.id)
     kin.replyTargets.delete(agent.session.id)
     kin.sensitiveSourceIds?.delete(agent.session.id)
     kin.timeline.rest(agent.session.id, kin.channelOf(agent.session.id) !== 'app')
@@ -798,6 +818,26 @@ export function apply(ctx: Context) {
 
   // Handing the owner's work to DSH workers and keeping track of it (steward/).
   ctx.plugin(steward)
+
+  if (kin.compactionArchives) ctx.tools.register(defineTool({
+    name: 'kin_archive_read',
+    description: '按摘要里的归档路径查原文，可按行搜索、分页。',
+    parameters: {
+      path: { type: 'string', required: true }, grep: { type: 'string' },
+      offset: { type: 'integer' }, limit: { type: 'integer' },
+    },
+    output: {
+      schema: { type: 'string' },
+      render: (_args, value) => [{ type: 'text', text: value }],
+    },
+    async execute(args, exec) {
+      const page = kin.compactionArchives?.readArchive(args, rests => {
+        if (exec.callId && rests.length) kin.linkMessage(exec.callId, { rests })
+      })
+      if (!page) throw new Error('归档暂时不可用')
+      return page.lines.join('\n') + (page.truncated ? `\n（下一页 offset=${(args.offset ?? 0) + page.lines.length}）` : '')
+    },
+  }))
 
   ctx.tools.register(defineTool({
     name: 'kin_recall',

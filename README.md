@@ -110,17 +110,16 @@
 
 ---
 
-## 本次大版本核心升级一览
+## 本次大版本核心升级一览（Kin v3）
 
 | 模块 | 核心能力 |
 |---|---|
-| **蜂群 v2（Hive）总导演模式** | Kin 作为小队总导演主持任务，按专长点将 **Claude Code / Codex / Antigravity / DeepSeek（`dsh-route`）** 并行协作：网页/前端/3D 卡片/脚本/出图/调研大方交给专家，娱乐小手工与前端小样由 Kin 验看 OK 后可直接跳过重审收尾；支持多专家盲评（`each`）、本机回环 `kin_swarm` MCP 实时协作、专家主动向 Kin 补料、单聊内联复核与零 Token 桌面哨兵。 |
-| **🛡️ 全链路 Claude 护栏（DS-Flash 把关）** | 懂的都懂——**仅对 `claude-cli` 席位生效，Codex / Antigravity / DeepSeek 等其余后端零额外开销**。所有发往 Claude 的派活文案、回复、传话、盲评、单聊复核与只读材料都会先由廉价高速的 **DeepSeek-Flash** 过目把关（SHA-256 缓存去重）：**正常中文丝滑放行不打丑陋占位符**，精准识别并用自然语义替换中国内地定位/时区、中国企业与内部资料、国内强绑定平台、真实 IP/`.cn` 域名、宿主机路径及自定义敏感词，叠加确定性扫描 **fail-closed 兜底**；配合 **6 层宿主硬隔离**（独立 `claude-inputs` 目录、传话禁拼上游原文、MCP 拒收 `wechat` 与禁跨席 `read_output`、强制 `LANG=en_US.UTF-8`/`TZ=UTC`、`--setting-sources user` 屏蔽项目 `CLAUDE.md`、Seatbelt 封锁 `~/.claude` 个人历史、代理防直连探针），把风控隐患拦在门外。 |
-| **模型与权限** | 同步 Claude Code、Codex 和 Antigravity 的模型目录。每个席位可单独选择全权执行、工作区自动编辑、Kin 审批或人工审批，并支持运行中动态调整。 |
-| **材料与撤回** | Kin 可在授权范围内查询微信工作上下文。代查模式下可整理材料交给专家，严格模式下受保护内容走受管执行路径。删除记忆后，「回忆」会显示关联内容的清理进度。 |
-| **外观系统 & 零手填交互** | 6 套浅/深双态精选主题（朝霞樱粉、暮色极光、静谧冰川、雾松林青、暖陶晨砂、极简石墨）+ OKLCH 自定义三色与 WCAG 对比度兜底 + 自定义壁纸模糊/遮罩 + 三档材质（液态玻璃 / 轻磨砂 / 清爽纯色）；全站目录与可执行文件接入图形化路径选择器，告别手填路径。 |
-| **超长经历智能瘦身 & 自主追溯** | 针对超大内部运行时 JSON 事件自动剥离纯 DB 索引数组（可从 600KB+ 瘦身至 ~1KB，完整保留全部语义字段）；遇到真正超长正文仍超出压缩预算时，由摘要模型在 8 轮只读工具循环内通过 `search_record` / `read_record_segment` 按需翻查原文再提交摘要，不再写死粗暴截断。 |
-| **DSH `0.3.0-rc.4` 全面适配** | 同步适配 DeepSeek Harness `0.3.0-rc.4`（兼容 `0.3.0-rc.1 ~ rc.4`）最新会话、模型目录、作用域工具裁剪（`ctx.tools.include()`）与追加式人设热更新，支持后台思考节奏三档预设（积极 / 均衡 / 省流）与自定义间隔。 |
+| **蜂群 v3（Hive）总导演模式** | Kin 作为小队总导演主持任务，按专长点将 **Claude Code / Codex / Antigravity / DeepSeek（`dsh-route`）** 并行协作：支持多专家盲评（`each`）、本机回环 `kin_swarm` MCP 实时协作、专家主动补料、单聊内联复核，以及新增的 **影子 Git Checkpoint 一键回滚**（零侵入主仓 `index`/`stash`/`refs`）、**只读 `merge-file` 冲突缓存与 opt-in 闲置 Worktree 清理**（无 `--force`）、**独立快模型 `Goal` 客观停机裁判与防僵尸 `Loop`**、`replyTo` 触发消息溯源 + 桌面哨兵 `AlertGate` 防抖/`gist()` 摘要净化 + 完工静默规则、以及 **零 LLM `Recipes` 一键沉淀可复用 `SKILL.md`**。 |
+| **无损防失忆压缩 & 通道/执行韧性** | 长对话压缩预抽 `<identifiers>` 硬事实并按标识符原子判重，附代码级丢失核查、落盘无损原文归档（`kin_archive_read` 按需翻原文并随遗忘级联清除）与截断状态诚实回执；微信 iLink 全字段无损 `uint64` 解析 + 持久化双向引用缓存 + 离线删撤联动；飞书支持可选话题回复（`replyInThread` 默认关）、CJK/emoji 最长匹配 `@` 解析与 10 分钟 bigram 防重发；模型与外部 CLI 接入分层退避重试预算、断流原会话自动续跑与防空口停步催办。 |
+| **心智四时间分离、无向量降级 & 记忆睡眠** | 严格分离 `sent_at` / `event_date` / `due_date` / `completed_date`（未完成事项绝不写入完成日 + 原文子串校验防幻觉 + SQLite Trigger 删除级联清理）；缺少本地嵌入模型时不丢原文、降级 FTS5 召回并后台排队补算；新增三层漏斗夜间记忆整理（精确去重 → 语义归并 → 可还原软归档），支持只读 Dry-run 预览与一键还原。 |
+| **倒后镜 Rearview、前端账本 & 复盘护城河** | 封闭词表 `Rearview` 倒后镜诚实记录关键链路回执，支持零本地路径/ID 脱敏导出；前端聊天流升级为 merge-only `ThreadStateLedger` + 稳定 `SendKey` 防覆盖/重连误触发，统一剥离内部控制标记；配套 [docs/postmortem/README.md](docs/postmortem/README.md) 10 条架构护栏与 `postmortem-check.mjs` 自动扫描门禁。 |
+| **🛡️ 全链路 Claude 护栏（DS-Flash 把关）** | 懂的都懂——**仅对 `claude-cli` 席位生效，Codex / Antigravity / DeepSeek 等其余后端零额外开销**。所有发往 Claude 的派活文案、回复、传话、盲评、单聊复核、续跑提示与只读材料都会先由廉价高速的 **DeepSeek-Flash** 过目把关（SHA-256 缓存去重）：**正常中文丝滑放行不打丑陋占位符**，精准识别并用自然语义替换中国内地定位/时区、中国企业与内部资料、国内强绑定平台、真实 IP/`.cn` 域名、宿主机路径及自定义敏感词，叠加确定性扫描 **fail-closed 兜底**；配合 **6 层宿主硬隔离**（独立 `claude-inputs` 目录、传话禁拼上游原文、MCP 拒收 `wechat` 与禁跨席 `read_output`、强制 `LANG=en_US.UTF-8`/`TZ=UTC`、`--setting-sources user` 屏蔽项目 `CLAUDE.md`、Seatbelt 封锁 `~/.claude` 个人历史、代理防直连探针），把风控隐患拦在门外。 |
+| **模型、权限、外观与交互** | 同步 Claude Code / Codex / Antigravity 模型目录与订阅余量低噪展示；四档席位权限支持运行中动态调整；支持多主人分离（最多 3 位）与动态称呼；6 套浅/深双态液态玻璃主题 + OKLCH 自定义三色与壁纸 + 全站图形化路径选择器；同步适配 DSH `0.3.0-rc.4`（兼容 `0.3.0-rc.1 ~ rc.4`）与后台思考节奏三档预设。 |
 
 ---
 
@@ -304,23 +303,23 @@ node scripts/migrate.mjs --from <OLD_KIN_HOME> --to <TARGET_DATA_DIR> --apply
 
 ## 体检报告（验证与测试）
 
-以下为当前版本（Kin Swarm v2 Hive + DSH `0.3.0-rc.4`）的实测验证结果，历史验证记录详见 [docs/VERIFICATION.md](docs/VERIFICATION.md)。
+以下为当前版本（Kin v3 · Swarm Hive + DSH `0.3.0-rc.4`）的实测验证结果，历史验证记录详见 [docs/VERIFICATION.md](docs/VERIFICATION.md)。
 
 - **构建基线**　DSH `0.3.0-rc.4`（兼容 `0.3.0-rc.1 ~ rc.4`）· Node.js `^24.22.3 || >=26.13.1` · Python `3.13`。
 - **端到端集成测试（196 / 196 PASS）**：拉起真实无头 DSH `0.3.0-rc.4` + `dsh-kin` + 真实 Python Core，覆盖 17 个并行 E2E 套件（含 `e2e-steward` 27/27、对话、回忆去重、蜂群与大总管派活、健康看护、渠道、上下文压缩、模型回退与重启恢复）：
   ```bash
   cd kin && npm run e2e:all
   ```
-- **单元测试与核心回归（Kin 693 / 693 PASS + Core 1,883 PASS）**：覆盖蜂群 v2 Hive 总导演调度、**全链路 Claude 护栏（DeepSeek-Flash 语义预审与缓存、精准 6 类泄露扫描、`claude-inputs` 物理隔离、`work_room_relay` 与 MCP `read_output` 隔离、`LANG`/`TZ` 与 `--setting-sources user` + Seatbelt 历史屏蔽、代理防直连）**、盲评 `each`、本机回环 `kin_swarm` MCP、四档席位实时调权、单聊 Second Opinion、零 Token 哨兵、Git Worktree 并发与事务回滚、6 套主题及 WCAG 对比度、微信归档与 Core 溯源压缩 / 图像核验 / 缓存命中优化 / 超长事件追溯摘要。
-- **真实 Key & 真实多专家实盘验证**：已在真实 API 与真实 `claude-cli` / `codex-cli` / `agy-cli` / `deepseek-flash` 环境下实测通过 Seatbelt + `kin_swarm` MCP 探针（`npm run probe:swarm`）、`claude-cli` 隔离验证（`LANG=en_US.UTF-8` / `TZ=UTC` / 忽略项目 `CLAUDE.md` / 屏蔽 `~/.claude/history.jsonl` / OAuth 正常）、DeepSeek-Flash 实盘预审（正常中文原样直通 + 敏感中企/平台/定位/IP 自动自然语义替换且零占位符残留）、多轮自然对话与回忆检索、单聊 Second Opinion +「告诉 Kin」及三 CLI 盲评，任务结束后活跃子进程数归零。
+- **单元测试与核心回归（Kin 1,243 / 1,243 PASS + Core 2,352 PASS + 10 条复盘护栏扫描通过）**：完整覆盖无损防失忆压缩与归档、微信全字段无损 `uint64`/引用缓存与离线撤回、飞书话题回复与 CJK `@` 解析、10 分钟防重发、分层重试预算与断流续跑、影子 Git Checkpoint & 只读 `merge-file` 冲突缓存、独立 `Goal` 裁判与防僵尸 `Loop`、`AlertGate`/`gist()` 防抖与零 LLM `Recipes`、Core 四时间分离 / 无向量优雅降级 / 三层漏斗记忆睡眠、倒后镜 Rearview 与前端 `ThreadStateLedger`，以及全链路 Claude 护栏、盲评 `each`、本机回环 `kin_swarm` MCP、四档席位实时调权、单聊 Second Opinion 与微信隔离归档。
+- **真实 Key & 真实多专家实盘验证**：已在真实 API 与真实 `claude-cli` / `codex-cli` / `agy-cli` / `deepseek-flash` 环境下实测通过 Seatbelt + `kin_swarm` MCP 探针（`npm run probe:swarm`）、`claude-cli` 隔离验证、DeepSeek-Flash 实盘预审、线上 `rearview` 零本地引用导出、`embed-status` 与 `memory/sleep/preview` 实库只读预览，以及多轮自然对话与三 CLI 盲评，任务结束后活跃子进程数归零。
 
 ---
 
 ## 当前已知边界
 
-1. **微信群 `@` 识别限制**：`kin/src/channels/wechat.ts` 收群消息时暂无法解析微信原生 `@` 标记，群内 `@` Kin 不会自动触发回复（除非为该群开启主动插话）；群聊 `@` 交互建议使用飞书群。
-2. **微信极端断网回执边界**：投递账本会在结果未知时自动核对并在原编号下分段续发，但微信协议本身不提供远端送达查询，极端发包中断无法承诺 100% 绝对零重复。
-3. **回忆语义召回依赖嵌入模型**：无本地向量嵌入时，跨表述联想能力有限；开启本地嵌入与重排后可显著改善，仍不保证每次百分百命中。
+1. **微信群 `@` 识别限制**：`kin/src/channels/wechat.ts` 收群消息时暂无法解析微信原生 `@` 标记，群内 `@` Kin 不会自动触发回复（除非为该群开启主动插话）；群聊 `@` 交互建议使用飞书群（已支持 CJK/emoji 最长匹配与可选话题回复）。
+2. **微信极端断网回执边界**：投递账本会在结果未知时自动核对并在原编号下分段续发，但微信协议本身不提供远端送达查询，极端发包中断无法承诺 100% 绝对零重复（已叠加 10 分钟 bigram 近似回复去重兜底）。
+3. **回忆语义召回依赖嵌入模型**：缺少本地向量嵌入时会自动优雅降级为 FTS5 关键词召回、不丢原文并后台排队补算；开启本地嵌入与重排后语义联想显著增强，仍不保证每次百分百命中。
 4. **主记忆统一与微信工作归档隔离**：主脑事实记忆是一整份（亲密动力面向主人，私房话笔记按对象独立），分享分寸由 Kin 自主把握；「微信工作上下文」物理隔离于独立数据库，默认全关，仅在白名单授权范围内按需查阅。
 5. **微信加密媒体边界**：微信 4.x 本地加密 `.dat` 图片与未解码语音保留安全占位说明，仅明文图片与可解码音频触发云端 VLM / ASR。
 

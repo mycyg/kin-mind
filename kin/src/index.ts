@@ -15,11 +15,13 @@ import { registerAppearanceRoutes } from './appearance.js'
 import { startBridge, writeModelFile, type Bridge } from './bridge.js'
 import { calendar } from './calendar.js'
 import { channels } from './channels/index.js'
+import { CompactionArchiveStore } from './compaction-archive.js'
 import type { Address } from './channels/transport.js'
 import { contact } from './contact/index.js'
 import { callOf, EMPTY, isOwner, nameOf as personNameOf, OWNER, ownerAliasesOf, ownerIdsOf, ownersPhraseOf, peopleAliasesOf, peopleNamesOf, primaryOwnerNameOf, rosterOf, type People } from './contact/people.js'
 import { registerFsPickerRoutes, sanitizeExploreRoots, validateExploreWorkspaceRoot } from './fs-picker.js'
 import { health } from './health/index.js'
+import { RearviewLedger } from './health/rearview.js'
 import { SensitiveRefStore, isKinRef } from './sensitive-refs.js'
 import { Heartbeat } from './heartbeat.js'
 import { createRotatingLog } from './log.js'
@@ -44,7 +46,7 @@ declare module '@deepseek-ai/cordis' {
 }
 
 /** What the KIN preset's per-session plugin uses. */
-export interface Kin {
+export interface Kin extends CompactionServices {
   readonly replyTargets: KinModel['replyTargets']
   readonly messageLinks?: ReadonlyMap<string, MessageLink>
   messageSources: KinModel['messageSources']
@@ -127,7 +129,13 @@ export interface ModelCatalog {
 
 interface CatalogRefresh { ok: boolean; catalog: ModelCatalog | null; failedProviders: string[] }
 
-export interface Host {
+interface CompactionServices {
+  readonly compactionArchives?: CompactionArchiveStore
+  readonly rearview?: RearviewLedger
+  readonly pendingCompactionResume?: Map<string, string>
+}
+
+export interface Host extends CompactionServices {
   readonly sensitiveRefs: SensitiveRefStore
   forgot(ids: readonly string[]): Promise<void>
   onForgot(handler: (ids: string[]) => Promise<void> | void): () => void
@@ -713,6 +721,14 @@ export function apply(ctx: Context, config: Config) {
     inputs: businesses.flatMap(service => service.ownerInputIds?.() ?? []),
   }))
   const { onForgot, forgot, linkMessage } = sources
+  const compactionArchives = new CompactionArchiveStore(file('compaction-archives'))
+  const rearview = new RearviewLedger(file('rearview'))
+  const pendingCompactionResume = new Map<string, string>()
+  onForgot(ids => {
+    pendingCompactionResume.clear()
+    compactionArchives.purgeBySources(ids)
+  })
+  onForgot(ids => { rearview.redactLocalRefs(ids) })
   let runSwarmRecovery: () => Promise<void> = () => Promise.resolve()
   let getPendingReviewRuns: () => unknown[] = () => []
   const recoverTombstones = createRetryable(() => sources.recover(true))
@@ -945,7 +961,7 @@ export function apply(ctx: Context, config: Config) {
       if (source.kind === 'user') model.messageLinks.set(event.data.id, { owner: true })
       if (source.kind === 'kin-said') model.messageLinks.set(event.data.id, { observation: source.id })
       if (source.kind === 'kin-channel') {
-        for (const id of source.inputs) model.messageLinks.set(id, { owner: true })
+        for (const id of source.inputs) if (!model.messageLinks.has(id)) model.messageLinks.set(id, { owner: true })
       }
     }
     for (const id of messageSources(event)) ids.add(id)
@@ -983,6 +999,7 @@ export function apply(ctx: Context, config: Config) {
   }
 
   ctx.provide('kin', {
+    compactionArchives, rearview, pendingCompactionResume,
     mind,
     persona: knowing,
     nameOf: (id) => (id === KIN ? '你' : callOf(people, id)),
@@ -1103,6 +1120,16 @@ export function apply(ctx: Context, config: Config) {
     },
   })
   route('/api/kin/dreams', { GET: () => mind.call('dreams', { limit: 30 }) })
+  route('/api/kin/memory/sleep/preview', { GET: () => mind.call('memory-sleep-preview', {}) })
+  route('/api/kin/memory/sleep/run', { POST: () => mind.call('memory-sleep-run', {}) })
+  route('/api/kin/memory/sleep/restore', {
+    POST: async request => {
+      const { archive_id } = await body<{ archive_id: string }>(request)
+      if (typeof archive_id !== 'string' || !archive_id.trim()) throw new BadRequestError('缺少归档编号')
+      return mind.call('memory-sleep-restore', { archive_id })
+    },
+  })
+  route('/api/kin/memory/embed-status', { GET: () => mind.call('embed-status', {}) })
   route('/api/kin/letters', {
     GET: () => mind.call('letters'),
     POST: async (request) => {
@@ -2085,6 +2112,7 @@ export function apply(ctx: Context, config: Config) {
   })
 
   const host: Host = {
+    compactionArchives, rearview, pendingCompactionResume,
     sensitiveRefs, forgot, onForgot, swarmRecoveryReady,
     setSwarmRecoveryReady(task) {
       if (typeof task === 'function') {

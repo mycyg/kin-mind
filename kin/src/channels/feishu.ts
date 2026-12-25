@@ -6,6 +6,7 @@
  */
 import { mkdirSync, readFileSync, statSync } from 'node:fs'
 import { basename, extname, join } from 'node:path'
+import { matchesMention } from '../mentions.js'
 import { connect, type Socket } from './feishu-socket.js'
 import { call, hash, imageType, keep, outcome, preview, sent, Store, type State } from './store.js'
 import type { Address, Inbound, Part, Sent, Transport } from './transport.js'
@@ -16,6 +17,7 @@ export interface FeishuAccount {
   appSecret: string
   /** The Feishu (or Lark) open platform address, e.g. https://open.<domain>. */
   domain: string
+  replyInThread?: boolean
 }
 
 const MINUTE = 60_000
@@ -29,7 +31,7 @@ const FILE_TYPES: Record<string, string> = { '.pdf': 'pdf', '.doc': 'doc', '.doc
 
 interface FeishuState extends State {
   /** Every chat she has heard from or written to, and the time before which nothing in it is missing. */
-  chats: Record<string, { kind: Address['kind']; covered: number }>
+  chats: Record<string, { kind: Address['kind']; covered: number; latest?: { id: string; at: number } }>
 }
 
 /** One message as a pushed event and a listed one both describe it. */
@@ -44,6 +46,15 @@ interface Message {
   mentions: { key: string; id?: string; name?: string }[]
   at: number
   parentId?: string
+  threadId?: string
+}
+
+interface SendRequest {
+  msg_type: string
+  content: string
+  uuid: string
+  receive_id?: string
+  replyToId?: string
 }
 
 function mentions(value: unknown): Message['mentions'] {
@@ -61,7 +72,7 @@ export class Feishu implements Transport {
   private readonly store: Store<FeishuState>
   private token?: { value: string; until: number }
   private tokenPending?: Promise<string>
-  private bot?: Promise<string>
+  private bot?: Promise<{ open_id: string; app_name?: string }>
   private socket?: Socket
   private timer?: NodeJS.Timeout
   private readonly preparing = new Set<string>()
@@ -91,6 +102,7 @@ export class Feishu implements Transport {
     for (const part of this.preparing) {
       if (ids.has(part) || ids.has(part.replace(/:\d+$/, ''))) this.preparing.delete(part)
     }
+    for (const id of ids) this.parentSnippets.delete(id.replace(/^feishu:/, ''))
     this.store.eraseRequests(ids)
   }
 
@@ -137,9 +149,10 @@ export class Feishu implements Transport {
       ? { ...prior, reason }
       : { chat: to.chat, at: Date.now(), state: 'failed', reason })
     if ('file' in part && (part.kind === 'file' || part.kind === 'video') && !part.named) return fail('飞书上只发对方点名要的文件')
-    this.store.value.chats[to.chat] ??= { kind: to.kind, covered: Date.now() }
+    const chat = this.store.value.chats[to.chat] ??= { kind: to.kind, covered: Date.now() }
+    const replyToId = this.account.replyInThread === true && to.kind === 'group' ? chat.latest?.id : undefined
     const existing = retryUnknown && prior?.state === 'unknown' && prior.request && typeof prior.request === 'object'
-      ? prior.request as { receive_id: string; msg_type: string; content: string; uuid: string }
+      ? prior.request as SendRequest
       : undefined
     this.preparing.add(id)
     let message: { msg_type: string; content: string } | undefined
@@ -155,7 +168,9 @@ export class Feishu implements Transport {
     }
     if (!this.preparing.delete(id)) return { state: 'failed', reason: '来源已撤回' }
     // The same delivery id always gives the same uuid: Feishu makes at most one message of it within the hour.
-    const request = existing ?? { receive_id: to.chat, ...message!, uuid: hash(id).slice(0, 32) }
+    const request = existing ?? {
+      ...(replyToId ? { replyToId } : { receive_id: to.chat }), ...message!, uuid: hash(id).slice(0, 32),
+    }
     const receipt = {
       ...(prior?.state === 'unknown' ? prior : { chat: to.chat, at: Date.now() }),
       request, state: 'unknown' as const, reason: 'sending',
@@ -186,14 +201,18 @@ export class Feishu implements Transport {
     return sent(receipt)
   }
 
-  private async submit(id: string, request: unknown, refreshed = false): Promise<Omit<import('./store.js').Receipt, 'chat' | 'at'>> {
+  private async submit(id: string, request: SendRequest, refreshed = false): Promise<Omit<import('./store.js').Receipt, 'chat' | 'at'>> {
     const token = await this.tenant()
     if (this.closed || this.store.value.sent[id]?.request !== request) {
       return { state: 'failed', reason: '发送已中止' }
     }
-    const answer = await call(this.url('/open-apis/im/v1/messages?receive_id_type=chat_id'), {
+    const { replyToId, ...body } = request
+    const path = replyToId
+      ? `/open-apis/im/v1/messages/${encodeURIComponent(replyToId)}/reply`
+      : '/open-apis/im/v1/messages?receive_id_type=chat_id'
+    const answer = await call(this.url(path), {
       method: 'POST', headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json; charset=utf-8' },
-      body: JSON.stringify(request),
+      body: JSON.stringify(replyToId ? { ...body, reply_in_thread: true } : body),
     }, 12_000)
     if (!refreshed && !('error' in answer) && (answer.status === 401 || TOKEN_INVALID_CODES.has(answer.body?.code))) {
       this.token = undefined
@@ -244,6 +263,7 @@ export class Feishu implements Transport {
       type: message.message_type, content: message.content, sender: sender?.sender_id?.open_id, fromBot: sender?.sender_type !== 'user',
       mentions: mentions(message.mentions), at: Number(message.create_time),
       ...(message.parent_id ? { parentId: String(message.parent_id) } : {}),
+      ...(message.thread_id ? { threadId: String(message.thread_id) } : {}),
     })
   }
 
@@ -283,6 +303,7 @@ export class Feishu implements Transport {
                 sender: item.sender?.id, fromBot: item.sender?.sender_type !== 'user',
                 mentions: mentions(item.mentions), at: Number(item.create_time),
                 ...(item.parent_id ? { parentId: String(item.parent_id) } : {}),
+                ...(item.thread_id ? { threadId: String(item.thread_id) } : {}),
               })
             }
             page = data.has_more ? data.page_token ?? '' : ''
@@ -320,7 +341,8 @@ export class Feishu implements Transport {
   private async take(message: Message) {
     if (this.closed) return
     this.unavailable.delete(message.chat)
-    this.store.value.chats[message.chat] ??= { kind: message.kind, covered: message.at || Date.now() }
+    const at = message.at || Date.now()
+    const chat = this.store.value.chats[message.chat] ??= { kind: message.kind, covered: at }
     if (message.fromBot || this.store.value.seen[message.id]) return
     const { text, resources, mentioned } = await this.read(message)
     const quoted = message.parentId ? await this.parentSnippet(message.parentId) : undefined
@@ -358,11 +380,13 @@ export class Feishu implements Transport {
     const said = [quoted ? `[回复引用：${quoted}]` : '', text, ...notes].filter(Boolean).join('\n')
     if (this.closed) return
     // Seen once it is handed over, not while it downloads: another chat's save meanwhile must not mark it taken.
+    // A delayed catch-up page can be older than the latest push.
+    if (message.kind === 'group' && (!chat.latest || at >= chat.latest.at)) chat.latest = { id: message.id, at }
     this.store.fresh(message.id)
     this.inbound({
       transport: this.id, id: message.id, chat: message.chat, kind: message.kind, sender: message.sender,
       ...(message.kind === 'group' ? { mentioned } : {}), ...(said ? { text: said } : {}), ...(files.length ? { files } : {}),
-      at: new Date(message.at || Date.now()).toISOString(),
+      at: new Date(at).toISOString(),
     })
     this.store.save()
   }
@@ -450,11 +474,21 @@ export class Feishu implements Transport {
         break
       default: text = `[${message.type}]`
     }
-    // Without her own id (Feishu not answering) a mention of her reads as @name; never treat undefined === undefined as @her.
-    const bot = message.mentions.length ? await this.botId().catch(() => undefined) : undefined
-    const isBot = (id?: string) => Boolean(bot && id === bot)
-    for (const mention of message.mentions) text = text.replaceAll(mention.key, isBot(mention.id) ? '' : '@' + (mention.name ?? ''))
-    return { text: text.trim(), resources, mentioned: message.mentions.some((mention) => isBot(mention.id)) }
+    const mentions = message.mentions ?? []
+    const groupMention = message.kind === 'group' && /[@＠]/.test(text)
+    const bot = mentions.length || groupMention ? await this.botInfo().catch(() => undefined) : undefined
+    const isBot = (id?: string) => Boolean(bot?.open_id && id === bot.open_id)
+    // Keep structured identities authoritative, even if another person has the bot's display name.
+    let unclaimed = text
+    for (const mention of mentions) {
+      const replacement = isBot(mention.id) ? '' : '@' + (mention.name ?? '')
+      unclaimed = unclaimed.replaceAll(mention.key, mention.id ? ' ' : replacement)
+      text = text.replaceAll(mention.key, replacement)
+    }
+    const mentioned = mentions.some(m => isBot(m.id)) || (groupMention && matchesMention(unclaimed, {
+      id: 'bot', names: ['Kin', bot?.app_name ?? ''],
+    }))
+    return { text: text.trim(), resources, mentioned }
   }
 
   private async download(messageId: string, resource: Resource) {
@@ -484,8 +518,8 @@ export class Feishu implements Transport {
     }
   }
 
-  private botId() {
-    this.bot ??= this.api('GET', '/open-apis/bot/v3/info').then((data) => data.bot.open_id as string)
+  private botInfo() {
+    this.bot ??= this.api('GET', '/open-apis/bot/v3/info').then((data) => data.bot)
     return this.bot.catch((error) => {
       this.bot = undefined
       throw error

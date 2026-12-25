@@ -822,6 +822,45 @@ function Remembered({ memory, onCorrected, onDeleted }: {
   )
 }
 
+function MemorySleep({ onRun }: { onRun: () => void }) {
+  const [busy, setBusy] = useState(false)
+  const [notice, setNotice] = useState('')
+  const [canRun, setCanRun] = useState(false)
+  const [error, setError] = useState<string>()
+  const organize = async (run: boolean) => {
+    setBusy(true)
+    setError(undefined)
+    try {
+      if (run) {
+        const result = await api<{ archived: number; synthesized: number }>('api/kin/memory/sleep/run', {})
+        setNotice(`已归档 ${result.archived} 条，合成 ${result.synthesized} 条`)
+        setCanRun(false)
+        onRun()
+      } else {
+        const plan = await api<{
+          examined: number; archive_proposed: unknown[]; synthesis_proposed: unknown[]; kept_ids: string[]
+        }>('api/kin/memory/sleep/preview')
+        const archive = plan.archive_proposed.length
+        const synthesize = plan.synthesis_proposed.length
+        setNotice(`共检查 ${plan.examined} 条 · 保留 ${plan.kept_ids.length} 条 · 拟归档 ${archive} 条 · 拟合成 ${synthesize} 条`)
+        setCanRun(archive + synthesize > 0)
+      }
+    } catch (reason) {
+      setNotice('')
+      setCanRun(false)
+      setError((reason as Error).message)
+    } finally { setBusy(false) }
+  }
+  return (
+    <div className="kin-topic-pills">
+      <button type="button" className="kin-link" disabled={busy} onClick={() => organize(false)}>整理预览</button>
+      <span role="status" className="kin-dim">{busy ? '处理中…' : notice}</span>
+      {canRun && <button type="button" className="kin-btn" disabled={busy} onClick={() => organize(true)}>执行整理</button>}
+      {error && <span className="kin-error">{error}</span>}
+    </div>
+  )
+}
+
 function Recall() {
   const [showEvents, setShowEvents] = useState(false)
   const [query, setQuery] = useState('')
@@ -869,6 +908,11 @@ function Recall() {
     <>
       {modes}
       {cleanup.notice}
+      <MemorySleep onRun={() => {
+        invalidateApi('api/kin/memories/')
+        void topicList.reload()
+        if (found) ask(found.query)
+      }} />
       <div className="kin-search kin-glass">
         <Search size={16} />
         <input value={query} placeholder="问问她记不记得…" aria-label="回忆"

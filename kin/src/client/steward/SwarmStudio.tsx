@@ -1,7 +1,8 @@
+import type { Checkpoint, CheckpointChanges } from '../../steward/checkpoints.js'
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import {
   api, extractClientKinRefs, useApi, useSensitiveRefs, type FsListData, type OrchestratorConfigData,
-  type QuotaResponse, type SpecialistProfile, type SpecialistQuota, type WorkRoomMessage, type WorkRoomResponse,
+  type QuotaResponse, type SpecialistProfile as Profile, type SpecialistQuota, type WorkRoomMessage, type WorkRoomResponse,
   type WorkSummary, type ApprovalMode, type SeatState, type WorkOutput, type OwnerReply,
 } from '../api.js'
 import { Close, Helper, Swarm } from '../icons.js'
@@ -14,6 +15,7 @@ import {
   workFileName, workFileUrl, workFolder, approvals, seatOf, tellAttempt, type TellAttempt, type WorkFile, type WorkItem,
 } from './work-helpers.js'
 
+type SpecialistProfile = Profile & { displayName?: string }
 const filters = { all: '全部', running: '进行中', attention: '待处理', done: '已完成' }
 type Filter = keyof typeof filters
 type Resolve = (text: string) => string
@@ -40,6 +42,8 @@ type StudioSession = ReturnType<typeof useStudioSession>
 
 const nameOf = (id: string) => specialistLabel(id)
 function expertName(id: string, profiles: SpecialistProfile[]) {
+  const alias = profiles.find(p => p.id === id)?.displayName?.trim()
+  if (alias) return alias
   return profiles.some(p => p.id !== id && p.id.toLowerCase() === id.toLowerCase())
     ? nameOf(id) + ' (' + id + ')' : nameOf(id)
 }
@@ -536,6 +540,85 @@ function Launch({ session, config, quotas, hidden, recent, onLaunch, openSetting
   </div>
 }
 
+function Checkpoints({ workId, running, refresh }: { workId: string; running: boolean; refresh: () => void }) {
+  const route = 'api/kin/steward/checkpoints?workId=' + encodeURIComponent(workId)
+  const list = useApi<{ checkpoints: Checkpoint[] }>(route, running ? 15_000 : undefined)
+  const [preview, setPreview] = useState<{ tree: string; at: number; diff: CheckpointChanges }>()
+  const [undo, setUndo] = useState<string>()
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string>()
+  const inspect = async (tree: string, at: number) => {
+    setBusy(true)
+    setError(undefined)
+    try {
+      const { diff } = await api<{ diff?: CheckpointChanges }>(route + '&tree=' + encodeURIComponent(tree))
+      if (!diff) throw Error('暂时无法比较这份快照。')
+      setPreview({ tree, at, diff })
+    } catch (e) { setError(failure(e)) }
+    finally { setBusy(false) }
+  }
+  const restore = async (tree: string) => {
+    setBusy(true)
+    setError(undefined)
+    try {
+      const { before } = await api<{ before: Checkpoint }>('api/kin/steward/checkpoints/restore', { workId, tree })
+      setUndo(before.tree)
+      setPreview(undefined)
+      await list.reload()
+      refresh()
+    } catch (e) { setError(failure(e)) }
+    finally { setBusy(false) }
+  }
+  const entries = list.data?.checkpoints
+  if (!entries?.length) return null
+  return <details className="ks-timeline">
+    <summary>代码快照（Checkpoint） · {entries.length}</summary>
+    {undo && <div className="ks-row" role="status">已恢复快照
+      <button className="ks-btn" disabled={busy || running} onClick={() => restore(undo)}>撤销恢复</button>
+    </div>}
+    {error && <p role="alert">{error}</p>}
+    {running && <small>任务结束后可恢复快照。</small>}
+    {entries.slice().reverse().map(({ tree, at, label }, index) => <div key={tree + at + index}>
+      <div className="ks-row">
+        <time>{day(at)} {clock(at)}</time>
+        <span>{label === 'before restore' ? '恢复前' : label}</span>
+        <button className="ks-btn" disabled={busy} onClick={() => inspect(tree, at)}>预览差异</button>
+      </div>
+      {preview?.tree === tree && preview.at === at && <div>
+        <small>快照至今 · {preview.diff.files} 个文件 · +{preview.diff.insertions} / −{preview.diff.deletions}</small>
+        <ul>{preview.diff.paths.map(path => <li key={path}>{path}</li>)}</ul>
+        {preview.diff.patch && <pre style={{ maxHeight: '32vh', overflow: 'auto' }}>{preview.diff.patch}</pre>}
+        {!!preview.diff.files && <button className="ks-btn" disabled={busy || running} onClick={() => restore(tree)}>恢复此快照（可撤销）</button>}
+      </div>}
+    </div>)}
+  </details>
+}
+
+function RecipeChip({ workId }: { workId: string }) {
+  const route = 'api/kin/skills/recipes'
+  const { data } = useApi<{ readyRecipes: { id: string }[] }>(route + '?workId=' + encodeURIComponent(workId))
+  const [busy, setBusy] = useState(false)
+  const [saved, setSaved] = useState<string>()
+  const [error, setError] = useState<string>()
+  const recipe = data?.readyRecipes?.[0]
+  if (!recipe) return null
+  if (saved) return <small role="status">已保存 Skill · {saved}</small>
+  const save = async () => {
+    setBusy(true)
+    setError(undefined)
+    try {
+      const result = await api<{ name: string }>(route, { workId, recipeId: recipe.id })
+      if (!result.name) throw Error('未收到技能保存回执。')
+      setSaved(result.name)
+    } catch (e) { setError(failure(e)) }
+    finally { setBusy(false) }
+  }
+  return <div className="ks-row">
+    <button className="ks-btn ks-chip" disabled={busy} onClick={save}>{busy ? '正在整理流程…' : '沉淀为可复用 Skill'}</button>
+    {error && <small role="alert">{error}</small>}
+  </div>
+}
+
 function Room({ item, config, quotas, warmth, positions, session, error }: {
   item: WorkItem; config?: OrchestratorConfigData; quotas?: Map<string, SpecialistQuota>; warmth: number; positions: Map<string, Position>
   session: StudioSession; error?: string
@@ -635,6 +718,7 @@ function Room({ item, config, quotas, warmth, positions, session, error }: {
         <p>已发言 · {item.spokenSpecialists?.map(nameOf).join('、') || '暂无'}</p>
         {!item.tainted && item.seatStates?.map(seat => <Seat key={seat.specialistId}
           item={item} seat={seat} quota={quotas?.get(seat.specialistId)} session={session} refresh={reload} />)}
+        {!item.tainted && <Checkpoints key={id + '-' + generation} workId={id} running={running} refresh={reload} />}
         <Timeline item={item} messages={messages} resolve={resolve} />
         {stagedInputs.length > 0 && <section>
           <strong>已投喂只读材料 · {stagedInputs.length} 个</strong>
@@ -681,6 +765,7 @@ function Room({ item, config, quotas, warmth, positions, session, error }: {
         </div>
       )}
       {!concealed && !!files.length && <Files files={files} id={id} open={setPreview} />}
+      {!concealed && !item.tainted && item.state === 'done' && <RecipeChip key={id + '-' + generation} workId={id} />}
     </Feed>
     {!withdrawn && <Approval item={item} asks={asks} session={session} refresh={reload} resolve={resolve} openSeats={() => setDetails(true)} />}
     {!concealed && <Composer item={item} experts={allowed} profiles={config?.specialists ?? []} warmth={warmth} session={session} refresh={reload} />}
@@ -1272,7 +1357,7 @@ function Composer({ item, experts, profiles, warmth, session, refresh }: {
               const { value, selectionStart } = e.currentTarget
               change(value, draft.target)
               const at = selectionStart - 1
-              setAnchor(!composing.current && recipients.length && value[at] === '@' && value.length > draft.message.length ? at : undefined)
+              setAnchor(!composing.current && recipients.length && /[@＠]/.test(value[at]) && value.length > draft.message.length ? at : undefined)
               setIndex(0)
             }}
             onKeyDown={e => {

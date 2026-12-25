@@ -9,10 +9,11 @@ import { execFile } from 'node:child_process'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { promisify } from 'node:util'
-import { mkdirSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { call, hash, imageType, keep, outcome, preview, sent, Store, type State } from './store.js'
 import type { Address, Inbound, Part, Sent, Transport } from './transport.js'
+import { idsOf, parseWeixinJson, RecentTextStore } from './wechat-ref.js'
 import { transcodeVoiceToM4a } from './voice.js'
 
 export interface WeChatAccount {
@@ -66,6 +67,7 @@ const SESSION_EXPIRED = -14
 export class WeChat implements Transport {
   readonly id = 'wechat'
   private readonly store: Store<WeChatState>
+  private readonly recent: RecentTextStore
   /** A new login, poll or close ends whatever loop was running. */
   private round = 0
   private poller?: AbortController
@@ -85,6 +87,7 @@ export class WeChat implements Transport {
     private readonly ffmpeg?: () => string,
   ) {
     mkdirSync(dir, { recursive: true, mode: 0o700 })
+    this.recent = new RecentTextStore(join(dir, 'recent-refs.json'))
     this.store = new Store(join(dir, 'state.json'), { seen: {}, sent: {}, cursor: '', contexts: {} })
   }
 
@@ -101,6 +104,19 @@ export class WeChat implements Transport {
     // It writes nothing more: the cursor on disk still stands before whatever it was taking in, so the
     // connection opened next is given that again and takes in what this one had not handed over.
     this.store.close()
+    this.recent.flush()
+  }
+
+  eraseRequests(ids: ReadonlySet<string>) {
+    eraseWeChatRequests(this.store, this.recent, ids)
+  }
+
+  static eraseOfflineRequests(dir: string, ids: ReadonlySet<string>) {
+    const state = join(dir, 'state.json')
+    const refs = join(dir, 'recent-refs.json')
+    if (existsSync(state) || existsSync(refs)) {
+      eraseWeChatRequests(new Store(state, { seen: {}, sent: {} }), new RecentTextStore(refs), ids)
+    }
   }
 
   status() {
@@ -138,6 +154,7 @@ export class WeChat implements Transport {
           // Someone else's WeChat: clear and persist the old cursor, contexts, and typing tickets.
           if (answer.ilink_user_id !== this.account.userId) {
             Object.assign(this.store.value, { cursor: '', contexts: {} })
+            this.recent.clear()
             this.tickets.clear()
             this.store.save()
           }
@@ -214,17 +231,26 @@ export class WeChat implements Transport {
     this.store.settle(id, { chat: to.chat, at, state: 'unknown', reason: 'sending', ...(preview ? { preview: true } : {}) })
     const answer = await call(this.url('ilink/bot/sendmessage'), {
       method: 'POST', headers: this.headers(), body: JSON.stringify({ msg, base_info: BASE_INFO }),
-    }, 15_000)
+    }, 15_000, parseWeixinJson)
     // Accepted only with the server's message id: a bare `ret: 0` proves nothing (legacy delivery-receipts.mjs).
-    return this.store.settle(id, {
-      chat: to.chat, at, ...(preview ? { preview: true } : {}),
-      ...outcome(answer,
-        (body) => {
-          const code = [body.ret, body.errcode].find((value) => Number.isInteger(value) && value !== 0)
-          return code === undefined ? undefined : `微信拒绝了：${code} ${body.errmsg ?? ''}`.trim()
-        },
-        ({ text }) => /"message_id"\s*:\s*"?([1-9][0-9]*)/.exec(text)?.[1]),
-    })
+    const result = outcome(answer,
+      (body) => {
+        const code = [body.ret, body.errcode].find((value) => Number.isInteger(value) && value !== 0)
+        return code === undefined ? undefined : `微信拒绝了：${code} ${body.errmsg ?? ''}`.trim()
+      },
+      ({ body }) => {
+        const value = body.message_id ?? body.msg?.message_id ?? body.data?.message_id
+        return typeof value === 'string' && /^[1-9][0-9]*$/.test(value) ? value : undefined
+      })
+    // A deletion while the POST was in flight must not restore its receipt or preview.
+    if (this.closed || !this.store.value.sent[id]) return result
+    const receipt = this.store.settle(id, { chat: to.chat, at, ...(preview ? { preview: true } : {}), ...result })
+    if (receipt.state === 'accepted' && receipt.platformId) {
+      const summary = 'text' in part ? part.text : `[${LABELS[part.kind]}]`
+      this.recent.remember([receipt.platformId, msg.client_id], snippet(summary), [id, id.replace(/:\d+$/, '')])
+      this.recent.flush()
+    }
+    return receipt
   }
 
   async typing(to: Address, on: boolean) {
@@ -286,7 +312,9 @@ export class WeChat implements Transport {
 
   private async take(message: Message) {
     if (this.closed || message.message_type === BOT) return
-    const id = String(message.message_id ?? message.client_id ?? '')
+    const ids = idsOf(message)
+    const primary = String(message.message_id ?? '').trim()
+    const id = primary && primary !== '0' ? primary : ids[0]
     if (!id || this.store.seen(id)) return
     const chat = message.group_id || message.from_user_id || ''
     const texts: string[] = []
@@ -324,6 +352,13 @@ export class WeChat implements Transport {
     if (this.closed) return
     if (message.context_token) this.store.value.contexts[chat] = message.context_token
     if (text || files.length) {
+      // Quoting a reply should only reproduce its own words, never a copy of the parent.
+      const summary = (message.item_list ?? []).map(item => {
+        const kind = KINDS[item.type ?? 0]
+        return item.text_item?.text || item.voice_item?.text || (kind ? `[${LABELS[kind]}]` : '')
+      }).join(' ')
+      this.recent.remember(ids, snippet(summary), [`wechat:${id}`])
+      this.recent.flush()
       this.inbound({
         transport: this.id, id, chat, kind: message.group_id ? 'group' : 'direct', sender: message.from_user_id ?? '',
         ...(text ? { text } : {}), ...(files.length ? { files } : {}), at: new Date(message.create_time_ms ?? Date.now()).toISOString(),
@@ -368,7 +403,14 @@ export class WeChat implements Transport {
         detail = '[视频]'
       }
     }
-    return [refMsg.title?.trim(), detail].filter(Boolean).join(' | ')
+    const ids = [...idsOf(refMsg), ...idsOf(ref)]
+    const label = refMsg.title?.trim()
+    const title = label && !ids.includes(label) ? label : ''
+    if (!detail) {
+      detail = this.recent.lookup(ids) ?? ''
+      if (!detail) return title || (ids.length ? '一条较早的消息（无法还原原文）' : '')
+    }
+    return [title, detail].filter(Boolean).join(' | ')
   }
 
   private async download(media: Media) {
@@ -422,8 +464,7 @@ export class WeChat implements Transport {
     })
     const text = await response.text()
     if (!response.ok) throw new Error(`微信 ${endpoint} ${response.status}`)
-    // Message ids are 64-bit: kept as their exact digits rather than rounded by JSON.parse.
-    return JSON.parse(text.replace(/"message_id"(\s*:\s*)(\d{16,})/g, '"message_id"$1"$2"'))
+    return parseWeixinJson(text)
   }
 
   private headers() {
@@ -455,6 +496,22 @@ export class WeChat implements Transport {
   private cdn() {
     return this.account.cdnBaseUrl.replace(/\/$/, '')
   }
+}
+
+const snippet = (text: string) => text.replace(/\s+/g, ' ').trim().slice(0, 160)
+
+function eraseWeChatRequests(store: Store<State>, recent: RecentTextStore, ids: ReadonlySet<string>) {
+  const gone = new Set(ids)
+  let changed = false
+  for (const [part, receipt] of Object.entries(store.value.sent)) {
+    const delivery = part.replace(/:\d+$/, '')
+    if (!ids.has(part) && !ids.has(delivery) && !(receipt.platformId && ids.has(receipt.platformId))) continue
+    if (receipt.platformId) gone.add(receipt.platformId)
+    delete store.value.sent[part]
+    changed = true
+  }
+  recent.forget(gone)
+  if (changed) store.save()
 }
 
 class CdnUploadInterrupted extends Error {}

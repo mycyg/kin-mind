@@ -1,5 +1,6 @@
 /** Lightweight, zero-dependency rich text renderer (paragraphs, headings, emphasis, strikethrough, inline code, fenced blocks with copy, quotes, lists, tables, safe links). */
 import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react'
+import { stripInternalMarkers } from '../compaction-text.js'
 import { Check, Copy } from './icons.js'
 
 export async function copyText(text: string): Promise<boolean> {
@@ -34,6 +35,7 @@ export interface RichTextOptions {
 }
 
 export function RichText({ text, mentions, openFile }: { text: string } & RichTextOptions) {
+  text = stripInternalMarkers(text)
   const blocks = splitCodeBlocks(text)
   const opts: RichTextOptions | undefined = mentions || openFile ? { mentions, openFile } : undefined
   return (

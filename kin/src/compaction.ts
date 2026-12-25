@@ -11,6 +11,13 @@ import {
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-token-meter'
 import type {} from './index.js'
+import { randomUUID } from 'node:crypto'
+import {
+  formatArchivePointerBlock, mergeArchiveRefs, parseArchivePointerBlock, stripArchivePointerBlock,
+  type ArchiveMessageInput, type CompactionArchiveRef,
+} from './compaction-archive.js'
+import { auditCheckpointHandles, buildPostCompactionResumeReminder } from './compaction-audit.js'
+import { identifierChecklist } from './compaction-identifiers.js'
 import { extractKinRefIds } from './sensitive-refs.js'
 import { IDLE_COMPACT_MS, IDLE_COMPACT_TOKENS } from './model-budget.js'
 
@@ -319,13 +326,36 @@ export default class KinCompactionEngine extends BasicCompactionEngine {
         }
       }
       // compactRegion owns pairing validation, locking and durable replacement.
-      return await this.compactRegion(older[0], older[older.length - 1], agent, signal)
+      const result = await this.compactRegion(older[0], older[older.length - 1], agent, signal)
+      const reminder = buildPostCompactionResumeReminder(result.summary.filter(block => block.type === 'text').map(block => block.text).join('\n'))
+      if (reminder) this.ctx.get?.('kin')?.pendingCompactionResume?.set(session.id, reminder)
+      return result
     } finally {
       this.syncedInFlight.delete(session)
     }
   }
 
   protected override async summarize(input: { messages: readonly Message[]; tools?: readonly ToolSchema[] }, agent: Agent, signal?: AbortSignal) {
+    const ledger = this.ctx.get?.('kin')?.rearview
+    const chain = ledger?.startChain('compaction', { sessionId: agent.session.id })
+    let receipt: 'ok' | 'unknown' | 'fail' = 'fail'
+    try {
+      const result = await this.checkpoint(input.messages, agent, signal)
+      if (chain) {
+        if (this.ctx.get('kin')?.compactionArchives) ledger?.step(chain, 'archive')
+        ledger?.step(chain, 'model')
+      }
+      receipt = 'ok'
+      return result
+    } finally {
+      if (chain) ledger?.finish(chain, signal?.aborted ? 'unknown' : receipt)
+    }
+  }
+
+  private async checkpoint(input: readonly Message[], agent: Agent, signal?: AbortSignal) {
+    // DSH appends the owning start event immediately before calling summarize.
+    const start = agent.session.seq && agent.session.eventAt(SessionSeq(Number(agent.session.seq) - 1))
+    const compactionId = start && start.type === 'compaction/start' ? start.data.compactionId : randomUUID()
     if (signal && !signal.aborted && !this.syncedInFlight.has(agent.session)) {
       await this.syncErased(agent.session, signal, false)
     }
@@ -338,7 +368,7 @@ export default class KinCompactionEngine extends BasicCompactionEngine {
     if (!provider || !model) throw new Error('no provider/model available for compaction')
     const maxTokens = override?.maxTokens ?? this.config.maxTokens
     // Strip system prompts from the archived transcript so persona/instructions are not billed twice.
-    const transcript = input.messages.filter((message) => message.role !== 'system')
+    const transcript = input.filter(message => message.role !== 'system')
     const kin = this.ctx.get?.('kin')
     const store = kin?.sensitiveRefs
     const sources = new Set<string>()
@@ -357,33 +387,47 @@ export default class KinCompactionEngine extends BasicCompactionEngine {
       ids.forEach(id => sources.add(id))
       protectedIds.forEach(id => sensitive.add(id))
     }
+    const priorRefs: CompactionArchiveRef[] = []
+    const previous: string[] = []
+    const archived: ArchiveMessageInput[] = []
     const archive = transcript.flatMap(message => {
       const original = originals.get(message.id) ?? message
-      if (store) {
+      if (kin) {
         const source = original.source
-        const summary = source?.kind === 'compact-checkpoint' ? kin.summaries.get(source.compactionId) : undefined
+        const summary = source?.kind === 'compact-checkpoint' ? kin.summaries?.get(source.compactionId) : undefined
         const ids = kin.messageSources?.(original) ?? [
           ...(source?.kind === 'kin-context' ? source.rests ?? [] : []),
-          ...summary?.rests ?? [], ...store.sourceIdsIn(original.content),
+          ...summary?.rests ?? [], ...store?.sourceIdsIn(original.content) ?? [],
         ]
-        const deps = [...new Set([...ids, ...store.sourceIdsIn(message.content)])]
+        const deps = [...new Set([...ids, ...store?.sourceIdsIn(message.content) ?? []])]
         // An old checkpoint may shadow withdrawn nodes even when its own text was written later.
-        const included = deps.filter(id => !summary || (kin.erased.get(id) ?? Infinity) >= summary.at)
-        if (included.some(id => kin.erased.has(id)) || store.isErased(included) ||
-            extractKinRefIds(JSON.stringify(original.content)).some(id => !store.get(id))) return []
-        collect(included, included.filter(id => store.isSensitive([id])))
-        message = store.resolveAllRefsInObject(message, collect)
+        const included = deps.filter(id => !summary || (kin.erased?.get(id) ?? Infinity) >= summary.at)
+        if (included.some(id => kin.erased?.has(id)) || store?.isErased(included) ||
+            extractKinRefIds(JSON.stringify(original.content)).some(id => !store?.get(id))) {
+          return [createUserMessage({ source: { kind: 'kin-compaction' }, content: [{ type: 'text', text: '（这段内容已经撤下。）' }] })]
+        }
+        collect(included, included.filter(id => store?.isSensitive([id])))
+        if (store) message = store.resolveAllRefsInObject(message, collect)
       }
+      const formatted = formatCompactionMessage(message)
+      const text = stripArchivePointerBlock(formatted)
+      if (original.source?.kind === 'compact-checkpoint') {
+        priorRefs.push(...parseArchivePointerBlock(formatted))
+        previous.push(text)
+      }
+      archived.push({ id: original.id, role: original.role, text })
       return [createUserMessage({
         source: original.role === 'user' && original.source ? original.source : { kind: 'kin-compaction' as const },
         content: [
-          { type: 'text' as const, text: formatCompactionMessage(message) },
+          { type: 'text' as const, text },
           ...message.content.filter(block => block.type === 'image' || block.type === 'file'),
         ],
       })]
     })
+    const joinedTranscript = archived.map(message => message.text).join('\n\n')
     const messages = [createSystemMessage(INSTRUCTION), ...archive, createUserMessage({ source: { kind: 'kin-compaction' },
-      content: [{ type: 'text', text: '现在请按要求的五个标题写出这份累积式上下文摘要，不要回复对话里的任何人。' }] })]
+      content: [{ type: 'text', text: '现在请按要求的五个标题写出这份累积式上下文摘要，不要回复对话里的任何人。'
+        + identifierChecklist(joinedTranscript) }] })]
     const assembler = new BlockAssembler()
     for await (const chunk of this.ctx.llm.stream({ provider, model, maxTokens, messages,
       sessionId: agent.session.id, purpose: 'compaction', ...(signal ? { signal } : {}) })) assembler.push(chunk)
@@ -393,12 +437,21 @@ export default class KinCompactionEngine extends BasicCompactionEngine {
     const blocks = assembler.blocks()
     const rawOutput = store ? store.resolveAllRefsInObject(blocks, collect) : blocks
     validateCheckpoint(rawOutput)
-    if (store && sources.size) {
+    const summaryText = rawOutput.filter(block => block.type === 'text').map(block => block.text).join('\n')
+    const { checkpoint } = auditCheckpointHandles({
+      previousCheckpoint: previous.join('\n'), transcript: joinedTranscript, nextCheckpoint: stripArchivePointerBlock(summaryText),
+    })
+    if (kin && sources.size) {
       await kin.verifySources?.([...sources])
       signal?.throwIfAborted()
-      if ([...sources].some(id => kin.erased.has(id)) || store.isErased([...sources])) throw new Error('压缩期间来源已撤回')
+      if ([...sources].some(id => kin.erased?.has(id)) || store?.isErased([...sources])) throw new Error('压缩期间来源已撤回')
     }
-    return { summary: rawOutput.filter(block => block.type === 'text'), rawOutput, llmStreamCall: true as const,
+    const ref = kin?.compactionArchives?.writeArchive({
+      sessionId: agent.session.id, compactionId, messages: archived, sourceIds: [...sources],
+    })
+    const pointers = formatArchivePointerBlock(mergeArchiveRefs(priorRefs, ref ?? null))
+    const summary = [{ type: 'text' as const, text: pointers ? checkpoint.trimEnd() + '\n\n' + pointers : checkpoint }]
+    return { summary, rawOutput, llmStreamCall: true as const,
       provider, model, maxTokens, ...(assembler.usage ? { usage: assembler.usage } : {}) }
   }
 }

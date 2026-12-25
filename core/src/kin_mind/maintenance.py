@@ -218,7 +218,10 @@ def compact_db(mind, *, vacuum: bool = False, days: int = 7, keep: int = 10, dry
     - Optionally runs `VACUUM` + `PRAGMA wal_checkpoint(TRUNCATE)` when `vacuum=True`
     """
     from . import concern_archive, evidence_refs
+    from .chronology import ensure_temporal_schema
+    from .embed_resilience import ensure_embed_resilience_schema
     from .exploration_decisions import slim_settled_decisions
+    from .memory_sleep import ensure_sleep_schema
     from .reinforcement import compact_observation
 
     engine = mind.engine
@@ -280,6 +283,11 @@ def compact_db(mind, *, vacuum: bool = False, days: int = 7, keep: int = 10, dry
 
     # 3-11. Table compaction inside one write (or read for dry_run) transaction.
     with engine.db.connect(write=not dry_run) as conn:
+        if not dry_run:
+            ensure_temporal_schema(conn)
+            ensure_embed_resilience_schema(conn)
+            ensure_sleep_schema(conn)
+
         # 3. Slim aged terminal mind_appraisals (> days).
         if _table(conn, "mind_appraisals"):
             marks = ",".join("?" for _ in _TERMINAL_APPRAISAL_STATES)

@@ -89,7 +89,7 @@ function desktopSentinel(open: (item: WorkItem, notice: WorkNotice) => void) {
       const detail = await lookup(n)
       if (!current(d) || !detail.notices?.some(e => noticeTag(e) === tag && e.kind === n.kind)
         || !detail.work.some(item => matchesEvent(item, n)) || !await claim(d)) return drop(d)
-      const note = d.note = new Notification('Kin · 蜂群', { tag, body: noticeText[n.kind] })
+      const note = d.note = new Notification('Kin · 蜂群', { tag, body: n.preview || noticeText[n.kind] })
       note.onerror = () => drop(d)
       note.onclose = () => { if (current(d)) { active.delete(tag); release(d) } }
       note.onshow = () => {

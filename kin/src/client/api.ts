@@ -236,6 +236,7 @@ export interface WorkNotice {
   expectedGeneration: number
   eventId: string
   kind: 'approval' | 'question' | 'completion' | 'stalled'
+  preview?: string
 }
 export interface WorkOutput { runId: string; text: string; codePoints: number; nextOffset?: number }
 

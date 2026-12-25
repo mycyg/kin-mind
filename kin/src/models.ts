@@ -13,6 +13,8 @@ import {
   estimateRequestTokens, requestThreshold, resetBpeTokenCache, roughRequestUpperBound,
 } from './model-budget.js'
 import { randomUUID } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
+import { classifyTransportError, GenerationRetryBudget } from './retry-budget.js'
 import type { SensitiveRefStore } from './sensitive-refs.js'
 import { answerText, modelOutput } from './model-output.js'
 import { replyWithCorrection, type ReplyTarget } from './reply-output.js'
@@ -83,6 +85,8 @@ export function syncToolHistory(
   const developerMessages = new Map(
     messages.flatMap((message) => (message.role === 'developer' ? [[message.id, message.content] as const] : [])),
   )
+  // With no developer blocks to rebase, keep the supplied declarations for pricing and forwarding.
+  if (!developerMessages.size) return toolHistory
   let changed = false
   const updates = toolHistory.updates.flatMap((update) => {
     const content = developerMessages.get(update.messageId)
@@ -103,7 +107,8 @@ export function syncToolHistory(
 }
 
 export class KinModel extends LlmAdapter {
-  readonly replyTargets = new Map<string, ReplyTarget & { signal?: AbortSignal; directSourceIds?: string[] }>()
+  readonly replyTargets = new Map<string, ReplyTarget & { signal?: AbortSignal; directSourceIds?: string[]; resume?: RequestMessage }>()
+  private readonly retries = new WeakMap<AbortSignal, GenerationRetryBudget>()
   readonly messageLinks = new Map<string, MessageLink>()
 
   /** Only dependencies represented by this message. Recalled sources are not automatically sensitive. */
@@ -351,6 +356,52 @@ export class KinModel extends LlmAdapter {
   }
 
   async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+    // DSH shares the signal across steps of a turn. A successful step resets only the streak.
+    const signal = options.signal
+    const budget = (signal && this.retries.get(signal)) ?? new GenerationRetryBudget()
+    if (signal) this.retries.set(signal, budget)
+    const ledger = this.ctx.kin?.rearview
+    const chain = ledger?.startChain('model', { sessionId: options.sessionId })
+    let receipt: 'ok' | 'unknown' | 'fail' = 'unknown'
+    try {
+      for (;;) {
+        let retryMs: number | undefined
+        for await (const chunk of this.routeStream(options)) {
+          if (chunk.type !== 'finish') {
+            yield chunk
+            continue
+          }
+          if (chunk.reason.kind === 'error') {
+            receipt = 'fail'
+            const { failure } = chunk.reason
+            // Only an exhausted route list can yield a transport failure. Partial replies throw.
+            if (!signal?.aborted && transient(failure) && budget.fail()) {
+              retryMs = Math.max(budget.backoffMs(), failure.providerRetryAfterMs ?? 0)
+              break
+            }
+          } else if (chunk.reason.kind !== 'aborted') {
+            budget.progressed()
+            receipt = 'ok'
+          }
+          yield chunk
+        }
+        if (retryMs === undefined) return
+        if (chain) ledger?.step(chain, 'model', 'fail')
+        await delay(retryMs, undefined, { signal })
+      }
+    } catch (error) {
+      receipt = signal?.aborted ? 'unknown' : 'fail'
+      if (signal?.aborted && (error as Error).name === 'AbortError') {
+        yield { type: 'finish', reason: { kind: 'aborted', failure: { code: 'ABORTED', message: '请求已取消' } } }
+        return
+      }
+      throw error
+    } finally {
+      if (chain) ledger?.finish(chain, receipt)
+    }
+  }
+
+  private async *routeStream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     const lane = laneOf(options.model)
     const session = !options.purpose && options.sessionId
     const target = session && lane === 'chat' ? this.replyTargets.get(session) : undefined
@@ -388,6 +439,11 @@ export class KinModel extends LlmAdapter {
       }
       return store ? store.resolveAllRefsInObject(message, hydrate) : message
     })
+    if (target?.resume) {
+      const at = messages.findLastIndex(message => message.source?.kind === 'compact-checkpoint')
+      if (at >= 0) messages.splice(at + 1, 0, target.resume)
+      delete target.resume
+    }
     const sources = [...new Set([...dependencies, ...active])], sensitiveSourceIds = [...active]
     const directDeps = target ? this.directDependencies(messages, dependencies) : undefined
     if (sensitiveSourceIds.length && !store) throw new Error('敏感引用存储未就绪')
@@ -415,7 +471,7 @@ export class KinModel extends LlmAdapter {
       ? options
       : { ...options, toolHistory: syncedToolHistory }
     const tokenCache = new Map<string, number>()
-    const fileText = (ref: Parameters<typeof this.ctx.llm.fileRequestText>[0]) => this.ctx.llm.fileRequestText(ref)
+    const fileText: Context['llm']['fileRequestText'] = ref => this.ctx.llm.fileRequestText(ref)
     const routes = this.routes(options.model)
     let cachedRoughUpper: number | undefined
     const roughUpperFor = (route?: Route): number => {
@@ -684,6 +740,12 @@ export async function probe(ctx: Context, route: Route): Promise<{ ok: boolean; 
   } catch (error) {
     return { ok: false, ms: ms(), reason: (error as Error).message.slice(0, 200) }
   }
+}
+
+function transient(failure: LlmFailure): boolean {
+  if (failure.code === 'ABORTED' || failure.code === 'CONTEXT_WINDOW_EXCEEDED' || (failure.status && failure.status < 500)) return false
+  const classified = classifyTransportError([failure.code, failure.status && 'HTTP ' + failure.status, failure.message].filter(Boolean).join(' '))
+  return classified.reason ? classified.retryable : ['TRANSPORT', 'SERVER', 'STREAM_CLOSED', 'TIMEOUT'].includes(failure.code)
 }
 
 function describe(failure: LlmFailure): string {
