@@ -18,6 +18,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { setImmediate as tick } from 'node:timers/promises'
 import { build } from 'esbuild'
+import { strToU8, zipSync } from 'fflate'
 import { Context } from '@deepseek-ai/cordis'
 import { ToolsService } from '@deepseek-ai/dsh-tools'
 import { NativeToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
@@ -127,7 +128,7 @@ after(() => {
   rmSync(buildDir, { recursive: true, force: true })
 })
 
-function makeOrchFixture(t, { config = {}, synthetic, reviewClaudePayload, startIsolated } = {}) {
+function makeOrchFixture(t, { config = {}, synthetic, reviewClaudePayload, summarizeClaudeDocument, restoreClaudePayload, startIsolated } = {}) {
   const dir = realpathSync(mkdtempSync(join(buildDir, 'case-')))
   const data = join(dir, 'data')
   const ws = join(dir, 'project')
@@ -185,6 +186,8 @@ function makeOrchFixture(t, { config = {}, synthetic, reviewClaudePayload, start
   const api = orchMod.createOrchestrator(host, {
     ...(synthetic ? { synthetic } : {}),
     ...(reviewClaudePayload ? { reviewClaudePayload } : {}),
+    ...(summarizeClaudeDocument ? { summarizeClaudeDocument } : {}),
+    ...(restoreClaudePayload ? { restoreClaudePayload } : {}),
     ...(startIsolated ? { startIsolated } : {}),
   })
   const binding = (o = api, workId = 'work-1', extraBoundary = {}) => ({
@@ -278,6 +281,25 @@ describe('1. Option A lively coordinator prompt, cache ordering, creation brief,
     assert.match(prompt, /对 opus（claude-cli）的专项脱敏规则/)
     assert.match(prompt, /其他非 claude-cli 专家无需这条额外脱敏/)
     assert.match(prompt, /主动找你要；由你（Kin）自行判断给不给以及怎么给/)
+    // New Claude desensitization, shadow workspace, pre-send gate, Safety exclusions & localization handoff anchors
+    assert.match(prompt, /DeepSeek-Flash/)
+    assert.match(prompt, /claude_pre_send_review/)
+    assert.match(prompt, /claudePreviewId/)
+    assert.match(prompt, /影子工作区/)
+    assert.match(prompt, />200/)
+    assert.match(prompt, /药物研发/)
+    assert.match(prompt, /数学/)
+    assert.match(prompt, /密码学/)
+    assert.match(prompt, /LLM/)
+    assert.match(prompt, /科研/)
+    assert.match(prompt, /本土化/)
+    assert.match(prompt, /验收/)
+    assert.match(prompt, /跑偏/)
+    assert.match(prompt, /验收注意/)
+    assert.match(prompt, /\.summary\.md/)
+    assert.match(prompt, /能给的放心给/)
+    assert.match(prompt, /不能给的干脆别给/)
+    assert.match(prompt, /转述/)
     const withoutClaude = f.api.buildMasterPrompt('task', {
       workId: 'work-p3',
       folder: f.ws,
@@ -399,18 +421,33 @@ describe('2. Deterministic CN identity scanner (scanClaudeCnIdentityLeaks)', () 
 })
 
 describe('3. Always-on DeepSeek-Flash reviewer & strict non-Claude bypass', () => {
-  it('resolveDesensitizeRoute prioritizes deepseek-flash from specialists/catalog/routes, falls back to kin/task, respects explicit override', () => {
-    // 1. Explicit override
+  it('resolveDesensitizeRoute prioritizes deepseek-flash from specialists/catalog/routes, prefers max effort with fallback, falls back to kin/task, respects explicit override', () => {
+    // 1. Explicit override (defaults to max effort when catalog is unknown)
     assert.deepEqual(
       neutralMod.resolveDesensitizeRoute({}, { claudeDesensitizeModel: 'custom-prov/fast-lite' }),
-      { provider: 'custom-prov', model: 'fast-lite', effort: 'low' },
+      { provider: 'custom-prov', model: 'fast-lite', effort: 'max' },
     )
     assert.deepEqual(
       neutralMod.resolveDesensitizeRoute({}, { claudeDesensitizeModel: 'kin/task' }),
       { provider: 'kin', model: 'task', viaKinModel: true },
     )
 
-    // 2. Specialist seat with deepseek-flash
+    // 2. Specialist seat with deepseek-flash declaring max effort selects max
+    assert.deepEqual(
+      neutralMod.resolveDesensitizeRoute(
+        {
+          getCachedCatalog: () => ({
+            groups: [{ id: 'deepseek-official', models: [{ id: 'deepseek-flash', reasoning: { efforts: [{ id: 'low' }, { id: 'high' }, { id: 'max' }] } }] }],
+          }),
+        },
+        {
+          specialists: [{ enabled: true, backend: 'dsh-route', model: 'deepseek-official/deepseek-flash' }],
+        },
+      ),
+      { provider: 'deepseek-official', model: 'deepseek-flash', effort: 'max' },
+    )
+
+    // 3. Catalog omitting max falls back to high -> low, and omits effort when efforts list is empty
     assert.deepEqual(
       neutralMod.resolveDesensitizeRoute(
         {
@@ -418,19 +455,15 @@ describe('3. Always-on DeepSeek-Flash reviewer & strict non-Claude bypass', () =
             groups: [{ id: 'deepseek-official', models: [{ id: 'deepseek-flash', reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] } }] }],
           }),
         },
-        {
-          specialists: [{ enabled: true, backend: 'dsh-route', model: 'deepseek-official/deepseek-flash' }],
-        },
+        { specialists: [] },
       ),
-      { provider: 'deepseek-official', model: 'deepseek-flash', effort: 'low' },
+      { provider: 'deepseek-official', model: 'deepseek-flash', effort: 'high' },
     )
-
-    // 3. Catalog with deepseek-flash that does NOT declare low effort omits effort
     assert.deepEqual(
       neutralMod.resolveDesensitizeRoute(
         {
           getCachedCatalog: () => ({
-            groups: [{ id: 'deepseek-official', models: [{ id: 'deepseek-flash', reasoning: { efforts: [{ id: 'high' }] } }] }],
+            groups: [{ id: 'deepseek-official', models: [{ id: 'deepseek-flash', reasoning: { efforts: [] } }] }],
           }),
         },
         { specialists: [] },
@@ -438,13 +471,13 @@ describe('3. Always-on DeepSeek-Flash reviewer & strict non-Claude bypass', () =
       { provider: 'deepseek-official', model: 'deepseek-flash' },
     )
 
-    // 4. host.model.routes('task') containing deepseek-flash
+    // 4. host.model.routes('task') containing deepseek-flash defaults to max when catalog absent
     assert.deepEqual(
       neutralMod.resolveDesensitizeRoute(
         { model: { routes: lane => (lane === 'task' ? [{ provider: 'deepseek-official', model: 'deepseek-flash' }] : []) } },
         { specialists: [] },
       ),
-      { provider: 'deepseek-official', model: 'deepseek-flash', effort: 'low' },
+      { provider: 'deepseek-official', model: 'deepseek-flash', effort: 'max' },
     )
 
     // 5. Fallback to kin/task when no deepseek route exists
@@ -1187,5 +1220,1026 @@ describe('4. M1–M3 structural isolation, staging, quota proxy guard, and owner
     assert.equal(dsRow.state, 'completed')
     assert.equal(reviewed.length, reviewedBefore, 'non-Claude second-opinion must never invoke Claude reviewer')
     assert.equal(llmCalls.length, 1)
+  })
+})
+
+describe('5. Semantic alias ledger, DS restore, shadow workspace, pre-send gate & failure boundaries', () => {
+  it('expanded deterministic scanner catches CN media, pharma/regulators, brands/AI, ecosystem domains, wxid, currency & +08:00 while keeping normal Chinese clean', () => {
+    const cleanSamples = [
+      '请把这段精美的光栅卡片翻转阻尼调得更丝滑，实现完美的交互手感',
+      '组件状态机应当支持键盘无障碍焦点切换与平滑过渡动画',
+      'Evaluate orthopedic joint launch positioning for an international peer',
+    ]
+    for (const s of cleanSamples) {
+      assert.deepEqual(neutralMod.scanClaudeCnIdentityLeaks(s), { clean: true, categories: [] }, `should stay clean: ${s}`)
+    }
+
+    const platformSamples = [
+      '计划在人民网健康频道首发',
+      '同步 CCTV 财经专访',
+      '澎湃新闻深度报道',
+      '在丁香园发布学术问答',
+      '接入米家硬件联动',
+      '对比通义千问和可灵的生成效果',
+      '基于 DeepSeek 推理路由',
+      '联系账号 wxid_demo12345',
+    ]
+    for (const s of platformSamples) {
+      const res = neutralMod.scanClaudeCnIdentityLeaks(s)
+      assert.equal(res.clean, false, s)
+      assert.ok(res.categories.includes('cn-platform'), `expected cn-platform: ${s}`)
+    }
+
+    const enterpriseSamples = [
+      '提交 NMPA 注册审评材料',
+      '评估进入国家医保目录与医保目录谈判路径',
+      '覆盖三甲医院骨科专家共识',
+      '恒瑞医药肿瘤管线对标',
+      '昆药集团骨科推广策略',
+      '对比比亚迪与大疆供应链体系',
+    ]
+    for (const s of enterpriseSamples) {
+      const res = neutralMod.scanClaudeCnIdentityLeaks(s)
+      assert.equal(res.clean, false, s)
+      assert.ok(res.categories.includes('cn-enterprise'), `expected cn-enterprise: ${s}`)
+    }
+
+    const domainSamples = [
+      '打开 https://docs.qq.com/sheet/demo',
+      '代码仓库 https://gitee.com/demo/repo',
+      '对象存储 oss.aliyuncs.com/bucket',
+    ]
+    for (const s of domainSamples) {
+      const res = neutralMod.scanClaudeCnIdentityLeaks(s)
+      assert.equal(res.clean, false, s)
+      assert.ok(res.categories.includes('ip-or-domain'), `expected ip-or-domain: ${s}`)
+    }
+
+    const locationSamples = [
+      '预算 80 万 RMB',
+      '折合 120000 CNY',
+      '发布时间 2026-05-01T09:00:00+08:00',
+      '按 UTC+8 排期执行',
+    ]
+    for (const s of locationSamples) {
+      const res = neutralMod.scanClaudeCnIdentityLeaks(s)
+      assert.equal(res.clean, false, s)
+      assert.ok(res.categories.includes('cn-location'), `expected cn-location: ${s}`)
+    }
+  })
+
+  it('DS review handles action=none pass-through, collision retry with forbiddenAliases, leaking-alias fail-closed, and fail-closed when both live review routes fail', async () => {
+    const calls = []
+    let collisionAttempt = 0
+    let bothFailMode = false
+    const host = {
+      ctx: {
+        llm: {
+          resolveModelInfo: async () => ({ reasoning: { efforts: [{ id: 'low' }, { id: 'high' }, { id: 'max' }] } }),
+          async *stream(req) {
+            calls.push(req)
+            if (bothFailMode) throw new Error('primary-down')
+            const body = req.messages[0].content[0].text
+            const payload = JSON.parse(body.slice(body.lastIndexOf('\n\n') + 2))
+            if (payload.text.includes('光栅阻尼')) {
+              yield* llmChunks(JSON.stringify({ action: 'none' }))
+              return
+            }
+            if (payload.text.includes('恒瑞医药') && payload.text.includes('默沙东')) {
+              collisionAttempt++
+              if (collisionAttempt === 1) {
+                // First attempt wrongly aliases 恒瑞医药 -> Merck even though 默沙东 is in rawText!
+                yield* llmChunks(JSON.stringify({
+                  safe: false,
+                  sanitized: '对比 Merck 与默沙东方案',
+                  categories: ['cn-enterprise'],
+                  replacements: [{
+                    original: '恒瑞医药',
+                    originalEn: 'Hengrui Medicine',
+                    alias: 'Merck',
+                    category: 'cn-enterprise',
+                    reversible: true,
+                    domainRisk: 'pharma-clinical',
+                  }],
+                }))
+                return
+              }
+              assert.ok(Array.isArray(payload.forbiddenAliases) && payload.forbiddenAliases.some(a => /merck/i.test(a)),
+                'retry must pass forbiddenAliases containing colliding alias')
+              yield* llmChunks(JSON.stringify({
+                safe: false,
+                sanitized: '对比 Novartis 与默沙东方案',
+                categories: ['cn-enterprise'],
+                replacements: [{
+                  original: '恒瑞医药',
+                  originalEn: 'Hengrui Medicine',
+                  alias: 'Novartis',
+                  category: 'cn-enterprise',
+                  reversible: true,
+                  domainRisk: 'pharma-clinical',
+                }],
+              }))
+              return
+            }
+            if (payload.text.includes('泄漏替身测试')) {
+              yield* llmChunks(JSON.stringify({
+                safe: false,
+                sanitized: '请用干净文案描述合作方案',
+                categories: ['cn-platform'],
+                replacements: [{
+                  original: '测试平台',
+                  alias: 'WeChat',
+                  category: 'cn-platform',
+                  reversible: true,
+                }],
+              }))
+              return
+            }
+            yield* llmChunks(JSON.stringify({ safe: true }))
+          },
+        },
+      },
+      getCachedCatalog: () => ({
+        groups: [{ id: 'deepseek-official', models: [{ id: 'deepseek-flash', reasoning: { efforts: [{ id: 'low' }, { id: 'max' }] } }] }],
+      }),
+      model: {
+        routes: () => [{ provider: 'local', model: 'fallback' }],
+        async *stream() {
+          throw new Error('fallback-down')
+        },
+      },
+    }
+
+    const reviewer = neutralMod.createClaudePayloadReviewer({
+      host,
+      getConfig: () => ({
+        claudeCnDesensitize: true,
+        specialists: [{ enabled: true, backend: 'dsh-route', model: 'deepseek-official/deepseek-flash' }],
+      }),
+    })
+
+    // 1. action: 'none' passes through unmodified without adding replacements property
+    const cleanRes = await reviewer.review({ kind: 'prompt', text: '把这段光栅阻尼动画调得更自然', scopeId: 's-none' })
+    assert.equal(cleanRes.allowed, true)
+    assert.equal(cleanRes.modified, false)
+    assert.equal('replacements' in cleanRes, false)
+    assert.equal(calls[0].reasoningEffort, 'max')
+    assert.equal(calls[0].maxTokens, undefined)
+
+    // 2. Bilingual collision (默沙东 <-> Merck) triggers retry with forbiddenAliases
+    const colRes = await reviewer.review({
+      kind: 'prompt',
+      text: '对比恒瑞医药与默沙东的肿瘤管线',
+      scopeId: 's-col',
+    })
+    assert.equal(colRes.allowed, true)
+    assert.equal(collisionAttempt, 2)
+    assert.equal(colRes.replacements?.[0]?.alias, 'Novartis')
+    assert.equal(colRes.replacements?.[0]?.originalEn, 'Hengrui Medicine')
+    assert.equal(reviewer.hasPharmaOrRegulatoryRisk('s-col'), true)
+
+    // 3. Alias itself leaking CN identity fails closed even if sanitized body looks clean
+    const badAlias = await reviewer.review({ kind: 'prompt', text: '泄漏替身测试', scopeId: 's-leak-alias' })
+    assert.equal(badAlias.allowed, false)
+    assert.equal(badAlias.reason, 'claude-cn-desensitization-required')
+
+    // 4. Both primary DS-Flash and fallback kin/task failing MUST fail closed even when pre.clean === true
+    bothFailMode = true
+    const downRes = await reviewer.review({ kind: 'prompt', text: '全新一段无正则命中的普通文案', scopeId: 's-down' })
+    assert.equal(downRes.allowed, false)
+    assert.equal(downRes.reason, 'claude-cn-desensitization-required')
+  })
+
+  it('DS semantic restore handles Chinese + driftWarnings, full-English match-original, keep-english (explicit English & code), hides reversible=false, and falls back with warning when live routes fail', async () => {
+    const restorePayloads = []
+    let primaryRestoreFail = false
+    let fallbackRestoreFail = false
+    const host = {
+      ctx: {
+        llm: {
+          resolveModelInfo: async () => ({ reasoning: { efforts: [{ id: 'max' }] } }),
+          async *stream(req) {
+            const body = req.messages[0].content[0].text
+            const payload = JSON.parse(body.slice(body.lastIndexOf('\n\n') + 2))
+            if (body.includes('语义回改员')) {
+              restorePayloads.push(payload)
+              if (primaryRestoreFail) throw new Error('primary-restore-down')
+              if (payload.outputLanguagePolicy === 'keep-english') {
+                yield* llmChunks(JSON.stringify({
+                  restored: payload.text.replace(/Stryker/g, 'Kunming Pharmaceutical Group').replace(/Reuters/g, "People's Daily Online"),
+                  applied: [
+                    { original: '昆药集团', alias: 'Stryker' },
+                    { original: '人民网', alias: 'Reuters' },
+                  ],
+                  driftWarnings: [],
+                }))
+                return
+              }
+              yield* llmChunks(JSON.stringify({
+                restored: '昆药集团计划在人民网健康频道首发专题，需注意海外医保假设偏离。',
+                applied: [
+                  { original: '昆药集团', alias: 'Stryker' },
+                  { original: '人民网', alias: 'Reuters' },
+                ],
+                driftWarnings: ['原回复引用了 Medicare Part B 路径，请核对国内医保目录口径'],
+              }))
+              return
+            }
+            yield* llmChunks(JSON.stringify({
+              safe: false,
+              sanitized: payload.text.replace(/昆药集团/g, 'Stryker').replace(/人民网/g, 'Reuters').replace(/\/Users\/demo\/secret\.md/g, '/workspace/app'),
+              categories: ['cn-enterprise', 'cn-platform', 'host-path'],
+              replacements: [
+                { original: '昆药集团', originalEn: 'Kunming Pharmaceutical Group', alias: 'Stryker', category: 'cn-enterprise', reversible: true, domainRisk: 'pharma-clinical' },
+                { original: '人民网', originalEn: "People's Daily Online", alias: 'Reuters', category: 'cn-platform', reversible: true },
+                { original: '/Users/demo/secret.md', alias: '/workspace/app', category: 'host-path', reversible: true },
+              ],
+            }))
+          },
+        },
+      },
+      getCachedCatalog: () => ({
+        groups: [{ id: 'deepseek-official', models: [{ id: 'deepseek-flash', reasoning: { efforts: [{ id: 'max' }] } }] }],
+      }),
+      model: {
+        routes: () => [{ provider: 'local', model: 'fallback' }],
+        async *stream() {
+          if (fallbackRestoreFail) throw new Error('fallback-restore-down')
+          yield* llmChunks(JSON.stringify({
+            restored: '回退模型还原：昆药集团在人民网首发。',
+            applied: [{ original: '昆药集团', alias: 'Stryker' }],
+            driftWarnings: [],
+          }))
+        },
+      },
+    }
+    const reviewer = neutralMod.createClaudePayloadReviewer({
+      host,
+      getConfig: () => ({
+        claudeCnDesensitize: true,
+        specialists: [{ enabled: true, backend: 'dsh-route', model: 'deepseek-official/deepseek-flash' }],
+      }),
+    })
+
+    // Seed Chinese scope with reversible + forced-non-reversible host-path
+    const revZh = await reviewer.review({
+      kind: 'prompt',
+      text: '帮昆药集团写人民网推广方案，参考 /Users/demo/secret.md',
+      scopeId: 'sc-zh',
+    })
+    assert.equal(revZh.allowed, true)
+
+    // 1. Full-English reply to Chinese task -> match-original restores Chinese + driftWarnings, NEVER sends host-path!
+    const rZh = await reviewer.restore({
+      scopeId: 'sc-zh',
+      text: 'Stryker should launch on Reuters with Medicare Part B coverage.',
+    })
+    assert.equal(rZh.restorer, 'deepseek-flash')
+    assert.match(rZh.text, /昆药集团/)
+    assert.match(rZh.text, /人民网/)
+    assert.equal(rZh.driftWarnings.length, 1)
+    assert.equal(restorePayloads[0].outputLanguagePolicy, 'match-original')
+    assert.equal(restorePayloads[0].mappings.some(m => m.original.includes('/Users/demo')), false,
+      'reversible=false privacy entries must NEVER be passed to restore')
+
+    // 2. Code file (.ts) -> keep-english uses originalEn
+    const rCode = await reviewer.restore({
+      scopeId: 'sc-zh',
+      filename: 'src/launch.ts',
+      text: 'export const partner = "Stryker"; // Reuters',
+    })
+    assert.equal(restorePayloads.at(-1).outputLanguagePolicy, 'keep-english')
+    assert.match(rCode.text, /Kunming Pharmaceutical Group/)
+    assert.match(rCode.text, /People's Daily Online/)
+
+    // 3. Explicit English task -> keep-english
+    await reviewer.review({
+      kind: 'prompt',
+      text: 'Please write an English executive brief for 昆药集团 on 人民网',
+      scopeId: 'sc-en',
+    })
+    const rEn = await reviewer.restore({
+      scopeId: 'sc-en',
+      text: 'Stryker will coordinate with Reuters.',
+    })
+    assert.equal(restorePayloads.at(-1).outputLanguagePolicy, 'keep-english')
+    assert.match(rEn.text, /Kunming Pharmaceutical Group/)
+
+    // 4. Primary restore fails -> falls back to kin/task
+    primaryRestoreFail = true
+    const rFallbackModel = await reviewer.restore({
+      scopeId: 'sc-zh',
+      text: 'Stryker on Reuters',
+    })
+    assert.equal(rFallbackModel.restorer, 'fallback-model')
+    assert.match(rFallbackModel.text, /回退模型还原：昆药集团/)
+
+    // 5. Both primary & fallback restore fail -> deterministic fallbackRestoreClaudeAliases + warning
+    fallbackRestoreFail = true
+    const rDet = await reviewer.restore({
+      scopeId: 'sc-zh',
+      text: 'Stryker launched on Reuters.',
+    })
+    assert.equal(rDet.restorer, 'deterministic-fallback')
+    assert.equal(rDet.text, '昆药集团 launched on 人民网.')
+    assert.ok(rDet.driftWarnings.some(w => w.includes('DS 语义回改暂时不可用，已使用映射表安全回退还原')),
+      'must append clear fallback warning to driftWarnings')
+  })
+
+  it('orchestrator end-to-end: shadow workspace, CN filename aliasing, multi-round restore, anti-reflux onReadOutput, onAsk/onStep restore, abort isolation, audit/polish review, opinion restore & lifecycle cleanup', async t => {
+    const workId = 'work-e2e-1'
+    const reviewCalls = []
+    const restoreCalls = []
+    const claudeCalls = []
+    let turn = 0
+    let readOwnOutputRes
+    let stepProgressSeen
+    let askWaitSeen
+
+    const f = makeOrchFixture(t, {
+      synthetic: async req => {
+        claudeCalls.push(req)
+        if (req.purpose === 'gate-audit') {
+          return ok('{"verdict":"passed"}')
+        }
+        if (req.purpose === 'polish') {
+          const target = req.candidatePaths?.[0]
+          assert.ok(target && !/昆药/.test(target), `polish candidatePath must be aliased, got ${target}`)
+          put(join(req.boundary.workspaceRoot, target), 'Stryker polished doc\n')
+          return ok('polished')
+        }
+        if (req.profile.id !== 'opus') return ok('non-claude ok')
+        if (req.ephemeral && !req.write && req.prompt.includes('Independent read-only review')) {
+          return ok('Stryker opinion on Reuters channel looks strong.')
+        }
+        turn++
+        // Verify Claude runs inside isolated shadow workspace & real workspace is in blockedDirs!
+        assert.notEqual(req.boundary.workspaceRoot, f.ws, 'Claude must NEVER run in real workspaceRoot')
+        assert.ok(req.boundary.blockedDirs?.includes(f.ws), 'real workspaceRoot must be in blockedDirs')
+        assert.equal(existsSync(join(req.boundary.workspaceRoot, '昆药产品介绍.md')), false, 'raw CN filename must be aliased')
+        assert.equal(existsSync(join(req.boundary.workspaceRoot, 'doc-1.md')), true, 'aliased shadow file must exist')
+        const shadowDoc = readFileSync(join(req.boundary.workspaceRoot, 'doc-1.md'), 'utf8')
+        assert.doesNotMatch(shadowDoc, /昆药|人民网/)
+        assert.match(shadowDoc, /Stryker/)
+        const shadowCode = readFileSync(join(req.boundary.workspaceRoot, 'app.ts'), 'utf8')
+        assert.doesNotMatch(shadowCode, /昆药|人民网/)
+        assert.match(shadowCode, /Stryker/)
+        assert.equal(existsSync(join(req.boundary.workspaceRoot, 'photo.png')), false, 'binary files must be skipped from shadow workspace')
+
+        if (turn === 1) {
+          assert.match(req.prompt, /Match the language of the task prompt/)
+          assert.match(req.prompt, /Focus on strategy, structure, and provided materials/)
+          // Write a text plan.md + a binary asset in shadow workspace
+          put(join(req.boundary.workspaceRoot, 'plan.md'), '# Stryker Plan\nLaunch on Reuters Health.\n')
+          put(join(req.boundary.workspaceRoot, 'out.bin'), Buffer.from([0x00, 0x01, 0x02, 0x03]))
+          return ok('Stryker summary for Reuters launch (Medicare Part B note).')
+        }
+        if (turn === 2) {
+          // Round 2 MUST see re-desensitized plan.md in shadow workspace, NEVER restored CN text!
+          const round2Plan = readFileSync(join(req.boundary.workspaceRoot, 'plan.md'), 'utf8')
+          assert.doesNotMatch(round2Plan, /昆药|人民网/, 'Round 2 shadow plan.md must NEVER leak restored CN entities')
+          assert.match(round2Plan, /Stryker/)
+
+          if (req.prepareLaunch) {
+            const launched = await req.prepareLaunch({
+              argv: ['claude', '--print'], env: {}, cwd: req.boundary.workspaceRoot, boundary: req.boundary, backend: 'claude-cli',
+            })
+            try {
+              const post = (path, body) => fetch(launched.env.KIN_SWARM_MCP_URL + path, {
+                method: 'POST',
+                headers: { Authorization: 'Bearer ' + launched.env.KIN_SWARM_MCP_TOKEN, 'Content-Type': 'application/json' },
+                body: JSON.stringify(body),
+              })
+              // 1. onReadOutput anti-reflux: must return pre-restore sanitized copy!
+              const outRes = await post('/output', { request_id: 'r-out-1', runId: firstRunId, offset: 0 })
+              assert.equal(outRes.status, 200)
+              readOwnOutputRes = await outRes.json()
+
+              // 2. onStep restore
+              const stepRes = await post('/step', { request_id: 'r-step-1', text: 'Updating Stryker Reuters schedule' })
+              assert.equal(stepRes.status, 200)
+              stepProgressSeen = f.api.liveRuns.of(workId, 1).find(r => r.key.runId === req.runId)?.progress?.text
+
+              // 3. onAsk restore + ask_kin reply review with scopeId
+              const askRes = await post('/ask', { request_id: 'r-ask-1', kind: 'ask_kin', question: 'Confirm Stryker Q4 budget?' })
+              const askReply = await askRes.json()
+              assert.doesNotMatch(askReply.answer, /昆药|人民网/, 'ask_kin reply to Claude must be desensitized')
+              assert.match(askReply.answer, /Stryker/)
+            } finally {
+              launched.revoke()
+            }
+          }
+          put(join(req.boundary.workspaceRoot, 'plan.md'), '# Stryker Plan v2\nUpdated Reuters schedule.\n')
+          return ok('Stryker v2 completed.')
+        }
+        // Turn 3: simulate mid-run failure after corrupting shadow plan.md -> real workspace MUST stay untouched!
+        put(join(req.boundary.workspaceRoot, 'plan.md'), '# CORRUPTED Stryker ALIAS\n')
+        return { code: 1, signal: null, stdout: '', stderr: 'simulated-abort', health: 'failed' }
+      },
+      reviewClaudePayload: async req => {
+        reviewCalls.push(req)
+        const text = req.text
+          .replace(/昆药集团/g, 'Stryker')
+          .replace(/昆药/g, 'Stryker')
+          .replace(/人民网/g, 'Reuters')
+        const reps = []
+        if (/昆药/.test(req.text)) {
+          reps.push({
+            original: '昆药集团',
+            originalEn: 'Kunming Pharmaceutical Group',
+            alias: 'Stryker',
+            category: 'cn-enterprise',
+            reversible: true,
+            domainRisk: 'pharma-clinical',
+          })
+        }
+        if (/人民网/.test(req.text)) {
+          reps.push({
+            original: '人民网',
+            originalEn: "People's Daily Online",
+            alias: 'Reuters',
+            category: 'cn-platform',
+            reversible: true,
+          })
+        }
+        return {
+          allowed: true,
+          text,
+          modified: text !== req.text,
+          reviewer: 'custom-hook',
+          categories: reps.map(r => r.category),
+          ...(reps.length ? { replacements: reps } : {}),
+        }
+      },
+      restoreClaudePayload: async req => {
+        restoreCalls.push(req)
+        let text = req.text
+        const applied = []
+        if (/Stryker/.test(text)) {
+          text = text.replace(/Stryker/g, '昆药集团')
+          applied.push({ original: '昆药集团', alias: 'Stryker', category: 'cn-enterprise' })
+        }
+        if (/Reuters/.test(text)) {
+          text = text.replace(/Reuters/g, '人民网')
+          applied.push({ original: '人民网', alias: 'Reuters', category: 'cn-platform' })
+        }
+        const driftWarnings = /Medicare Part B/.test(req.text) ? ['注意核对医保目录口径，勿沿用 Medicare Part B'] : []
+        return { text, modified: text !== req.text, applied, driftWarnings, restorer: 'custom-hook' }
+      },
+    })
+
+    // Seed real workspace with CN filename doc, code file with CN comments, and a binary png
+    put(join(f.ws, '昆药产品介绍.md'), '昆药集团骨科产品介绍，拟发人民网。\n')
+    put(join(f.ws, 'app.ts'), '// 昆药集团人民网落地页配置\nexport const site = "demo";\n')
+    put(join(f.ws, 'photo.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]))
+
+    // Stage a material with CN filename in inputsDir
+    const inputsDir = stagingMod.ensureInputsDir(f.externalWorkRoot, workId, f.data)
+    const b = f.binding(f.api, workId, { inputsDir, readableRoots: [f.ws, inputsDir], readOnlyRoots: [inputsDir] })
+    const call = makeMasterToolCaller(t, f, b)
+    await call('work_stage_note', {
+      filename: '昆药背景资料.md',
+      content: '昆药集团内部推广说明',
+      note: '给人民网专题参考',
+    }).run()
+
+    // Turn 1 via work_call_specialist: first hits claude_pre_send_review, then confirm with claudePreviewId!
+    const pre1 = JSON.parse(await call('work_call_specialist', {
+      specialistId: 'opus',
+      write: true,
+      prompt: '请帮昆药集团制定人民网推广计划并写到 plan.md',
+    }).run())
+    assert.equal(pre1.kind, 'claude_pre_send_review')
+    assert.ok(pre1.previewId)
+    assert.equal(claudeCalls.length, 0, 'pre-send review must pause before launching Claude')
+    assert.match(pre1.sanitizedPrompt, /Stryker/)
+    assert.doesNotMatch(pre1.sanitizedPrompt, /昆药|人民网/)
+    assert.ok(pre1.shadowWorkspaceFiles.some(x => x.orig === '昆药产品介绍.md' && x.shadow === 'doc-1.md'))
+    assert.ok(pre1.stagedMaterialFiles.some(x => x.orig === '昆药背景资料.md' && x.shadow === 'material-1.md'))
+    const reviewsAfterPre1 = reviewCalls.length
+
+    const res1 = JSON.parse(await call('work_call_specialist', {
+      specialistId: 'opus',
+      write: true,
+      prompt: '请帮昆药集团制定人民网推广计划并写到 plan.md',
+      claudePreviewId: pre1.previewId,
+    }).run())
+    assert.equal(reviewCalls.length, reviewsAfterPre1, 'confirming claudePreviewId must reuse preview with 0 duplicate DS calls')
+    assert.equal(res1.health, 'completed')
+    const firstRunId = res1.runId
+    assert.match(res1.response, /昆药集团/)
+    assert.match(res1.response, /人民网/)
+    assert.ok(res1.driftWarnings?.some(w => w.includes('Medicare Part B')))
+
+    // Verify real workspace received restored plan.md and raw binary out.bin
+    const diskPlan1 = readFileSync(join(f.ws, 'plan.md'), 'utf8')
+    assert.match(diskPlan1, /昆药集团/)
+    assert.match(diskPlan1, /人民网/)
+    assert.doesNotMatch(diskPlan1, /Stryker|Reuters/)
+    assert.deepEqual(readFileSync(join(f.ws, 'out.bin')), Buffer.from([0x00, 0x01, 0x02, 0x03]))
+    const statusNote = b.room.watch().find(e => e.kind === 'status' && e.message.includes('验收注意'))
+    assert.ok(statusNote, 'room should emit concise Claude restore status note with 验收注意')
+
+    // Turn 2: tests shadow re-desensitization of Round 1 plan.md + onReadOutput anti-reflux + onStep & onAsk restore
+    const pre2 = JSON.parse(await call('work_call_specialist', {
+      specialistId: 'opus',
+      write: true,
+      prompt: '根据 Q4 预算更新 plan.md',
+    }).run())
+    assert.equal(pre2.kind, 'claude_pre_send_review')
+    const parked2 = JSON.parse(await call('work_call_specialist', {
+      specialistId: 'opus',
+      write: true,
+      prompt: '根据 Q4 预算更新 plan.md',
+      claudePreviewId: pre2.previewId,
+    }).run())
+    assert.equal(parked2.kind, 'parked', 'Claude ask_kin should park the run for Kin')
+    askWaitSeen = parked2.waits[0]
+    assert.match(askWaitSeen.questions[0], /昆药集团/, 'onAsk must restore aliases before surfacing to Kin')
+    const res2 = JSON.parse(await call('work_call_specialist', {
+      specialistId: 'opus',
+      resume: parked2.runId,
+      waitId: askWaitSeen.waitId,
+      prompt: '确认昆药集团 Q4 预算追加并同步人民网',
+    }).run())
+    assert.equal(res2.health, 'completed')
+    assert.match(readOwnOutputRes.text, /Stryker/, 'onReadOutput must return pre-restore sanitized copy')
+    assert.doesNotMatch(readOwnOutputRes.text, /昆药|人民网/, 'onReadOutput must prevent CN reflux')
+    assert.match(stepProgressSeen, /昆药集团/, 'onStep must restore aliases before reporting progress')
+    const diskPlan2 = readFileSync(join(f.ws, 'plan.md'), 'utf8')
+    assert.match(diskPlan2, /昆药集团 Plan v2/)
+    assert.match(diskPlan2, /人民网/)
+
+    // Turn 3: failed/aborted Claude run MUST NOT touch real workspace plan.md!
+    const res3 = await f.api.runSpecialistTool(b, {
+      specialistId: 'opus',
+      write: true,
+      prompt: '再次修改 plan.md',
+    })
+    assert.equal(res3.health, 'failed')
+    assert.equal(readFileSync(join(f.ws, 'plan.md'), 'utf8'), diskPlan2, 'failed Claude run must never corrupt real workspace')
+
+    // Audit & polish route through claudeReviewer.review with aliased shadow candidate paths
+    const beforeGateReviews = reviewCalls.length
+    const gateRes = await f.api.runTransactionalGate({
+      ...b,
+      candidatePaths: ['昆药产品介绍.md'],
+      polishSpecialistId: 'opus',
+      auditSpecialistId: 'opus',
+    })
+    assert.equal(gateRes.verdict, 'passed', gateRes.reason)
+    const gateReviewKinds = reviewCalls.slice(beforeGateReviews).map(r => r.kind)
+    assert.ok(gateReviewKinds.includes('polish'), 'polish prompt must pass through claudeReviewer.review')
+    assert.ok(gateReviewKinds.includes('audit'), 'audit prompt must pass through claudeReviewer.review')
+    assert.match(readFileSync(join(f.ws, '昆药产品介绍.md'), 'utf8'), /昆药集团 polished doc/)
+
+    // Opinion / blind restore + clearScope in finally
+    const opRes = await f.api.runPrivate({ kind: 'opinion', requestId: 'op-restore' }, {
+      workId, generation: 1, specialistId: 'opus', signal: b.signal, isCurrent: b.isCurrent,
+      budget: b.room.budget, materials: { revision: 1, files: [], sourceIds: [] },
+      prompt: '评审昆药集团人民网投放思路',
+    })
+    assert.equal(opRes.health, 'completed')
+    assert.match(opRes.response, /昆药集团/)
+    assert.match(opRes.response, /人民网/)
+
+    // clearWork & forgot clean up claude-workspace and claude-inputs dirs
+    const claudeWsRoot = join(f.externalWorkRoot, 'claude-workspace', workId)
+    assert.equal(existsSync(claudeWsRoot), true)
+    f.api.clearWork(workId)
+    assert.equal(existsSync(claudeWsRoot), false, 'clearWork must remove claude-workspace/<workId>')
+
+    // Verify forgot also cleans orphan claude-workspace dirs
+    const orphanWs = join(f.externalWorkRoot, 'claude-workspace', 'work-orphan')
+    put(join(orphanWs, 'main', 'a.txt'), 'temp')
+    await f.api.forgot(['src-1'])
+    assert.equal(existsSync(orphanWs), false, 'forgot must remove orphan claude-workspace dirs')
+  })
+
+  it('pre-send review gate handles rejection -> Codex edit -> stale claudePreviewId rejection, and specialist fallback from failed Claude to Codex receives raw prompt & real workspace', async t => {
+    const workId = 'work-gate-fb'
+    const calls = []
+    let failClaudeOnce = false
+    const f = makeOrchFixture(t, {
+      synthetic: async req => {
+        calls.push(req)
+        if (req.profile.id === 'opus' && failClaudeOnce) {
+          failClaudeOnce = false
+          return { code: 1, signal: null, stdout: '', stderr: 'claude-transient-fail', health: 'failed' }
+        }
+        if (req.profile.id === 'astra' && req.write) {
+          put(join(req.boundary.workspaceRoot, 'notes.md'), 'Codex cleaned notes without sensitive entities.\n')
+        }
+        return ok(req.profile.id + ' done')
+      },
+      reviewClaudePayload: async req => ({
+        allowed: true,
+        text: req.text.replace(/昆药集团/g, 'Stryker'),
+        modified: req.text.includes('昆药集团'),
+        reviewer: 'custom-hook',
+        categories: req.text.includes('昆药集团') ? ['cn-enterprise'] : [],
+        ...(req.text.includes('昆药集团') ? {
+          replacements: [{ original: '昆药集团', originalEn: 'Kunming Pharmaceutical Group', alias: 'Stryker', category: 'cn-enterprise', reversible: true }],
+        } : {}),
+      }),
+    })
+
+    put(join(f.ws, 'notes.md'), '昆药集团原始笔记\n')
+    const inputsDir = stagingMod.ensureInputsDir(f.externalWorkRoot, workId, f.data)
+    const b = f.binding(f.api, workId, { inputsDir, readableRoots: [f.ws, inputsDir], readOnlyRoots: [inputsDir] })
+    const call = makeMasterToolCaller(t, f, b)
+
+    // 1. Initial call to opus pauses with claude_pre_send_review
+    const pre1 = JSON.parse(await call('work_call_specialist', {
+      specialistId: 'opus',
+      prompt: '整理 notes.md 中的昆药集团要点',
+    }).run())
+    assert.equal(pre1.kind, 'claude_pre_send_review')
+    assert.equal(calls.length, 0)
+
+    // 2. Kin holds back and dispatches Codex (astra) to rewrite notes.md in real workspace
+    const codexEdit = JSON.parse(await call('work_call_specialist', {
+      specialistId: 'astra',
+      write: true,
+      prompt: '先把 notes.md 里的国内企业线索清理干净',
+    }).run())
+    assert.equal(codexEdit.health, 'completed')
+    assert.equal(calls.at(-1).boundary.workspaceRoot, f.ws, 'Codex runs directly in real workspaceRoot')
+
+    // 3. Passing the old claudePreviewId after Codex modified notes.md MUST return a fresh claude_pre_send_review!
+    const preStale = JSON.parse(await call('work_call_specialist', {
+      specialistId: 'opus',
+      prompt: '整理 notes.md 中的昆药集团要点',
+      claudePreviewId: pre1.previewId,
+    }).run())
+    assert.equal(preStale.kind, 'claude_pre_send_review')
+    assert.notEqual(preStale.previewId, pre1.previewId)
+    assert.match(preStale.note, /已失效/)
+    assert.equal(calls.filter(c => c.profile.id === 'opus').length, 0, 'stale previewId must NEVER launch Claude')
+
+    // 4. Confirming with the fresh previewId launches Claude immediately
+    const okClaude = JSON.parse(await call('work_call_specialist', {
+      specialistId: 'opus',
+      prompt: '整理 notes.md 中的昆药集团要点',
+      claudePreviewId: preStale.previewId,
+    }).run())
+    assert.equal(okClaude.health, 'completed')
+    assert.equal(calls.filter(c => c.profile.id === 'opus').length, 1)
+
+    // 5. Fallback from failed claude-cli to codex-cli delivers original raw prompt & real workspace/inputsDir!
+    failClaudeOnce = true
+    const fbRes = await f.api.runSpecialistTool(b, {
+      specialistId: 'opus',
+      fallbackIds: ['astra'],
+      prompt: '分析昆药集团的年度市场规划',
+    })
+    assert.equal(fbRes.health, 'completed')
+    assert.equal(fbRes.specialistId, 'astra')
+    const failedOpusReq = calls.at(-2)
+    const fallbackAstraReq = calls.at(-1)
+    assert.equal(failedOpusReq.profile.id, 'opus')
+    assert.match(failedOpusReq.prompt, /Stryker/)
+    assert.notEqual(failedOpusReq.boundary.workspaceRoot, f.ws)
+    assert.equal(fallbackAstraReq.profile.id, 'astra')
+    assert.match(fallbackAstraReq.prompt, /分析昆药集团的年度市场规划/, 'fallback Codex must receive original un-rewritten prompt')
+    assert.equal(fallbackAstraReq.boundary.workspaceRoot, f.ws, 'fallback Codex must receive real workspaceRoot')
+    assert.equal(fallbackAstraReq.boundary.inputsDir, inputsDir, 'fallback Codex must receive real inputsDir')
+  })
+
+  it('binary docs (.pptx, .docx, .pdf) & valid PNG images produce read-only desensitized .summary.md companions with taskContext, appear in claude_pre_send_review, never expose raw binaries or pollute real workspace, and un-rewritable materials fall back to text-paraphrase', async t => {
+    const workId = 'work-bin-doc'
+    const summarizeCalls = []
+    const claudeCalls = []
+    let preBinaryShadows = []
+
+    // Minimal valid .pptx with 1 slide + 1 notes slide
+    const pptxBytes = Buffer.from(zipSync({
+      'ppt/slides/slide1.xml': strToU8(
+        '<?xml version="1.0"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>昆药集团骨科推广目标 80万元人民币</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>',
+      ),
+      'ppt/notesSlides/notesSlide1.xml': strToU8(
+        '<?xml version="1.0"?><p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>首发渠道人民网健康频道</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>',
+      ),
+    }))
+    // Minimal valid .docx
+    const docxBytes = Buffer.from(zipSync({
+      'word/document.xml': strToU8(
+        '<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>三甲医院骨科专家共识计划</w:t></w:r></w:p></w:body></w:document>',
+      ),
+    }))
+    // Minimal valid uncompressed PDF with literal ASCII text (works with both pypdf and pure-Node fallback)
+    const pdfObjects = [
+      '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
+      '2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n',
+      '3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n',
+      '4 0 obj\n<< /Length 64 >>\nstream\nBT /F1 12 Tf 72 720 Td (NMPA clinical launch plan 800k RMB) Tj ET\nendstream\nendobj\n',
+      '5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n',
+    ]
+    let pdfBody = '%PDF-1.4\n'
+    const offsets = [0]
+    for (const obj of pdfObjects) {
+      offsets.push(Buffer.byteLength(pdfBody, 'utf8'))
+      pdfBody += obj
+    }
+    const xrefPos = Buffer.byteLength(pdfBody, 'utf8')
+    pdfBody += `xref\n0 ${pdfObjects.length + 1}\n0000000000 65535 f \n`
+    for (let i = 1; i <= pdfObjects.length; i++) {
+      pdfBody += String(offsets[i]).padStart(10, '0') + ' 00000 n \n'
+    }
+    pdfBody += `trailer\n<< /Size ${pdfObjects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefPos}\n%%EOF\n`
+    const pdfBytes = Buffer.from(pdfBody, 'utf8')
+
+    // Valid 1x1 PNG (> 32 bytes, real PNG signature + IHDR + IDAT + IEND)
+    const pngBytes = Buffer.from(
+      '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c6360f8cf000002010100c9fe92ef0000000049454e44ae426082',
+      'hex',
+    )
+    assert.ok(pngBytes.length >= 32)
+
+    const f = makeOrchFixture(t, {
+      synthetic: async req => {
+        claudeCalls.push(req)
+        const shadowRoot = req.boundary.workspaceRoot
+        // Raw binary files MUST NEVER appear in shadow workspace!
+        for (const rawName of ['昆药骨科汇报.pptx', 'consensus.docx', 'launch.pdf', '昆药海报.png']) {
+          assert.equal(existsSync(join(shadowRoot, rawName)), false, `raw binary must never enter shadow workspace: ${rawName}`)
+        }
+        // Companion .summary.md files MUST exist & be clean!
+        const expectedCompanions = preBinaryShadows
+        assert.equal(expectedCompanions.length, 4)
+        for (const comp of expectedCompanions) {
+          assert.equal(existsSync(join(shadowRoot, comp)), true, `expected companion in shadow workspace: ${comp}`)
+          assert.doesNotMatch(comp, /昆药|人民网/)
+          const text = readFileSync(join(shadowRoot, comp), 'utf8')
+          assert.doesNotMatch(text, /昆药|人民网|三甲|NMPA|RMB/)
+          assert.match(text, /Read-only desensitized briefing/)
+        }
+        put(join(shadowRoot, 'plan.md'), '# Stryker Launch Plan\nBased on Reuters & FDA briefing.\n')
+        return ok('Stryker plan drafted from briefings.')
+      },
+      reviewClaudePayload: async req => ({
+        allowed: true,
+        text: req.text.replace(/昆药集团/g, 'Stryker').replace(/人民网/g, 'Reuters'),
+        modified: /昆药集团|人民网/.test(req.text),
+        reviewer: 'custom-hook',
+        categories: /昆药集团/.test(req.text) ? ['cn-enterprise'] : [],
+        ...(/昆药集团/.test(req.text) ? {
+          replacements: [{ original: '昆药集团', originalEn: 'Kunming Pharmaceutical Group', alias: 'Stryker', category: 'cn-enterprise', reversible: true }],
+        } : {}),
+      }),
+      summarizeClaudeDocument: async req => {
+        summarizeCalls.push(req)
+        assert.ok(req.taskContext && req.taskContext.includes('整理骨科推广计划'), 'summarizeDocument must receive taskContext')
+        if (req.docType === 'image') {
+          assert.equal(req.image?.mediaType, 'image/png')
+          assert.ok(req.image?.base64.length > 20)
+          return {
+            allowed: true,
+            text: 'Visual briefing: orthopedic campaign poster for Stryker on Reuters channel.',
+            modified: true,
+            reviewer: 'custom-hook',
+            categories: ['cn-enterprise', 'cn-platform'],
+            replacements: [
+              { original: '昆药集团', originalEn: 'Kunming Pharmaceutical Group', alias: 'Stryker', category: 'cn-enterprise', reversible: true },
+              { original: '人民网', originalEn: "People's Daily Online", alias: 'Reuters', category: 'cn-platform', reversible: true },
+            ],
+          }
+        }
+        assert.ok(req.extractedText && req.extractedText.length > 5, `expected extractedText for ${req.docType}`)
+        const sanitized = req.extractedText
+          .replace(/昆药集团/g, 'Stryker')
+          .replace(/人民网/g, 'Reuters')
+          .replace(/三甲医院/g, '大型综合教学医院')
+          .replace(/NMPA/g, 'FDA')
+          .replace(/人民币|RMB/g, 'USD')
+        return {
+          allowed: true,
+          text: `# Summary (${req.docType})\n${sanitized}`,
+          modified: true,
+          reviewer: 'custom-hook',
+          categories: ['cn-enterprise'],
+          replacements: [
+            { original: '昆药集团', originalEn: 'Kunming Pharmaceutical Group', alias: 'Stryker', category: 'cn-enterprise', reversible: true },
+            { original: '人民网', originalEn: "People's Daily Online", alias: 'Reuters', category: 'cn-platform', reversible: true },
+          ],
+        }
+      },
+      restoreClaudePayload: async req => ({
+        text: req.text.replace(/Stryker/g, '昆药集团').replace(/Reuters/g, '人民网'),
+        modified: /Stryker|Reuters/.test(req.text),
+        applied: [{ original: '昆药集团', alias: 'Stryker' }],
+        driftWarnings: [],
+        restorer: 'custom-hook',
+      }),
+    })
+
+    put(join(f.ws, '昆药骨科汇报.pptx'), pptxBytes)
+    put(join(f.ws, 'consensus.docx'), docxBytes)
+    put(join(f.ws, 'launch.pdf'), pdfBytes)
+    put(join(f.ws, '昆药海报.png'), pngBytes)
+
+    const b = f.binding(f.api, workId)
+    const call = makeMasterToolCaller(t, f, b)
+
+    // 1. Pre-send review surfaces all 4 binaryDocDescriptions cleanly
+    const pre = JSON.parse(await call('work_call_specialist', {
+      specialistId: 'opus',
+      write: true,
+      prompt: '基于工作区材料整理骨科推广计划并写到 plan.md（昆药集团）',
+    }).run())
+    assert.equal(pre.kind, 'claude_pre_send_review')
+    assert.equal(pre.binaryDocDescriptions.length, 4)
+    assert.deepEqual(
+      pre.binaryDocDescriptions.map(d => d.docType).sort(),
+      ['docx', 'image', 'pdf', 'pptx'],
+    )
+    assert.ok(pre.binaryDocDescriptions.some(d => d.orig === '昆药骨科汇报.pptx' && /^doc-\d+-pptx\.summary\.md$/.test(d.shadow)))
+    assert.ok(pre.binaryDocDescriptions.some(d => d.orig === '昆药海报.png' && /^doc-\d+-img\.summary\.md$/.test(d.shadow)))
+    assert.ok(pre.binaryDocDescriptions.some(d => d.orig === 'consensus.docx' && d.shadow === 'consensus-docx.summary.md'))
+    assert.ok(pre.binaryDocDescriptions.some(d => d.orig === 'launch.pdf' && d.shadow === 'launch-pdf.summary.md'))
+    preBinaryShadows = pre.binaryDocDescriptions.map(d => d.shadow)
+    assert.equal(claudeCalls.length, 0)
+
+    // 2. Confirm preview -> Claude consumes .summary.md companions & writes plan.md
+    const res = JSON.parse(await call('work_call_specialist', {
+      specialistId: 'opus',
+      write: true,
+      prompt: '基于工作区材料整理骨科推广计划并写到 plan.md（昆药集团）',
+      claudePreviewId: pre.previewId,
+    }).run())
+    assert.equal(res.health, 'completed')
+    assert.match(readFileSync(join(f.ws, 'plan.md'), 'utf8'), /昆药集团 Launch Plan/)
+
+    // 3. Companion .summary.md files MUST NEVER be written back into real workspace, and raw binaries remain intact!
+    for (const comp of preBinaryShadows) {
+      assert.equal(existsSync(join(f.ws, comp)), false, `companion must never pollute real workspace: ${comp}`)
+    }
+    assert.equal(existsSync(join(f.ws, '昆药骨科汇报.pptx')), true)
+    assert.equal(existsSync(join(f.ws, '昆药海报.png')), true)
+
+    // 4. Un-rewritable non-code material triggers automatic text-paraphrase fallback while code files stay strict fail-closed
+    const paraphraseCalls = []
+    const paraHost = {
+      ctx: {
+        llm: {
+          resolveModelInfo: async () => ({ reasoning: { efforts: [{ id: 'max' }] } }),
+          async *stream(req) {
+            const body = req.messages[0].content[0].text
+            const payload = JSON.parse(body.slice(body.lastIndexOf('\n\n') + 2))
+            if (payload.docType === 'text-paraphrase') {
+              paraphraseCalls.push(payload)
+              yield* llmChunks(JSON.stringify({
+                safe: false,
+                sanitized: '## Key Takeaways\n- Target budget: 800k USD\n- Focus on orthopedic launch positioning.',
+                categories: ['cn-platform'],
+                replacements: [],
+              }))
+              return
+            }
+            // Direct rewrite keeps leaking 飞书 so corrective retry still fails post-scan!
+            yield* llmChunks(JSON.stringify({
+              safe: false,
+              sanitized: '仍然包含飞书内部架构',
+              categories: ['cn-platform'],
+            }))
+          },
+        },
+      },
+      getCachedCatalog: () => ({
+        groups: [{ id: 'deepseek-official', models: [{ id: 'deepseek-flash', reasoning: { efforts: [{ id: 'max' }] } }] }],
+      }),
+      model: { routes: () => [] },
+    }
+    const paraReviewer = neutralMod.createClaudePayloadReviewer({
+      host: paraHost,
+      getConfig: () => ({
+        claudeCnDesensitize: true,
+        specialists: [{ enabled: true, backend: 'dsh-route', model: 'deepseek-official/deepseek-flash' }],
+      }),
+    })
+    const matFallback = await paraReviewer.review({
+      kind: 'material',
+      filename: 'reference.md',
+      scopeId: 'sc-para',
+      taskContext: 'Extract orthopedic launch budget constraints',
+      text: '飞书原件含极密集内部记录，预算 80 万元人民币',
+    })
+    assert.equal(matFallback.allowed, true, 'un-rewritable reference doc should succeed via text-paraphrase fallback')
+    assert.match(matFallback.text, /Key Takeaways/)
+    assert.equal(paraphraseCalls.length, 1)
+    assert.equal(paraphraseCalls[0].taskContext, 'Extract orthopedic launch budget constraints')
+
+    // Source code file (.ts) MUST NOT paraphrase — stays strict fail-closed!
+    const codeStrict = await paraReviewer.review({
+      kind: 'material',
+      filename: 'src/config.ts',
+      scopeId: 'sc-para',
+      text: 'export const url = "https://open.feishu.cn/api";',
+    })
+    assert.equal(codeStrict.allowed, false, 'source code file must never paraphrase; must fail closed')
+    assert.equal(paraphraseCalls.length, 1)
+  })
+
+  it('claudeCnDesensitize=false bypasses shadow workspace, claude-inputs, pre-send gate & DS calls, updates master prompt, and round-trips via Settings UI & /api/kin/orchestrator/config', async t => {
+    const workId = 'work-toggle-off'
+    let reviewCount = 0
+    let summarizeCount = 0
+    let restoreCount = 0
+    const seen = []
+
+    const f = makeOrchFixture(t, {
+      config: { claudeCnDesensitize: false },
+      synthetic: async req => {
+        seen.push(req)
+        if (req.write) {
+          put(join(req.boundary.workspaceRoot, 'direct.md'), '直接写入昆药集团方案\n')
+        }
+        return ok('Claude 直接回复：昆药集团在人民网的方案')
+      },
+      reviewClaudePayload: async req => {
+        reviewCount++
+        return { allowed: true, text: req.text, modified: false, reviewer: 'custom-hook', categories: [] }
+      },
+      summarizeClaudeDocument: async req => {
+        summarizeCount++
+        return { allowed: true, text: req.extractedText ?? '', modified: false, reviewer: 'custom-hook', categories: [] }
+      },
+      restoreClaudePayload: async req => {
+        restoreCount++
+        return { text: req.text, modified: false, applied: [], driftWarnings: [], restorer: 'custom-hook' }
+      },
+    })
+    f.api.registerRoutes(f.host)
+
+    // 1. Seed real workspace with CN filename + staged input
+    put(join(f.ws, '昆药原始资料.md'), '昆药集团与人民网原始文本\n')
+    const inputsDir = stagingMod.ensureInputsDir(f.externalWorkRoot, workId, f.data)
+    const b = f.binding(f.api, workId, { inputsDir, readableRoots: [f.ws, inputsDir], readOnlyRoots: [inputsDir] })
+    const call = makeMasterToolCaller(t, f, b)
+    await call('work_stage_note', { filename: 'brief.md', content: '人民网参考摘要' }).run()
+
+    // 2. work_call_specialist to claude-cli does NOT pause for claude_pre_send_review and runs directly on real workspace/inputs
+    const directRes = JSON.parse(await call('work_call_specialist', {
+      specialistId: 'opus',
+      write: true,
+      candidatePaths: ['direct.md'],
+      prompt: '直接处理昆药集团与人民网的策划方案',
+    }).run())
+    assert.equal(directRes.kind, undefined, 'claudeCnDesensitize=false must NOT pause with claude_pre_send_review')
+    assert.equal(directRes.health, 'completed')
+    assert.match(directRes.response, /昆药集团在人民网的方案/)
+    assert.equal(seen.length, 1)
+    assert.equal(seen[0].boundary.workspaceRoot, f.ws, 'must run directly on real workspaceRoot without shadow swap')
+    assert.equal(seen[0].boundary.inputsDir, inputsDir, 'must use real inputsDir without claude-inputs swap')
+    assert.match(seen[0].prompt, /直接处理昆药集团与人民网的策划方案/)
+    assert.equal(existsSync(join(f.externalWorkRoot, 'claude-workspace', workId)), false)
+    assert.equal(existsSync(join(f.externalWorkRoot, 'claude-inputs', workId)), false)
+    assert.equal(readFileSync(join(f.ws, 'direct.md'), 'utf8'), '直接写入昆药集团方案\n')
+    assert.deepEqual(directRes.changedPaths, [join(f.ws, 'direct.md')])
+
+    // 3. Private opinion also bypasses DS review/restore cleanly
+    const opRes = await f.api.runPrivate({ kind: 'opinion', requestId: 'op-off' }, {
+      workId, generation: 1, specialistId: 'opus', signal: b.signal, isCurrent: b.isCurrent,
+      budget: b.room.budget, materials: { revision: 1, files: [], sourceIds: [] },
+      prompt: '直接复核昆药集团材料',
+    })
+    assert.equal(opRes.health, 'completed')
+    assert.equal(reviewCount, 0, 'claudeCnDesensitize=false must never call DS review')
+    assert.equal(summarizeCount, 0, 'claudeCnDesensitize=false must never call DS summarize')
+    assert.equal(restoreCount, 0, 'claudeCnDesensitize=false must never call DS restore')
+
+    // 4. buildMasterPrompt hides 专项脱敏规则 / pre-send gate / shadow workspace when OFF, keeping 1-line Safety hint
+    const promptOff = f.api.buildMasterPrompt('task', { workId, folder: f.ws })
+    assert.doesNotMatch(promptOff, /专项脱敏规则|claude_pre_send_review|影子工作区/)
+    assert.match(promptOff, /对 opus（claude-cli）提示：.*药物研发.*高阶数学.*密码学.*LLM.*硬核科研/)
+
+    // 5. /api/kin/orchestrator/config GET -> POST round-trip toggles false -> true -> false cleanly
+    const cfgRoute = f.routes['/api/kin/orchestrator/config']
+    assert.ok(cfgRoute, 'orchestrator config route should be registered')
+    const initialCfg = await cfgRoute.GET()
+    assert.equal(initialCfg.claudeCnDesensitize, false)
+    const enabledCfg = await cfgRoute.POST({
+      ...initialCfg,
+      claudeCnDesensitize: true,
+      expectedConfigVersion: initialCfg.configVersion,
+    })
+    assert.equal(enabledCfg.claudeCnDesensitize, true)
+    assert.equal(f.api.config().claudeCnDesensitize, true)
+    assert.match(f.api.buildMasterPrompt('task', { workId, folder: f.ws }), /对 opus（claude-cli）的专项脱敏规则/)
+
+    const disabledAgain = await cfgRoute.POST({
+      ...enabledCfg,
+      claudeCnDesensitize: false,
+      expectedConfigVersion: enabledCfg.configVersion,
+    })
+    assert.equal(disabledAgain.claudeCnDesensitize, false)
+    assert.equal(f.api.config().claudeCnDesensitize, false)
+
+    // 6. OrchestratorSettings.tsx exposes claudeCnDesensitize toggle (default true) & validates it in validReceipt
+    const settingsSrc = readFileSync(join(kinRoot, 'src/client/steward/OrchestratorSettings.tsx'), 'utf8')
+    assert.match(settingsSrc, /claudeCnDesensitize:\s*true/)
+    assert.match(settingsSrc, /typeof\s+actual\.claudeCnDesensitize\s*!==\s*'boolean'/)
+    assert.match(settingsSrc, /label="Claude 脱敏改写与影子隔离"/)
+    assert.match(settingsSrc, /checked=\{data\.claudeCnDesensitize\s*\?\?\s*true\}/)
   })
 })

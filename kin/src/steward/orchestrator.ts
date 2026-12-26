@@ -5,16 +5,33 @@ import { ShadowCheckpoints } from './checkpoints.js'
 import { BlindRound } from './blind.js'
 import { RunPool, type Running, newChain, maxNeedLoops, type Chain } from './live-runs.js'
 import { SwarmMcpServer, swarmMcpScriptPath } from './mcp-server.js'
-import { createOutputStore, projectOutputPrefix } from './outputs.js'
+import { createOutputStore, OUTPUT_PAGE_CODE_POINTS, projectOutputPrefix } from './outputs.js'
 import { freezeMaterials, stageRunInputs, removeManagedInputsDir, type StageContext, type ManagedInputsDir } from './host-staging.js'
 import {
   createClaudePayloadReviewer,
+  formatClaudeRestoreNote,
   scanClaudeCnIdentityLeaks,
+  type ClaudeAppliedRestoration,
+  type ClaudeEntityReplacement,
+  type ClaudeRestoreHook,
+  type ClaudeRestoreOutcome,
+  type ClaudeRestoreRequest,
   type ClaudeReviewHook,
   type ClaudeReviewOutcome,
   type ClaudeReviewRequest,
+  type ClaudeSummarizeDocumentHook,
+  type ClaudeSummarizeDocumentRequest,
 } from './claude-neutral.js'
-export type { ClaudeReviewHook, ClaudeReviewOutcome, ClaudeReviewRequest }
+export type {
+  ClaudeRestoreHook,
+  ClaudeRestoreOutcome,
+  ClaudeRestoreRequest,
+  ClaudeReviewHook,
+  ClaudeReviewOutcome,
+  ClaudeReviewRequest,
+  ClaudeSummarizeDocumentHook,
+  ClaudeSummarizeDocumentRequest,
+}
 import type { AttachResult, DeliveryEvent, OwnerQuestion, PrivateDispatch, QuotaResponse, SeatState, SpecialistQuota } from './swarm-contracts.js'
 import { createQuotaTracker, formatQuotaForKin, parseAgyUsageJson, quotaBandKey, type QuotaProbes } from './quota.js'
 import { approvalMode } from './orchestrator-config.js'
@@ -22,7 +39,7 @@ import { writeCommitBackups, cleanupCommitBackups, directJournal } from './workt
 import { createHash, randomUUID } from 'node:crypto'
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { basename, dirname, join, relative, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-system-prompt'
@@ -43,7 +60,27 @@ import { applySwarmPermission, autoRetryEligible, BackendSlots, cliDiagnostic, c
   runSpecialist, withToolsService, workExecCommand, type BackendServices, type ProcessResult, type Health, type Sandbox, type SpecialistRequest } from './backends.js'
 import { EphemeralSwarmRunner, type EphemeralRequest } from './ephemeral-runner.js'
 import { executionSnapshot, type ExecutionSnapshot, internalId, newMasterRouteSnapshot, OrchestratorConfig, parseOrchestratorConfigForLoad, type ApprovalMode, type KinApprovalPolicy, type Backend, type SpecialistProfile, type MasterRouteSnapshot } from './orchestrator-config.js'
-import { claudeInputsDirFor, hostFindFiles, hostReadFile, inputsDirFor, isHostSecretPath, removeClaudeInputsDir, stageHostFile, stageNoteFile, syncClaudeInputsDir, type StagedManifestEntry } from './host-staging.js'
+import {
+  claudeInputsDirFor,
+  collectClaudeWorkspaceChanges,
+  hostFindFiles,
+  hostReadFile,
+  inputsDirFor,
+  isHostSecretPath,
+  readInputsManifest,
+  removeClaudeInputsDir,
+  removeClaudeWorkspaceDir,
+  stageHostFile,
+  stageNoteFile,
+  syncClaudeInputsDir,
+  syncClaudeWorkspaceDir,
+  type ClaudeBinaryDescription,
+  type ClaudeBinarySummarizer,
+  type ClaudeWorkspaceFileCacheEntry,
+  type StagedManifestEntry,
+  type SyncClaudeInputsResult,
+  type SyncClaudeWorkspaceResult,
+} from './host-staging.js'
 import { DEFAULT_WORKSPACE_WATCH, normalizeWorkspaceConfig, WORKSPACE_WATCH_FILE } from './workspace-watch.js'
 import { WorkBudget, WorkRoom, type Participant } from './room.js'
 import { canonicalPath, filterSystemPromptSections, guardedPath, inside, intersects, readState, saveState,
@@ -98,6 +135,8 @@ export function isHighRiskApproval(req: Pick<ApprovalReviewRequest,
 export interface OrchestratorDeps {
   reviewApproval?: (req: ApprovalReviewRequest, signal: AbortSignal) => Promise<ApprovalReviewDecision>
   reviewClaudePayload?: ClaudeReviewHook
+  summarizeClaudeDocument?: ClaudeSummarizeDocumentHook
+  restoreClaudePayload?: ClaudeRestoreHook
   sandbox?: Sandbox
   runner?: HostProcessRunner
   worktrees?: WorktreeManager
@@ -172,8 +211,154 @@ type Scope = { workId: string; generation: number }
 export const modeRank = (mode: ApprovalMode) => approvalMode.options.indexOf(mode)
 const scopeKey = (b: Scope) => JSON.stringify([b.workId, b.generation])
 const prefix = (s: string) => Array.from(s).slice(0, 4000).join('')
-const KNOWN_REASON_RE = /^(?:worktree[-_][a-z_-]+|config-changed|specialist-not-allowed|workspace-parked.*|claude-(?:cn-desensitization-required|binary-attachment-unsupported))$/
+const KNOWN_REASON_RE = /^(?:worktree[-_][a-z_-]+|config-changed|specialist-not-allowed|workspace-parked.*|claude-(?:cn-desensitization-required|binary-attachment-unsupported|workspace-too-large-for-desensitization))$/
 const CLAUDE_BINARY_EXT_RE = /\.(?:png|jpe?g|webp|gif|pdf|docx?|xlsx?|pptx?|zip|tar|gz|7z|rar|mp3|mp4|mov|wav|ico|bmp|heic)$/i
+const MAX_CLAUDE_RESTORE_BYTES = 512 * 1024
+const CLAUDE_PREVIEW_MAX_CHARS = 1200
+const CLAUDE_FINGERPRINT_SKIP_NAMES = new Set([
+  '.git', 'node_modules', '.venv', '__pycache__', '.ds_store',
+  'dist', 'build', '.next', '.cache', 'coverage',
+  '.kin-context', 'swarm-state',
+])
+const CLAUDE_FINGERPRINT_ROOT_CONFIGS = [
+  'package.json', 'tsconfig.json', 'jsconfig.json', 'pyproject.toml', 'Cargo.toml', 'go.mod',
+] as const
+
+function writeFileAtomic(absPath: string, content: string | Uint8Array, mode?: number) {
+  const dir = dirname(absPath)
+  const tmp = join(dir, '.' + basename(absPath) + '.' + randomUUID() + '.tmp')
+  try {
+    writeFileSync(tmp, content, { flag: 'wx', mode: mode !== undefined ? mode : 0o644, flush: true })
+    if (mode !== undefined) chmodSync(tmp, mode)
+    renameSync(tmp, absPath)
+  } catch (error) {
+    try { rmSync(tmp, { force: true }) } catch { /* ignore cleanup error */ }
+    throw error
+  }
+}
+
+function truncatePreviewText(text: string, maxChars = CLAUDE_PREVIEW_MAX_CHARS): string {
+  const points = Array.from(text)
+  return points.length > maxChars ? points.slice(0, maxChars).join('') + '…' : text
+}
+
+function normalizeWorkspaceRelPath(root: string, rawPath: string): string | undefined {
+  const trimmed = rawPath.trim()
+  if (!trimmed || trimmed.includes('\0')) return undefined
+  let abs: string
+  try {
+    abs = isAbsolute(trimmed) ? canonicalPath(trimmed) : canonicalPath(resolve(root, trimmed))
+  } catch {
+    return undefined
+  }
+  if (!inside(abs, root) || abs === root) return undefined
+  return relative(root, abs).split(sep).join('/')
+}
+
+function mapPathsToShadow(
+  root: string,
+  paths: readonly string[] | undefined,
+  origToShadow: ReadonlyMap<string, string>,
+): string[] | undefined {
+  if (!paths?.length) return paths ? [...paths] : undefined
+  return paths.map(raw => {
+    const rel = normalizeWorkspaceRelPath(root, raw)
+    if (!rel) return raw
+    return origToShadow.get(rel) ?? rel
+  })
+}
+
+function rewriteTextPathsToShadow(text: string, origToShadow: ReadonlyMap<string, string>): string {
+  const aliased = [...origToShadow.entries()].filter(([orig, shadow]) => orig !== shadow)
+  if (!aliased.length) return text
+  aliased.sort((a, b) => b[0].length - a[0].length)
+  let out = text
+  for (const [orig, shadow] of aliased) {
+    out = out.split(orig).join(shadow)
+  }
+  return out
+}
+
+function computeClaudeSourceFingerprint(
+  sourceWorkspaceRoot: string,
+  inputsDir: string | undefined,
+  candidatePaths?: readonly string[],
+): string {
+  const hash = createHash('sha256')
+  const root = canonicalPath(sourceWorkspaceRoot)
+  const rootStat = lstatSync(root, { throwIfNoEntry: false })
+  const records: Array<[string, number, string]> = []
+  let exceeded = false
+  let walked = 0
+
+  const recordFile = (full: string, rel: string) => {
+    const stat = lstatSync(full, { throwIfNoEntry: false })
+    if (!stat || stat.isSymbolicLink() || !stat.isFile()) return
+    let digest: string
+    if (stat.size <= MAX_CLAUDE_RESTORE_BYTES) {
+      try {
+        digest = createHash('sha256').update(readFileSync(full)).digest('hex')
+      } catch {
+        digest = `mtime:${stat.mtimeMs}`
+      }
+    } else {
+      digest = `mtime:${stat.mtimeMs}`
+    }
+    records.push([rel, stat.size, digest])
+  }
+
+  const walk = (dir: string) => {
+    let entries
+    try { entries = readdirSync(dir, { withFileTypes: true }) } catch { return }
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+    for (const entry of entries) {
+      if (++walked > 20_000) { exceeded = true; return }
+      if (CLAUDE_FINGERPRINT_SKIP_NAMES.has(entry.name.toLowerCase())) continue
+      if (entry.isSymbolicLink()) continue
+      const full = join(dir, entry.name)
+      if (entry.isDirectory()) {
+        walk(full)
+        if (exceeded) return
+        continue
+      }
+      if (!entry.isFile()) continue
+      const rel = relative(root, full).split(sep).join('/')
+      if (records.length >= 200) { exceeded = true; return }
+      recordFile(full, rel)
+    }
+  }
+
+  if (rootStat?.isDirectory()) {
+    walk(root)
+    if (exceeded && candidatePaths?.length) {
+      records.length = 0
+      const seen = new Set<string>()
+      for (const raw of candidatePaths) {
+        const rel = normalizeWorkspaceRelPath(root, raw)
+        if (!rel || seen.has(rel)) continue
+        seen.add(rel)
+        recordFile(join(root, ...rel.split('/')), rel)
+      }
+      for (const cfgName of CLAUDE_FINGERPRINT_ROOT_CONFIGS) {
+        if (seen.has(cfgName)) continue
+        seen.add(cfgName)
+        recordFile(join(root, cfgName), cfgName)
+      }
+    }
+  }
+
+  records.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+  hash.update(JSON.stringify({ root, exceeded: exceeded && !candidatePaths?.length, files: records }))
+
+  if (inputsDir) {
+    const manifest = readInputsManifest(inputsDir)
+    const entries = (manifest?.entries ?? [])
+      .map(e => [e.name, e.sha256, e.note ?? '', e.audience ?? 'all'])
+      .sort((a, b) => (a[0]! < b[0]! ? -1 : a[0]! > b[0]! ? 1 : 0))
+    hash.update(JSON.stringify({ inputsDir: canonicalPath(inputsDir), entries }))
+  }
+  return hash.digest('hex')
+}
 function sanitizeStderrTail(stderr: string): string | undefined {
   const trimmed = stderr.trim()
   if (!trimmed) return undefined
@@ -194,6 +379,7 @@ export function projectResult(r: SpecialistCallResult, resolveRef?: (ref: string
   return { runId: r.runId, specialistId: r.specialistId, backend: r.backend, health: r.health,
     ...(p && { response: p.summary, truncated: p.truncated, codePoints: p.codePoints }),
     ...(r.quota && { quota: r.quota }),
+    ...(r.driftWarnings?.length && { driftWarnings: r.driftWarnings.map(prefix) }),
     needsFromKin: needs, continuation: r.continuation, needLoopLimitReached: r.needLoopLimitReached,
     changedPaths: r.changedPaths, worktreeRunId: r.worktreeRunId, triedTargets: r.triedTargets,
     reason: r.health !== 'completed' ? sanitizeStderrTail(r.stderr) : undefined }
@@ -226,6 +412,7 @@ export interface SpecialistCallResult {
   resultRef?: string
   structured?: Record<string, unknown>
   quota?: Pick<SpecialistQuota, 'state' | 'remainingPercent' | 'limitedUntil' | 'limitReason'>
+  driftWarnings?: string[]
 }
 export interface GateRunResult {
   auditMode?: AuditMode
@@ -269,6 +456,7 @@ export interface SpecialistArgs {
   creation?: EphemeralRequest['creation']
   readWechat?: EphemeralRequest['readWechat']
   sourceIds?: string[]
+  claudePreviewToken?: string
 }
 export interface GateInput extends WorkOptions {
   workId: string
@@ -363,7 +551,8 @@ function healthOf(error: unknown, signal: AbortSignal): Health {
     case 'config-changed': case 'workspace-changed': return 'permission-denied'
     case 'work-budget-expired': case 'launch-limit': case 'relay-limit': return 'budget-exhausted'
     case 'external-exec-disabled': case 'worktree-slot-sandbox-required':
-    case 'claude-cn-desensitization-required': case 'claude-binary-attachment-unsupported': return 'unsupported'
+    case 'claude-cn-desensitization-required': case 'claude-binary-attachment-unsupported':
+    case 'claude-workspace-too-large-for-desensitization': return 'unsupported'
     default: return signal.aborted ? (signal.reason?.name === 'TimeoutError' ? 'budget-exhausted' : 'work-stopped') : 'failed'
   }
 }
@@ -743,8 +932,63 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
     getConfig: () => cfg,
     ownerNames,
     customReview: deps.reviewClaudePayload,
+    customSummarize: deps.summarizeClaudeDocument,
+    customRestore: deps.restoreClaudePayload,
     synthetic: Boolean(deps.synthetic),
   })
+  const makeBinarySummarizer = (
+    scopeId: string,
+    taskContext: string | undefined,
+    onReplacements?: (items?: readonly ClaudeEntityReplacement[]) => void,
+  ): ClaudeBinarySummarizer => async input => {
+    const res = await claudeReviewer.summarizeDocument({
+      scopeId,
+      filename: input.shadowBaseName,
+      docType: input.docType,
+      ...(input.extractedText !== undefined ? { extractedText: input.extractedText } : {}),
+      ...(input.image !== undefined ? { image: input.image } : {}),
+      ...(taskContext ? { taskContext } : {}),
+      signal: input.signal,
+    })
+    if (res.allowed) onReplacements?.(res.replacements)
+    return res
+  }
+  const claudeWsFileCaches = new Map<string, Map<string, ClaudeWorkspaceFileCacheEntry>>()
+  const wsFileCacheFor = (workId: string) => {
+    let cache = claudeWsFileCaches.get(workId)
+    if (!cache) {
+      cache = new Map()
+      claudeWsFileCaches.set(workId, cache)
+    }
+    return cache
+  }
+  interface ClaudePreSendPreview {
+    previewId: string
+    workId: string
+    generation: number
+    specialistId: string
+    kind: 'prompt' | 'relay'
+    rawPromptHash: string
+    sanitizedPrompt: string
+    replacements: ClaudeEntityReplacement[]
+    syncedWs: SyncClaudeWorkspaceResult
+    syncedInputs?: SyncClaudeInputsResult
+    wsInputFingerprint: string
+    candidatePathsKey: string
+    createdAt: number
+  }
+  const claudePreviews = new Map<string, ClaudePreSendPreview>()
+  const confirmedClaudePreviews = new Map<string, ClaudePreSendPreview>()
+  const claudeGuardEnabled = () => cfg.claudeCnDesensitize !== false
+  const claudeUnsafePath = (relPath: string) =>
+    !scanClaudeCnIdentityLeaks(relPath, {
+      customTerms: cfg.claudeSensitiveTerms,
+      ownerNames: ownerNames(),
+    }).clean
+  const clearWorkPreviews = (workId: string) => {
+    for (const [id, entry] of claudePreviews) if (entry.workId === workId) claudePreviews.delete(id)
+    for (const [token, entry] of confirmedClaudePreviews) if (entry.workId === workId) confirmedClaudePreviews.delete(token)
+  }
   const quota = createQuotaTracker({
     isExternalExecDisabled: () => isExternalExecDisabled(),
     resolveBinary: p => p.binaryPath ?? (p.backend.endsWith('-cli') ? listCliCandidates(p.backend as 'claude-cli' | 'codex-cli' | 'agy-cli')[0]?.path : undefined),
@@ -782,7 +1026,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
   const rooms = new Map<string, { generation: number; room: WorkRoom; erasable: boolean }>()
   const children = new Map<string, SpecialistRequest>()
   type Continuation = Scope & { specialistId: string; nativeId?: string; root: string; chain: Chain; worktreeRunId?: string
-    args: SpecialistArgs; response: string; consumed?: boolean; materials: ReturnType<typeof freezeMaterials>['files'][number]['entry'][] }
+    args: SpecialistArgs; response: string; sanitizedResponse?: string; sanitizedPrompt?: string; consumed?: boolean; materials: ReturnType<typeof freezeMaterials>['files'][number]['entry'][] }
   const resumes = new Map<string, Continuation>()
   const erased = new Set<string>()
   const outputs = createOutputStore(join(data, 'swarm-state/outputs'), {
@@ -1003,12 +1247,57 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
       // Only backends supporting session-scoped MCP injection use kin_swarm; others keep text [NEED_FROM_KIN].
       if (!active() || (backend !== 'codex-cli' && backend !== 'claude-cli')) return
       mcp ??= new SwarmMcpServer({
-        onAsk: (c, payload) => collab(c.runId).run.ask(payload, c.signal, c.deadline, true),
-        onStep: (c, payload) => collab(c.runId).run.report(prefix(payload.text)),
+        onAsk: async (c, payload) => {
+          const caller = collab(c.runId)
+          let effectivePayload = payload
+          if (caller.backend === 'claude-cli' && claudeGuardEnabled() && claudeReviewer.hasReversibleMappings(caller.run.key.workId)) {
+            const restored = await claudeReviewer.restore({
+              scopeId: caller.run.key.workId,
+              text: payload.question,
+              signal: c.signal,
+            })
+            if (restored.modified && restored.text.trim()) {
+              effectivePayload = { ...payload, question: restored.text }
+            }
+          }
+          return collab(c.runId).run.ask(effectivePayload, c.signal, c.deadline, true)
+        },
+        onStep: async (c, payload) => {
+          const caller = collab(c.runId)
+          let stepText = payload.text
+          if (caller.backend === 'claude-cli' && claudeGuardEnabled() && claudeReviewer.hasReversibleMappings(caller.run.key.workId)) {
+            const restored = await claudeReviewer.restore({
+              scopeId: caller.run.key.workId,
+              text: stepText,
+              signal: c.signal,
+            })
+            if (restored.modified && restored.text.trim()) stepText = restored.text
+          }
+          collab(c.runId).run.report(prefix(stepText))
+        },
         onReadOutput: (c, payload) => {
           const caller = collab(c.runId)
           if (caller.backend === 'claude-cli' && !claudeRunIds.get(caller.run.key.workId)?.has(payload.runId))
             throw Error('forbidden')
+          if (caller.backend === 'claude-cli' && claudeGuardEnabled()) {
+            const sanitized = claudeReviewer.getSanitizedOutput(caller.run.key.workId, payload.runId)
+            if (sanitized !== undefined) {
+              // Validate generation, non-retraction, and non-erased sources before returning sanitized copy.
+              readRun(caller.run.key, payload.runId, 0)
+              const offset = payload.offset ?? 0
+              if (!Number.isSafeInteger(offset) || offset < 0) throw RangeError('offset 必须是非负安全整数')
+              const points = Array.from(sanitized)
+              if (offset > points.length) throw RangeError('offset 超出全文码点范围')
+              const end = offset + OUTPUT_PAGE_CODE_POINTS
+              return {
+                runId: payload.runId,
+                offset,
+                codePoints: points.length,
+                text: points.slice(offset, end).join(''),
+                ...(end < points.length && { nextOffset: end }),
+              }
+            }
+          }
           return readRun(caller.run.key, payload.runId, payload.offset)
         },
       })
@@ -1151,10 +1440,11 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
       if (resolved.hadErased || (refs.isSensitive(ids) && backend !== 'kin-ephemeral')) throw Error('managed-output-required')
       let bodyText = resolved.text
       let effectiveMaterials = materials
-      if (backend === 'claude-cli') {
+      if (backend === 'claude-cli' && claudeGuardEnabled()) {
         const reviewed = await claudeReviewer.review({
           kind: dispatch.kind === 'opinion' ? 'opinion' : 'blind',
           text: bodyText,
+          scopeId: rid,
           signal,
         })
         if (!reviewed.allowed) throw Error(reviewed.reason ?? 'claude-cn-desensitization-required')
@@ -1174,10 +1464,14 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
             if (dispatch.kind === 'opinion') throw Error('claude-binary-attachment-unsupported')
             continue
           }
+          const safeFilename = claudeUnsafePath(item.entry.name)
+            ? `material-${filteredFiles.length + 1}${/\.[a-zA-Z0-9]{1,12}$/.exec(item.entry.name)?.[0] ?? ''}`
+            : item.entry.name
           const fileReview = await claudeReviewer.review({
             kind: 'material',
             text,
-            filename: item.entry.name,
+            filename: safeFilename,
+            scopeId: rid,
             signal,
           })
           if (!fileReview.allowed) {
@@ -1187,6 +1481,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
           const nextBytes = Buffer.from(fileReview.text, 'utf8')
           const nextEntry = {
             ...item.entry,
+            name: safeFilename,
             bytes: nextBytes.length,
             sha256: createHash('sha256').update(nextBytes).digest('hex'),
           }
@@ -1194,7 +1489,8 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
             const noteReview = await claudeReviewer.review({
               kind: 'material',
               text: item.entry.note,
-              filename: item.entry.name + '#note',
+              filename: safeFilename + '#note',
+              scopeId: rid,
               signal,
             })
             if (noteReview.allowed) nextEntry.note = noteReview.text
@@ -1205,7 +1501,11 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
         effectiveMaterials = { ...materials, files: filteredFiles }
       }
       const prompt = (backend === 'claude-cli'
-        ? 'Independent read-only review. Lead with your conclusion, key evidence, and open decisions. Do not edit files or consult other specialists.\n'
+        ? 'Independent read-only review. Lead with your conclusion, key evidence, and open decisions. Match the language of the request (reply in Chinese if written in Chinese). Do not edit files or consult other specialists.'
+          + (claudeGuardEnabled() && claudeReviewer.hasPharmaOrRegulatoryRisk(rid)
+            ? ' Focus on strategy, structure, and provided materials rather than citing unprovided jurisdiction-specific regulatory dates or label numbers from memory.'
+            : '')
+          + '\n'
         : '独立只读评阅，先写结论、关键依据和待决定事项。不修改文件，不转问。\n') + bodyText
       const workspaceRoot = inputsDirFor(cfg.externalWorkRoot, rid)
       if (mode === 'kin-approve' || (mode === 'human-approve' && cfg.kinApprovalPolicy !== 'off')) {
@@ -1270,10 +1570,25 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
       signal.throwIfAborted()
       current(input)
       if (!response.trim()) throw Error('empty-response')
+      if (backend === 'claude-cli' && claudeGuardEnabled() && claudeReviewer.hasReversibleMappings(rid)) {
+        const restored = await claudeReviewer.restore({
+          scopeId: rid,
+          text: response,
+          originalPromptHint: resolved.text.slice(0, 400),
+          signal,
+        })
+        signal.throwIfAborted()
+        current(input)
+        response = restored.text
+        if (restored.driftWarnings.length) {
+          response += `\n\n> 脱敏回改提示：${restored.driftWarnings.join('；')}`
+        }
+      }
       return { ...result, health: 'completed', ...(isKinRef(response) ? { resultRef: response }
         : refs.isSensitive(ids) ? { resultRef: protect(response, ids, 'review') } : { response }) }
     } catch (error) { return { ...result, health: healthOf(error, signal), stderr: prefix(message(error)) } }
     finally {
+      claudeReviewer.clearScope(rid)
       tickets.delete(rid)
       held.delete(rid)
       release?.()
@@ -1316,8 +1631,14 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
             const files = materialsFor(b).files
             if (prior.materials.some(entry => !files.some(f => isDeepStrictEqual(f.entry, entry)))) return fail('material-changed')
             const targetProfile = eligibleSpecialists(b).find(p => p.id === specialistId)
+            const priorTaskPrompt = targetProfile?.backend === 'claude-cli'
+              ? (prior.sanitizedPrompt ?? prior.args.prompt)
+              : prior.args.prompt
+            const priorProgress = targetProfile?.backend === 'claude-cli'
+              ? (prior.sanitizedResponse ?? prior.response)
+              : prior.response
             const followPrompt = targetProfile?.backend === 'claude-cli'
-              ? 'Original task\n' + prior.args.prompt + '\nProgress and open issues\n' + prior.response + '\nExecute only the following follow-up instruction\n' + args.prompt
+              ? 'Original task\n' + priorTaskPrompt + '\nProgress and open issues\n' + priorProgress + '\nExecute only the following follow-up instruction\n' + args.prompt
               : '原任务\n' + prior.args.prompt + '\n已有进展与问题\n' + prior.response + '\n只执行以下补充指令\n' + args.prompt
             args = { ...args, write: prior.args.write, candidatePaths: prior.args.candidatePaths, ephemeral: false,
               prompt: followPrompt }
@@ -1394,6 +1715,10 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
       let permanentFailure = false
       let announced = false
       let resolvedPrompt = refs?.resolveText(args.prompt).text ?? args.prompt
+      const confirmedPreview = backend === 'claude-cli' && id === first && args.claudePreviewToken
+        ? confirmedClaudePreviews.get(args.claudePreviewToken)
+        : undefined
+      if (id === first && args.claudePreviewToken) confirmedClaudePreviews.delete(args.claudePreviewToken)
       try {
         current(b)
         signal.throwIfAborted()
@@ -1427,22 +1752,22 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
           status('kin-approver', 'Kin ' + (decision.allow ? '批准' : '拒绝') + '调用 ' + id + '，' + decision.reason, decision)
           if (!decision.allow) return { ...result, health: 'permission-denied', stderr: 'kin-approval-denied: ' + decision.reason }
         }
-        if (backend === 'claude-cli') {
-          if (audit || args.purpose === 'polish') {
-            if (cfg.claudeCnDesensitize !== false && args.candidatePaths?.length) {
-              const pathScan = scanClaudeCnIdentityLeaks(args.candidatePaths, {
-                customTerms: cfg.claudeSensitiveTerms,
-                ownerNames: ownerNames(),
-              })
-              if (!pathScan.clean) {
-                return { ...result, health: 'unsupported', stderr: 'claude-cn-desensitization-required' }
-              }
-            }
-          } else {
+        if (backend === 'claude-cli' && claudeGuardEnabled()) {
+          if (confirmedPreview) {
+            resolvedPrompt = confirmedPreview.sanitizedPrompt
+          } else if (!audit && args.purpose !== 'polish') {
+            const wsRootCanon = canonicalPath(b.boundary.workspaceRoot)
+            const unmappedCandidatePaths = (args.candidatePaths ?? []).filter(rawPath => {
+              const rel = normalizeWorkspaceRelPath(wsRootCanon, rawPath)
+              if (!rel) return true
+              const st = lstatSync(join(wsRootCanon, ...rel.split('/')), { throwIfNoEntry: false })
+              return !st?.isFile()
+            })
             const reviewed = await claudeReviewer.review({
               kind: relay ? 'relay' : args.fromOwner ? 'owner-tell' : 'prompt',
               text: resolvedPrompt,
-              candidatePaths: args.candidatePaths,
+              candidatePaths: unmappedCandidatePaths.length ? unmappedCandidatePaths : undefined,
+              scopeId: workId,
               signal,
             })
             current(b)
@@ -1466,6 +1791,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
         const release = await slots.acquire(backend, workId, signal, rid)
         held.set(rid, backend)
         run?.starting()
+        let ephemeralShadowDir: string | undefined
         try {
           beforeStart()
           if (args.useWorktree) requireWorktrees(b)
@@ -1511,18 +1837,123 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
           current(b)
           if (prior && prior.root !== boundary.workspaceRoot) throw Error('unsupported')
           if (!prior && resume?.startsWith('run_')) throw Error('unsupported')
+          const realWorkspaceRoot = canonicalPath(boundary.workspaceRoot)
+          const realLockRoot = boundary.lockRoot ?? realWorkspaceRoot
           const claudeNeutral = backend === 'claude-cli'
-          if (claudeNeutral) {
-            recordClaudeRun(workId, rid)
+          const claudeDesensitize = claudeNeutral && claudeGuardEnabled()
+          let syncedWs: SyncClaudeWorkspaceResult | undefined
+          let effectiveCandidatePaths = args.candidatePaths
+          if (claudeNeutral) recordClaudeRun(workId, rid)
+          if (claudeDesensitize) {
+            const slotId = result.worktreeRunId
+              ?? (audit ? 'audit-' + rid : args.purpose === 'polish' ? 'polish-' + rid : 'main')
+            const dispatchTaskContext = args.prompt.slice(0, 600)
+            if (confirmedPreview) {
+              syncedWs = confirmedPreview.syncedWs
+            } else {
+              syncedWs = await syncClaudeWorkspaceDir({
+                sourceWorkspaceRoot: realWorkspaceRoot,
+                workId,
+                slotId,
+                externalWorkRoot: cfg.externalWorkRoot,
+                dataDir: data,
+                candidatePaths: args.candidatePaths,
+                reviewText: (t, filename, sig) => claudeReviewer.review({
+                  kind: 'material',
+                  text: t,
+                  filename,
+                  scopeId: workId,
+                  taskContext: dispatchTaskContext,
+                  signal: sig,
+                }),
+                summarizeBinary: makeBinarySummarizer(workId, dispatchTaskContext),
+                isUnsafePath: claudeUnsafePath,
+                fileCache: wsFileCacheFor(workId),
+                signal,
+              })
+              if (audit || args.purpose === 'polish') ephemeralShadowDir = syncedWs.dir
+            }
+            current(b)
+            signal.throwIfAborted()
+            effectiveCandidatePaths = mapPathsToShadow(realWorkspaceRoot, args.candidatePaths, syncedWs.origToShadow)
+            if (audit || args.purpose === 'polish') {
+              const shadowPrompt = rewriteTextPathsToShadow(resolvedPrompt, syncedWs.origToShadow)
+              const reviewed = await claudeReviewer.review({
+                kind: audit ? 'audit' : 'polish',
+                text: shadowPrompt,
+                candidatePaths: effectiveCandidatePaths,
+                scopeId: workId,
+                signal,
+              })
+              current(b)
+              signal.throwIfAborted()
+              if (!reviewed.allowed) {
+                throw Error(reviewed.reason ?? 'claude-cn-desensitization-required')
+              }
+              resolvedPrompt = reviewed.text
+            } else if (cfg.claudeCnDesensitize !== false && effectiveCandidatePaths?.length) {
+              const pathScan = scanClaudeCnIdentityLeaks(effectiveCandidatePaths, {
+                customTerms: cfg.claudeSensitiveTerms,
+                ownerNames: ownerNames(),
+              })
+              if (!pathScan.clean) throw Error('claude-cn-desensitization-required')
+            }
+
+            const dataCanon = canonicalPath(data)
+            const swapWs = (roots?: readonly string[]) =>
+              roots?.map(r => {
+                try { return canonicalPath(r) === realWorkspaceRoot ? syncedWs!.dir : r }
+                catch { return r === boundary.workspaceRoot ? syncedWs!.dir : r }
+              })
+            const nextWsReadable = swapWs(boundary.readableRoots) ?? []
+            if (!nextWsReadable.includes(syncedWs.dir)) nextWsReadable.push(syncedWs.dir)
+            const nextWsWritable = swapWs(boundary.writableRoots) ?? []
+            if (boundary.writableRoots.length && !nextWsWritable.includes(syncedWs.dir)) nextWsWritable.push(syncedWs.dir)
+            const nextWsReadOnly = swapWs(boundary.readOnlyRoots)
+            const nextWsExempt = swapWs(boundary.exemptDirs) ?? []
+            if (inside(syncedWs.dir, dataCanon) && !nextWsExempt.includes(syncedWs.dir)) {
+              nextWsExempt.push(syncedWs.dir)
+            }
+            const nextWsBlocked = [...(boundary.blockedDirs ?? [])]
+            const addBlocked = (dirPath: string) => {
+              const canon = canonicalPath(dirPath)
+              if (!nextWsBlocked.some(d => { try { return canonicalPath(d) === canon } catch { return d === dirPath } })) {
+                nextWsBlocked.push(canon)
+              }
+            }
+            addBlocked(realWorkspaceRoot)
+            if (canonicalPath(b.boundary.workspaceRoot) !== realWorkspaceRoot) {
+              addBlocked(b.boundary.workspaceRoot)
+            }
+            boundary = {
+              ...boundary,
+              workspaceRoot: syncedWs.dir,
+              lockRoot: realLockRoot,
+              readableRoots: nextWsReadable,
+              writableRoots: nextWsWritable,
+              ...(nextWsReadOnly ? { readOnlyRoots: nextWsReadOnly } : {}),
+              ...(nextWsExempt.length ? { exemptDirs: nextWsExempt } : {}),
+              blockedDirs: nextWsBlocked,
+            }
+
             if (boundary.inputsDir) {
               const rawInputsDir = boundary.inputsDir
               const rawCanon = canonicalPath(rawInputsDir)
-              const synced = await syncClaudeInputsDir({
+              const synced = confirmedPreview?.syncedInputs ?? await syncClaudeInputsDir({
                 inputsDir: rawInputsDir,
                 workId,
                 externalWorkRoot: cfg.externalWorkRoot,
                 dataDir: data,
-                reviewText: (t, filename, sig) => claudeReviewer.review({ kind: 'material', text: t, filename, signal: sig }),
+                reviewText: (t, filename, sig) => claudeReviewer.review({
+                  kind: 'material',
+                  text: t,
+                  filename,
+                  scopeId: workId,
+                  taskContext: dispatchTaskContext,
+                  signal: sig,
+                }),
+                summarizeBinary: makeBinarySummarizer(workId, dispatchTaskContext),
+                isUnsafePath: claudeUnsafePath,
                 signal,
               })
               current(b)
@@ -1540,11 +1971,16 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
               if (!nextBlocked.some(d => { try { return canonicalPath(d) === rawCanon } catch { return d === rawInputsDir } })) {
                 nextBlocked.push(rawCanon)
               }
+              const nextExempt = [...(boundary.exemptDirs ?? [])]
+              if (inside(synced.dir, dataCanon) && !nextExempt.includes(synced.dir)) {
+                nextExempt.push(synced.dir)
+              }
               boundary = {
                 ...boundary,
                 inputsDir: synced.dir,
                 readableRoots: nextReadable,
                 readOnlyRoots: nextReadOnly,
+                ...(nextExempt.length ? { exemptDirs: nextExempt } : {}),
                 blockedDirs: nextBlocked,
               }
             }
@@ -1552,9 +1988,16 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
           const ordinary = !audit && args.purpose !== 'polish' && !erasable && !args.ephemeral
           const protocol = ordinary && boundary.inputsDir
           const useMcp = !!(ordinary && run && cfg.specialistMcp && (backend === 'codex-cli' || backend === 'claude-cli' || backend === 'dsh-route'))
-          const task = resolvedPrompt + (audit || args.purpose === 'polish' ? '' :
-            claudeNeutral ? '\nLead with your conclusion, key evidence, and open decisions before details.'
-              : '\n先写结论、关键依据和待决定事项，再给过程。')
+          const claudeTaskGuidance = claudeNeutral
+            ? '\nLead with your conclusion, key evidence, and open decisions before details. Match the language of the task prompt (reply in Chinese if the task is written in Chinese).'
+              + (claudeDesensitize && claudeReviewer.hasPharmaOrRegulatoryRisk(workId)
+                ? ' Focus on strategy, structure, and provided materials rather than citing unprovided jurisdiction-specific regulatory dates or label numbers from memory.'
+                : '')
+            : '\n先写结论、关键依据和待决定事项，再给过程。'
+          const task = resolvedPrompt + (audit || args.purpose === 'polish' ? '' : claudeTaskGuidance)
+          const auditInputsHint = audit && claudeDesensitize && boundary.inputsDir
+            ? 'Read-only reference materials (if referenced): ' + boundary.inputsDir + '.'
+            : ''
           const askHint = !ordinary ? ''
             : claudeNeutral
               ? [
@@ -1576,7 +2019,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
           const roomHint = !ordinary ? '' : claudeNeutral
             ? 'Number progress updates (1, 2, 3) and report only new evidence or blockers. Once delivery is confirmed, stay silent. Do not repeat summaries or thank teammates.'
             : '群内按 1、2、3 编号汇报新增进展、证据或阻碍。交付确认完成后保持安静，不重复总结，也不用互相致谢。'
-          const prompt = [task, askHint, roomHint].filter(Boolean).join('\n\n')
+          const prompt = [task, auditInputsHint, askHint, roomHint].filter(Boolean).join('\n\n')
           const started = () => {
             if (run && run.key.runId !== rid) return
             if (args.continueFrom && prior) prior.consumed = true
@@ -1613,11 +2056,11 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
             onParkControl: run && (clock => { if (run.key.runId === rid) run.onParkControl(clock) }),
             ...(run && cfg.specialistMcp && { prepareLaunch: collaboration(b, run, rid, id, backend, signal) }), boundary: write ? boundary : { ...boundary, writableRoots: [] },
             profile, prompt, signal, write, beforeStart, resume: prior ? prior.nativeId : resume,
-            ephemeral: audit || !!args.ephemeral, purpose: args.purpose, needsApproval: args.needsApproval, candidatePaths: args.candidatePaths }
+            ephemeral: audit || !!args.ephemeral, purpose: args.purpose, needsApproval: args.needsApproval, candidatePaths: effectiveCandidatePaths }
           const execute = async (): Promise<ProcessResult> => {
             current(b)
             if (sensitive(b.boundary)) throw Error('generation-changed')
-            const changes = write && (deps.synthetic || backend === 'dsh-route') ? trackCandidates(boundary, args.candidatePaths) : undefined
+            const changes = !syncedWs && write && (deps.synthetic || backend === 'dsh-route') ? trackCandidates(boundary, args.candidatePaths) : undefined
             if (write || args.purpose === 'polish') recordWrite(workId, generation, id)
             beforeStart()
             if (deps.synthetic || backend === 'dsh-route') announce()
@@ -1634,7 +2077,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
             if (r.health === 'capacity') budget.activationRejected(ticket, 'ACTIVATION_LIMIT_REACHED')
             current(b)
             signal.throwIfAborted()
-            if ((write || profile.approvalMode === 'yolo') && !result.worktreeRunId && r.changedPaths?.length) {
+            if (!syncedWs && (write || profile.approvalMode === 'yolo') && !result.worktreeRunId && r.changedPaths?.length) {
               for (const path of r.changedPaths) changed.add(path)
               b.onChangedPaths?.(r.changedPaths)
             }
@@ -1660,7 +2103,156 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
           }
           const health = r.health === 'completed' && r.code !== 0 ? 'failed' : r.health
           const quotaNote = recordSpecialistOutcome(profile, r)
-          result = { ...result, health, stdout: r.stdout, stderr: r.stderr, nativeId: r.nativeId, response: r.response ?? answer(r.stdout), ...(quotaNote ? { quota: quotaNote } : {}) }
+          const rawClaudeResponse = r.response ?? answer(r.stdout)
+          let finalResponse = rawClaudeResponse
+          const allApplied: ClaudeAppliedRestoration[] = []
+          const allDriftWarnings: string[] = []
+          const restoredFiles: string[] = []
+          if (claudeDesensitize && health === 'completed') {
+            if (rawClaudeResponse) {
+              claudeReviewer.recordSanitizedOutput(workId, rid, rawClaudeResponse)
+              if (claudeReviewer.hasReversibleMappings(workId)) {
+                const restoredResp = await claudeReviewer.restore({
+                  scopeId: workId,
+                  text: rawClaudeResponse,
+                  originalPromptHint: args.prompt.slice(0, 400),
+                  signal,
+                })
+                current(b)
+                signal.throwIfAborted()
+                finalResponse = restoredResp.text
+                allApplied.push(...restoredResp.applied)
+                allDriftWarnings.push(...restoredResp.driftWarnings)
+              }
+            }
+            if (syncedWs && (write || profile.approvalMode === 'yolo')) {
+              const diff = collectClaudeWorkspaceChanges({
+                shadowDir: syncedWs.dir,
+                beforeSnapshot: syncedWs.snapshot,
+                shadowToOrig: syncedWs.shadowToOrig,
+                generatedCompanions: syncedWs.generatedCompanions,
+              })
+              const preparedWrites: Array<{ origRelPath: string; origAbs: string; bytes: Buffer }> = []
+              const preparedDeletes: Array<{ origRelPath: string; origAbs: string }> = []
+              for (const file of diff.changed) {
+                const origAbs = resolve(realWorkspaceRoot, ...file.origRelPath.split('/'))
+                if (!inside(origAbs, realWorkspaceRoot) || origAbs === realWorkspaceRoot) continue
+                const existingStat = lstatSync(origAbs, { throwIfNoEntry: false })
+                if (existingStat?.isSymbolicLink()) continue
+                let outBytes = file.bytes
+                if (!file.isBinary && file.text !== undefined && file.bytes.length <= MAX_CLAUDE_RESTORE_BYTES &&
+                    claudeReviewer.hasReversibleMappings(workId)) {
+                  const restoredFile = await claudeReviewer.restore({
+                    scopeId: workId,
+                    text: file.text,
+                    filename: file.origRelPath,
+                    originalPromptHint: args.prompt.slice(0, 400),
+                    signal,
+                  })
+                  current(b)
+                  signal.throwIfAborted()
+                  allApplied.push(...restoredFile.applied)
+                  allDriftWarnings.push(...restoredFile.driftWarnings)
+                  if (restoredFile.modified) {
+                    outBytes = Buffer.from(restoredFile.text, 'utf8')
+                    restoredFiles.push(file.origRelPath)
+                  }
+                }
+                preparedWrites.push({ origRelPath: file.origRelPath, origAbs, bytes: outBytes })
+              }
+              for (const del of diff.deleted) {
+                const origAbs = resolve(realWorkspaceRoot, ...del.origRelPath.split('/'))
+                if (!inside(origAbs, realWorkspaceRoot) || origAbs === realWorkspaceRoot) continue
+                const existingStat = lstatSync(origAbs, { throwIfNoEntry: false })
+                if (!existingStat || existingStat.isSymbolicLink() || !existingStat.isFile()) continue
+                preparedDeletes.push({ origRelPath: del.origRelPath, origAbs })
+              }
+              if (preparedWrites.length || preparedDeletes.length) {
+                const realChangedPaths: string[] = []
+                await runner.locks.withLock(realLockRoot, () => {
+                  current(b)
+                  signal.throwIfAborted()
+                  if (canonicalPath(b.boundary.workspaceRoot) !== expectedWorkspace) throw Error('workspace-changed')
+                  b.verifyWorkspace?.()
+                  const wsCache = claudeWsFileCaches.get(workId)
+                  const appliedBackups: Array<{
+                    origRelPath: string
+                    origAbs: string
+                    existed: boolean
+                    originalBytes?: Buffer
+                    originalMode?: number
+                  }> = []
+                  try {
+                    for (const item of preparedWrites) {
+                      const parentDir = dirname(item.origAbs)
+                      mkdirSync(parentDir, { recursive: true })
+                      if (!inside(canonicalPath(parentDir), realWorkspaceRoot)) continue
+                      const existingStat = lstatSync(item.origAbs, { throwIfNoEntry: false })
+                      if (existingStat?.isSymbolicLink()) continue
+                      const backup = existingStat?.isFile()
+                        ? {
+                            origRelPath: item.origRelPath,
+                            origAbs: item.origAbs,
+                            existed: true,
+                            originalBytes: readFileSync(item.origAbs),
+                            originalMode: existingStat.mode & 0o777,
+                          }
+                        : { origRelPath: item.origRelPath, origAbs: item.origAbs, existed: false }
+                      writeFileAtomic(item.origAbs, item.bytes, backup.originalMode)
+                      appliedBackups.push(backup)
+                      realChangedPaths.push(item.origAbs)
+                    }
+                    for (const item of preparedDeletes) {
+                      const existingStat = lstatSync(item.origAbs, { throwIfNoEntry: false })
+                      if (!existingStat || existingStat.isSymbolicLink() || !existingStat.isFile()) continue
+                      const backup = {
+                        origRelPath: item.origRelPath,
+                        origAbs: item.origAbs,
+                        existed: true,
+                        originalBytes: readFileSync(item.origAbs),
+                        originalMode: existingStat.mode & 0o777,
+                      }
+                      rmSync(item.origAbs, { force: true })
+                      appliedBackups.push(backup)
+                      realChangedPaths.push(item.origAbs)
+                    }
+                    for (const bk of appliedBackups) wsCache?.delete(bk.origRelPath)
+                  } catch (writeErr) {
+                    for (let i = appliedBackups.length - 1; i >= 0; i--) {
+                      const bk = appliedBackups[i]!
+                      try {
+                        if (bk.existed && bk.originalBytes !== undefined) {
+                          writeFileAtomic(bk.origAbs, bk.originalBytes, bk.originalMode)
+                        } else {
+                          rmSync(bk.origAbs, { force: true })
+                        }
+                      } catch { /* best-effort rollback */ }
+                    }
+                    throw writeErr
+                  }
+                }, signal, req)
+                if (restoredFiles.length) claudeReviewer.recordRestoredFiles(workId, restoredFiles)
+                if (realChangedPaths.length) {
+                  r = { ...r, changedPaths: realChangedPaths }
+                  if (!result.worktreeRunId) {
+                    for (const path of realChangedPaths) changed.add(path)
+                    b.onChangedPaths?.(realChangedPaths)
+                  }
+                }
+              }
+            }
+          }
+          const uniqueDriftWarnings = [...new Set(allDriftWarnings.map(w => w.trim()).filter(Boolean))]
+          result = {
+            ...result,
+            health,
+            stdout: r.stdout,
+            stderr: r.stderr,
+            nativeId: r.nativeId,
+            response: finalResponse,
+            ...(quotaNote ? { quota: quotaNote } : {}),
+            ...(uniqueDriftWarnings.length ? { driftWarnings: uniqueDriftWarnings } : {}),
+          }
           if (result.response) outputs.writeRunOutput({ scope: b, runId: rid, text: result.response, sourceIds: ids })
           const nativeId = r.nativeId ?? prior?.nativeId
           if (!audit && args.purpose !== 'polish' && result.health === 'completed' && result.response) {
@@ -1676,10 +2268,26 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
               room.speak(actor, id + (result.needLoopLimitReached ? ` 已达到补充材料次数上限，请总指挥收尾或询问${ownersLabelOf(host)}` : ' 需要总指挥 Kin 补充材料或确认问题'), [], 'status')
             }
           }
+          if (claudeDesensitize && result.health === 'completed' && !erasable && !sensitive(b.boundary)) {
+            const restoreNote = formatClaudeRestoreNote({
+              applied: allApplied,
+              driftWarnings: uniqueDriftWarnings,
+              restoredFiles,
+            })
+            if (restoreNote) {
+              room.speak({ runId: runId(), generation, specialistId: id, purpose: 'ordinary' }, restoreNote, [], 'status')
+            }
+          }
           if (!req.ephemeral && result.health === 'completed' && (nativeId || result.needsFromKin)) resumes.set(rid, {
-            workId, generation, specialistId: id, nativeId, root: boundary.workspaceRoot, worktreeRunId: result.worktreeRunId,
-            chain, args, response: result.response ?? '', materials: !nativeId ? materialsFor(b).files.map(f => f.entry) : [] })
+            workId, generation, specialistId: id, nativeId, root: realWorkspaceRoot, worktreeRunId: result.worktreeRunId,
+            chain, args, response: result.response ?? '',
+            ...(claudeDesensitize && rawClaudeResponse ? { sanitizedResponse: rawClaudeResponse } : {}),
+            ...(claudeDesensitize ? { sanitizedPrompt: resolvedPrompt } : {}),
+            materials: !nativeId ? materialsFor(b).files.map(f => f.entry) : [] })
         } finally {
+          if (ephemeralShadowDir) {
+            try { rmSync(ephemeralShadowDir, { recursive: true, force: true }) } catch { /* ignore */ }
+          }
           collaborations.get(rid)?.revoke()
           run?.ending()
           held.delete(rid)
@@ -1851,12 +2459,12 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
           const specialistId = latest.id
           auditMode = latest.auditMode
           const auditProfile = eligibleSpecialists(input).find(p => p.id === specialistId)
-          const auditInputsDir = inputsDir && auditProfile?.backend === 'claude-cli'
+          const auditInputsDir = inputsDir && auditProfile?.backend === 'claude-cli' && claudeGuardEnabled()
             ? claudeInputsDirFor(cfg.externalWorkRoot, workId)
             : inputsDir
           const stagedHint = auditInputsDir
             ? (auditProfile?.backend === 'claude-cli'
-              ? ' Read-only reference materials (if referenced): ' + auditInputsDir + '.'
+              ? (claudeGuardEnabled() ? '' : ' Read-only reference materials (if referenced): ' + auditInputsDir + '.')
               : ' 如需对照任务原始材料，可只读查阅参考目录 ' + auditInputsDir + '。')
             : ''
           const auditPrompt = auditProfile?.backend === 'claude-cli'
@@ -1979,7 +2587,8 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
       runId: 'master_' + b.generation, generation: b.generation, specialistId: 'master', purpose: 'ordinary',
     })
     type Args = Partial<SpecialistArgs> & { target?: string; message?: string; source_seq?: number; artifact_ids?: string[]
-      action?: string; reason?: string; seats?: string[]; buildCommand?: string; polishSpecialistId?: string; auditSpecialistId?: string }
+      action?: string; reason?: string; seats?: string[]; buildCommand?: string; polishSpecialistId?: string; auditSpecialistId?: string
+      claudePreviewId?: string }
     function intent(b: WorkMasterBinding, name: string, a: Args) {
       const relay = name === 'work_room_relay'
       const target = (relay ? a.target : a.specialistId) ?? ''
@@ -2103,19 +2712,29 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
             let answerPrompt = prompt
             const targetIsClaude = run.backend === 'claude-cli' ||
               eligibleSpecialists(raw).find(p => p.id === specialistId)?.backend === 'claude-cli'
-            if (targetIsClaude) {
-              const reviewed = await claudeReviewer.review({ kind: 'reply', text: prompt, signal: exec.signal })
+            if (targetIsClaude && claudeGuardEnabled()) {
+              const reviewed = await claudeReviewer.review({ kind: 'reply', text: prompt, scopeId: raw.workId, signal: exec.signal })
               if (!reviewed.allowed) {
                 return JSON.stringify({ health: 'unsupported', reason: reviewed.reason ?? 'claude-cn-desensitization-required' })
               }
               answerPrompt = reviewed.text
               if (raw.boundary.inputsDir) {
+                const replyTaskContext = prompt.slice(0, 600)
                 await syncClaudeInputsDir({
                   inputsDir: raw.boundary.inputsDir,
                   workId: raw.workId,
                   externalWorkRoot: cfg.externalWorkRoot,
                   dataDir: data,
-                  reviewText: (t, filename, sig) => claudeReviewer.review({ kind: 'material', text: t, filename, signal: sig }),
+                  reviewText: (t, filename, sig) => claudeReviewer.review({
+                    kind: 'material',
+                    text: t,
+                    filename,
+                    scopeId: raw.workId,
+                    taskContext: replyTaskContext,
+                    signal: sig,
+                  }),
+                  summarizeBinary: makeBinarySummarizer(raw.workId, replyTaskContext),
+                  isUnsafePath: claudeUnsafePath,
                   signal: exec.signal,
                 })
               }
@@ -2131,19 +2750,299 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
           return deliver(exec, raw, await run.nextEvent(exec.signal))
         }
         const approve = approvalFor(exec, specialistId)
+        const targetProfile = assertSpecialistAllowed(raw, specialistId)
+        if (relay) {
+          if (!approve.humanApproved && targetProfile.approvalMode === 'human-approve') throw Error('human-approval-required')
+          const parentCheck = raw.room.watch()[args.source_seq! - 1]
+          if (!parentCheck || parentCheck.retracted) throw Error('invalid-relay')
+        }
+
+        let claudePreviewToken: string | undefined
+        const erasableCheck = sensitive(raw.boundary) || refs?.isSensitive(refs.sourceIdsIn(prompt)) ||
+          (cfg.wechatBrokerMode === 'strict' && raw.sourceIds().length > 0)
+        if (targetProfile.backend === 'claude-cli' && cfg.claudeCnDesensitize !== false && !erasableCheck) {
+          const prior = resumes.get(args.continueFrom ?? args.resume ?? '')
+          const effectiveCandidatePaths = args.continueFrom && prior ? prior.args.candidatePaths : args.candidatePaths
+          const effectiveRawPrompt = args.continueFrom && prior
+            ? 'Original task\n' + (prior.sanitizedPrompt ?? prior.args.prompt) + '\nProgress and open issues\n' + (prior.sanitizedResponse ?? prior.response) + '\nExecute only the following follow-up instruction\n' + prompt
+            : prompt
+          const hydratedPrompt = refs?.resolveText(effectiveRawPrompt)
+          if (hydratedPrompt?.hadErased) {
+            return JSON.stringify({ health: 'unsupported', specialistId, backend: 'claude-cli', reason: 'source-erased' })
+          }
+          const resolvedRawPrompt = hydratedPrompt?.text ?? effectiveRawPrompt
+          const sourceWorkspaceRoot = prior?.worktreeRunId
+            ? canonicalPath(worktrees.boundary(prior.worktreeRunId, raw.boundary).workspaceRoot)
+            : canonicalPath(raw.boundary.workspaceRoot)
+          const slotId = prior?.worktreeRunId ?? 'main'
+          const kind: 'prompt' | 'relay' = relay ? 'relay' : 'prompt'
+          const rawPromptHash = createHash('sha256').update(resolvedRawPrompt).digest('hex')
+          const candidatePathsKey = JSON.stringify(effectiveCandidatePaths ?? [])
+          const currentFingerprint = computeClaudeSourceFingerprint(
+            sourceWorkspaceRoot,
+            raw.boundary.inputsDir,
+            effectiveCandidatePaths,
+          )
+
+          let staleNote: string | undefined
+          if (args.claudePreviewId) {
+            const cachedPreview = claudePreviews.get(args.claudePreviewId)
+            if (cachedPreview && cachedPreview.workId === raw.workId) {
+              claudePreviews.delete(args.claudePreviewId)
+            }
+            const valid = Boolean(
+              cachedPreview &&
+              cachedPreview.workId === raw.workId &&
+              cachedPreview.generation === raw.generation &&
+              cachedPreview.specialistId === specialistId &&
+              cachedPreview.kind === kind &&
+              cachedPreview.rawPromptHash === rawPromptHash &&
+              cachedPreview.candidatePathsKey === candidatePathsKey &&
+              cachedPreview.wsInputFingerprint === currentFingerprint &&
+              lstatSync(cachedPreview.syncedWs.dir, { throwIfNoEntry: false })?.isDirectory(),
+            )
+            if (valid && cachedPreview) {
+              claudePreviewToken = 'cpv_' + randomUUID()
+              confirmedClaudePreviews.set(claudePreviewToken, cachedPreview)
+            } else {
+              staleNote = '之前确认的 claudePreviewId 已失效或工作区/材料/提示词已发生变化，已重新生成脱敏预览，请复核后再传入新 previewId。'
+            }
+          }
+
+          if (!claudePreviewToken) {
+            const collectedReplacements: ClaudeEntityReplacement[] = []
+            const seenRepKey = new Set<string>()
+            const addReplacements = (items?: readonly ClaudeEntityReplacement[]) => {
+              for (const item of items ?? []) {
+                const key = `${item.original.toLowerCase()}\0${item.alias.toLowerCase()}`
+                if (seenRepKey.has(key)) continue
+                seenRepKey.add(key)
+                collectedReplacements.push({ ...item })
+              }
+            }
+            const unmappedCandidatePaths = (effectiveCandidatePaths ?? []).filter(rawPath => {
+              const rel = normalizeWorkspaceRelPath(sourceWorkspaceRoot, rawPath)
+              if (!rel) return true
+              const st = lstatSync(join(sourceWorkspaceRoot, ...rel.split('/')), { throwIfNoEntry: false })
+              return !st?.isFile()
+            })
+            const reviewed = await claudeReviewer.review({
+              kind,
+              text: resolvedRawPrompt,
+              candidatePaths: unmappedCandidatePaths.length ? unmappedCandidatePaths : undefined,
+              scopeId: raw.workId,
+              signal: exec.signal,
+            })
+            c.verify()
+            if (!reviewed.allowed) {
+              return JSON.stringify({
+                health: 'unsupported',
+                specialistId,
+                backend: 'claude-cli',
+                reason: reviewed.reason ?? 'claude-cn-desensitization-required',
+              })
+            }
+            addReplacements(reviewed.replacements)
+
+            const previewTaskContext = resolvedRawPrompt.slice(0, 600)
+            let syncedWs: SyncClaudeWorkspaceResult
+            try {
+              syncedWs = await syncClaudeWorkspaceDir({
+                sourceWorkspaceRoot,
+                workId: raw.workId,
+                slotId,
+                externalWorkRoot: cfg.externalWorkRoot,
+                dataDir: data,
+                candidatePaths: effectiveCandidatePaths,
+                reviewText: async (t, filename, sig) => {
+                  const res = await claudeReviewer.review({
+                    kind: 'material',
+                    text: t,
+                    filename,
+                    scopeId: raw.workId,
+                    taskContext: previewTaskContext,
+                    signal: sig,
+                  })
+                  if (res.allowed) addReplacements(res.replacements)
+                  return res
+                },
+                summarizeBinary: makeBinarySummarizer(raw.workId, previewTaskContext, addReplacements),
+                isUnsafePath: claudeUnsafePath,
+                fileCache: wsFileCacheFor(raw.workId),
+                signal: exec.signal,
+              })
+            } catch (error) {
+              const reason = message(error)
+              if (reason === 'claude-workspace-too-large-for-desensitization' || reason === 'claude-cn-desensitization-required') {
+                return JSON.stringify({ health: 'unsupported', specialistId, backend: 'claude-cli', reason })
+              }
+              throw error
+            }
+            c.verify()
+
+            const mappedCandidates = mapPathsToShadow(sourceWorkspaceRoot, effectiveCandidatePaths, syncedWs.origToShadow)
+            if (mappedCandidates?.length) {
+              const pathScan = scanClaudeCnIdentityLeaks(mappedCandidates, {
+                customTerms: cfg.claudeSensitiveTerms,
+                ownerNames: ownerNames(),
+              })
+              if (!pathScan.clean) {
+                return JSON.stringify({
+                  health: 'unsupported',
+                  specialistId,
+                  backend: 'claude-cli',
+                  reason: 'claude-cn-desensitization-required',
+                })
+              }
+            }
+
+            let syncedInputs: SyncClaudeInputsResult | undefined
+            if (raw.boundary.inputsDir) {
+              syncedInputs = await syncClaudeInputsDir({
+                inputsDir: raw.boundary.inputsDir,
+                workId: raw.workId,
+                externalWorkRoot: cfg.externalWorkRoot,
+                dataDir: data,
+                reviewText: async (t, filename, sig) => {
+                  const res = await claudeReviewer.review({
+                    kind: 'material',
+                    text: t,
+                    filename,
+                    scopeId: raw.workId,
+                    taskContext: previewTaskContext,
+                    signal: sig,
+                  })
+                  if (res.allowed) addReplacements(res.replacements)
+                  return res
+                },
+                summarizeBinary: makeBinarySummarizer(raw.workId, previewTaskContext, addReplacements),
+                isUnsafePath: claudeUnsafePath,
+                signal: exec.signal,
+              })
+              c.verify()
+            }
+
+            const shadowWorkspaceFiles = syncedWs.syncedFiles
+              .filter(orig => !syncedWs.generatedCompanions.has(syncedWs.origToShadow.get(orig) ?? orig))
+              .map(orig => {
+                const shadow = syncedWs.origToShadow.get(orig) ?? orig
+                const origFull = join(sourceWorkspaceRoot, ...orig.split('/'))
+                const shadowFull = join(syncedWs.dir, ...shadow.split('/'))
+                const shadowText = readFileSync(shadowFull, 'utf8')
+                let modified = shadow !== orig
+                if (!modified) {
+                  try {
+                    const origHash = createHash('sha256').update(readFileSync(origFull)).digest('hex')
+                    modified = origHash !== syncedWs.snapshot.get(shadow)
+                  } catch {
+                    modified = true
+                  }
+                }
+                return { orig, shadow, modified, preview: truncatePreviewText(shadowText) }
+              })
+
+            const stagedMaterialFiles: Array<{ orig: string; shadow: string; modified: boolean; preview: string }> = []
+            if (raw.boundary.inputsDir && syncedInputs?.files.length) {
+              const origManifest = readInputsManifest(raw.boundary.inputsDir)
+              const syncedManifest = readInputsManifest(syncedInputs.dir)
+              const skippedSet = new Set(syncedInputs.skipped)
+              const eligibleOrig = (origManifest?.entries ?? []).filter(e => !skippedSet.has(e.name))
+              const syncedEntries = syncedManifest?.entries ?? []
+              for (let i = 0; i < syncedEntries.length; i++) {
+                const syncedEntry = syncedEntries[i]!
+                if (syncedInputs.generatedCompanions.has(syncedEntry.name)) continue
+                const origEntry = eligibleOrig[i]
+                const orig = origEntry?.name ?? syncedEntry.name
+                const shadow = syncedEntry.name
+                const shadowFull = join(syncedInputs.dir, ...shadow.split('/'))
+                const shadowText = lstatSync(shadowFull, { throwIfNoEntry: false })?.isFile()
+                  ? readFileSync(shadowFull, 'utf8')
+                  : ''
+                const modified = !origEntry
+                  || orig !== shadow
+                  || origEntry.sha256 !== syncedEntry.sha256
+                  || (origEntry.note ?? '') !== (syncedEntry.note ?? '')
+                stagedMaterialFiles.push({ orig, shadow, modified, preview: truncatePreviewText(shadowText) })
+              }
+            }
+
+            const binaryDocDescriptions: ClaudeBinaryDescription[] = [
+              ...syncedWs.binaryDescriptions,
+              ...(syncedInputs?.binaryDescriptions ?? []),
+            ]
+
+            const anyModified = reviewed.modified
+              || shadowWorkspaceFiles.some(f => f.modified)
+              || stagedMaterialFiles.some(f => f.modified)
+              || binaryDocDescriptions.length > 0
+            const stagedSyncedCount = syncedInputs?.files.length ?? 0
+            const shouldPause = !deps.synthetic
+              || anyModified
+              || syncedWs.syncedFiles.length > 0
+              || stagedSyncedCount > 0
+              || binaryDocDescriptions.length > 0
+
+            const previewId = 'cpv_' + randomUUID()
+            const previewRecord: ClaudePreSendPreview = {
+              previewId,
+              workId: raw.workId,
+              generation: raw.generation,
+              specialistId,
+              kind,
+              rawPromptHash,
+              sanitizedPrompt: reviewed.text,
+              replacements: collectedReplacements,
+              syncedWs,
+              syncedInputs,
+              wsInputFingerprint: currentFingerprint,
+              candidatePathsKey,
+              createdAt: Date.now(),
+            }
+
+            if (shouldPause) {
+              claudePreviews.set(previewId, previewRecord)
+              while (claudePreviews.size > 64) {
+                const oldest = claudePreviews.keys().next().value
+                if (oldest === undefined) break
+                claudePreviews.delete(oldest)
+              }
+              const skippedFiles = [...syncedWs.skippedFiles, ...(syncedInputs?.skipped ?? [])]
+              return JSON.stringify({
+                kind: 'claude_pre_send_review',
+                previewId,
+                specialistId,
+                modified: anyModified,
+                sanitizedPrompt: reviewed.text,
+                replacements: collectedReplacements,
+                shadowWorkspaceFiles,
+                stagedMaterialFiles,
+                binaryDocDescriptions,
+                skippedFiles,
+                note: staleNote ?? '请检查脱敏后的提示词、影子工作区、材料及二进制文档转述简报是否保住核心语义且无身份或敏感泄露；确认无误后传入 claudePreviewId 正式派发给 Claude，若仍有泄露请先改派 Codex / AGY / DeepSeek 进一步改写或预处理工作区。',
+              })
+            }
+
+            claudePreviewToken = previewId
+            confirmedClaudePreviews.set(claudePreviewToken, previewRecord)
+          }
+        }
+
         const start = async (a: SpecialistArgs, relay?: Relay) => {
           c.verify()
-          const r = liveRuns.start(raw, a, relay)
-          c.release()
-          return deliver(exec, raw, await r.nextEvent(exec.signal))
+          try {
+            const r = liveRuns.start(raw, a, relay)
+            c.release()
+            return deliver(exec, raw, await r.nextEvent(exec.signal))
+          } catch (error) {
+            if (a.claudePreviewToken) confirmedClaudePreviews.delete(a.claudePreviewToken)
+            throw error
+          }
         }
         if (!relay) {
           const { write, resume, continueFrom, ephemeral, useWorktree, slotOrder, fallbackIds, candidatePaths } = args
           return await start({ specialistId, prompt, write, resume, continueFrom, ephemeral, useWorktree, slotOrder, fallbackIds,
-            candidatePaths, ...approve })
+            candidatePaths, ...(claudePreviewToken ? { claudePreviewToken } : {}), ...approve })
         }
-        const targetProfile = assertSpecialistAllowed(raw, specialistId)
-        if (!approve.humanApproved && targetProfile.approvalMode === 'human-approve') throw Error('human-approval-required')
         const parent = raw.room.watch()[args.source_seq! - 1]
         if (!parent || parent.retracted) throw Error('invalid-relay')
         const to = { ...lead(raw), runId: runId(), specialistId }
@@ -2154,14 +3053,15 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
         return await raw.room.relay(from, to, { message: relayText, source_seq: args.source_seq!, artifact_ids: args.artifact_ids },
           async () => c.verify(), async (event, reservation) =>
             start({ specialistId, ...approve, dependencyIds: ids,
+              ...(claudePreviewToken ? { claudePreviewToken } : {}),
               prompt: targetProfile.backend === 'claude-cli' ? event.message : parent.message + '\n' + event.message },
               { reservation, runId: to.runId, chainDepth: event.chain.length - 1 }))
       } finally { c.release() }
     }
     registry.register(defineTool({
-      name: 'work_call_specialist', description: '请专家处理任务。写入列出 candidatePaths。附着用 resume，回答另填 waitId 和 prompt。无会话时用 continueFrom 补充。',
+      name: 'work_call_specialist', description: '请专家处理任务。写入列出 candidatePaths。附着用 resume，回答另填 waitId 和 prompt。无会话时用 continueFrom 补充。发往 Claude 先返回 claude_pre_send_review，确认无敏感泄露后再带 claudePreviewId 正式派发。',
       parameters: { specialistId: required, prompt: string, write: flag, resume: string, waitId: string, continueFrom: string, ephemeral: flag,
-        useWorktree: flag, slotOrder: { type: 'integer' }, fallbackIds: list, candidatePaths: list }, output,
+        useWorktree: flag, slotOrder: { type: 'integer' }, fallbackIds: list, candidatePaths: list, claudePreviewId: string }, output,
       isConcurrencySafe: args => !args.write || !!args.useWorktree,
       execute: (args, exec) => invoke(args, exec),
     }))
@@ -2284,8 +3184,8 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
       },
     }))
     registry.register(defineTool({
-      name: 'work_room_relay', description: '引用群内发言的 source_seq 向另一位专家传话（目标为 claude-cli 时仅发送 message，不自动拼接原发言全文）。', parameters: {
-        source_seq: { type: 'integer' }, target: required, message: string, artifact_ids: list, resume: string, waitId: string }, output,
+      name: 'work_room_relay', description: '引用群内发言的 source_seq 向另一位专家传话（目标为 claude-cli 时仅发送 message，不自动拼接原发言全文；发往 Claude 先返回 claude_pre_send_review，确认后再传 claudePreviewId）。', parameters: {
+        source_seq: { type: 'integer' }, target: required, message: string, artifact_ids: list, resume: string, waitId: string, claudePreviewId: string }, output,
       execute: (args, exec) => invoke(args, exec),
     }))
     registry.register(defineTool({
@@ -2897,7 +3797,11 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
         })
       Object.assign(cfg, parsed)
       configVersion = nextVersion
-      claudeReviewer.clearCache()
+      if (parsed.claudeCnDesensitize === false) claudeReviewer.clearAll()
+      else claudeReviewer.clearCache()
+      claudeWsFileCaches.clear()
+      claudePreviews.clear()
+      confirmedClaudePreviews.clear()
       if (connectionsChanged) quota.invalidate()
       if (!cfg.quotaAwareDispatch || connectionsChanged) quotaContextCache.clear()
       refreshSeats()
@@ -3011,7 +3915,9 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
         craftMatches.length && '按手艺点将：' + craftMatches.join('；') + '。',
         quotaGuidance,
         `你可按授权使用原生工具、本机文件、记忆和微信。专家 yolo 全权执行，auto 在工作区自动编辑，kin-approve 由 Kin 审核派发，human-approve 需要${owners}决定。不要转发微信原文，按需整理成摘要。`,
-        claudeIds.length && '对 ' + claudeIds.join('、') + '（claude-cli）的专项脱敏规则：正常中文完全可以直接写，不用硬翻英文也别用生硬的 {{占位符}}；只需避免暴露身处中国的定位/时区/IP、中国企业与内部公司资料或为其工作的线索、微信/飞书/钉钉等国内平台或本机绝对路径，遇到这类信息用自然语义替换（如虚构公司/工具名、RFC 示例 IP），若任务本身含大量国内企业原始文档则直接派给 DeepSeek / Codex / AGY 等非 claude-cli 席位；宿主也会在每次发往 Claude 前用 DeepSeek-Flash 自动预检所有文本与材料（供料时优先用 work_stage_note 给脱敏摘要，work_stage_file 默认不向其开放）；其他非 claude-cli 专家无需这条额外脱敏。',
+        claudeIds.length && (cfg.claudeCnDesensitize !== false
+          ? '对 ' + claudeIds.join('、') + '（claude-cli）的专项脱敏规则：正常中文完全可以直接写，不用硬翻英文也别用生硬的 {{占位符}}。每次发往 Claude 的提示词、只读材料及工作区代码/文档，宿主都会先由 DeepSeek-Flash（max 思考）自动预检改写（普通国内品牌/企业/媒体/平台会替换为等价海外同行实体，无害内容原样放行），并镜像到独立的脱敏影子工作区；对于工作区或材料中的 PPT/PDF/Word/Excel、图片及难直接改写的参考文档，DeepSeek-Flash 会结合当前任务目标自动提炼转述为只读脱敏简报（.summary.md 伴随文件）供 Claude 阅读，原始二进制文件绝不进入 Claude（仅纯扫图/损坏无法提取或需像素级视觉核对的才改派 AGY / DeepSeek）；任务完成后再由 DeepSeek-Flash 自动语义回改写回真实工作区。务实分工（能给的放心给，不能给的干脆别给）：保住语义和实际目标、不泄身份且 Claude 能达成目标就脱敏/转述后放心派给 Claude，不要过度拦截可用任务；面对多文件调研/写作任务（例如 20 个文件里 10 个能安全改写直接给 Claude、10 个涉密/PPT/PDF/图片/难改写原件不能直接给），只把安全子集直接给 Claude，原件扣下不给，靠 DeepSeek（通过 work_stage_note 或自动目标导向转述）提炼出与当前目标相关的脱敏要点传给 Claude 即可。超大仓库（>200 个文本文件）须先传 candidatePaths 限定范围或改派 Codex / DeepSeek / AGY。不能给的干脆别硬塞给 Claude（直接派 Codex / DeepSeek / AGY）：(1) 易触发 Claude Safety 拒答的领域——药物研发、高阶数学、密码学、LLM 训练/微调/评测、硬核科研实验；(2) 微信原文、涉密企业原件、个人/客户隐私（work_stage_file 默认不向其开放）；(3) 强依赖最新中国监管/NMPA/国家医保目录/国家集采精确数字或国内平台细则、海外替身易失真的任务。发送前门禁：通过 work_call_specialist / work_room_relay 派发给 Claude 时，会先返回 claude_pre_send_review（含脱敏后的提示词、影子工作区、材料与 .summary.md 转述简报）；务实核查是否保住核心语义且无身份/敏感残留，确认后传入 claudePreviewId 正式派发；若仍看出身份线索或国内语境暴露，先别发给 Claude，改派 Codex / AGY / DeepSeek 进一步改写或预处理工作区后再重新预检。验收与本土化：因 Claude 在海外替身语境下工作，回改后你必须做好验收与节奏管理，重点核查结论、监管术语、临床/定价数字与平台假设有没有跑偏（尤其留意系统给出的「验收注意」/ driftWarnings）；若成果仍不符合中国实际场景，直接交由 Codex / AGY / DeepSeek 做中国语境的本土化打磨与修正，不要硬逼 Claude 懂国内细节。其他非 claude-cli 专家无需这条额外脱敏。'
+          : '对 ' + claudeIds.join('、') + '（claude-cli）提示：药物研发、高阶数学、密码学、LLM 训练/微调/评测与硬核科研等易触发 Safety 的任务请直接派给 Codex / DeepSeek / AGY。'),
         `阶段 1：其他专家缺文件或上下文时会通过 ask_kin 或 needsFromKin 主动找你要；由你（Kin）自行判断给不给以及怎么给（用 work_host_find、work_host_read、work_read_wechat_context、work_recall_memory 核对后，决定用 work_stage_file 给只读原件、用 work_stage_note 给脱敏/节选摘要、直接答复，还是拒绝或缩小范围）。按 continuation 续做，resume 或 continueFrom 填上次的 runId。停靠时用原 resume、waitId 和 prompt 回答，缺信息可用 work_ask_owner。用 work_each 独立评阅后比较共识、冲突和未定事项，实施另派。遇到 needLoopLimitReached 时收尾或询问${owners}。`,
         ...profiles,
         '可用工具 ' + activeTools.join('、'),
@@ -3060,7 +3966,10 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
     async forgot(ids) {
       if (forgetting && isDeepStrictEqual(forgetting.ids, ids)) return forgetting.done
       const done = (async () => {
-        claudeReviewer.clearCache()
+        claudeReviewer.clearAll()
+        claudeWsFileCaches.clear()
+        claudePreviews.clear()
+        confirmedClaudePreviews.clear()
         await ephemeral.forgot(ids)
         ids.forEach(id => erased.add(id))
         const removed = new Set(outputs.purgeBySources(ids))
@@ -3070,6 +3979,8 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
           room.retract(e => removed.has(e.runId) || extractKinRefIds(e.message).some(id => !refs.get(id)))
           try { removeClaudeInputsDir(cfg.externalWorkRoot, workId) }
           catch (error) { host.log('forgot claude inputs: ' + message(error)) }
+          try { removeClaudeWorkspaceDir(cfg.externalWorkRoot, workId) }
+          catch (error) { host.log('forgot claude workspace: ' + message(error)) }
         }
         try {
           const claudeRoot = join(canonicalPath(cfg.externalWorkRoot), 'claude-inputs')
@@ -3081,6 +3992,16 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
             }
           }
         } catch (error) { host.log('forgot claude inputs scan: ' + message(error)) }
+        try {
+          const claudeWsRoot = join(canonicalPath(cfg.externalWorkRoot), 'claude-workspace')
+          if (lstatSync(claudeWsRoot, { throwIfNoEntry: false })?.isDirectory()) {
+            for (const entry of readdirSync(claudeWsRoot)) {
+              if (!seenWorks.has(entry) && internalId.safeParse(entry).success) {
+                removeClaudeWorkspaceDir(cfg.externalWorkRoot, entry)
+              }
+            }
+          }
+        } catch (error) { host.log('forgot claude workspace scan: ' + message(error)) }
       })()
       forgetting = { ids, done }
       try { await done } finally { if (forgetting?.done === done) forgetting = undefined }
@@ -3095,10 +4016,15 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
       } catch (error) { host.log('purge work inputs: ' + message(error)) }
       try { removeClaudeInputsDir(materialRoot ?? cfg.externalWorkRoot, workId) }
       catch (error) { host.log('purge claude inputs: ' + message(error)) }
+      try { removeClaudeWorkspaceDir(materialRoot ?? cfg.externalWorkRoot, workId) }
+      catch (error) { host.log('purge claude workspace: ' + message(error)) }
       rmSync(join(data, 'swarm-state/rooms', internalId.parse(workId)), { recursive: true, force: true })
     },
     clearWork(workId) {
       clearGeneration(workId)
+      claudeReviewer.clearScope(workId)
+      claudeWsFileCaches.delete(workId)
+      clearWorkPreviews(workId)
       rooms.delete(workId)
       versions.delete(workId)
       artifacts.delete(workId)
@@ -3106,6 +4032,8 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
       runner.clearWork?.(workId)
       try { removeClaudeInputsDir(cfg.externalWorkRoot, workId) }
       catch (error) { host.log('clear claude inputs: ' + message(error)) }
+      try { removeClaudeWorkspaceDir(cfg.externalWorkRoot, workId) }
+      catch (error) { host.log('clear claude workspace: ' + message(error)) }
       for (const [id, value] of resumes) if (value.workId === workId) resumes.delete(id)
     },
     quotaSnapshot() {

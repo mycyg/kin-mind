@@ -310,7 +310,7 @@ function validate(config: Config) {
 const defaults = {
   specialistMcp: false, specialistPeerAsk: 'off', swarmSentinel: false, autoCleanupWorktrees: false,
   kinHostReadAccess: 'off', wechatBrokerMode: 'strict', kinApprovalPolicy: 'off', kinMasterMemoryRecall: false,
-  quotaAwareDispatch: true, showSpecialistQuota: true,
+  quotaAwareDispatch: true, showSpecialistQuota: true, claudeCnDesensitize: true,
 } as const
 
 function validReceipt(updated: Config, requested: Config, baseline?: number) {
@@ -323,6 +323,7 @@ function validReceipt(updated: Config, requested: Config, baseline?: number) {
   const actual = { ...defaults, ...updated }
   if (typeof actual.autoCleanupWorktrees !== 'boolean' || typeof actual.specialistMcp !== 'boolean' || typeof actual.swarmSentinel !== 'boolean' ||
       typeof actual.quotaAwareDispatch !== 'boolean' || typeof actual.showSpecialistQuota !== 'boolean' ||
+      typeof actual.claudeCnDesensitize !== 'boolean' ||
       !['off', 'via-kin'].includes(actual.specialistPeerAsk)) return false
   const expected = { ...defaults, ...requested }
   for (const key of Object.keys(expected) as (keyof Config)[]) {
@@ -544,6 +545,9 @@ export function OrchestratorSettings({ editor, draft: controlled, onDraftChange 
             <Switch label="显示专家订阅余量" checked={data.showSpecialistQuota ?? true}
               change={showSpecialistQuota => change({ showSpecialistQuota })}
               hint="在蜂群成员胶囊与席位详情中低调展示已知订阅余量。" />
+            <Switch label="Claude 脱敏改写与影子隔离" checked={data.claudeCnDesensitize ?? true}
+              change={claudeCnDesensitize => change({ claudeCnDesensitize })}
+              hint="默认开启。发往 Claude 的提示词、工作区代码/文档、材料及 PPT/PDF/图片先由 DeepSeek-Flash（max）自动脱敏或转述并交 Kin 发前把关，完成后自动语义回改；关闭后将直接原样发给 Claude，不启用影子工作区与自动回改。" />
             <Switch label="自动清理空闲 Git Worktree（安全模式，绝不删未提交改动）" checked={data.autoCleanupWorktrees ?? false}
               change={autoCleanupWorktrees => change({ autoCleanupWorktrees })} />
             <Switch label="多路并发写代码（Git Worktree）" checked={data.enableGitWorktrees}
