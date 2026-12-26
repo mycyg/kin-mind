@@ -2242,4 +2242,114 @@ describe('5. Semantic alias ledger, DS restore, shadow workspace, pre-send gate 
     assert.match(settingsSrc, /label="Claude 脱敏改写与影子隔离"/)
     assert.match(settingsSrc, /checked=\{data\.claudeCnDesensitize\s*\?\?\s*true\}/)
   })
+
+  it('claudePreviewId accepts omitted prompt or sanitizedPrompt, preserves preview across rejected useWorktree, and restore passes isCodeFile=true for TSX files', async t => {
+    const workId = 'work-prev-ux'
+    const restoreCalls = []
+    let reviewCalls = 0
+    const seen = []
+    const f = makeOrchFixture(t, {
+      config: { enableGitWorktrees: false },
+      synthetic: async req => {
+        seen.push(req)
+        return ok('Stryker UI 升级完成')
+      },
+      reviewClaudePayload: async req => {
+        reviewCalls++
+        const text = req.text.replace(/昆药集团/g, 'Stryker')
+        return {
+          allowed: true,
+          text,
+          modified: text !== req.text,
+          reviewer: 'custom-hook',
+          categories: text !== req.text ? ['cn-enterprise'] : [],
+          ...(text !== req.text
+            ? { replacements: [{ original: '昆药集团', originalEn: 'Kunming Pharmaceutical Group', alias: 'Stryker', category: 'cn-enterprise', reversible: true }] }
+            : {}),
+        }
+      },
+      restoreClaudePayload: async req => {
+        restoreCalls.push(req)
+        return {
+          text: req.text.replace(/Stryker/g, '昆药集团'),
+          modified: req.text.includes('Stryker'),
+          applied: [{ original: '昆药集团', alias: 'Stryker' }],
+          driftWarnings: [],
+          reviewer: 'custom-hook',
+        }
+      },
+    })
+    put(join(f.ws, 'LandingPage.tsx'), 'export const title = "昆药集团 术前宣教";\n')
+    const b = f.binding(f.api, workId)
+    const call = makeMasterToolCaller(t, f, b)
+
+    // 1. Preview pauses and returns previewId
+    const prev = JSON.parse(await call('work_call_specialist', {
+      specialistId: 'opus',
+      write: true,
+      prompt: '优化昆药集团落地页',
+    }).run())
+    assert.equal(prev.kind, 'claude_pre_send_review')
+    assert.ok(prev.previewId)
+    const reviewsAfterPreview = reviewCalls
+
+    // 2. Rejected useWorktree must NOT burn the previewId!
+    const wtErr = JSON.parse(await call('work_call_specialist', {
+      specialistId: 'opus',
+      write: true,
+      useWorktree: true,
+      claudePreviewId: prev.previewId,
+    }).run())
+    assert.equal(wtErr.reason, 'worktree-unavailable')
+    assert.equal(seen.length, 0)
+
+    // 3. Confirming with omitted prompt reuses the preserved previewId with 0 duplicate DS review calls!
+    const done = JSON.parse(await call('work_call_specialist', {
+      specialistId: 'opus',
+      write: true,
+      claudePreviewId: prev.previewId,
+    }).run())
+    assert.equal(done.health, 'completed')
+    assert.equal(seen.length, 1)
+    assert.match(seen[0].prompt, /优化Stryker落地页/)
+    assert.equal(reviewCalls, reviewsAfterPreview, 'confirming preserved previewId must not re-run DS review')
+    assert.match(done.response, /昆药集团 UI 升级完成/)
+
+    // 4. Live restore payload includes isCodeFile=true for TSX files (and omits for plain prose)
+    const capturedPayloads = []
+    const rHost = {
+      ctx: {
+        llm: {
+          resolveModelInfo: async () => ({ reasoning: { efforts: [{ id: 'max' }] } }),
+          async *stream(req) {
+            const body = req.messages[0].content[0].text
+            const payload = JSON.parse(body.slice(body.lastIndexOf('\n\n') + 2))
+            if (body.includes('语义回改员')) {
+              capturedPayloads.push(payload)
+              yield* llmChunks(JSON.stringify({ restored: payload.text.replace(/Stryker/g, '昆药集团'), applied: [{ original: '昆药集团', alias: 'Stryker' }], driftWarnings: [] }))
+              return
+            }
+            yield* llmChunks(JSON.stringify({
+              safe: false,
+              sanitized: payload.text.replace(/昆药集团/g, 'Stryker'),
+              categories: ['cn-enterprise'],
+              replacements: [{ original: '昆药集团', originalEn: 'Kunming Pharmaceutical Group', alias: 'Stryker', category: 'cn-enterprise', reversible: true }],
+            }))
+          },
+        },
+      },
+      getCachedCatalog: () => ({ groups: [{ id: 'deepseek-official', models: [{ id: 'deepseek-flash', reasoning: { efforts: [{ id: 'max' }] } }] }] }),
+      model: { routes: () => [] },
+    }
+    const rReviewer = neutralMod.createClaudePayloadReviewer({
+      host: rHost,
+      getConfig: () => ({ claudeCnDesensitize: true, specialists: [{ enabled: true, backend: 'dsh-route', model: 'deepseek-official/deepseek-flash' }] }),
+    })
+    await rReviewer.review({ kind: 'prompt', scopeId: 'sc-tsx', text: '优化昆药集团组件' })
+    await rReviewer.restore({ scopeId: 'sc-tsx', filename: 'src/components/LandingPage.tsx', text: 'export const t = "Stryker · 术前宣教";' })
+    await rReviewer.restore({ scopeId: 'sc-tsx', text: 'Stryker summary' })
+    assert.equal(capturedPayloads[0].isCodeFile, true)
+    assert.equal(capturedPayloads[1].isCodeFile, undefined)
+    assert.ok(restoreCalls.length >= 1)
+  })
 })

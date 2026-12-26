@@ -968,7 +968,9 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
     generation: number
     specialistId: string
     kind: 'prompt' | 'relay'
+    rawPrompt: string
     rawPromptHash: string
+    sanitizedPromptHash: string
     sanitizedPrompt: string
     replacements: ClaudeEntityReplacement[]
     syncedWs: SyncClaudeWorkspaceResult
@@ -2608,7 +2610,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
       }
       if (waitId || (relay && resume)) throw Error('expired')
       if (relay && !a.source_seq) throw Error('invalid-relay')
-      if (!prompt.trim()) throw Error('prompt-required')
+      if (!prompt.trim() && !a.claudePreviewId) throw Error('prompt-required')
       if ((resume || continueFrom) && !resumes.has((resume ?? continueFrom)!)) throw Error('unknown-run')
       const prior = continueFrom ? resumes.get(continueFrom) : undefined
       if (prior && (prior.nativeId || prior.consumed || scopeKey(prior) !== scopeKey(b) || prior.specialistId !== specialistId))
@@ -2757,26 +2759,21 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
           if (!parentCheck || parentCheck.retracted) throw Error('invalid-relay')
         }
 
+        let effectivePromptForDispatch = prompt
         let claudePreviewToken: string | undefined
         const erasableCheck = sensitive(raw.boundary) || refs?.isSensitive(refs.sourceIdsIn(prompt)) ||
           (cfg.wechatBrokerMode === 'strict' && raw.sourceIds().length > 0)
         if (targetProfile.backend === 'claude-cli' && cfg.claudeCnDesensitize !== false && !erasableCheck) {
+          if (args.useWorktree && (!args.write || !effectiveWorktrees(raw))) {
+            return JSON.stringify({ runId: runId(), specialistId, backend: 'claude-cli', health: 'unsupported', reason: 'worktree-unavailable' })
+          }
           const prior = resumes.get(args.continueFrom ?? args.resume ?? '')
           const effectiveCandidatePaths = args.continueFrom && prior ? prior.args.candidatePaths : args.candidatePaths
-          const effectiveRawPrompt = args.continueFrom && prior
-            ? 'Original task\n' + (prior.sanitizedPrompt ?? prior.args.prompt) + '\nProgress and open issues\n' + (prior.sanitizedResponse ?? prior.response) + '\nExecute only the following follow-up instruction\n' + prompt
-            : prompt
-          const hydratedPrompt = refs?.resolveText(effectiveRawPrompt)
-          if (hydratedPrompt?.hadErased) {
-            return JSON.stringify({ health: 'unsupported', specialistId, backend: 'claude-cli', reason: 'source-erased' })
-          }
-          const resolvedRawPrompt = hydratedPrompt?.text ?? effectiveRawPrompt
+          const kind: 'prompt' | 'relay' = relay ? 'relay' : 'prompt'
           const sourceWorkspaceRoot = prior?.worktreeRunId
             ? canonicalPath(worktrees.boundary(prior.worktreeRunId, raw.boundary).workspaceRoot)
             : canonicalPath(raw.boundary.workspaceRoot)
           const slotId = prior?.worktreeRunId ?? 'main'
-          const kind: 'prompt' | 'relay' = relay ? 'relay' : 'prompt'
-          const rawPromptHash = createHash('sha256').update(resolvedRawPrompt).digest('hex')
           const candidatePathsKey = JSON.stringify(effectiveCandidatePaths ?? [])
           const currentFingerprint = computeClaudeSourceFingerprint(
             sourceWorkspaceRoot,
@@ -2787,8 +2784,15 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
           let staleNote: string | undefined
           if (args.claudePreviewId) {
             const cachedPreview = claudePreviews.get(args.claudePreviewId)
-            if (cachedPreview && cachedPreview.workId === raw.workId) {
-              claudePreviews.delete(args.claudePreviewId)
+            const promptOmitted = !prompt.trim()
+            let promptMatches = promptOmitted
+            if (!promptMatches && cachedPreview) {
+              const candidateRawPrompt = args.continueFrom && prior
+                ? 'Original task\n' + (prior.sanitizedPrompt ?? prior.args.prompt) + '\nProgress and open issues\n' + (prior.sanitizedResponse ?? prior.response) + '\nExecute only the following follow-up instruction\n' + prompt
+                : prompt
+              const candidateHydrated = refs?.resolveText(candidateRawPrompt)?.text ?? candidateRawPrompt
+              const candidateHash = createHash('sha256').update(candidateHydrated).digest('hex')
+              promptMatches = candidateHash === cachedPreview.rawPromptHash || candidateHash === cachedPreview.sanitizedPromptHash
             }
             const valid = Boolean(
               cachedPreview &&
@@ -2796,20 +2800,42 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
               cachedPreview.generation === raw.generation &&
               cachedPreview.specialistId === specialistId &&
               cachedPreview.kind === kind &&
-              cachedPreview.rawPromptHash === rawPromptHash &&
+              promptMatches &&
               cachedPreview.candidatePathsKey === candidatePathsKey &&
               cachedPreview.wsInputFingerprint === currentFingerprint &&
               lstatSync(cachedPreview.syncedWs.dir, { throwIfNoEntry: false })?.isDirectory(),
             )
             if (valid && cachedPreview) {
+              claudePreviews.delete(args.claudePreviewId)
+              if (promptOmitted) effectivePromptForDispatch = cachedPreview.rawPrompt
               claudePreviewToken = 'cpv_' + randomUUID()
               confirmedClaudePreviews.set(claudePreviewToken, cachedPreview)
             } else {
+              if (cachedPreview && cachedPreview.workId === raw.workId) {
+                claudePreviews.delete(args.claudePreviewId)
+              }
+              if (promptOmitted) {
+                return JSON.stringify({
+                  health: 'unsupported',
+                  specialistId,
+                  backend: 'claude-cli',
+                  reason: 'claude-preview-expired',
+                })
+              }
               staleNote = '之前确认的 claudePreviewId 已失效或工作区/材料/提示词已发生变化，已重新生成脱敏预览，请复核后再传入新 previewId。'
             }
           }
 
           if (!claudePreviewToken) {
+            const effectiveRawPrompt = args.continueFrom && prior
+              ? 'Original task\n' + (prior.sanitizedPrompt ?? prior.args.prompt) + '\nProgress and open issues\n' + (prior.sanitizedResponse ?? prior.response) + '\nExecute only the following follow-up instruction\n' + prompt
+              : prompt
+            const hydratedPrompt = refs?.resolveText(effectiveRawPrompt)
+            if (hydratedPrompt?.hadErased) {
+              return JSON.stringify({ health: 'unsupported', specialistId, backend: 'claude-cli', reason: 'source-erased' })
+            }
+            const resolvedRawPrompt = hydratedPrompt?.text ?? effectiveRawPrompt
+            const rawPromptHash = createHash('sha256').update(resolvedRawPrompt).digest('hex')
             const collectedReplacements: ClaudeEntityReplacement[] = []
             const seenRepKey = new Set<string>()
             const addReplacements = (items?: readonly ClaudeEntityReplacement[]) => {
@@ -2989,7 +3015,9 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
               generation: raw.generation,
               specialistId,
               kind,
+              rawPrompt: prompt,
               rawPromptHash,
+              sanitizedPromptHash: createHash('sha256').update(reviewed.text).digest('hex'),
               sanitizedPrompt: reviewed.text,
               replacements: collectedReplacements,
               syncedWs,
@@ -3018,7 +3046,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
                 stagedMaterialFiles,
                 binaryDocDescriptions,
                 skippedFiles,
-                note: staleNote ?? '请检查脱敏后的提示词、影子工作区、材料及二进制文档转述简报是否保住核心语义且无身份或敏感泄露；确认无误后传入 claudePreviewId 正式派发给 Claude，若仍有泄露请先改派 Codex / AGY / DeepSeek 进一步改写或预处理工作区。',
+                note: staleNote ?? '请检查脱敏后的提示词、影子工作区、材料及二进制文档转述简报是否保住核心语义且无身份或敏感泄露；确认无误后直接携 claudePreviewId 放行（可省略 prompt，系统将按已核查的脱敏正文原样发送，切勿微调重写 prompt）；若仍有泄露请先改派 Codex / AGY / DeepSeek 进一步改写或预处理工作区。',
               })
             }
 
@@ -3040,15 +3068,15 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
         }
         if (!relay) {
           const { write, resume, continueFrom, ephemeral, useWorktree, slotOrder, fallbackIds, candidatePaths } = args
-          return await start({ specialistId, prompt, write, resume, continueFrom, ephemeral, useWorktree, slotOrder, fallbackIds,
+          return await start({ specialistId, prompt: effectivePromptForDispatch, write, resume, continueFrom, ephemeral, useWorktree, slotOrder, fallbackIds,
             candidatePaths, ...(claudePreviewToken ? { claudePreviewToken } : {}), ...approve })
         }
         const parent = raw.room.watch()[args.source_seq! - 1]
         if (!parent || parent.retracted) throw Error('invalid-relay')
         const to = { ...lead(raw), runId: runId(), specialistId }
         const from = { ...lead(raw), runId: parent.runId, specialistId: parent.specialistId }
-        const ids = [...new Set([...raw.sourcesFor?.(parent.runId) ?? [], ...raw.dependencyIds?.() ?? [], ...refs.sourceIdsIn(prompt)])]
-        const relayText = ids.length ? protect(prompt, [...ids, to.runId], 'relay') : prompt
+        const ids = [...new Set([...raw.sourcesFor?.(parent.runId) ?? [], ...raw.dependencyIds?.() ?? [], ...refs.sourceIdsIn(effectivePromptForDispatch)])]
+        const relayText = ids.length ? protect(effectivePromptForDispatch, [...ids, to.runId], 'relay') : effectivePromptForDispatch
         raw.recordSources?.(to.runId, ids)
         return await raw.room.relay(from, to, { message: relayText, source_seq: args.source_seq!, artifact_ids: args.artifact_ids },
           async () => c.verify(), async (event, reservation) =>
@@ -3059,7 +3087,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
       } finally { c.release() }
     }
     registry.register(defineTool({
-      name: 'work_call_specialist', description: '请专家处理任务。写入列出 candidatePaths。附着用 resume，回答另填 waitId 和 prompt。无会话时用 continueFrom 补充。发往 Claude 先返回 claude_pre_send_review，确认无敏感泄露后再带 claudePreviewId 正式派发。',
+      name: 'work_call_specialist', description: '请专家处理任务。写入列出 candidatePaths。附着用 resume，回答另填 waitId 和 prompt。无会话时用 continueFrom 补充。发往 Claude 先返回 claude_pre_send_review，确认无敏感泄露后只需带 claudePreviewId 即可正式放行（可省略 prompt）。',
       parameters: { specialistId: required, prompt: string, write: flag, resume: string, waitId: string, continueFrom: string, ephemeral: flag,
         useWorktree: flag, slotOrder: { type: 'integer' }, fallbackIds: list, candidatePaths: list, claudePreviewId: string }, output,
       isConcurrencySafe: args => !args.write || !!args.useWorktree,

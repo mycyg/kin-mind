@@ -1650,18 +1650,35 @@ export async function syncClaudeWorkspaceDir(opts: {
     const idx = missIndices[0]!
     outcomes[idx] = await processMiss(idx, opts.signal)
   } else if (missIndices.length > 1) {
+    // Seed the scope alias ledger sequentially from one config/text file first so concurrent
+    // sibling files (and binary summaries) reuse consistent overseas aliases even when the
+    // user prompt itself contained zero sensitive terms.
+    const seedPos = (() => {
+      const configHit = missIndices.findIndex(i => {
+        const f = scanned.files[i]!
+        return f.kind === 'text' && /(?:^|\/)(?:config|campaign|constants|brand|site|package)\b/i.test(f.origRelPath)
+      })
+      if (configHit >= 0) return configHit
+      const textHit = missIndices.findIndex(i => scanned.files[i]!.kind === 'text')
+      return textHit >= 0 ? textHit : 0
+    })()
+    opts.signal?.throwIfAborted()
+    const seedIdx = missIndices[seedPos]!
+    outcomes[seedIdx] = await processMiss(seedIdx, opts.signal)
+
+    const remainingIndices = missIndices.filter((_, pos) => pos !== seedPos)
     const poolAbort = new AbortController()
     const workerSignal = opts.signal ? AbortSignal.any([opts.signal, poolAbort.signal]) : poolAbort.signal
     let cursor = 0
     let firstError: unknown
-    const workerCount = Math.min(CLAUDE_WORKSPACE_REVIEW_CONCURRENCY, missIndices.length)
+    const workerCount = Math.min(CLAUDE_WORKSPACE_REVIEW_CONCURRENCY, remainingIndices.length)
 
     const runWorker = async () => {
       for (;;) {
         if (firstError !== undefined || workerSignal.aborted) return
         const pos = cursor++
-        if (pos >= missIndices.length) return
-        const idx = missIndices[pos]!
+        if (pos >= remainingIndices.length) return
+        const idx = remainingIndices[pos]!
         try {
           const res = await processMiss(idx, workerSignal)
           if (firstError !== undefined || workerSignal.aborted) return

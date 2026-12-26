@@ -780,7 +780,7 @@ const SUMMARIZE_IMAGE_INSTRUCTION = [
   '1. 目标导向的结构化视觉转述（保住可用信息，不做空洞概写）：',
   '   - 准确提取并结构化描述图片中对完成任务有实际价值的全部核心文字、精确数字/指标、图表趋势、表格内容、架构/流程图或页面关键布局（使用清晰 Markdown 标题、列表、表格）。',
   '   - 若 payload 提供 taskContext（当前任务目标与需求），请围绕 taskContext 聚焦提炼与任务直接相关的视觉信息与数字，主动舍弃与任务无关的敏感细节。',
-  '   - 主动忽略并剔除无关界面噪声与敏感痕迹：水印、软件/手机状态栏、聊天窗口边框、头像、昵称、时间/时区标记、中国平台 Logo 或页眉页脚。',
+  '   - 主动忽略并剔除无关界面噪声、内部保密水印与敏感痕迹：如「内部评审稿」「严禁外传」「内部资料」「机密」「保密」等水印/角标/底栏、软件或手机状态栏、聊天窗口边框、头像、昵称、时间/时区标记、中国平台 Logo 或页眉页脚，切勿原样抄录进转述文本。',
   '   - 保持与图中主要文字一致的语言（中文内容输出自然中文 Markdown，英文内容输出自然英文 Markdown）。',
   '2. 严格执行 100% 中国身份与隐私脱敏（按语义原则判断，不限于固定词表）：',
   '   - 识别并自然替换图中出现的所有中国企业/品牌/药企/器械/国产药品、中国官媒与商业媒体、国内社交/内容/医疗/开发/AI平台、中国监管与医疗医保体系（药监局/NMPA/医保目录/集采/国谈/三甲医院）、中国大陆地域/先行区/时区、人民币/RMB/CNY、中国生态域名（.cn 及 qq.com/gitee.com/aliyuncs.com/deepseek.com 等）、真实公网或内网 IPv4、本机路径、真实人名/主人名、+86 手机号、居民身份证号、customTerms。',
@@ -814,10 +814,12 @@ const RESTORE_INSTRUCTION = [
   '   - 根据提供的 mappings（仅包含允许回改的业务实体），将 text 中所有 alias 及其变体、简称、所有格、空格差异、中文译名（如 alias 为 Stryker 时文中的 Stryker 或 史赛克，alias 为 Reuters Health 时文中的 Reuters/路透健康频道）平滑回改为对应的原实体。',
   '   - 若有货币替换（如 美元/USD <-> 人民币），恢复为人民币表达，并严格保留原始数字量级，绝不做汇率换算。',
   '   - 严禁误改未出现在 mappings 中的真实海外实体！例如若 mappings 中没有 Merck/默沙东/帕博利珠单抗/FDA，则文中的这些真实海外实体必须 100% 原样保留。',
+  '   - 当别名出现在明确只属于海外专属制度/法规的复合专名中（例如 US FDA 510(k)、CMS Medicare Part B、HCPCS、CPT、EMA 审批等），保留原海外专名不动并写入 driftWarnings，绝不要把 FDA 硬替换成 NMPA 而拼出 "NMPA 510(k)" 这类不存在的混合词！',
   '   - 保持原有结构、Markdown 排版、表格、列表、代码块、链接与原始数字。',
-  '2. 严格遵循 outputLanguagePolicy：',
-  '   - 当 outputLanguagePolicy 为 "match-original" 且 originalTaskLanguage 为 "zh" 时：将映射实体回改为中文 original；如果 Claude 返回了纯英文或中英混杂的整段回复，请将其整体顺畅翻译并润色为自然、地道、专业的中文（保留代码块、技术标识符、文件名与未映射的真实海外专名）。',
-  '   - 当 outputLanguagePolicy 为 "keep-english" 时：保持英文正文为自然、地道的英文并将映射实体回改为对应的 originalEn（无 originalEn 时使用自然英文译名），绝不要在英文句子或代码标识符里混入生硬中文（零 Chinglish）；若为代码/配置文件，严格保持语法合法、缩进、引号转义与标识符不被破坏（若代码文件内原有中文注释，仅在中文注释内部自然恢复中文实体名）。',
+  '2. 严格遵循 outputLanguagePolicy（以及 isCodeFile 标志）：',
+  '   - 当 isCodeFile 为 true（代码/前端组件/样式/配置文件，如 .ts/.tsx/.js/.jsx/.html/.json 等）时：绝对不要把文件里原本就是中文的界面文案（JSX/HTML/字符串字面量/中文注释）翻译成英文，也不要把原本是英文的代码标识符或语法翻译成中文！每个字符串字面量和注释都必须严格保留其自身原有语言——中文界面文案和中文注释内的替身必须回改为中文 original（如 昆药集团、人民网健康频道），只有本身是英文句子的字符串字面量或英文标识符才使用 originalEn 回改；同时严格保持代码语法合法、缩进、引号转义与 import/变量名不被破坏。',
+  '   - 当 isCodeFile 不为 true 且 outputLanguagePolicy 为 "match-original" 且 originalTaskLanguage 为 "zh" 时：将映射实体回改为中文 original；如果 Claude 返回了纯英文或中英混杂的整段回复，请将其整体顺畅翻译并润色为自然、地道、专业的中文（保留代码块、技术标识符、文件名与未映射的真实海外专名）。',
+  '   - 当 isCodeFile 不为 true 且 outputLanguagePolicy 为 "keep-english" 时：保持英文正文为自然、地道的英文并将映射实体回改为对应的 originalEn（无 originalEn 时使用自然英文译名），绝不要在英文句子里混入生硬中文（零 Chinglish）。',
   '3. 领域偏离验收提示（driftWarnings）：',
   '   - 检查 Claude 是否因为海外同行替换而带入了仅适用于海外的监管/医保/临床/定价/平台假设（例如 Medicare Part B、Medicaid、HCPCS、CPT、CMS、EMA、510(k)、FDA 审批周期、美国定价/汇率假设、YouTube AdSense 或 Substack 付费订阅机制等）。',
   '   - 绝不要编造虚假的中国医保价格、集采降幅、NMPA 审批日期或临床数据去替代它们！',
@@ -1122,6 +1124,7 @@ export function createClaudePayloadReviewer(deps: {
       JSON.stringify({
         outputLanguagePolicy,
         originalTaskLanguage: context.originalTaskLanguage,
+        ...(isCodeOrConfigFilename(req.filename) ? { isCodeFile: true } : {}),
         ...(req.filename ? { filename: req.filename } : {}),
         ...(req.originalPromptHint ? { originalPromptHint: req.originalPromptHint } : {}),
         hasPharmaOrRegulatoryRisk: context.hasPharmaOrRegulatoryRisk,
@@ -1933,7 +1936,10 @@ export function createClaudePayloadReviewer(deps: {
               { mediaType: req.image!.mediaType as ImageMediaType, data: req.image!.base64 },
             ])
             imageBlock = { type: 'image', attachment }
-          } catch {
+          } catch (admitErr) {
+            deps.host.log?.(
+              `claude image admission failed (${(admitErr as Error)?.message ?? 'unknown'})`,
+            )
             return {
               allowed: false,
               text: '',

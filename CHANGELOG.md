@@ -1,3 +1,10 @@
+## 2026-12-26 — Claude Desensitization Hardening from Live Autonomous Stress Testing
+
+- **Code-file UI language preservation, preview confirmation ergonomics, watermark stripping, and cross-file alias seeding** (`kin/src/steward/{claude-neutral,host-staging,orchestrator}.ts`, `kin/test/claude-desensitize-and-coordinator.test.mjs`):
+  - Pass `isCodeFile: true` into semantic `restore()` for code/UI/config files so Chinese JSX/HTML UI copy and comments stay in Chinese (never translated to English by `keep-english`), and instruct restore to keep overseas-only regulatory compound terms (e.g. `US FDA 510(k)`, `CMS Medicare Part B`) untouched in `driftWarnings` instead of fabricating hybrid terms.
+  - Allow `work_call_specialist` / `work_room_relay` confirmation via `claudePreviewId` with omitted `prompt` (or matching `sanitizedPrompt`) without burning the preview when `useWorktree` preconditions fail.
+  - Seed the scope alias ledger sequentially from the first config/text file in `syncClaudeWorkspaceDir` before fanning out remaining files concurrently (so shadow docs, code, and binary briefings share consistent aliases even when the prompt itself contains zero sensitive terms), strip internal draft/confidentiality watermarks in image briefings, and log image admission errors.
+
 ## 2026-12-26 — Claude Semantic Desensitization, Isolated Shadow Workspace, Binary Briefing, Pre-Send Gate, and Settings Toggle
 
 - **Semantic DeepSeek-Flash (`max`) forward rewrite, alias ledger, and semantic restore** (`kin/src/steward/{claude-alias-ledger,claude-neutral}.ts`):
