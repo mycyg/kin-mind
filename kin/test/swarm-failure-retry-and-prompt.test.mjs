@@ -995,3 +995,174 @@ describe('4. Failure/gate visibility, auto-gate needs_revision loop, clean CONTE
     assert.match(textOf(dialog), /错误码：audit-failed/)
   })
 })
+
+describe('5. Swarm CLI 5-min silence timeout, Kin approval routing, and clean auth-required handling', () => {
+  it('uses 5-min silenceMs (300_000) and 10-min stallMs (600_000) for specialist runs', async t => {
+    assert.deepEqual(orchMod.SWARM_CLI_LIMITS, { silenceMs: 300_000, stallMs: 600_000 })
+    assert.ok(orchMod.SWARM_CLI_LIMITS.stallMs > orchMod.SWARM_CLI_LIMITS.silenceMs)
+
+    const f = makeHostFixture(t)
+    const seen = []
+    const orch = orchMod.createOrchestrator(f.host, {
+      synthetic: async req => {
+        seen.push({ silenceMs: req.silenceMs, stallMs: req.stallMs })
+        return { health: 'completed', code: 0, stdout: '', stderr: '', response: 'done' }
+      },
+    })
+    await orch.recover()
+    const binding = {
+      workId: 'w_limits', generation: 1,
+      boundary: {
+        workspaceRoot: f.ws, dataDir: f.data, readableRoots: [f.ws], writableRoots: [f.ws],
+        writeScope: 'workspace-sandbox', strictIsolation: false, network: true, allowShell: true, allowExternalEffects: true,
+      },
+      signal: AbortSignal.timeout(10_000), isCurrent: () => true,
+      room: orch.createRoom('w_limits', 1), sourceIds: () => [],
+    }
+    const res = await orch.runSpecialistTool(binding, { specialistId: 'neon', prompt: 'draft docs', write: true })
+    assert.equal(res.health, 'completed')
+    assert.deepEqual(seen, [{ silenceMs: 300_000, stallMs: 600_000 }])
+  })
+
+  it('routes kin-approve policy, safe-auto escalation, work_room_relay workspaceAsk, and commander prompt guidance cleanly', async t => {
+    const f = makeHostFixture(t, {
+      config: {
+        kinApprovalPolicy: 'commander-full',
+        specialists: [
+          { id: 'neon', enabled: true, approvalMode: 'kin-approve', backend: 'agy-cli', model: 'gemini-4-neon-xhigh', strengths: '文案', weaknesses: '', notes: '' },
+          { id: 'astra', enabled: true, approvalMode: 'auto', backend: 'codex-cli', model: 'gpt-6.3-astra', strengths: '编码', weaknesses: '', notes: '' },
+        ],
+      },
+    })
+    const promptsSent = []
+    f.host.model.stream = async function* (opts) {
+      promptsSent.push(opts.messages[0].content[0].text)
+      yield { type: 'block-end', block: { type: 'text', text: '{"decision":"allow","reason":"in-boundary"}' } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+    const orch = orchMod.createOrchestrator(f.host, {
+      synthetic: async () => ({ health: 'completed', code: 0, stdout: '', stderr: '', response: 'ok' }),
+    })
+    await orch.recover()
+
+    // Prompt reflects workspace auto execution + commander-full confirmation guidance.
+    const commanderPrompt = orch.buildMasterPrompt('整理文档', { workId: 'w_cmd', folder: f.ws })
+    assert.match(commanderPrompt, /auto 在工作区沙箱内自动执行/)
+    assert.match(commanderPrompt, /总指挥全权代批/)
+    assert.match(commanderPrompt, /auth-required/)
+
+    const room = orch.createRoom('w_cmd', 1)
+    let humanAsked = 0
+    let humanAnswer = true
+    const binding = {
+      workId: 'w_cmd', generation: 1,
+      boundary: {
+        workspaceRoot: f.ws, dataDir: f.data, readableRoots: [f.ws], writableRoots: [f.ws],
+        writeScope: 'workspace-sandbox', strictIsolation: false, network: true, allowShell: true, allowExternalEffects: true,
+      },
+      signal: AbortSignal.timeout(10_000), isCurrent: () => true,
+      room, sourceIds: () => [],
+      waitForHuman: async () => { humanAsked++; return humanAnswer },
+    }
+
+    // 1. commander-full passes policy to defaultReviewApproval and approves cleanly.
+    const res1 = await orch.runSpecialistTool(binding, { specialistId: 'neon', prompt: 'edit readme.md', write: true })
+    assert.equal(res1.health, 'completed')
+    assert.equal(humanAsked, 0)
+    assert.match(promptsSent[0], /总指挥全权代批模式/)
+
+    // 2. safe-auto high-risk kin-approve escalates cleanly to waitForHuman (allow -> completes; deny -> human-approval-denied).
+    orch.saveConfig({ ...orch.config(), kinApprovalPolicy: 'safe-auto' })
+    const safePrompt = orch.buildMasterPrompt('整理文档', { workId: 'w_cmd', folder: f.ws })
+    assert.match(safePrompt, /审批与确认分工.*常规工作区内确认/)
+    const res2 = await orch.runSpecialistTool(binding, { specialistId: 'neon', prompt: 'rm -rf ./cache', write: true })
+    assert.equal(res2.health, 'completed')
+    assert.equal(humanAsked, 1)
+    assert.equal(room.watch().filter(e => e.approval?.reviewer === 'kin-approver').at(-1).approval.decision, 'escalate')
+
+    humanAnswer = false
+    const res3 = await orch.runSpecialistTool(binding, { specialistId: 'neon', prompt: 'rm -rf ./cache', write: true })
+    assert.equal(res3.health, 'permission-denied')
+    assert.equal(res3.stderr, 'human-approval-denied')
+    assert.equal(humanAsked, 2)
+
+    // 3. work_room_relay under workspace-write routes through delegatedReview when kinApprovalPolicy !== 'off'.
+    const services = new Context()
+    services.provide('systemPrompt', { tools() {} })
+    new ToolsService(services)
+    services.tools.setRoot(new NativeToolRegistry())
+    f.services.set('tools', services.tools)
+    f.services.set('permissionPresets', { current: () => 'workspace-write' })
+    const agent = { session: { id: 'w_cmd', header: { agentPreset: 'kin-swarm-master' }, seq: 0, eventAt: () => undefined } }
+    const scope = createScope(services, agent)
+    agent.ctx = scope.ctx
+    t.after(() => scope.dispose())
+    const dispose = orch.registerMasterTools(f.ctx, id => id === 'w_cmd' ? binding : undefined)
+    t.after(dispose)
+    const seq = room.speak({ runId: 'r_seed', generation: 1, specialistId: 'astra', purpose: 'ordinary' }, 'draft ready').seq
+    const preHandlers = f.handlers.get('tools/pre-execute') ?? []
+    const relayExec = {
+      agent, name: 'work_room_relay', callId: 'relay-1', signal: AbortSignal.timeout(5000),
+      arguments: { source_seq: seq, target: 'astra', message: 'polish wording' },
+    }
+    const preDecision = await preHandlers.reduceRight(
+      (next, hook) => () => hook(relayExec, next),
+      async () => ({ kind: 'allow' }),
+    )()
+    assert.equal(preDecision.kind, 'allow')
+    assert.equal(room.watch().at(-1).approval?.action, 'work_room_relay')
+    assert.equal(room.watch().at(-1).approval?.decision, 'allow')
+  })
+
+  it('reports auth-required clearly without permission-denied confusion or wasted retries', async t => {
+    const f = makeHostFixture(t, { config: { claudeCnDesensitize: false } })
+    let attempts = 0
+    const orch = orchMod.createOrchestrator(f.host, {
+      synthetic: async () => {
+        attempts++
+        return {
+          health: 'auth-required',
+          code: 1,
+          nativeId: 'sess-auth-1',
+          stdout: '{"type":"result","is_error":true,"result":"Failed to authenticate. API Error: 401 OAuth access token has expired. Re-authenticate to continue."}',
+          stderr: 'EPERM: operation not permitted',
+        }
+      },
+    })
+    await orch.recover()
+
+    const room = orch.createRoom('w_auth', 1)
+    const binding = {
+      workId: 'w_auth', generation: 1,
+      boundary: {
+        workspaceRoot: f.ws, dataDir: f.data, readableRoots: [f.ws], writableRoots: [f.ws],
+        writeScope: 'workspace-sandbox', strictIsolation: false, network: true, allowShell: false, allowExternalEffects: true,
+      },
+      signal: AbortSignal.timeout(10_000), isCurrent: () => true,
+      room, sourceIds: () => [],
+    }
+    const res = await orch.runSpecialistTool(binding, {
+      specialistId: 'opus', fallbackIds: ['astra'], prompt: 'review plan',
+    })
+    assert.equal(res.health, 'auth-required')
+    assert.equal(attempts, 1, 'auth-required must not retry or silently fall back')
+    const statusEvent = room.watch().find(e => e.kind === 'status')
+    assert.ok(statusEvent)
+    assert.match(statusEvent.message, /auth-required/)
+    assert.match(statusEvent.message, /登录\/认证已过期/)
+    assert.match(statusEvent.message, /非文件权限问题/)
+
+    const projected = orchMod.projectResult(res)
+    assert.equal(projected.health, 'auth-required')
+    assert.match(projected.reason, /Claude CLI 登录或认证已过期/)
+    assert.match(projected.reason, /非文件权限或沙箱拒绝/)
+    assert.doesNotMatch(projected.reason, /operation not permitted/i)
+
+    // testSpecialist with auth-required + Seatbelt stderr noise surfaces clean Chinese auth message.
+    const probe = await orch.testSpecialist('opus')
+    assert.equal(probe.ok, false)
+    assert.equal(probe.health, 'auth-required')
+    assert.match(probe.detail, /Claude CLI 登录或认证已过期/)
+    assert.doesNotMatch(probe.detail, /operation not permitted/i)
+  })
+})

@@ -1,3 +1,16 @@
+## 2026-12-26 — Swarm Claude OAuth Refresh, 5-Min Silence Timeout, Agy Auto + Kin Approval, and MCP Bridge Session Recovery
+
+- **Claude CLI 401 classification and scoped Seatbelt OAuth refresh** (`kin/src/steward/backends.ts`, `kin/test/swarm-backends-auth-agy.test.mjs`):
+  - Classify terminal `stdout`/`stderr` auth errors (`401`, `OAuth access token has expired`, `Failed to authenticate`, `Re-authenticate`, etc.) as `auth-required` before checking `permission-denied`, including `code === 0` JSON `is_error: true` results in `runSpecialist()`.
+  - Add tightly scoped Seatbelt `file-write*` prefix rules for `claude-cli` OAuth refresh locks/credentials (`~/.claude/{.oauth_refresh.lock,.storage-write.lock,.credentials.json,.set-aside-}` and `~/Library/Keychains/{login.keychain,.fl,lck~}`) so expired OAuth access tokens refresh and persist inside the sandbox while keeping `history.jsonl`, `plans`, `sessions`, `projects`, `settings.json`, `~/.claude.json`, `metadata.keychain-db`, `dataDir`, and other home directories strictly isolated.
+- **5-minute CLI silence timeout, `@agy` `--mode auto`, and Kin approval routing** (`kin/src/steward/{backends,orchestrator,orchestrator-config}.ts`, `kin/test/{orchestrator,swarm-failure-retry-and-prompt}.test.mjs`):
+  - Raise `SWARM_CLI_LIMITS` from `{ silenceMs: 120_000, stallMs: 300_000 }` to `{ silenceMs: 300_000, stallMs: 600_000 }` (5 min silence / 10 min stall).
+  - Switch non-yolo `agy-cli` write runs from `--mode accept-edits` to `--mode auto` under outer Seatbelt confinement (keeping read-only runs on `--mode plan` and `--dangerously-skip-permissions` yolo-only) and filter `.gemini/antigravity*` Seatbelt state logs before health classification.
+  - Route `kin-approve` with explicit `kinApprovalPolicy` (`commander-full` / `safe-auto`), preserve `escalate` via `waitForHuman` instead of turning it into `permission-denied`, add `work_room_relay` to `workspaceAsk`, and treat `auth-required` as permanent with clear non-permission-denied diagnostics.
+- **Streamable HTTP MCP bridge session-expiry recovery and background polling** (`kin/src/mcp-bridges/index.ts`, `kin/test/mcp-bridges.test.mjs`):
+  - Add monotonic `sessionEpoch` coalescing and transparent single-retry session re-initialization on stateful HTTP 404 / session-error 400 in `listTools()` and `executeTool()` (without replaying stateless 404s or timeouts), isolating caller `AbortSignal` from shared `initialize`.
+  - Run per-bridge background `poll()` calls sequentially respecting `bridge.timeoutMs` (avoiding serialized upstream starvation and 3x stale-session rejections), short-circuit on `initialize` outage, and update `state.lastError` atomically so partial reachability and recovery clear stale health warnings.
+
 ## 2026-12-26 — Claude Desensitization Hardening from Live Autonomous Stress Testing
 
 - **Code-file UI language preservation, preview confirmation ergonomics, watermark stripping, and cross-file alias seeding** (`kin/src/steward/{claude-neutral,host-staging,orchestrator}.ts`, `kin/test/claude-desensitize-and-coordinator.test.mjs`):

@@ -477,15 +477,21 @@ export function postWithPinnedTls(
   })
 }
 
+interface BridgeSession {
+  sessionId?: string
+  epoch: number
+}
+
 interface BridgeClientState {
   revision: number
   connection?: McpBridgeConfig
   sessionId?: string
+  sessionEpoch: number
   initialized: boolean
   bgFailures?: number
   bgRetryAt?: number
   discoveryFailures?: number
-  initializing?: Promise<string | undefined>
+  initializing?: Promise<BridgeSession>
   tools?: RemoteMcpTool[]
   discovering?: Promise<RemoteMcpTool[]>
   lastError?: string
@@ -507,6 +513,9 @@ function sameToolList(a: readonly RemoteMcpTool[], b: readonly RemoteMcpTool[]):
 
 class RpcError extends Error {}
 class RemoteError extends RpcError {}
+class SessionExpiredError extends RpcError {}
+class TimeoutRpcError extends RpcError {}
+const EXPIRED_SESSION_BODY_RE = /\bsession\b.*\b(not found|expired|unknown|invalid|terminated|missing)\b|\b(unknown|expired|invalid|missing|no valid)\b.*\bsession\b/i
 const retryMessage = '外部工具连接或授权已变更，请重新查看工具参数后重试。'
 function failed(text: string): RawMcpCallResult {
   return { isError: true, content: [{ type: 'text', text }] }
@@ -559,9 +568,15 @@ export class StreamableMcpClient {
   }
 
   private newState(id: string): BridgeClientState {
-    const state = { revision: ++this.revision, retryAfter: 0, initialized: false }
+    const state = { revision: ++this.revision, retryAfter: 0, initialized: false, sessionEpoch: 0 }
     this.states.set(id, state)
     return state
+  }
+
+  private invalidateSession(state: BridgeClientState, epoch?: number) {
+    if (epoch !== undefined && state.sessionEpoch !== epoch) return
+    state.initialized = false
+    state.sessionId = undefined
   }
 
   // A state belongs to one actual connection. Old async continuations can only mutate
@@ -643,8 +658,18 @@ export class StreamableMcpClient {
         ? await postWithPinnedTls(url.href, headers, body, bridge.tlsPinSha256, signal)
         : await this.fetchImpl(url.href, { method: 'POST', headers, body, signal, redirect: 'error' })
       if (!response.ok) {
-        if (response instanceof Response) await response.body?.cancel()
         const reason = method + ' HTTP ' + response.status
+        if (response.status === 404 && options.sessionId) {
+          if (response instanceof Response) await response.body?.cancel()
+          throw new SessionExpiredError(reason)
+        }
+        if (response.status === 400 && options.sessionId) {
+          let errBody = ''
+          try { errBody = (await response.text()).slice(0, 512) } catch { /* ignore */ }
+          if (EXPIRED_SESSION_BODY_RE.test(errBody)) throw new SessionExpiredError(reason)
+          throw new RpcError(reason)
+        }
+        if (response instanceof Response) await response.body?.cancel()
         if ((response.status === 401 || response.status === 403) && this.states.get(bridge.id) === state) {
           const rejected = this.newState(bridge.id)
           rejected.connection = bridge
@@ -665,26 +690,41 @@ export class StreamableMcpClient {
       return { result, sessionId }
     } catch (error) {
       if (error instanceof RpcError) throw error
+      if (timeout.aborted && !options.signal?.aborted) {
+        throw new TimeoutRpcError(method + ' 请求超时或已取消。')
+      }
       throw new RpcError(method + (signal.aborted ? ' 请求超时或已取消。' : ' 连接失败或响应格式无效，请检查地址与证书。'))
     } finally {
       if (this.states.get(bridge.id) === state) await this.check(state)
     }
   }
 
-  private async ensureInitialized(state: BridgeClientState, signal?: AbortSignal, timeoutMs?: number) {
-    if (state.initialized) return state.sessionId
-    if (state.initializing) return state.initializing
-    const task = this.rpc(state, 'initialize', {
-      protocolVersion: MCP_PROTOCOL_VERSION, capabilities: {},
-      clientInfo: { name: 'dsh-kin-mcp-bridge', version: '0.1.0' },
-    }, { signal, timeoutMs }).then(async ({ sessionId }) => {
-      await this.rpc(state, 'notifications/initialized', undefined, { notification: true, signal, sessionId, timeoutMs })
-      state.initialized = true
-      state.sessionId = sessionId
-      return sessionId
-    }).finally(() => { if (state.initializing === task) state.initializing = undefined })
-    state.initializing = task
-    return task
+  private async ensureInitialized(state: BridgeClientState, signal?: AbortSignal, timeoutMs?: number): Promise<BridgeSession> {
+    if (state.initialized) return { sessionId: state.sessionId, epoch: state.sessionEpoch }
+    if (signal?.aborted) throw new RpcError('initialize 请求超时或已取消。')
+    let task = state.initializing
+    if (!task) {
+      task = this.rpc(state, 'initialize', {
+        protocolVersion: MCP_PROTOCOL_VERSION, capabilities: {},
+        clientInfo: { name: 'dsh-kin-mcp-bridge', version: '0.1.0' },
+      }, { timeoutMs }).then(async ({ sessionId }) => {
+        await this.rpc(state, 'notifications/initialized', undefined, { notification: true, sessionId, timeoutMs })
+        state.initialized = true
+        state.sessionId = sessionId
+        state.sessionEpoch += 1
+        return { sessionId, epoch: state.sessionEpoch }
+      }).finally(() => { if (state.initializing === task) state.initializing = undefined })
+      state.initializing = task
+    }
+    if (!signal) return task
+    return new Promise<BridgeSession>((resolve, reject) => {
+      const onAbort = () => reject(new RpcError('initialize 请求超时或已取消。'))
+      signal.addEventListener('abort', onAbort, { once: true })
+      task.then(
+        value => { signal.removeEventListener('abort', onAbort); resolve(value) },
+        error => { signal.removeEventListener('abort', onAbort); reject(error) },
+      )
+    })
   }
 
   private async discover(state: BridgeClientState, force: boolean): Promise<RemoteMcpTool[]> {
@@ -700,21 +740,35 @@ export class StreamableMcpClient {
 
   private async listTools(st: BridgeClientState): Promise<RemoteMcpTool[]> {
     const bridge = st.connection!
+    let session: BridgeSession | undefined
     try {
-      const sessionId = await this.ensureInitialized(st)
       const rawTools: unknown[] = []
-      const seen = new Set<string>()
-      let cursor: string | undefined
-      do {
-        const { result } = await this.rpc(st, 'tools/list', cursor ? { cursor } : {}, { sessionId })
-        if (!Array.isArray(result?.tools)) throw new Error('外部工具列表格式无效')
-        for (const tool of result.tools) rawTools.push(tool)
-        const next = result.nextCursor
-        if (next == null || next === '') break
-        if (typeof next !== 'string' || seen.has(next)) throw new Error('外部工具分页异常')
-        seen.add(next)
-        cursor = next
-      } while (cursor)
+      for (let attempt = 0; ; attempt++) {
+        rawTools.length = 0
+        const seen = new Set<string>()
+        let cursor: string | undefined
+        session = undefined
+        try {
+          session = await this.ensureInitialized(st)
+          do {
+            const { result } = await this.rpc(st, 'tools/list', cursor ? { cursor } : {}, { sessionId: session.sessionId })
+            if (!Array.isArray(result?.tools)) throw new Error('外部工具列表格式无效')
+            for (const tool of result.tools) rawTools.push(tool)
+            const next = result.nextCursor
+            if (next == null || next === '') break
+            if (typeof next !== 'string' || seen.has(next)) throw new Error('外部工具分页异常')
+            seen.add(next)
+            cursor = next
+          } while (cursor)
+          break
+        } catch (error) {
+          if (error instanceof SessionExpiredError && attempt === 0 && this.states.get(bridge.id) === st) {
+            this.invalidateSession(st, session?.epoch)
+            continue
+          }
+          throw error
+        }
+      }
       const parsed: RemoteMcpTool[] = []
       for (const item of rawTools) {
         if (!item || typeof item !== 'object') continue
@@ -737,8 +791,7 @@ export class StreamableMcpClient {
       st.retryAfter = 0
       return filtered
     } catch (error) {
-      st.initialized = false
-      st.sessionId = undefined
+      if (session) this.invalidateSession(st, session.epoch)
       st.lastError = (error as Error).message
       this.backoffDiscovery(st)
       this.log(`mcp-bridge ${bridge.id} discovery failed: ${st.lastError}`)
@@ -772,71 +825,124 @@ export class StreamableMcpClient {
     return sets.filter((set): set is BridgeToolSet => !!set && this.isCurrent(set.bridge.id, set.revision))
   }
 
-  async callTool(bridgeId: string, toolName: string, args: unknown, signal?: AbortSignal, timeoutMs?: number, revision?: number): Promise<RawMcpCallResult> {
+  private async executeTool(
+    bridgeId: string,
+    toolName: string,
+    args: unknown,
+    options: { signal?: AbortSignal; timeoutMs?: number; revision?: number; recordLastError?: boolean } = {},
+  ): Promise<{ result: RawMcpCallResult; lastError?: string; connectFailed?: boolean; reachedServer?: boolean }> {
+    const { signal, timeoutMs, revision, recordLastError = true } = options
     const state = await this.authorize(bridgeId)
-    if (revision !== undefined && state?.revision !== revision) return failed(retryMessage)
-    if (!state) return failed(this.states.get(bridgeId)?.lastError ?? '外部工具服务未启用或不存在。')
+    if (revision !== undefined && state?.revision !== revision) return { result: failed(retryMessage) }
+    if (!state) return { result: failed(this.states.get(bridgeId)?.lastError ?? '外部工具服务未启用或不存在。') }
     const bridge = state.connection!
     if ((bridge.allowTools?.length && !bridge.allowTools.includes(toolName)) || bridge.denyTools?.includes(toolName)) {
-      return failed('此工具未获授权。')
+      return { result: failed('此工具未获授权。') }
     }
     for (let attempt = 0; ; attempt++) {
       let calling = false
+      let session: BridgeSession | undefined
       try {
-        const sessionId = await this.ensureInitialized(state, signal, timeoutMs)
+        session = await this.ensureInitialized(state, signal, timeoutMs)
         calling = true
         const { result } = await this.rpc(state, 'tools/call', {
           name: toolName, arguments: args && typeof args === 'object' ? args : {},
-        }, { signal, sessionId, timeoutMs })
-        if (!this.isCurrent(bridgeId, state.revision)) return failed('调用结果未知。' + retryMessage)
-        if (result?.isError === true) return failed('外部工具执行失败，请检查参数与授权。')
-        state.lastError = undefined
-        state.discoveryFailures = 0
-        state.retryAfter = 0
+        }, { signal, sessionId: session.sessionId, timeoutMs })
+        if (!this.isCurrent(bridgeId, state.revision)) return { result: failed('调用结果未知。' + retryMessage) }
+        if (result?.isError === true) {
+          if (recordLastError) {
+            state.lastError = undefined
+            state.discoveryFailures = 0
+            state.retryAfter = 0
+          }
+          return { result: failed('外部工具执行失败，请检查参数与授权。'), reachedServer: true }
+        }
+        if (recordLastError) {
+          state.lastError = undefined
+          state.discoveryFailures = 0
+          state.retryAfter = 0
+        }
         if (!Array.isArray(result?.content)) throw new RpcError('外部工具响应缺少内容。')
         const content = result.content as RawMcpCallResult['content']
-        return { content: content.length ? content : [{ type: 'text', text: '调用完成，无返回内容。' }] }
+        return {
+          result: { content: content.length ? content : [{ type: 'text', text: '调用完成，无返回内容。' }] },
+          reachedServer: true,
+        }
       } catch (error) {
         if (!this.isCurrent(bridgeId, state.revision)) {
           const reason = this.states.get(bridgeId)?.lastError ?? retryMessage
-          return failed(calling ? '调用结果未知。' + reason : reason)
+          return { result: failed(calling ? '调用结果未知。' + reason : reason) }
         }
-        if (error instanceof RemoteError && calling) return failed(error.message)
-        state.initialized = false
-        state.sessionId = undefined
+        if (error instanceof RemoteError && calling) return { result: failed(error.message), reachedServer: true }
+        if (session) this.invalidateSession(state, session.epoch)
+        if (error instanceof SessionExpiredError && calling) {
+          if (signal?.aborted) return { result: failed('外部工具调用已取消。') }
+          if (attempt === 0) continue
+          const message = error.message
+          if (recordLastError) state.lastError = message
+          return { result: failed('外部工具服务暂时不可达。' + message), lastError: message, connectFailed: true }
+        }
         if (calling) {
-          state.lastError = '外部工具调用结果未知，请先核对执行情况。' + (error as Error).message
-          return failed(state.lastError)
+          const message = '外部工具调用结果未知，请先核对执行情况。' + (error as Error).message
+          if (recordLastError) state.lastError = message
+          return { result: failed(message), lastError: message }
         }
-        if (signal?.aborted) return failed('外部工具调用已取消。')
-        if (attempt) {
-          state.lastError = (error as Error).message
-          return failed('外部工具服务暂时不可达。' + state.lastError)
+        if (signal?.aborted) return { result: failed('外部工具调用已取消。') }
+        if (attempt || error instanceof TimeoutRpcError) {
+          const message = (error as Error).message
+          if (recordLastError) state.lastError = message
+          return { result: failed('外部工具服务暂时不可达。' + message), lastError: message, connectFailed: true }
         }
       }
     }
   }
 
-  private async poll(state: BridgeClientState, nowMs: number, softTimeoutMs: number) {
+  async callTool(bridgeId: string, toolName: string, args: unknown, signal?: AbortSignal, timeoutMs?: number, revision?: number): Promise<RawMcpCallResult> {
+    return (await this.executeTool(bridgeId, toolName, args, { signal, timeoutMs, revision, recordLastError: true })).result
+  }
+
+  private async poll(state: BridgeClientState, nowMs: number, softTimeoutMs?: number) {
     const bridge = state.connection!
     const bg = bridge.background!
     const fetchedIso = new Date(nowMs).toISOString()
-    const perCallTimeout = Math.min(softTimeoutMs, bridge.timeoutMs ?? DEFAULT_TIMEOUT_MS)
-    const results = await Promise.all(bg.calls.map(async spec => {
+    const perCallTimeout = softTimeoutMs !== undefined
+      ? Math.min(softTimeoutMs, bridge.timeoutMs ?? DEFAULT_TIMEOUT_MS)
+      : (bridge.timeoutMs ?? BG_SOFT_TIMEOUT_MS)
+    const fresh: BackgroundContextItem[] = []
+    let succeeded = 0
+    let reachedServer = false
+    let lastPollError: string | undefined
+    for (const spec of bg.calls) {
+      if (!this.isCurrent(bridge.id, state.revision)) break
       const callArgs = { ...spec.args }
       if (spec.dateWindow) {
         const lookback = spec.dateWindow.lookbackDays ?? 1
         callArgs[spec.dateWindow.startKey] = formatLocalDate(nowMs - lookback * 86_400_000)
         callArgs[spec.dateWindow.endKey] = formatLocalDate(nowMs)
       }
-      const res = await this.callTool(bridge.id, spec.tool, callArgs, undefined, perCallTimeout, state.revision)
-      if (res.isError) return
+      const { result: res, lastError, connectFailed, reachedServer: reached } = await this.executeTool(
+        bridge.id,
+        spec.tool,
+        callArgs,
+        { timeoutMs: perCallTimeout, revision: state.revision, recordLastError: false },
+      )
+      if (reached) reachedServer = true
+      if (lastError) lastPollError = lastError
+      if (connectFailed) break
+      if (res.isError) continue
+      succeeded++
       const rawText = res.content.flatMap(b => b?.type === 'text' && typeof b.text === 'string' ? [b.text] : []).join('\n')
       const text = compactExternalText(rawText, spec)
-      if (text) return { bridge: bridge.id, label: spec.label, text, fetched_at: fetchedIso }
-    }))
+      if (text) fresh.push({ bridge: bridge.id, label: spec.label, text, fetched_at: fetchedIso })
+    }
     if (await this.authorize(bridge.id) !== state) return []
-    const fresh = results.filter((item): item is BackgroundContextItem => !!item)
+    if (succeeded > 0 || reachedServer) {
+      state.lastError = undefined
+      state.discoveryFailures = 0
+      state.retryAfter = 0
+    } else if (lastPollError) {
+      state.lastError = lastPollError
+    }
     if (fresh.length) {
       state.bgFailures = state.bgRetryAt = 0
       state.bgCache = { fetchedAt: nowMs, items: fresh }
@@ -854,7 +960,7 @@ export class StreamableMcpClient {
     }
   }
 
-  async backgroundSnapshot(softTimeoutMs = BG_SOFT_TIMEOUT_MS): Promise<ExternalContextSnapshot | null> {
+  async backgroundSnapshot(softTimeoutMs?: number): Promise<ExternalContextSnapshot | null> {
     const nowMs = this.now()
     const eligible = this.getConfigs().filter(b => b.enabled && b.background?.enabled && b.background.calls.length)
     const results = await Promise.all(eligible.map(async ({ id }) => {

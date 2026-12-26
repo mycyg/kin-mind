@@ -33,7 +33,7 @@ const profiles: SpecialistProfile[] = [
     binaryPath: '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex',
     strengths: '严谨编码、调试、独立终审', weaknesses: '开放创意任务需要明确风格', notes: '终审使用独立会话' },
   { id: 'neon', enabled: true, approvalMode: 'auto', backend: 'agy-cli', model: 'gemini-4-neon-xhigh',
-    strengths: '自然语言文案润色、架构清理', weaknesses: '写入可能受限', notes: '核对文件实际改动' },
+    strengths: '自然语言文案润色、架构清理', weaknesses: '复杂工程细节需核对实际改动', notes: '核对文件实际改动' },
   { id: 'task', enabled: true, approvalMode: 'auto', backend: 'dsh-route', model: 'kin/task',
     strengths: '内部路线分析、拆分与核对', weaknesses: '不能代为发起人工审批', notes: '按需选择已配置的模型' },
 ]

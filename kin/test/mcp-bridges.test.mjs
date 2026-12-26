@@ -1324,3 +1324,382 @@ describe('catalog stability across transient bridge outages vs auth/config revoc
     assert.equal(emptyLists, listsAfterDiscovery)
   })
 })
+
+describe('session-expiry recovery, concurrent reset, and background poll resilience', () => {
+  it('re-initializes once on expired session (HTTP 404 and 400 session error) without looping or leaking bodies', async () => {
+    const configs = bridgesMod.normalizeBridges([{ id: 'sensor', url: 'https://sensor.invalid/mcp', enabled: true }])
+    let activeSession = ''
+    let nextSession = 0
+    let expiredStatus = 404
+    let alwaysReject = false
+    const seen = []
+    const client = new bridgesMod.StreamableMcpClient(() => configs, () => {}, async (_, init) => {
+      const { id, method, params } = JSON.parse(init.body)
+      const sid = init.headers['Mcp-Session-Id']
+      seen.push({ method, sid, tool: params?.name })
+      if (method === 'initialize') {
+        activeSession = 'sess-' + ++nextSession
+        return Response.json({ jsonrpc: '2.0', id, result: {} }, { headers: { 'Mcp-Session-Id': activeSession } })
+      }
+      if (method === 'notifications/initialized') {
+        return new Response(null, { status: 202 })
+      }
+      if (alwaysReject || sid !== activeSession) {
+        if (expiredStatus === 400) {
+          return new Response(
+            JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Bad Request: No valid session ID provided (secret-detail)' } }),
+            { status: 400, headers: { 'Content-Type': 'application/json' } },
+          )
+        }
+        return new Response(
+          JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Session not found (secret-detail)' } }),
+          { status: 404, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      if (method === 'tools/list') {
+        return Response.json({ jsonrpc: '2.0', id, result: { tools: [{ name: 'read_temp', description: 'Read temp', inputSchema: { type: 'object', properties: {} } }] } })
+      }
+      return Response.json({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: 'ok:' + sid }] } })
+    })
+
+    // Initial discovery establishes sess-1.
+    const sets = await client.discoverAll()
+    assert.equal(sets.length, 1)
+    assert.equal(activeSession, 'sess-1')
+    assert.equal(client.statuses()[0].connected, true)
+
+    // Simulate idle timeout dropping sess-1 on the server -> callTool recovers transparently with sess-2.
+    activeSession = ''
+    const res = await client.callTool('sensor', 'read_temp', {})
+    assert.equal(res.isError, undefined)
+    assert.equal(res.content[0].text, 'ok:sess-2')
+    assert.equal(client.statuses()[0].connected, true)
+    assert.equal(client.statuses()[0].lastError, undefined)
+
+    // Simulate legacy HTTP 400 session-not-found on forced tools/list -> recovers transparently with sess-3.
+    activeSession = ''
+    expiredStatus = 400
+    const refreshed = await client.discoverAll(true)
+    assert.equal(refreshed.length, 1)
+    assert.equal(activeSession, 'sess-3')
+    assert.equal(client.statuses()[0].connected, true)
+    assert.equal(client.statuses()[0].lastError, undefined)
+
+    // Persistent 404 even after a fresh initialize stops after 1 retry and never leaks response body.
+    expiredStatus = 404
+    alwaysReject = true
+    const initsBefore = seen.filter(e => e.method === 'initialize').length
+    const failed = await client.callTool('sensor', 'read_temp', {})
+    assert.equal(failed.isError, true)
+    assert.match(failed.content[0].text, /暂时不可达.*HTTP 404/)
+    assert.doesNotMatch(failed.content[0].text, /secret-detail/)
+    assert.equal(seen.filter(e => e.method === 'initialize').length, initsBefore + 1)
+    assert.match(client.statuses()[0].lastError, /HTTP 404/)
+    assert.doesNotMatch(client.statuses()[0].lastError, /secret-detail/)
+
+    // Stateless server (no Mcp-Session-Id) returning HTTP 404 must NOT replay tools/call.
+    let statelessCalls = 0
+    const statelessCfg = bridgesMod.normalizeBridges([{ id: 'stateless', url: 'https://stateless.invalid/mcp', enabled: true }])
+    const statelessClient = new bridgesMod.StreamableMcpClient(() => statelessCfg, () => {}, async (_, init) => {
+      const { id, method } = JSON.parse(init.body)
+      if (method === 'initialize') return Response.json({ jsonrpc: '2.0', id, result: {} })
+      if (method === 'notifications/initialized') return new Response(null, { status: 202 })
+      statelessCalls++
+      return new Response('Not found', { status: 404 })
+    })
+    const statelessOut = await statelessClient.callTool('stateless', 'write_op', {})
+    assert.equal(statelessOut.isError, true)
+    assert.match(statelessOut.content[0].text, /结果未知.*HTTP 404/)
+    assert.equal(statelessCalls, 1)
+  })
+
+  it('coalesces concurrent expired-session resets into a single initialize and ignores delayed stale 404s', async () => {
+    const configs = bridgesMod.normalizeBridges([{ id: 'sensor', url: 'https://sensor.invalid/mcp', enabled: true }])
+    let activeSession = ''
+    let nextSession = 0
+    let initCount = 0
+    const init2Started = Promise.withResolvers()
+    const releaseInit2 = Promise.withResolvers()
+    const call3StaleSeen = Promise.withResolvers()
+    const releaseCall3Stale = Promise.withResolvers()
+    const call2StaleDone = Promise.withResolvers()
+    let staleCount = 0
+
+    const client = new bridgesMod.StreamableMcpClient(() => configs, () => {}, async (_, init) => {
+      const { id, method, params } = JSON.parse(init.body)
+      const sid = init.headers['Mcp-Session-Id']
+      if (method === 'initialize') {
+        initCount++
+        if (initCount === 2) {
+          init2Started.resolve()
+          await releaseInit2.promise
+        }
+        activeSession = 'sess-' + ++nextSession
+        return Response.json({ jsonrpc: '2.0', id, result: {} }, { headers: { 'Mcp-Session-Id': activeSession } })
+      }
+      if (method === 'notifications/initialized') return new Response(null, { status: 202 })
+      if (method === 'tools/list') {
+        return Response.json({ jsonrpc: '2.0', id, result: { tools: [{ name: 'read', description: 'Read', inputSchema: { type: 'object', properties: {} } }] } })
+      }
+      if (sid !== activeSession) {
+        const order = ++staleCount
+        if (order === 2) {
+          // Wait until call 1 has started initialize #2 so call 2 joins the in-flight promise.
+          await init2Started.promise
+          call2StaleDone.resolve()
+        } else if (order === 3) {
+          // Hold call 3's stale 404 until after initialize #2 has already completed.
+          call3StaleSeen.resolve()
+          await releaseCall3Stale.promise
+        }
+        return new Response('Session not found', { status: 404 })
+      }
+      return Response.json({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: `${params.arguments.tag}:${sid}` }] } })
+    })
+
+    await client.discoverAll()
+    assert.equal(activeSession, 'sess-1')
+    activeSession = ''
+
+    const p1 = client.callTool('sensor', 'read', { tag: 'c1' })
+    const p2 = client.callTool('sensor', 'read', { tag: 'c2' })
+    const p3 = client.callTool('sensor', 'read', { tag: 'c3' })
+
+    // Wait for call 1 to enter initialize #2, call 2 to receive its 404 while init #2 is in flight, and call 3 to be parked on its stale 404.
+    await Promise.all([init2Started.promise, call2StaleDone.promise, call3StaleSeen.promise])
+    // Let call 2 settle onto state.initializing before releasing initialize #2.
+    await new Promise(r => setImmediate(r))
+    releaseInit2.resolve()
+
+    const [r1, r2] = await Promise.all([p1, p2])
+    assert.equal(r1.content[0].text, 'c1:sess-2')
+    assert.equal(r2.content[0].text, 'c2:sess-2')
+
+    // Now release call 3's delayed 404 for sess-1: epoch guard must preserve sess-2 without re-initializing.
+    releaseCall3Stale.resolve()
+    const r3 = await p3
+    assert.equal(r3.content[0].text, 'c3:sess-2')
+    assert.equal(initCount, 2, 'all 3 concurrent expired calls must share a single re-initialize')
+    assert.equal(client.statuses()[0].connected, true)
+    assert.equal(client.statuses()[0].lastError, undefined)
+  })
+
+  it('runs per-bridge background calls sequentially so an idle-expired session triggers at most one 404 and respects bridge timeoutMs', async t => {
+    let now = 10_000_000
+    const timeoutCalls = []
+    const origTimeout = AbortSignal.timeout
+    t.mock.method(AbortSignal, 'timeout', (ms) => {
+      timeoutCalls.push(ms)
+      return origTimeout.call(AbortSignal, ms)
+    })
+
+    const configs = bridgesMod.normalizeBridges([{
+      id: 'health',
+      url: 'https://health.invalid/mcp',
+      enabled: true,
+      timeoutMs: 15_000,
+      background: {
+        enabled: true,
+        ttlSeconds: 900,
+        calls: [
+          { label: '睡眠', tool: 'get_sleep' },
+          { label: '心率', tool: 'get_hr' },
+          { label: '步数', tool: 'get_steps' },
+        ],
+      },
+    }])
+
+    let activeSession = ''
+    let nextSession = 0
+    let inFlight = 0
+    let maxInFlight = 0
+    let rejected404s = 0
+    let initCount = 0
+
+    const client = new bridgesMod.StreamableMcpClient(() => configs, () => {}, async (_, init) => {
+      const { id, method, params } = JSON.parse(init.body)
+      const sid = init.headers['Mcp-Session-Id']
+      if (method === 'initialize') {
+        initCount++
+        activeSession = 'bg-' + ++nextSession
+        return Response.json({ jsonrpc: '2.0', id, result: {} }, { headers: { 'Mcp-Session-Id': activeSession } })
+      }
+      if (method === 'notifications/initialized') return new Response(null, { status: 202 })
+      if (method === 'tools/list') {
+        return Response.json({ jsonrpc: '2.0', id, result: { tools: ['get_sleep', 'get_hr', 'get_steps'].map(name => ({ name, description: name, inputSchema: { type: 'object', properties: {} } })) } })
+      }
+      if (sid !== activeSession) {
+        rejected404s++
+        return new Response('Session not found', { status: 404 })
+      }
+      inFlight++
+      maxInFlight = Math.max(maxInFlight, inFlight)
+      await new Promise(r => setImmediate(r))
+      inFlight--
+      return Response.json({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: `${params.name}:${sid}` }] } })
+    }, () => now)
+
+    await client.discoverAll()
+    timeoutCalls.length = 0
+
+    // First background snapshot runs all 3 calls sequentially with the bridge's configured 15s timeout.
+    const snap1 = await client.backgroundSnapshot()
+    assert.equal(snap1.items.length, 3)
+    assert.equal(maxInFlight, 1, 'per-bridge background calls must execute sequentially')
+    assert.ok(timeoutCalls.every(ms => ms === 15_000), 'default backgroundSnapshot must respect bridge.timeoutMs')
+
+    // Simulate >30m server idle session expiry and TTL expiry -> only the first call hits 404 once, re-initializes once, and calls 2 & 3 reuse bg-2.
+    activeSession = ''
+    now += 1_000_000
+    const snap2 = await client.backgroundSnapshot()
+    assert.equal(snap2.items.length, 3)
+    assert.deepEqual(snap2.items.map(i => i.text), ['get_sleep:bg-2', 'get_hr:bg-2', 'get_steps:bg-2'])
+    assert.equal(rejected404s, 1, 'sequential background poll must trigger at most one 404 on expired session')
+    assert.equal(initCount, 2)
+    assert.equal(client.statuses()[0].connected, true)
+    assert.equal(client.statuses()[0].lastError, undefined)
+
+    // Explicit softTimeoutMs argument still caps per-call timeout.
+    timeoutCalls.length = 0
+    now += 1_000_000
+    await client.backgroundSnapshot(2_000)
+    assert.ok(timeoutCalls.every(ms => ms === 2_000))
+  })
+
+  it('clears lastError on partial background poll success, recovers automatically after total outage, and short-circuits unreachable bridges', async () => {
+    let now = 20_000_000
+    const configs = bridgesMod.normalizeBridges([{
+      id: 'health',
+      url: 'https://health.invalid/mcp',
+      enabled: true,
+      background: {
+        enabled: true,
+        ttlSeconds: 300,
+        calls: [
+          { label: '睡眠', tool: 'get_sleep' },
+          { label: '步数', tool: 'get_steps' },
+          { label: '心率', tool: 'get_hr' },
+        ],
+      },
+    }])
+
+    let mode = 'ok'
+    let callAttempts = []
+    let offlineInitAttempts = 0
+    const client = new bridgesMod.StreamableMcpClient(() => configs, () => {}, async (_, init) => {
+      const { id, method, params } = JSON.parse(init.body)
+      if (mode === 'offline') {
+        if (method === 'initialize') offlineInitAttempts++
+        throw Error('ECONNREFUSED')
+      }
+      if (mode === 'init-timeout') {
+        if (method === 'initialize') offlineInitAttempts++
+        await new Promise((_, reject) => {
+          // Simulate an active hanging network socket keeping the event loop alive until AbortSignal.timeout fires.
+          const sock = setTimeout(() => {}, 10_000)
+          init.signal.addEventListener('abort', () => { clearTimeout(sock); reject(init.signal.reason) }, { once: true })
+        })
+      }
+      if (method === 'initialize') {
+        return Response.json({ jsonrpc: '2.0', id, result: {} }, { headers: { 'Mcp-Session-Id': 's-1' } })
+      }
+      if (method === 'notifications/initialized') return new Response(null, { status: 202 })
+      if (method === 'tools/list') {
+        return Response.json({ jsonrpc: '2.0', id, result: { tools: ['get_sleep', 'get_steps', 'get_hr'].map(name => ({ name, description: name, inputSchema: { type: 'object', properties: {} } })) } })
+      }
+      callAttempts.push(params.name)
+      if (mode === 'last-fails' && params.name === 'get_hr') throw Error('upstream timeout')
+      if (mode === 'tool-error' && params.name === 'get_hr') {
+        return Response.json({ jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: 'ConnectTimeout' }] } })
+      }
+      if (mode === 'all-calls-fail') throw Error('upstream down')
+      return Response.json({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: params.name + '=ok' }] } })
+    }, () => now)
+
+    await client.discoverAll()
+    assert.equal(client.statuses()[0].connected, true)
+
+    // Partial failure where the LAST background call throws: sibling items succeed -> lastError must NOT stick.
+    mode = 'last-fails'
+    const partial = await client.backgroundSnapshot()
+    assert.deepEqual(partial.items.map(i => i.label), ['睡眠', '步数'])
+    assert.equal(client.statuses()[0].connected, true)
+    assert.equal(client.statuses()[0].lastError, undefined)
+
+    // Partial tool-level isError: bridge is reachable -> lastError stays clear.
+    now += 400_000
+    mode = 'tool-error'
+    const partialToolErr = await client.backgroundSnapshot()
+    assert.deepEqual(partialToolErr.items.map(i => i.label), ['睡眠', '步数'])
+    assert.equal(client.statuses()[0].connected, true)
+    assert.equal(client.statuses()[0].lastError, undefined)
+
+    // Full transport outage -> sets lastError and falls back to stale cache.
+    now += 400_000
+    mode = 'all-calls-fail'
+    const stale = await client.backgroundSnapshot()
+    assert.deepEqual(stale.items.map(i => i.label), ['睡眠', '步数'])
+    assert.equal(client.statuses()[0].connected, false)
+    assert.ok(client.statuses()[0].lastError)
+
+    // Offline bridge (initialize fails) short-circuits on the first background call instead of probing all 3.
+    now += 10_000
+    mode = 'offline'
+    callAttempts = []
+    offlineInitAttempts = 0
+    await client.backgroundSnapshot()
+    assert.equal(callAttempts.length, 0)
+    assert.equal(offlineInitAttempts, 2, 'only the first background call should attempt initialize before breaking')
+    assert.equal(client.statuses()[0].connected, false)
+    assert.match(client.statuses()[0].lastError, /initialize/)
+
+    // Initialize timeout does not double-hang on a second initialize retry or remaining background calls.
+    now += 65_000
+    mode = 'init-timeout'
+    offlineInitAttempts = 0
+    await client.backgroundSnapshot(40)
+    assert.equal(offlineInitAttempts, 1, 'timed-out initialize must not retry a second full timeout')
+    assert.match(client.statuses()[0].lastError, /initialize 请求超时/)
+
+    // Bridge recovers -> subsequent background poll automatically clears lastError and restores connected: true.
+    now += 65_000
+    mode = 'ok'
+    const recovered = await client.backgroundSnapshot()
+    assert.deepEqual(recovered.items.map(i => i.label), ['睡眠', '步数', '心率'])
+    assert.equal(client.statuses()[0].connected, true)
+    assert.equal(client.statuses()[0].lastError, undefined)
+  })
+
+  it('isolates caller AbortSignal cancellation during shared initialize from sibling callers', async () => {
+    const configs = bridgesMod.normalizeBridges([{ id: 'demo', url: 'https://demo.invalid/mcp', enabled: true }])
+    const initStarted = Promise.withResolvers()
+    const releaseInit = Promise.withResolvers()
+    let initCount = 0
+    const client = new bridgesMod.StreamableMcpClient(() => configs, () => {}, async (_, init) => {
+      const { id, method } = JSON.parse(init.body)
+      if (method === 'initialize') {
+        initCount++
+        initStarted.resolve()
+        await releaseInit.promise
+        return Response.json({ jsonrpc: '2.0', id, result: {} }, { headers: { 'Mcp-Session-Id': 'shared-1' } })
+      }
+      if (method === 'notifications/initialized') return new Response(null, { status: 202 })
+      return Response.json({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: 'ok' }] } })
+    })
+
+    const ac = new AbortController()
+    const cancelledCall = client.callTool('demo', 'read', {}, ac.signal)
+    await initStarted.promise
+    const siblingCall = client.callTool('demo', 'read', {})
+    ac.abort()
+    const cancelledRes = await cancelledCall
+    assert.equal(cancelledRes.isError, true)
+    assert.match(cancelledRes.content[0].text, /已取消/)
+
+    releaseInit.resolve()
+    const siblingRes = await siblingCall
+    assert.equal(siblingRes.isError, undefined)
+    assert.equal(siblingRes.content[0].text, 'ok')
+    assert.equal(initCount, 1)
+  })
+})

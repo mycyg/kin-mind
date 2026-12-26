@@ -162,10 +162,34 @@ export async function confine(sandbox: Sandbox, argv: string[], boundary: Execut
     const login = join(runtimeWritableDir, 'auth.json')
     if (backend === 'codex-cli' && existsSync(login)) allowed.add(realpathSync(login))
   }
-  if (backend === 'claude-cli' && typeof process.getuid === 'function') {
-    const claudeTmp = join(canonicalPath('/tmp'), 'claude-' + process.getuid())
-    allowed.add(claudeTmp)
-    scratchRule += ' (allow file-write* (subpath ' + JSON.stringify(claudeTmp) + '))'
+  if (backend === 'claude-cli') {
+    const claudeDir = join(home, '.claude')
+    const keychainsDir = join(home, 'Library/Keychains')
+    const claudeAuthWrites: string[] = []
+    if (!intersects(claudeDir, data)) {
+      // Tightly scoped OAuth refresh locks and credential overflow files inside ~/.claude.
+      // Sensitive sibling paths (history.jsonl, plans, sessions, projects, settings.json, ~/.claude.json) stay write-denied.
+      claudeAuthWrites.push(
+        '(prefix ' + JSON.stringify(join(claudeDir, '.oauth_refresh.lock')) + ')',
+        '(prefix ' + JSON.stringify(join(claudeDir, '.storage-write.lock')) + ')',
+        '(prefix ' + JSON.stringify(join(claudeDir, '.credentials.json')) + ')',
+        '(prefix ' + JSON.stringify(join(claudeDir, '.set-aside-')) + ')',
+      )
+    }
+    if (!intersects(keychainsDir, data)) {
+      // Tightly scoped login keychain db + Security.framework lock files for Keychain write-check and OAuth token persistence.
+      claudeAuthWrites.push(
+        '(prefix ' + JSON.stringify(join(keychainsDir, 'login.keychain')) + ')',
+        '(prefix ' + JSON.stringify(join(keychainsDir, '.fl')) + ')',
+        '(prefix ' + JSON.stringify(join(keychainsDir, 'lck~')) + ')',
+      )
+    }
+    if (claudeAuthWrites.length) scratchRule += ' (allow file-write* ' + claudeAuthWrites.join(' ') + ')'
+    if (typeof process.getuid === 'function') {
+      const claudeTmp = join(canonicalPath('/tmp'), 'claude-' + process.getuid())
+      allowed.add(claudeTmp)
+      scratchRule += ' (allow file-write* (subpath ' + JSON.stringify(claudeTmp) + '))'
+    }
   }
   const addNodePrefix = (binPath: string) => {
     const real = realpathSync(binPath)
@@ -644,9 +668,7 @@ export class HostProcessRunner {
     signal.throwIfAborted()
     if (fault) throw fault
     const code = child.exitCode
-    const health = stopped ?? (code === 0 ? 'completed' : /permission denied|not permitted/i.test(stderr) ? 'permission-denied'
-      : /rate.limit|\b429\b/i.test(stderr) ? 'rate-limited'
-      : /unauthorized|login required|\b401\b/i.test(stderr) ? 'auth-required' : 'failed')
+    const health = stopped ?? classifyProcessHealth(code, stdout, stderr, req.backend)
     return { code, stdout, stderr, health }
   }
 }
@@ -762,7 +784,7 @@ export function cliArguments(req: SpecialistRequest) {
     case 'agy-cli':
       return [binary, '--model', model, '--output-format', 'stream-json',
         '--disable-slash-commands', ...(bypass ? ['--dangerously-skip-permissions', '--mode', 'auto']
-          : ['--mode', write ? 'accept-edits' : 'plan']),
+          : ['--mode', write ? 'auto' : 'plan']),
         ...(p.reasoningEffort && !hasEmbeddedAgyEffort(model) ? ['--effort', p.reasoningEffort] : []), ...(resume ? ['--resume', resume] : []),
         '--print=' + (req.prompt ?? '')]
     default: throw Error('unsupported')
@@ -804,6 +826,80 @@ function fingerprint(file: string) {
   if (!stat.isFile() || stat.nlink !== 1) throw Error('invalid-candidate')
   return createHash('sha256').update(readFileSync(file)).digest('hex')
 }
+// Seatbelt may prevent AGY from persisting its own conversation/runtime state and its Go runtime emits non-fatal glog lines.
+const AGY_STATE_LOG_RE = /(?:antigravity-cli|\.gemini\/antigravity(?:\/|$)|Application Support\/antigravity|attempt to write a readonly database|^[IWE]\d{4} \d{2}:\d{2}:\d{2}\.\d+\s+\d+ [\w.-]+\.go:\d+\])/i
+const STRONG_AUTH_RE = /(?:failed to authenticate|oauth(?: access)? token (?:has )?expired|oauth token revoked|re-authenticate|authentication[_ ]failed|authentication[_ ]error|authentication required|could not refresh your login|login required|api error:\s*401\b)/i
+const AUTH_RE = /(?:unauthorized|login required|failed to authenticate|oauth(?: access)? token (?:has )?expired|oauth token revoked|re-authenticate|authentication[_ ]failed|authentication[_ ]error|authentication required|could not refresh your login|\b401\b)/i
+const RATE_LIMIT_RE = /rate[._ -]?limit|\b429\b/i
+const PERMISSION_DENIED_RE = /permission denied|not permitted/i
+
+function collectDiagnosticStrings(value: unknown, out: string[], depth = 0) {
+  if (value == null || depth > 3) return
+  if (typeof value === 'string') {
+    if (value.trim()) out.push(value)
+    return
+  }
+  if (typeof value === 'number') {
+    out.push(String(value))
+    return
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectDiagnosticStrings(item, out, depth + 1)
+    return
+  }
+  if (typeof value === 'object') {
+    const obj = value as Record<string, unknown>
+    for (const key of ['message', 'text', 'error', 'result', 'code', 'status', 'api_error_status', 'api_error_type', 'error_status', 'detail', 'reason', 'content']) {
+      if (key in obj) collectDiagnosticStrings(obj[key], out, depth + 1)
+    }
+  }
+}
+
+function extractStdoutDiagnostics(stdout: string) {
+  const plain: string[] = []
+  const terminal: Record<string, unknown>[] = []
+  const auxiliary: Record<string, unknown>[] = []
+  for (const line of stdout.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    if (!trimmed.startsWith('{')) {
+      plain.push(trimmed)
+      continue
+    }
+    let parsed: unknown
+    try { parsed = JSON.parse(trimmed) } catch { plain.push(trimmed); continue }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue
+    const e = parsed as Record<string, unknown>
+    const agyResult = e.event === 'result' && e.result && typeof e.result === 'object' && !Array.isArray(e.result)
+      ? e.result as Record<string, unknown> : undefined
+    if ((e.type === 'result' && e.is_error === true) || e.type === 'turn.failed' || e.type === 'error' || e.event === 'error' ||
+        (agyResult && (agyResult.error || (typeof agyResult.status === 'string' && agyResult.status !== 'SUCCESS')))) {
+      terminal.push(e)
+    } else if ((e.type === 'assistant' && (e.is_api_error_message === true || e.error)) ||
+        (e.type === 'system' && e.subtype === 'api_retry' && (e.error || e.error_status))) {
+      auxiliary.push(e)
+    }
+  }
+  const structured: string[] = []
+  for (const frame of terminal.length ? terminal : auxiliary) collectDiagnosticStrings(frame, structured)
+  return { structured: structured.join('\n'), plain: plain.join('\n') }
+}
+
+export function classifyProcessHealth(code: number | null, stdout: string, stderr: string, backend?: Backend): Health {
+  if (code === 0) return 'completed'
+  const effectiveStderr = backend === 'agy-cli'
+    ? stderr.split(/\r?\n/).filter(line => !AGY_STATE_LOG_RE.test(line)).join('\n')
+    : stderr
+  const { structured, plain } = extractStdoutDiagnostics(stdout)
+  const cliStdout = [structured, plain].filter(Boolean).join('\n')
+  if (AUTH_RE.test(effectiveStderr) || STRONG_AUTH_RE.test(cliStdout) ||
+      (backend?.endsWith('-cli') && AUTH_RE.test(cliStdout))) return 'auth-required'
+  if (RATE_LIMIT_RE.test(effectiveStderr) ||
+      (backend?.endsWith('-cli') && RATE_LIMIT_RE.test(structured || plain))) return 'rate-limited'
+  if (PERMISSION_DENIED_RE.test(effectiveStderr)) return 'permission-denied'
+  return 'failed'
+}
+
 export function assessAgy(result: ProcessResult, changed: boolean, purpose: boolean | CliRequest['purpose'] = false): ProcessResult {
   const ordinary = purpose === false || purpose === 'ordinary' || purpose === 'specialist'
   const polish = purpose === true || purpose === 'polish'
@@ -811,9 +907,7 @@ export function assessAgy(result: ProcessResult, changed: boolean, purpose: bool
   const final = events.findLast(e => e.event === 'result')
   const payload = final?.result as { status?: string; error?: unknown; conversation_id?: string; response?: string; denied_actions?: unknown[] } | undefined
   const denied = /denied|not permitted|refus(?:e|al)|permission required|not allowed|blocked|拒绝|未授权|无权/i
-  // Seatbelt may prevent AGY from persisting its own conversation state and its Go runtime emits non-fatal glog lines.
-  const stateLog = /(?:antigravity-cli|Application Support\/antigravity|attempt to write a readonly database|^[IWE]\d{4} \d{2}:\d{2}:\d{2}\.\d+\s+\d+ [\w.-]+\.go:\d+\])/i
-  const diagnostics = result.stderr.split(/\r?\n/).filter(line => !stateLog.test(line)).join('\n')
+  const diagnostics = result.stderr.split(/\r?\n/).filter(line => !AGY_STATE_LOG_RE.test(line)).join('\n')
   let globalDenial = denied.test(diagnostics) || result.health === 'permission-denied'
   let failed = /\b(?:error|fatal|failed)\b/i.test(diagnostics) || result.code !== 0 || result.health !== 'completed' ||
     events.length !== result.stdout.split(/\r?\n/).filter(line => line.trim()).length ||
@@ -923,7 +1017,11 @@ export async function runSpecialist(services: BackendServices, req: SpecialistRe
     const last = events.findLast(e => e.type === 'result' || e.type === 'turn.completed' || e.type === 'turn.failed' || e.type === 'error')
     const complete = profile.backend === 'codex-cli' ? last?.type === 'turn.completed'
       : last?.type === 'result' && !last.is_error
-    const health = result.health === 'completed' && !complete ? 'failed' as const : result.health
+    let health = result.health
+    if (health === 'completed' && !complete) {
+      const classified = classifyProcessHealth(1, result.stdout, result.stderr, profile.backend)
+      health = classified === 'auth-required' || classified === 'rate-limited' ? classified : 'failed'
+    }
     return { ...result, health, nativeId: typeof nativeId === 'string' ? nativeId : undefined }
   }
   return result

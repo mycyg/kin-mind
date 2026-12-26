@@ -1924,7 +1924,7 @@ test('#37a exact CLI arguments and actual execution of both roles at all four ap
           : write ? [...standard, '--permission-mode', 'acceptEdits']
           : [...standard, '--restricted', '--tools', 'Read,Glob,Grep', '--disallowedTools', 'Bash,Edit,Write'],
         'agy-cli': yolo ? [...agy, '--dangerously-skip-permissions', '--mode', 'auto', '--print=check']
-          : [...agy, '--mode', write ? 'accept-edits' : 'plan', '--print=check'],
+          : [...agy, '--mode', write ? 'auto' : 'plan', '--print=check'],
         'codex-cli': codex,
       }
       for (const [backend, args] of Object.entries(expected)) {
