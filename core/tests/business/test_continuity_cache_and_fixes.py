@@ -310,13 +310,31 @@ def test_procedures_subset_env_graduates_from_verified_worker_task_results(tmp_p
         )
         assert proc["status"] == "candidate"
 
-    # Second independent verified worker task result auto-graduates the candidate to `active`
+    # Mere mention, including an explicit non-use, cannot validate the method.
+    from test_memory_learning import review_additional_case
+    methods = Procedures(mind)
+    other = memory.ingest({
+        "id": "work:other", "kind": "task-result", "at": mind.clock(), "task_id": "other",
+        "operation_status": "completed", "verified": True,
+        "label": "Synthetic report audit", "text": "Only checked the index. Did not perform a report audit.",
+    })
+    with engine.db.connect() as conn:
+        assert methods.get(conn, proc["id"])["status"] == "candidate"
+        assert not conn.execute("SELECT 1 FROM mind_procedure_trials WHERE procedure_id=?", (proc["id"],)).fetchone()
+    # A successful task that didn't apply the method is neither a pass nor a counterexample.
+    rejected = review_additional_case(methods, proc, other["id"], applied=False)
+    assert rejected["status"] == "candidate"
+    # The next appraisal retains the original, supported case only.
+    proc = {**rejected, "result_ids": [t1["id"]]}
     now[0] += timedelta(minutes=10)
-    memory.ingest({
+    t2 = memory.ingest({
         "id": "work:w2:t2", "kind": "task-result", "at": mind.clock(), "task_id": "w2",
         "operation_status": "completed", "verified": True,
         "label": "Second synthetic report audit", "text": "Completed second synthetic report audit.",
     })
+    with engine.db.connect() as conn:
+        assert methods.get(conn, proc["id"])["status"] == "candidate"
+    review_additional_case(methods, proc, t2["id"])
     with engine.db.connect() as conn:
         graduated = Procedures(mind).get(conn, proc["id"])
         assert graduated["status"] == "active"

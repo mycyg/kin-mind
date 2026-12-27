@@ -21,6 +21,7 @@ try {
   }
   const controller = { resolveAgent: async () => ({ agent: { cancel: () => { cancelled = true } } }) }
   const host = {
+    config: { dataDir: output },
     ctx: { get: name => name === 'kinSteward' ? steward : name === 'sessionController' ? controller : undefined },
     ready: Promise.resolve(), load: (_name, empty) => empty, save: () => {}, log: () => {},
     conversations: () => ({ 'wechat:owner': { sessionId: 'owner-chat' } }),
@@ -276,16 +277,19 @@ try {
   await settle()
   assert.equal(out.length, 3, 'catching up after a restart sends nothing twice')
   // An attempt that broke off after a paragraph went out, written again differently: the new message goes whole, the stray words are told to her.
+  // Start from a fresh user message. A follow-up to the same input is buffered for duplicate detection.
+  events.push({ type: 'user/message', data: { source: { kind: 'kin-channel' } } })
   live.stream(session, { type: 'start', attemptId: 'a2', turn: 1, step: 2 })
   write('a2', '甲\n\n乙')
   await settle()
+  assert.deepEqual(out.slice(3), ['reply:live-chat:live:3:0 甲'])
   live.stream(session, { type: 'start', attemptId: 'a3', turn: 1, step: 2 })
   write('a3', '丙\n\n丁')
   said(1, 2, '丙\n\n丁')
   live.forward(session)
   await settle()
   assert.deepEqual(out.slice(3).map(sent => sent.split(' ')[1]), ['甲', '丙', '丁'])
-  assert.deepEqual(told, ['told:reply:live-chat:live:2 甲'])
+  assert.deepEqual(told, ['told:reply:live-chat:live:3 甲'])
   // One paragraph is one message, sent when it is whole, under its session position as before.
   live.stream(session, { type: 'start', attemptId: 'a4', turn: 2, step: 1 })
   write('a4', '只有一句')
@@ -293,7 +297,7 @@ try {
   live.forward(session)
   live.rest('live-chat')
   await settle()
-  assert.deepEqual(out.slice(6), ['reply:live-chat:3:0 只有一句'])
+  assert.deepEqual(out.slice(6), ['reply:live-chat:4:0 只有一句'])
   assert.equal(told.length, 1)
   // A paragraph the platform refused, then the message written again: only the new words go, at once or at a later minute, and nothing is told as said.
   refusing = true
@@ -308,9 +312,9 @@ try {
   await settle()
   await sentLive.tick(() => true)
   await settle()
-  assert.deepEqual(out.slice(7), ['reply:live-chat:4:0 重写的整条'], 'words taken back never go, not even at a later minute')
+  assert.deepEqual(out.slice(7), ['reply:live-chat:5:0 重写的整条'], 'words taken back never go, not even at a later minute')
   assert.equal(told.length, 1, 'what no platform took is not told to her as said')
-  assert.equal(sentLive.get('reply:live-chat:live:4').state, 'cancelled')
+  assert.equal(sentLive.get('reply:live-chat:live:5').state, 'cancelled')
   // A paragraph that went out, then a restart before the message formed: told to her once, and nothing is sent again.
   live.stream(session, { type: 'start', attemptId: 'a7', turn: 4, step: 1 })
   write('a7', '发出去的半截\n\n后面')
@@ -318,7 +322,7 @@ try {
   const restarted = new Conversations(liveHost, directory, () => sentLive, () => undefined, () => {}, () => ({ kind: 'reply' }))
   restarted.say = async (_session, id, text) => { told.push(`${id} ${text}`) }
   await settle()
-  assert.deepEqual(told.slice(1), ['told:reply:live-chat:live:5 发出去的半截'])
+  assert.deepEqual(told.slice(1), ['told:reply:live-chat:live:6 发出去的半截'])
   assert.equal(out.length, 9, 'catching up from the start of the session sends nothing twice')
   assert.equal(sentLive.list().filter(delivery => delivery.written && !delivery.written.known).length, 0)
   console.log('PASS: paragraphs go out as she writes them, each once; a message written again takes back what had not gone and tells her what had; a restart tells her the half that went')

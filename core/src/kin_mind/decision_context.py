@@ -464,17 +464,16 @@ def appraisal_plan(plan):
     return result
 
 
-def appraisal_procedure(proc):
-    """Appraisal projection of one procedure: drop raw LLM receipts and verbose evidence traces.
-
-    Full details remain available via `read_procedure_memory`. Active procedures keep executable
-    steps/criteria; non-executable candidates stay a compact index entry.
-    """
+def appraisal_procedure(proc, *, reviewing_result=False):
+    """Include the method when matching a new result, without model receipts or audit traces."""
     if not isinstance(proc, dict):
         return proc
-    if proc.get("status") == "active":
+    review_candidate = reviewing_result and proc.get("status") == "candidate"
+    if proc.get("status") == "active" or review_candidate:
         keys = ("id", "key", "title", "revision", "status", "executable", "applicable_when",
                 "steps", "success_criteria", "tools", "counterexamples", "updated_at")
+        if review_candidate:
+            keys += ("environment", "result_ids")
         return {k: proc[k] for k in keys if k in proc}
     keys = ("id", "key", "title", "revision", "status", "executable", "applicable_when",
             "waiting_reason", "updated_at")

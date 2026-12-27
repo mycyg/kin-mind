@@ -434,6 +434,8 @@ class MemoryContinuity:
                 if not conn.execute("SELECT 1 FROM meta WHERE key=?", (SEARCH_ALIGNED,)).fetchone() \
                         and not conn.execute("SELECT 1 FROM mind_memory_nodes LIMIT 1").fetchone():
                     align_search(conn)
+                from .procedures import recheck_legacy_trials
+                recheck_legacy_trials(self.engine, conn)
             _ready.add(key)
         self.graph = EventGraph(mind)
         self.sharing = ShareLedger(mind)
@@ -834,9 +836,6 @@ class MemoryContinuity:
                 receipt["event_id"] = self.graph.runtime(conn, event, receipt, event_id)["id"]
             cursor = conn.execute("INSERT INTO mind_runtime_events(id,scope,kind,occurred_at,digest,data) VALUES(?,?,?,?,?,?)",
                                   (event_id, self.scope.key(), kind, event["at"], "", dumps({**event, "artifact": artifact, "source_id": source_id, "receipt": receipt})))
-            if kind == "task-result" and event.get("verified") is True and event.get("operation_status") == "completed":
-                from .procedures import Procedures
-                Procedures(self.mind).record_task_outcome(conn, event_id, {**event, "source_id": source_id})
             if kind in settling.CONVERSATION and not event.get("historical"):
                 # The conversation moved: what waits for it to be quiet waits from here (settling).
                 settling.push(conn, self.scope.key(), settling.minutes(self.settings(conn)), event.get("recipient_person_id", "person:person_a"))

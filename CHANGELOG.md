@@ -1,3 +1,10 @@
+## 2026-12-27 — Verify procedure use before learning from outcomes
+
+- Keep successful tasks and autonomous plans as evidence. A matching title, tool or goal can no longer certify a method. Appraisal links relevant outcomes, and replay checks actual use separately from success across independent cases.
+- Recheck older activations based on automatic matches on store initialization. Keep proposals, original trials, counterexamples and independently validated methods.
+- Keep renewed lease deadlines identical in the run and its JSON copy on SQLite versions that round REAL values.
+- Restore the proactive draft and interrupted streaming scenarios in the stop check by providing a test data directory and starting the retry scenario with a new user input.
+
 ## 2026-12-26 — Swarm Claude OAuth Refresh, 5-Min Silence Timeout, Agy Auto + Kin Approval, and MCP Bridge Session Recovery
 
 - **Claude CLI 401 classification and scoped Seatbelt OAuth refresh** (`kin/src/steward/backends.ts`, `kin/test/swarm-backends-auth-agy.test.mjs`):
