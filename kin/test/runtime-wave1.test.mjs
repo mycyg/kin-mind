@@ -648,9 +648,13 @@ describe('P0-10: resident IPC pipe timeout escalation & spawn error safety', () 
     const pipe = new mindMod.ResidentPipe(
       () => {
         spawnCount++
-        // First worker traps SIGTERM and never replies; second worker replies normally.
+        // The first worker acknowledges startup, then hangs even after its input closes.
         const script = spawnCount === 1
-          ? `process.on('SIGTERM', () => {}); setInterval(() => {}, 60_000);`
+          ? `process.on('SIGTERM', () => {});
+             setInterval(() => {}, 60_000);
+             require('node:readline').createInterface({ input: process.stdin }).once('line', line => {
+               console.log(JSON.stringify({ id: JSON.parse(line).id, ok: true, result: 'ready' }));
+             });`
           : `const rl = require('node:readline').createInterface({ input: process.stdin }); rl.on('line', (l) => { const m = JSON.parse(l); process.stdout.write(JSON.stringify({ id: m.id, ok: true, result: { echoed: m.action } }) + '\\n'); });`
         const child = spawn(process.execPath, ['-e', script], { stdio: ['pipe', 'pipe', 'pipe'] })
         spawnedChildren.push(child)
@@ -661,6 +665,8 @@ describe('P0-10: resident IPC pipe timeout escalation & spawn error safety', () 
     )
 
     try {
+      // Start the timeout after the signal handler is installed, even on slow runners.
+      assert.equal(await pipe.call('ready', {}, 5000), 'ready')
       const started = Date.now()
       const first = pipe.call('slow-op', {}, 80)
       const second = pipe.call('queued-op-1', {}, 45_000)

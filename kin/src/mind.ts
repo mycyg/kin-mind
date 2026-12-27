@@ -316,8 +316,9 @@ export class Mind {
   // this machine, so no proxy stands in between.
   private env(): NodeJS.ProcessEnv {
     const { coreSource, tokenizerCache } = this.options
+    // DSH adds both IPv6 loopback forms for undici. HTTPX parses [::1] as an invalid port.
     const bypass = [...new Set([process.env.NO_PROXY, process.env.no_proxy, '127.0.0.1', 'localhost', '::1']
-      .flatMap(value => value?.split(',').map(s => s.trim()).filter(Boolean) ?? []))].join(',')
+      .flatMap(value => value?.split(',').map(s => s.trim()).filter(s => s && s !== '[::1]') ?? []))].join(',')
     return {
       ...process.env,
       PYTHONPATH: coreSource,
