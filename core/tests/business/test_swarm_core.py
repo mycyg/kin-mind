@@ -112,7 +112,10 @@ def test_generation_retries_preserve_versions_and_only_verify_their_own_task(env
                     methods.outcome(conn, event["id"])
         trials = conn.execute("SELECT case_id FROM mind_procedure_trials WHERE procedure_id=?",
                               (candidate["id"],)).fetchall()
-        assert [row[0] for row in trials] == ([work] if verified else [])
+        # No method use can be inferred from a matching title, even on a completed retry.
+        assert not trials
+        if verified:
+            assert methods.outcome(conn, results[0]["id"])["case_id"] == methods.outcome(conn, results[1]["id"])["case_id"]
         assert methods.get(conn, candidate["id"])["status"] == "candidate"
 
 

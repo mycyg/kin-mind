@@ -1416,9 +1416,10 @@ it('merged proxy exclusions preserve both casings and local addresses', () => {
   const saved = [process.env.NO_PROXY, process.env.no_proxy]
   try {
     process.env.NO_PROXY = 'first.invalid'
-    process.env.no_proxy = 'second.invalid, localhost'
+    process.env.no_proxy = 'second.invalid, localhost, [::1]'
     const env = mindMod.Mind.prototype.env.call({ options: {} })
     assert.equal(env.NO_PROXY, env.no_proxy)
+    assert.ok(!env.no_proxy.split(',').includes('[::1]'))
     for (const name of ['first.invalid', 'second.invalid', '127.0.0.1', 'localhost', '::1']) {
       assert.ok(env.no_proxy.split(',').includes(name))
     }

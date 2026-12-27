@@ -1141,7 +1141,7 @@ def test_play_fairness_balance_gives_gentle_tendency_without_rigid_override(tmp_
     assert cand2["state"] == "ready" and cand2["desire"]["id"] == k_urgent and k_wish != k_urgent
 
 
-def test_completed_plan_runs_auto_record_procedure_trials_and_graduate_candidate(tmp_path):
+def test_completed_plan_runs_need_attribution_and_replay_to_graduate_procedure(tmp_path):
     from kin_mind.autonomy_models import ActionDecision, PlanChange, PlanStep, ProcedureCandidate
     from test_autonomous_plans import create as create_plan
     from test_autonomous_plans import decide as decide_plan
@@ -1194,9 +1194,17 @@ def test_completed_plan_runs_auto_record_procedure_trials_and_graduate_candidate
         )
     assert proc["status"] == "candidate"
 
-    # Second verified non-contact autonomous plan run auto-records trials & graduates candidate -> active!
+    # Two plan runs using the same generic actor are not proof of method use.
+    from test_memory_learning import review_additional_case
     run2 = run_and_complete_plan(2)
     assert run2 != run1
+    completion = memory.ingest({"id": run2 + ":result", "kind": "task-result", "task_id": run2,
+                                "at": mind.clock(), "verified": True, "text": "Drafted the layout and wrote markdown."})
+    with engine.db.connect() as conn:
+        assert methods.outcome(conn, run2) == methods.outcome(conn, completion["id"])
+        assert methods.get(conn, proc["id"])["status"] == "candidate"
+        assert not conn.execute("SELECT 1 FROM mind_procedure_trials WHERE procedure_id=?", (proc["id"],)).fetchone()
+    review_additional_case(methods, proc, run2)
     with engine.db.connect() as conn:
         graduated = methods.get(conn, proc["id"])
         assert graduated["status"] == "active"

@@ -1099,8 +1099,9 @@ class AutonomousPlans:
                     or not self.mind._fresh(conn, decision["evidence"]) or not self.mind._fresh(conn, plan["evidence"])):
                 return {"state": "interrupt", "reason": "plan-or-evidence-changed"}
             new_until = max(row["lease_until"], time.time() + 90)
-            conn.execute("UPDATE mind_plan_runs SET lease_until=?,data=json_set(data,'$.lease_until',?) WHERE id=?",
-                         (new_until, new_until, run_id))
+            # Older SQLite JSON writers round a REAL to 15 digits. Preserve the same deadline in both copies.
+            conn.execute("UPDATE mind_plan_runs SET lease_until=?,data=json_set(data,'$.lease_until',json(?)) WHERE id=?",
+                         (new_until, dumps(new_until), run_id))
             return {"state": "renewed", "lease_until": new_until}
 
     def settle(self, run_id, owner, fence, *, state, result):
@@ -1178,9 +1179,6 @@ class AutonomousPlans:
             plan.update(revision=plan["revision"] + 1, **({} if held_off else {"next_review_at": self.mind.clock()}))
             self._finish(plan)
             self._save(conn, plan, "settle:" + run_id)
-            if state == "completed" and row["actor"] != "contact":
-                from .procedures import Procedures
-                Procedures(self.mind).record_plan_outcome(conn, run_id, plan, step, run)
             return run
 
     def reopen_for_review(self, run_id, owner, fence):

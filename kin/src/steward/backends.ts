@@ -649,7 +649,8 @@ export class HostProcessRunner {
         onHealth?.('running')
         revalidate(req)
         gate.end('ready\n')
-        child.stdin.end(req.input ?? '')
+        // Even an empty string issues a write, which can race a fast command's exit (EPIPE).
+        child.stdin.end(req.input || undefined)
       }
       await ended
     } finally {

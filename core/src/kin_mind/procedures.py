@@ -14,6 +14,42 @@ def _env_compatible(declared, actual):
     return not any((actual or {}).get(k) != v for k, v in (declared or {}).items())
 
 
+def _trial_status(conn, scope, identifier, revision):
+    """Only reviewed outcomes count. Retain old keyword/actor matches as history."""
+    cases = set()
+    for trial_id, case_id, data in conn.execute(
+        "SELECT id,case_id,data FROM mind_procedure_trials WHERE scope=? AND procedure_id=? AND revision=?",
+        (scope, identifier, revision),
+    ):
+        if not json.loads(data)["passed"]:
+            return "needs_review"
+        if not trial_id.startswith(("auto-seed:", "auto-task:", "auto-run:")):
+            cases.add(case_id)
+    return "active" if len(cases) >= 2 else "candidate"
+
+
+def recheck_legacy_trials(engine, conn):
+    """Withdraw unsupported activations without discarding the method or its trial history."""
+    affected = conn.execute(
+        "SELECT DISTINCT p.scope,p.id,p.revision FROM mind_procedures p JOIN mind_procedure_trials t "
+        "ON t.scope=p.scope AND t.procedure_id=p.id AND t.revision=p.revision "
+        "WHERE p.status='active' AND t.id GLOB 'auto-*'"
+    ).fetchall()
+    for scope, identifier, revision in affected:
+        status = _trial_status(conn, scope, identifier, revision)
+        if status == "active":
+            continue
+        conn.execute("UPDATE mind_procedures SET status=?,data=json_remove(json_set(data,'$.status',?),'$.validated_at') "
+                     "WHERE scope=? AND id=? AND revision=?", (status, status, scope, identifier, revision))
+        rid = "mem_" + digest([identifier, revision])[:32]
+        row = conn.execute("SELECT data FROM records WHERE id=? AND scope=? AND deleted=0 AND status='active'",
+                           (rid, scope)).fetchone()
+        if row:
+            record = json.loads(row[0])
+            record["status"] = "unverified"
+            engine._save_revision(conn, record, "procedure-validation", "Insufficient independently reviewed cases")
+
+
 class Procedures:
     def __init__(self, mind):
         self.mind, self.engine, self.scope = mind, mind.engine, mind.scope.key()
@@ -56,12 +92,23 @@ class Procedures:
         return row[0] if row else work_id or task_id
 
     def outcome(self, conn, identifier):
+        has_events = conn.execute("SELECT 1 FROM sqlite_master WHERE name='mind_runtime_events'").fetchone()
         row = conn.execute("SELECT data FROM mind_plan_runs WHERE scope=? AND id=? AND state='completed'", (self.scope, identifier)).fetchone()
         if row:
             data = json.loads(row[0])
             if data.get("result", {}).get("verified") and data.get("actor") != "contact":
-                return {"case_id": data["plan_id"], "source_id": data["result"]["source_id"], "external": False}
-        if conn.execute("SELECT 1 FROM sqlite_master WHERE name='mind_runtime_events'").fetchone():
+                # A creation run points at its first artifact. Its completion event holds the work summary and review.
+                source_id = data["result"]["source_id"]
+                if has_events:
+                    completion = conn.execute(
+                        "SELECT json_extract(data,'$.source_id') FROM mind_runtime_events WHERE scope=? AND id=? "
+                        "AND kind='task-result' AND json_extract(data,'$.task_id')=? AND json_extract(data,'$.verified')=1",
+                        (self.scope, "runtime_" + digest([self.scope, identifier + ":result"])[:32], identifier),
+                    ).fetchone()
+                    if completion and completion[0]:
+                        source_id = completion[0]
+                return {"case_id": data["plan_id"], "source_id": source_id, "external": False}
+        if has_events:
             # The model is shown each event's own host id; the table is keyed by the hashed one.
             # Both resolve to the same row, so citing what was shown is not a forged result.
             # Plain message deliveries are casual chat, never repeatable work procedures.
@@ -134,9 +181,8 @@ class Procedures:
             environment = json.loads(row[0]) if row else {}
         if not _env_compatible(p.get("environment"), environment):
             raise Conflict("Procedure dependency version changed", target=identifier)
-        failures = conn.execute("SELECT data FROM mind_procedure_trials WHERE scope=? AND procedure_id=? AND revision=?", (self.scope, identifier, p["revision"])).fetchall()
-        if any(not json.loads(r[0])["passed"] for r in failures):
-            raise Conflict("Procedure has a failed counterexample")
+        if _trial_status(conn, self.scope, identifier, p["revision"]) != "active":
+            raise Conflict("Procedure needs review")
         return p
 
     def _record_trial(self, conn, *, identifier, revision, trial_id, result_id, passed, environment, verification):
@@ -158,8 +204,7 @@ class Procedures:
                 raise Conflict("Trial identity cannot be reused")
             return previous
         conn.execute("INSERT INTO mind_procedure_trials VALUES(?,?,?,?,?,?)", (self.scope, trial_id, identifier, revision, outcome["case_id"], dumps(trial)))
-        trials = [json.loads(r[0]) for r in conn.execute("SELECT data FROM mind_procedure_trials WHERE scope=? AND procedure_id=? AND revision=?", (self.scope, identifier, revision))]
-        status = "needs_review" if any(not t["passed"] for t in trials) else "active" if len({t["case_id"] for t in trials if t["passed"]}) >= 2 else "candidate"
+        status = _trial_status(conn, self.scope, identifier, revision)
         if status != p["status"]:
             # Validation state is attached to this content revision; the
             # immutable trial ledger preserves each transition and cause.
@@ -171,158 +216,6 @@ class Procedures:
             record["status"] = "active" if status == "active" else "unverified"
             self.engine._save_revision(conn, record, "procedure-validation", "Independent sourced replay: " + status)
         return trial
-
-    def record_plan_outcome(self, conn, run_id, plan, step, run):
-        """Auto-record a verified non-contact autonomous plan run as a trial for matching candidate procedures.
-
-        Allows valid `candidate` procedures to graduate cleanly to `active` once >= 2 distinct
-        verified cases pass, without weakening freshness, environment, or counterexample gates.
-        """
-        from .autonomy_schema import enabled
-        if not enabled(conn, self.scope, "procedure_learning"):
-            return []
-        if run.get("actor") == "contact" or run.get("state") != "completed":
-            return []
-        result = run.get("result") or {}
-        if result.get("verified") is not True or not result.get("source_id"):
-            return []
-        env_row = conn.execute("SELECT data FROM settings WHERE key='execution_environment'").fetchone()
-        environment = json.loads(env_row[0]) if env_row else {}
-        explicit_ids = set(
-            (run.get("decision") or {}).get("procedure_ids")
-            or step.get("procedure_ids")
-            or plan.get("procedure_ids")
-            or ()
-        )
-        actor = run.get("actor") or step.get("actor") or ""
-        goal_text = f"{plan.get('goal') or ''} {step.get('goal') or ''}".casefold()
-        recorded = []
-        candidates = conn.execute(
-            "SELECT data FROM mind_procedures WHERE scope=? AND status='candidate' ORDER BY updated_at DESC",
-            (self.scope,),
-        ).fetchall()
-        for (raw,) in candidates:
-            p = json.loads(raw)
-            if not _env_compatible(p.get("environment"), environment) or not self.mind._fresh(conn, p.get("evidence") or ()):
-                continue
-            matched = p["id"] in explicit_ids
-            if not matched:
-                tools = {str(t).casefold() for t in (p.get("tools") or ()) if isinstance(t, str)}
-                matched = bool(actor and actor.casefold() in tools)
-            if not matched and goal_text.strip():
-                key_words = [
-                    w for w in (p.get("key") or "", p.get("title") or "", p.get("applicable_when") or "")
-                    if isinstance(w, str) and len(w.strip()) >= 2
-                ]
-                matched = any(w.strip().casefold() in goal_text for w in key_words)
-            if not matched:
-                continue
-            try:
-                # Seed any already-verified distinct prior outcome(s) attached when the candidate was proposed
-                # so this second verified plan run can graduate the candidate cleanly to `active`.
-                for prior_rid in p.get("result_ids") or ():
-                    if prior_rid == run_id:
-                        continue
-                    try:
-                        prior_outcome = self.outcome(conn, prior_rid)
-                    except Conflict:
-                        continue
-                    if prior_outcome["case_id"] == run["plan_id"]:
-                        continue
-                    self._record_trial(
-                        conn,
-                        identifier=p["id"],
-                        revision=p["revision"],
-                        trial_id="auto-seed:" + digest([p["id"], p["revision"], prior_rid])[:32],
-                        result_id=prior_rid,
-                        passed=True,
-                        environment=environment,
-                        verification={"method": "autonomous-plan-run-verified", "seed_result_id": prior_rid},
-                    )
-                trial = self._record_trial(
-                    conn,
-                    identifier=p["id"],
-                    revision=p["revision"],
-                    trial_id="auto-run:" + digest([p["id"], p["revision"], run_id])[:32],
-                    result_id=run_id,
-                    passed=True,
-                    environment=environment,
-                    verification={
-                        "method": "autonomous-plan-run-verified",
-                        "plan_id": plan["id"],
-                        "step_id": step["id"],
-                        "run_id": run_id,
-                    },
-                )
-                recorded.append({"procedure_id": p["id"], "trial": trial})
-            except Conflict:
-                continue
-        return recorded
-
-    def record_task_outcome(self, conn, event_id, event):
-        """Auto-record a verified completed worker `task-result` as a trial for matching candidate procedures."""
-        from .autonomy_schema import enabled
-        if not enabled(conn, self.scope, "procedure_learning"):
-            return []
-        if event.get("kind") != "task-result" or event.get("verified") is not True:
-            return []
-        if event.get("operation_status") != "completed" or not event.get("source_id"):
-            return []
-        env_row = conn.execute("SELECT data FROM settings WHERE key='execution_environment'").fetchone()
-        environment = json.loads(env_row[0]) if env_row else {}
-        task_text = f"{event.get('label') or ''} {event.get('text') or ''}".casefold()
-        if not task_text.strip():
-            return []
-        task_case = self._case(conn, event.get("task_id"), event.get("work_id")) or event_id
-        recorded = []
-        candidates = conn.execute(
-            "SELECT data FROM mind_procedures WHERE scope=? AND status='candidate' ORDER BY updated_at DESC",
-            (self.scope,),
-        ).fetchall()
-        for (raw,) in candidates:
-            p = json.loads(raw)
-            if not _env_compatible(p.get("environment"), environment) or not self.mind._fresh(conn, p.get("evidence") or ()):
-                continue
-            key_words = [
-                w for w in (p.get("key") or "", p.get("title") or "", p.get("applicable_when") or "")
-                if isinstance(w, str) and len(w.strip()) >= 2
-            ]
-            if not any(w.strip().casefold() in task_text for w in key_words):
-                continue
-            try:
-                for prior_rid in p.get("result_ids") or ():
-                    if prior_rid in {event_id, event.get("id")}:
-                        continue
-                    try:
-                        prior_outcome = self.outcome(conn, prior_rid)
-                    except Conflict:
-                        continue
-                    if prior_outcome["case_id"] == task_case:
-                        continue
-                    self._record_trial(
-                        conn,
-                        identifier=p["id"],
-                        revision=p["revision"],
-                        trial_id="auto-seed:" + digest([p["id"], p["revision"], prior_rid])[:32],
-                        result_id=prior_rid,
-                        passed=True,
-                        environment=environment,
-                        verification={"method": "worker-task-verified", "seed_result_id": prior_rid},
-                    )
-                trial = self._record_trial(
-                    conn,
-                    identifier=p["id"],
-                    revision=p["revision"],
-                    trial_id="auto-task:" + digest([p["id"], p["revision"], event_id])[:32],
-                    result_id=event_id,
-                    passed=True,
-                    environment=environment,
-                    verification={"method": "worker-task-verified", "task_id": event.get("task_id") or event_id},
-                )
-                recorded.append({"procedure_id": p["id"], "trial": trial})
-            except Conflict:
-                continue
-        return recorded
 
     def read(self, query="", identifier=None, *, limit=12, environment=None):
         with self.engine.db.connect() as conn:
@@ -341,7 +234,7 @@ class Procedures:
 
 def prepare_replay(engine, payload, provider=None):
     """Replay separate recorded outcomes; never repeat an external side effect."""
-    from pydantic import Field
+    from pydantic import Field, StrictBool
     from eventmem.core.models import Model, Scope
     from eventmem.core.providers import NotConfigured
     from .appraisal import DeepSeek
@@ -349,7 +242,8 @@ def prepare_replay(engine, payload, provider=None):
     from .state import Mind
     class CaseReview(Model):
         result_id: str
-        passed: bool
+        applied: StrictBool
+        passed: StrictBool
         reason: str = Field(min_length=1, max_length=1200)
     class ReplayReview(Model):
         cases: list[CaseReview] = Field(min_length=2, max_length=16)
@@ -372,7 +266,7 @@ def prepare_replay(engine, payload, provider=None):
     provider.background = True
     provider.timeout = 150
     verdict, receipt = provider.structured("replay_procedure", ReplayReview,
-        "逐项用给定的真实结果检验候选方法。核对适用条件、步骤、成功标准、工具/环境版本、失败反例和实际回执；光听起来合理或摘要重复不算通过。每个 result_id 都要有结论。这是隔离回放，只做检验不外发或修改人设，不输出内部推理。",
+        "逐项核对实际回执。只有证据表明执行了该方法的关键步骤才填 applied=true。仅提及、明确未用、工具相同或任务完成均不足以证明采用。确实采用后，再按适用条件、工具环境、反例和成功标准判断 passed。reason 写明依据。每个 result_id 都要有结论。这是隔离回放，只做检验不外发或修改人设，不输出内部推理。",
         {"procedure": p, "cases": evidence},
         judgment={"scope": mind.scope.key(), "type": "procedure-replay", "goal": p["id"],
                   "completion": "每项已记录结果都有独立回放结论",
@@ -391,6 +285,9 @@ def prepare_replay(engine, payload, provider=None):
         # A review transition can change status without changing method content.
         # Reject any verdict prepared before that transition.
         for c in verdict.cases:
+            # A method not demonstrated in the result is neither a success nor a counterexample.
+            if not c.applied:
+                continue
             methods._record_trial(conn, identifier=p["id"], revision=p["revision"], trial_id=digest([p["id"], p["revision"], c.result_id]),
                 result_id=c.result_id, passed=c.passed, environment=p["environment"],
                 verification={"reason": c.reason, "decision_receipt": receipt, "method": "independent-recorded-outcome-replay"})
