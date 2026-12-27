@@ -5,6 +5,7 @@
 - Keep renewed lease deadlines identical in the run and its JSON copy on SQLite versions that round REAL values.
 - Restore the proactive draft and interrupted streaming scenarios in the stop check by providing a test data directory and starting the retry scenario with a new user input.
 - Pass the IPv6 loopback exclusion to Python in HTTPX's accepted form so DSH proxy settings do not break appraisal. Wait for the test worker's signal handler before timing out its first stalled request.
+- Close stdin without a write for commands with no input. A fast successful CLI exit can otherwise race the empty write and surface a spurious EPIPE.
 
 ## 2026-12-26 — Swarm Claude OAuth Refresh, 5-Min Silence Timeout, Agy Auto + Kin Approval, and MCP Bridge Session Recovery
 
