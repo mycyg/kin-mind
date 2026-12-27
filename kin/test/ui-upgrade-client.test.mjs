@@ -2874,3 +2874,77 @@ test('Swarm Studio renders Kin note bubbles, clickable local file pills, @mentio
   assert.match(css, /\.ks-blind-cards\s*\{[^}]*align-items:\s*start/)
   assert.match(css, /\.ks-blind-group:not\(\[data-stacked\]\)\s+\.ks-blind-card\s+\.ks-body\s*\{[^}]*max-height:/)
 })
+
+test('Swarm Studio RecipeChip refreshes automatically when recipeRevision advances and preserves saved state', async t => {
+  const recipesRoute = 'api/kin/skills/recipes'
+  let currentWork = {
+    ...task,
+    id: 'w-recipe',
+    state: 'done',
+    ended: '2026-12-21T11:15:00.000Z',
+    result: '已完成整理。',
+    recipeRevision: 1,
+    files: [{ name: 'summary.md', path: 'summary.md', size: 120, mtimeMs: 1 }],
+  }
+  let readyRecipes = []
+  const f = fixture(t, {
+    [config]: team,
+    [work]: () => page([currentWork]),
+    [room]: ({ params }) => ({ workId: params.get('id'), generation: currentWork.generation, messages: [] }),
+    [recipesRoute]: ({ method, body }) => method === 'POST'
+      ? { name: 'saved-workflow-' + body.recipeId }
+      : { recipes: [], readyRecipes },
+  })
+  await f.mount(ui.SwarmStudio, { initialWorkId: currentWork.id })
+  assert.equal(f.requests(recipesRoute, 'GET').length, 1)
+  assert.equal(tags(f.tree, 'button').some(b => text(b) === '沉淀为可复用 Skill'), false)
+
+  // Polling api/kin/work with an unchanged recipeRevision must NOT trigger redundant recipe fetches.
+  await f.poll()
+  assert.equal(f.requests(recipesRoute, 'GET').length, 1)
+
+  // When background correction detection finishes and bumps recipeRevision, RecipeChip re-fetches and appears.
+  currentWork = { ...currentWork, recipeRevision: 2 }
+  readyRecipes = [{ id: 'repeatable-doc-task' }]
+  await f.poll()
+  assert.equal(f.requests(recipesRoute, 'GET').length, 2)
+  assert.equal(tags(f.tree, 'button').some(b => text(b) === '沉淀为可复用 Skill'), true)
+
+  // Saving the recipe preserves the saved status even if recipeRevision later advances again.
+  await f.click('沉淀为可复用 Skill')
+  assert.equal(f.post(recipesRoute).recipeId, 'repeatable-doc-task')
+  assert.match(text(f.tree), /已保存 Skill · saved-workflow-repeatable-doc-task/)
+
+  currentWork = { ...currentWork, recipeRevision: 3 }
+  readyRecipes = []
+  await f.poll()
+  assert.equal(f.requests(recipesRoute, 'GET').length, 2, 'already-saved chip does not re-fetch or wipe saved state')
+  assert.match(text(f.tree), /已保存 Skill · saved-workflow-repeatable-doc-task/)
+})
+
+test('Swarm Studio RecipeChip hides cleanly when recipeRevision clears a false positive before save', async t => {
+  const recipesRoute = 'api/kin/skills/recipes'
+  let fpWork = {
+    ...task,
+    id: 'w-recipe-fp',
+    state: 'done',
+    ended: '2026-12-21T11:15:00.000Z',
+    result: '已完成整理。',
+    recipeRevision: 1,
+    files: [{ name: 'summary.md', path: 'summary.md', size: 120, mtimeMs: 1 }],
+  }
+  let fpReady = [{ id: 'repeatable-doc-task' }]
+  const f = fixture(t, {
+    [config]: team,
+    [work]: () => page([fpWork]),
+    [room]: ({ params }) => ({ workId: params.get('id'), generation: fpWork.generation, messages: [] }),
+    [recipesRoute]: () => ({ recipes: [], readyRecipes: fpReady }),
+  })
+  await f.mount(ui.SwarmStudio, { initialWorkId: fpWork.id })
+  assert.equal(tags(f.tree, 'button').some(b => text(b) === '沉淀为可复用 Skill'), true)
+  fpWork = { ...fpWork, recipeRevision: 2 }
+  fpReady = []
+  await f.poll()
+  assert.equal(f.requests(recipesRoute, 'GET').length, 2)
+  assert.equal(tags(f.tree, 'button').some(b => text(b) === '沉淀为可复用 Skill'), false)
+})

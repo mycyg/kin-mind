@@ -256,6 +256,7 @@ export interface Work {
   id: string
   label: string
   generation?: number
+  recipeRevision?: number
   swarm?: boolean
   team?: boolean
   scratch?: boolean

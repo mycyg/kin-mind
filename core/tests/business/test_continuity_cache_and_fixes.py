@@ -508,6 +508,161 @@ def test_procedure_replay_not_applied_strips_rejected_ids_for_partial_and_all_fa
         assert methods.require_current(conn, rev2["id"])["status"] == "active"
 
 
+def test_rejected_not_applied_outcome_prunes_evidence_and_survives_unrelated_source_edit(tmp_path):
+    """When replay accepts A & B (`applied=True, passed=True`) and rejects C (`applied=False`),
+    C's exclusive evidence dependency is pruned from `mind_procedures` and the derived `records`
+    row (`source_ids`, `evidence_ids`, `evidence`, `dependencies`). Editing or deleting ONLY C's
+    record must leave the active procedure current, whereas editing A's record flips it to
+    `needs_review`."""
+    import pytest
+    from eventmem.core.db import Conflict, digest
+    from eventmem.core.models import RevisionInput
+    from kin_mind import evidence_refs
+    from kin_mind.procedures import prepare_replay
+
+    engine, mind, memory, now, seed = _setup(tmp_path)
+    # Mark `records` group slim so pruned evidence also exercises `evidence_refs.as_stored`.
+    with engine.db.connect(write=True) as conn:
+        for stmt in evidence_refs.SCHEMA.split(";"):
+            if stmt.strip():
+                conn.execute(stmt)
+        conn.execute(
+            f"INSERT OR REPLACE INTO {evidence_refs.MARKS} VALUES(?,?,?,?)",
+            (SCOPE.key(), "records", evidence_refs.SHAPE, mind.clock()),
+        )
+
+    methods = Procedures(mind)
+    case_a = memory.ingest({
+        "id": "work:evid-a:result", "kind": "task-result", "at": mind.clock(),
+        "task_id": "evid-a", "operation_status": "completed", "verified": True,
+        "label": "Synthetic audit A", "text": "Applied synthetic checklist on case A.",
+    })
+    now[0] += timedelta(minutes=1)
+    case_b = memory.ingest({
+        "id": "work:evid-b:result", "kind": "task-result", "at": mind.clock(),
+        "task_id": "evid-b", "operation_status": "completed", "verified": True,
+        "label": "Synthetic audit B", "text": "Applied synthetic checklist on case B.",
+    })
+    now[0] += timedelta(minutes=1)
+    case_c = memory.ingest({
+        "id": "work:evid-c:result", "kind": "task-result", "at": mind.clock(),
+        "task_id": "evid-c", "operation_status": "completed", "verified": True,
+        "label": "Synthetic audit C", "text": "Skipped checklist completely on case C.",
+    })
+    now[0] += timedelta(minutes=1)
+    case_d = memory.ingest({
+        "id": "work:evid-d:result", "kind": "task-result", "at": mind.clock(),
+        "task_id": "evid-d", "operation_status": "completed", "verified": True,
+        "label": "Synthetic audit D", "text": "Skipped checklist completely on case D.",
+    })
+
+    rec_a = _rid(mind, case_a["source_id"])
+    rec_b = _rid(mind, case_b["source_id"])
+    rec_c = _rid(mind, case_c["source_id"])
+    rec_d = _rid(mind, case_d["source_id"])
+    rec_seed = _rid(mind, seed)
+
+    # Use raw source_id `seed` in `evidence_ids` to verify explicit source_id refs are kept too.
+    with engine.db.connect(write=True) as conn:
+        refs = mind._evidence(conn, [seed])
+        proc = methods.propose(conn, {
+            "key": "evidence-prune-method", "title": "Synthetic evidence prune audit",
+            "applicable_when": "running synthetic audits", "steps": ["Check rows", "Verify totals"],
+            "tools": ["python"], "environment": {}, "success_criteria": "Totals verified",
+            "reason": "Three submitted cases, one unrelated",
+            "evidence_ids": [seed],
+            "result_ids": [case_a["id"], case_b["id"], case_c["id"], case_d["id"]],
+        }, command="cmd-evid-prune-1", receipt={"provider": "synthetic"}, allowed=refs)
+
+    class Reviewer:
+        def structured(self, name, schema, system, context, **kwargs):
+            return schema.model_validate({"cases": [
+                {
+                    "result_id": c["result_id"],
+                    "applied": c["result_id"] not in {case_c["id"], case_d["id"]},
+                    "passed": c["result_id"] not in {case_c["id"], case_d["id"]},
+                    "reason": "Synthetic replay verdict",
+                }
+                for c in context["cases"]
+            ]}), {"provider": "synthetic"}
+
+    apply = prepare_replay(
+        engine, {"scope": SCOPE.model_dump(), "id": proc["id"], "revision": proc["revision"]}, Reviewer()
+    )
+    derived_rid = "mem_" + digest([proc["id"], proc["revision"]])[:32]
+    with engine.db.connect(write=True) as conn:
+        apply(conn)
+        graduated = methods.get(conn, proc["id"])
+        assert graduated["status"] == "active"
+        assert graduated["result_ids"] == [case_a["id"], case_b["id"]]
+        assert graduated["not_applied_result_ids"] == [case_c["id"], case_d["id"]]
+        assert all(evidence_refs.is_slim(ref) for ref in graduated["evidence"])
+        evid_sources = {ref["source_id"] for ref in graduated["evidence"]}
+        evid_records = {ref["record_id"] for ref in graduated["evidence"]}
+        assert evid_sources == {seed, case_a["source_id"], case_b["source_id"]}
+        assert evid_records == {rec_seed, rec_a, rec_b}
+        assert case_c["source_id"] not in evid_sources and rec_c not in evid_records
+        assert case_d["source_id"] not in evid_sources and rec_d not in evid_records
+
+        derived = engine._get(conn, derived_rid)
+        assert derived["status"] == "active"
+        assert derived["source_ids"] == sorted({seed, case_a["source_id"], case_b["source_id"]})
+        assert derived["evidence_ids"] == sorted({rec_seed, rec_a, rec_b})
+        ev_rows = {r[0] for r in conn.execute("SELECT source_id FROM evidence WHERE record_id=?", (derived_rid,))}
+        dep_rows = {r[0] for r in conn.execute("SELECT evidence_id FROM dependencies WHERE record_id=?", (derived_rid,))}
+        assert ev_rows == {seed, case_a["source_id"], case_b["source_id"]}
+        assert dep_rows == {rec_seed, rec_a, rec_b}
+
+    # Public read view must not leak `not_applied_outcomes` (which carry rejected source_ids).
+    read_item = methods.read(identifier=proc["id"])["procedures"][0]
+    assert read_item["executable"] is True
+    assert "not_applied_outcomes" not in read_item
+
+    # Correcting ONLY Case C's record must NOT invalidate the active procedure or its derived record.
+    engine.revise(
+        rec_c,
+        RevisionInput(
+            command_id="correct-case-c",
+            expected_revision=1,
+            action="correct",
+            content="Corrected unrelated synthetic case C text.",
+            reason="Unrelated case C edit",
+        ),
+    )
+    with engine.db.connect() as conn:
+        assert methods.get(conn, proc["id"])["status"] == "active"
+        assert methods.require_current(conn, proc["id"])["status"] == "active"
+        assert engine._get(conn, derived_rid)["status"] == "active"
+    assert methods.read(identifier=proc["id"])["procedures"][0]["executable"] is True
+
+    # Explicitly deleting ONLY Case D's record must also leave the active procedure intact.
+    engine.delete(rec_d)
+    with engine.db.connect() as conn:
+        after_del = methods.get(conn, proc["id"])
+        assert after_del["status"] == "active"
+        assert after_del["title"] == "Synthetic evidence prune audit"
+        assert methods.require_current(conn, proc["id"])["status"] == "active"
+        assert engine._get(conn, derived_rid)["status"] == "active"
+
+    # Correcting Case A's record (a surviving applied outcome) MUST flip it to `needs_review`.
+    engine.revise(
+        rec_a,
+        RevisionInput(
+            command_id="correct-case-a",
+            expected_revision=1,
+            action="correct",
+            content="Corrected applied synthetic case A text.",
+            reason="Applied case A edit",
+        ),
+    )
+    with engine.db.connect() as conn:
+        assert methods.get(conn, proc["id"])["status"] == "needs_review"
+        assert engine._get(conn, derived_rid)["status"] == "unverified"
+        with pytest.raises(Conflict, match="needs review"):
+            methods.require_current(conn, proc["id"])
+    assert methods.read(identifier=proc["id"])["procedures"][0]["executable"] is False
+
+
 def test_daily_review_rebases_on_concurrent_revision_drift(tmp_path):
     engine, mind, memory, now, _seed = _setup(tmp_path)
     memory.configure({"trait_ledger": False, "behavior_chain": False})

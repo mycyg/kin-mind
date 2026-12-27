@@ -1,3 +1,13 @@
+## 2026-12-28 — Recipe Speaker Provenance, Prompt De-overfitting, UI Refresh, and Rejected Procedure Evidence Pruning
+
+- **Prevent rejected (`applied=False`) procedure outcomes from invalidating active methods or bypassing dedup via aliases** (`core/src/kin_mind/procedures.py`, `core/tests/business/{test_continuity_cache_and_fixes,test_memory_learning}.py`):
+  - Prune exclusive `evidence` refs of rejected outcomes in `prepare_replay()` -> `apply(conn)` (preserving slim `evidence_refs.as_stored` shape and explicit/surviving refs) and sync the derived `records` row plus `evidence`/`dependencies` join tables so editing or deleting a rejected case never flips an `active` procedure to `needs_review`.
+  - Persist canonical `not_applied_outcomes` (`(case_id, source_id)`) alongside `not_applied_result_ids` and filter resubmissions in `Procedures.propose()` across all alternate valid internal IDs (`runtime_<hash>`, `artifact-created`, `plan_run` vs `:result`), while stripping internal `not_applied_outcomes` from `Procedures.read()`.
+- **Separate `owner` vs `kin` speaker provenance, refresh `RecipeChip` on async updates, and remove domain examples from Recipe prompts** (`kin/src/steward/{recipes,work}.ts`, `kin/src/client/{api.ts,steward/SwarmStudio.tsx}`, `kin/test/{resilience-goal-recipes,swarm-v3-wiring,ui-upgrade-client}.test.mjs`):
+  - Tag verified owner utterances (`room` `owner`, session `user`/`kin-channel`, `item.replies`) as `speaker: 'owner'` and worker relay instructions (`agent-message`) strictly as `speaker: 'kin'`; never count `agent-message` as owner corrections/turns and skip user-correction detection/distillation on Kin-only sessions.
+  - Increment `Work.recipeRevision` when `settle()` or async `scheduleRecipeCorrectionCheck()` updates `recipeSignals` and trigger `RecipeChip` `reload()` via existing `api/kin/work` polling while preserving `saved` state.
+  - Remove all hardcoded clinical/editorial/presentation/greeting examples from `buildCorrectionDetectPrompt()`, `buildCorrectionDistillPrompt()`, and `buildRecipeSkillPrompt()`, leaving purely domain-agnostic abstract criteria and tightening `reason` anti-hallucination so error descriptions are not copied into `reason`.
+
 ## 2026-12-27 — Procedure Replay Cleanup, Candidate Surfacing, and Recipes LLM Correction Distillation
 
 - **Strip rejected `applied=False` procedure outcomes and improve candidate visibility** (`core/src/kin_mind/{procedures,appraisal,decision_context}.py`, `core/tests/business/{test_continuity_cache_and_fixes,test_memory_learning}.py`):

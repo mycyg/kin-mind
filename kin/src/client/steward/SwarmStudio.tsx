@@ -146,7 +146,9 @@ function Studio({ session, onSelect, onOpenSettings, onRefresh, warmth = .5 }: S
   const exact = selected && page && (!match || dockId === selected || page.summary?.priorityWorkId === selected || index >= 12)
   const outside = useApi<WorkSummary>(exact ? 'api/kin/work?id=' + encodeURIComponent(selected) : undefined, 4_000)
   const located = outside.data?.work?.find(i => i.id === selected)
-  const newest = match && (match.generation ?? 1) > (located?.generation ?? 0) ? match : located ?? match
+  const newest = match && located && (match.generation ?? 1) === (located.generation ?? 1)
+    ? ((match.recipeRevision ?? 0) > (located.recipeRevision ?? 0) ? match : located)
+    : match && (match.generation ?? 1) > (located?.generation ?? 0) ? match : located ?? match
   // The host's attention filter excludes gates waiting for Kin to revise a plan.
   const running = page?.summary?.running ?? 0
   const incomplete = running > items.filter(i => i.state === 'running').length
@@ -594,15 +596,23 @@ function Checkpoints({ workId, running, refresh }: { workId: string; running: bo
   </details>
 }
 
-function RecipeChip({ workId }: { workId: string }) {
+function RecipeChip({ workId, recipeRevision }: { workId: string; recipeRevision?: number }) {
   const route = 'api/kin/skills/recipes'
-  const { data } = useApi<{ readyRecipes: { id: string }[] }>(route + '?workId=' + encodeURIComponent(workId))
+  const { data, reload } = useApi<{ readyRecipes: { id: string }[] }>(route + '?workId=' + encodeURIComponent(workId))
   const [busy, setBusy] = useState(false)
   const [saved, setSaved] = useState<string>()
   const [error, setError] = useState<string>()
+  const lastRev = useRef(recipeRevision)
+  const savedRef = useRef(saved)
+  savedRef.current = saved
+  useEffect(() => {
+    if (lastRev.current === recipeRevision) return
+    lastRev.current = recipeRevision
+    if (!savedRef.current) void reload()
+  }, [recipeRevision, reload])
   const recipe = data?.readyRecipes?.[0]
-  if (!recipe) return null
   if (saved) return <small role="status">已保存 Skill · {saved}</small>
+  if (!recipe) return null
   const save = async () => {
     setBusy(true)
     setError(undefined)
@@ -765,7 +775,7 @@ function Room({ item, config, quotas, warmth, positions, session, error }: {
         </div>
       )}
       {!concealed && !!files.length && <Files files={files} id={id} open={setPreview} />}
-      {!concealed && !item.tainted && item.state === 'done' && <RecipeChip key={id + '-' + generation} workId={id} />}
+      {!concealed && !item.tainted && item.state === 'done' && <RecipeChip key={id + '-' + generation} workId={id} recipeRevision={item.recipeRevision} />}
     </Feed>
     {!withdrawn && <Approval item={item} asks={asks} session={session} refresh={reload} resolve={resolve} openSeats={() => setDetails(true)} />}
     {!concealed && <Composer item={item} experts={allowed} profiles={config?.specialists ?? []} warmth={warmth} session={session} refresh={reload} />}

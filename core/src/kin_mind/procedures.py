@@ -39,6 +39,31 @@ def _env_compatible(declared, actual):
     return not any((actual or {}).get(k) != v for k, v in (declared or {}).items())
 
 
+def _canonical_outcome(outcome):
+    if not isinstance(outcome, dict):
+        return None
+    case_id = outcome.get("case_id")
+    source_id = outcome.get("source_id")
+    if not isinstance(case_id, str) or not case_id or not isinstance(source_id, str) or not source_id:
+        return None
+    return {"case_id": case_id, "source_id": source_id}
+
+
+def _merge_canonical_outcomes(*groups):
+    seen = set()
+    merged = []
+    for group in groups:
+        for item in group or ():
+            canon = _canonical_outcome(item)
+            if not canon:
+                continue
+            key = (canon["case_id"], canon["source_id"])
+            if key not in seen:
+                seen.add(key)
+                merged.append(canon)
+    return merged
+
+
 def _trial_status(conn, scope, identifier, revision):
     """Only reviewed outcomes count. Retain old keyword/actor matches as history."""
     cases = set()
@@ -178,25 +203,55 @@ class Procedures:
         dumped = p.model_dump()
         result_ids = list(dict.fromkeys(p.result_ids))
         carried_rejected = []
+        carried_rejected_outcomes = []
+        outcomes = None
         if previous and all(previous.get(k) == dumped.get(k) for k in _METHOD_FIELDS):
             carried_rejected = list(previous.get("not_applied_result_ids") or [])
-            if carried_rejected:
+            carried_rejected_outcomes = _merge_canonical_outcomes(previous.get("not_applied_outcomes"))
+            if carried_rejected or carried_rejected_outcomes:
                 rejected_set = set(carried_rejected)
-                kept = [rid for rid in result_ids if rid not in rejected_set]
-                if not kept:
+                resolved_rejected = list(carried_rejected_outcomes)
+                for old_rid in carried_rejected:
+                    try:
+                        resolved_rejected.append(self.outcome(conn, old_rid))
+                    except Conflict:
+                        pass
+                carried_rejected_outcomes = _merge_canonical_outcomes(resolved_rejected)
+                rejected_keys = {(o["case_id"], o["source_id"]) for o in carried_rejected_outcomes}
+                rejected_sources = {o["source_id"] for o in carried_rejected_outcomes}
+                kept_ids, kept_outcomes = [], []
+                for rid in result_ids:
+                    if rid in rejected_set:
+                        continue
+                    o = self.outcome(conn, rid)
+                    if (o["case_id"], o["source_id"]) in rejected_keys or o["source_id"] in rejected_sources:
+                        continue
+                    kept_ids.append(rid)
+                    kept_outcomes.append(o)
+                if not kept_ids:
                     raise Conflict("Method learning requires an actual verified result")
-                if len(kept) != len(result_ids):
-                    result_ids = kept
-                    if (set(result_ids) <= set(previous.get("result_ids") or [])
+                if len(kept_ids) != len(result_ids):
+                    result_ids = kept_ids
+                    prev_ids = set(previous.get("result_ids") or ())
+                    prev_outcome_keys = {
+                        (o["case_id"], o["source_id"])
+                        for o in (previous.get("outcomes") or ())
+                        if isinstance(o, dict) and o.get("case_id") and o.get("source_id")
+                    }
+                    if (all(rid in prev_ids or (o["case_id"], o["source_id"]) in prev_outcome_keys
+                            for rid, o in zip(kept_ids, kept_outcomes))
                             and previous.get("title") == dumped.get("title")):
                         return previous
-        outcomes = [self.outcome(conn, rid) for rid in result_ids]
+                outcomes = kept_outcomes
+        if outcomes is None:
+            outcomes = [self.outcome(conn, rid) for rid in result_ids]
         refs += self.mind._evidence(conn, [o["source_id"] for o in outcomes])
         version = (previous["revision"] + 1) if previous else 1
         from . import compat
         result = {**dumped, "result_ids": result_ids, "id": identifier, "revision": version, "status": "candidate",
                   "evidence": refs, "command_id": command, "receipt": receipt, "outcomes": outcomes,
                   **({"not_applied_result_ids": carried_rejected} if carried_rejected else {}),
+                  **({"not_applied_outcomes": carried_rejected_outcomes} if carried_rejected_outcomes else {}),
                   "agent_version": self.mind._load(conn)["agent_version"], "compat": compat.stamp(self.mind, conn)}
         self._save(conn, result)
         if len({o["case_id"] for o in outcomes}) >= 2:
@@ -286,6 +341,7 @@ class Procedures:
             # Supply bounded method candidates to DS; no lexical applicability
             # verdict is manufactured here.
             for p in rows:
+                p.pop("not_applied_outcomes", None)
                 try:
                     self.require_current(conn, p["id"], environment)
                     p["executable"] = True
@@ -346,19 +402,14 @@ def prepare_replay(engine, payload, provider=None):
                            expected=p["revision"], actual=current["revision"])
         # A review transition can change status without changing method content.
         # Reject any verdict prepared before that transition.
-        rejected = []
-        for c in verdict.cases:
-            # A method not demonstrated in the result is neither a success nor a counterexample.
-            if not c.applied:
-                rejected.append(c)
-                continue
-            methods._record_trial(conn, identifier=p["id"], revision=p["revision"], trial_id=digest([p["id"], p["revision"], c.result_id]),
-                result_id=c.result_id, passed=c.passed, environment=p["environment"],
-                verification={"reason": c.reason, "decision_receipt": receipt, "method": "independent-recorded-outcome-replay"})
+        applied_cases = [c for c in verdict.cases if c.applied]
+        rejected = [c for c in verdict.cases if not c.applied]
         if rejected:
-            # Reload fresh so `p` stays an immutable pre-replay snapshot for concurrency fencing
-            # and any status/validated_at transition recorded above is preserved.
-            latest = methods.get(conn, p["id"])
+            # Prune rejected outcomes and their exclusive evidence dependencies before recording
+            # trials so `p` stays an immutable pre-replay snapshot and any validation transition
+            # writes clean `records`/`revisions` without rejected dependencies.
+            scope_key = mind.scope.key()
+            latest = dict(current)
             rejected_ids = [c.result_id for c in rejected]
             rejected_set = set(rejected_ids)
             old_ids = list(latest.get("result_ids") or [])
@@ -370,10 +421,69 @@ def prepare_replay(engine, payload, provider=None):
                 latest["outcomes"] = [outcomes[rid] for rid in latest["result_ids"] if rid in outcomes]
             prior_rejected = list(latest.get("not_applied_result_ids") or [])
             latest["not_applied_result_ids"] = list(dict.fromkeys([*prior_rejected, *rejected_ids]))
+            rejected_outcomes = _merge_canonical_outcomes(
+                latest.get("not_applied_outcomes"),
+                [outcomes[rid] for rid in rejected_ids if rid in outcomes],
+            )
+            if rejected_outcomes:
+                latest["not_applied_outcomes"] = rejected_outcomes
+            explicit_ids = set(latest.get("evidence_ids") or ())
+            surviving_sources = {
+                o["source_id"] for o in latest["outcomes"]
+                if isinstance(o, dict) and isinstance(o.get("source_id"), str)
+            }
+            rejected_sources = {
+                outcomes[rid]["source_id"]
+                for rid in rejected_ids
+                if rid in outcomes and isinstance(outcomes[rid].get("source_id"), str)
+            }
+            latest["evidence"] = [
+                ref for ref in (latest.get("evidence") or [])
+                if not (
+                    isinstance(ref, dict)
+                    and ref.get("source_id") in rejected_sources
+                    and ref.get("source_id") not in surviving_sources
+                    and ref.get("record_id") not in explicit_ids
+                    and ref.get("source_id") not in explicit_ids
+                )
+            ]
             conn.execute(
                 "UPDATE mind_procedures SET data=? WHERE scope=? AND id=?",
-                (dumps(evidence_refs.as_stored(conn, mind.scope.key(), "mind_procedures", latest)), mind.scope.key(), p["id"]),
+                (dumps(evidence_refs.as_stored(conn, scope_key, "mind_procedures", latest)), scope_key, p["id"]),
             )
+            rid = "mem_" + digest([p["id"], p["revision"]])[:32]
+            rec_row = conn.execute(
+                "SELECT data FROM records WHERE id=? AND scope=? AND deleted=0",
+                (rid, scope_key),
+            ).fetchone()
+            if rec_row:
+                record = json.loads(rec_row[0])
+                new_source_ids = sorted({
+                    r["source_id"] for r in latest["evidence"]
+                    if isinstance(r, dict) and isinstance(r.get("source_id"), str)
+                })
+                new_evidence_ids = sorted({
+                    r["record_id"] for r in latest["evidence"]
+                    if isinstance(r, dict) and isinstance(r.get("record_id"), str)
+                })
+                if record.get("source_ids") != new_source_ids or record.get("evidence_ids") != new_evidence_ids:
+                    record["source_ids"] = new_source_ids
+                    record["evidence_ids"] = new_evidence_ids
+                    conn.execute(
+                        "UPDATE records SET data=? WHERE id=? AND scope=? AND deleted=0",
+                        (dumps(record), rid, scope_key),
+                    )
+                    conn.execute("DELETE FROM evidence WHERE record_id=?", (rid,))
+                    for sid in new_source_ids:
+                        conn.execute("INSERT OR IGNORE INTO evidence VALUES(?,?)", (rid, sid))
+                    conn.execute("DELETE FROM dependencies WHERE record_id=?", (rid,))
+                    for eid in new_evidence_ids:
+                        conn.execute("INSERT OR IGNORE INTO dependencies VALUES(?,?)", (rid, eid))
+        for c in applied_cases:
+            # A method not demonstrated in the result is neither a success nor a counterexample.
+            methods._record_trial(conn, identifier=p["id"], revision=p["revision"], trial_id=digest([p["id"], p["revision"], c.result_id]),
+                result_id=c.result_id, passed=c.passed, environment=p["environment"],
+                verification={"reason": c.reason, "decision_receipt": receipt, "method": "independent-recorded-outcome-replay"})
     return apply
 
 

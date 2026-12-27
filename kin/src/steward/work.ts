@@ -104,6 +104,7 @@ export interface Work {
   goal?: GoalState
   sourceMessageId?: string
   recipeSignals?: SessionSignals
+  recipeRevision?: number
   seatModes?: Record<string, ApprovalMode>
   seatRevs?: Record<string, number>
   seatStates?: SeatState[]
@@ -337,6 +338,7 @@ export function workView(item: Work): Work & { replyTo?: string } {
   return { id, session, folder, started, ended, state, scratch, creation, team, generation, swarm, tainted, gateVerdict, roomCount,
     ...replyTarget(item),
     ...(!tainted && item.goal && { goal: { ...item.goal } }),
+    ...(!tainted && item.recipeRevision !== undefined && { recipeRevision: item.recipeRevision }),
     seatStates: item.seatStates, allowedSpecialists: item.allowedSpecialists?.slice(), enableWorktrees: item.enableWorktrees, auditMode: item.auditMode,
     files: files?.slice(), ...(tainted ? { label: item.label === WITHDRAWN ? WITHDRAWN : sensitiveLabel,
       labelRef: isKinRef(labelRef) ? labelRef : undefined, resultRef: isKinRef(resultRef) ? resultRef : undefined,
@@ -1535,23 +1537,36 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
   }
 
   function recipeSignals(item: Work, session: Session | undefined, files: string[]) {
+    const safeText = (value: string | undefined) => {
+      const trimmed = value?.trim() ?? ''
+      return !trimmed || trimmed === WITHDRAWN || isKinRef(trimmed) ? '' : trimmed
+    }
     const turns: SessionTurnSignalInput[] = []
     const ownerMessages = orchestrator?.room(item.id)?.watch().filter(e => e.specialistId === 'owner' && !e.retracted && e.kind !== 'status') ?? []
-    for (const e of ownerMessages) turns.push({ role: 'user', text: e.message })
+    for (const e of ownerMessages) turns.push({ role: 'user', text: safeText(e.message) })
     const tools = new Map<string, string>()
     for (let n = 0; session && n < Number(session.seq); n++) {
       if (session.isOwnSeq?.(SessionSeq(n)) === false) continue
       const e = session.eventAt(SessionSeq(n))
-      if (e?.type === 'user/message' && (e.data.source?.kind === 'user' || e.data.source?.kind === 'kin-channel' ||
-          (!ownerMessages.length && e.data.source?.kind === 'agent-message'))) {
-        turns.push({ role: 'user', text: textOf(e.data.content),
-          attachments: attachmentPathsOf(e.data.content, ctx.get('attachments')).map(a => basename(a.path)) })
+      if (e?.type === 'user/message') {
+        const kind = e.data.source?.kind
+        const attachments = attachmentPathsOf(e.data.content, ctx.get('attachments')).map(a => basename(a.path))
+        if (kind === 'user' || kind === 'kin-channel') {
+          turns.push({ role: 'user', text: safeText(textOf(e.data.content)), attachments })
+        } else if (kind === 'agent-message' && attachments.length) {
+          // Kin's own relay/dispatch is never verified owner speech; preserve attached inputs only.
+          turns.push({ role: 'assistant', attachments })
+        }
       }
       if (e?.type === 'tool/call') tools.set(e.data.callId, e.data.name)
       if (e?.type === 'tool/result') {
         const name = tools.get(e.data.message.toolCallId)
         if (name) turns.push({ role: 'assistant', toolCalls: [{ name, ok: !e.data.message.isError }] })
       }
+    }
+    for (const r of item.replies ?? []) {
+      const msg = safeText(r.text)
+      if (msg) turns.push({ role: 'user', text: msg })
     }
     const manifest = item.materialRoot && readInputsManifest(inputsDirFor(item.materialRoot, item.id))
     const inputs = manifest ? manifest.entries.map(e => e.name) : item.launchSpec?.seedFiles ?? []
@@ -1574,7 +1589,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       const msg = safeText(e.message)
       if (!msg) continue
       if (e.specialistId === 'owner') {
-        exchanges.push(lastRoomAssistant ? { owner: msg, priorAssistant: lastRoomAssistant } : { owner: msg })
+        exchanges.push(lastRoomAssistant ? { speaker: 'owner', text: msg, priorAssistant: lastRoomAssistant } : { speaker: 'owner', text: msg })
         lastRoomAssistant = ''
       } else {
         lastRoomAssistant = msg
@@ -1588,12 +1603,20 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       if (e?.type === 'assistant/message') {
         const msg = safeText(textOf(e.data.message.content))
         if (msg) lastSessionAssistant = msg
-      } else if (e?.type === 'user/message' && (e.data.source?.kind === 'user' || e.data.source?.kind === 'kin-channel' ||
-          (!hasRoomOwnerSpeech && e.data.source?.kind === 'agent-message'))) {
-        const msg = safeText(textOf(e.data.content))
-        if (msg) {
-          exchanges.push(lastSessionAssistant ? { owner: msg, priorAssistant: lastSessionAssistant } : { owner: msg })
-          lastSessionAssistant = ''
+      } else if (e?.type === 'user/message') {
+        const kind = e.data.source?.kind
+        if (kind === 'user' || kind === 'kin-channel') {
+          const msg = safeText(textOf(e.data.content))
+          if (msg) {
+            exchanges.push(lastSessionAssistant ? { speaker: 'owner', text: msg, priorAssistant: lastSessionAssistant } : { speaker: 'owner', text: msg })
+            lastSessionAssistant = ''
+          }
+        } else if (!hasRoomOwnerSpeech && kind === 'agent-message') {
+          const msg = safeText(textOf(e.data.content))
+          if (msg) {
+            exchanges.push(lastSessionAssistant ? { speaker: 'kin', text: msg, priorAssistant: lastSessionAssistant } : { speaker: 'kin', text: msg })
+            lastSessionAssistant = ''
+          }
         }
       }
     }
@@ -1602,10 +1625,12 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       const msg = safeText(r.text)
       if (msg) {
         hasOwnerReplies = true
-        exchanges.push({ owner: msg })
+        exchanges.push({ speaker: 'owner', text: msg })
       }
     }
-    return { feedback: buildSanitizedFeedbackExcerpts({ title: safeText(item.label), excerpts: exchanges }), hasOwnerReplies }
+    const feedback = buildSanitizedFeedbackExcerpts({ title: safeText(item.label), excerpts: exchanges })
+    const hasOwnerSpeech = feedback.excerpts.some(e => e.speaker === 'owner')
+    return { feedback, hasOwnerSpeech, hasOwnerReplies }
   }
 
   const recipeChecks = new Map<string, AbortController>()
@@ -1619,13 +1644,16 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
     if (item.state !== 'done' || item.tainted || withdrawnWork(item) || !item.recipeSignals) return
     if (item.recipeSignals.filesWritten.length === 0) return
     if (recipeChecked.get(item.id) === gen) return
-    const { feedback, hasOwnerReplies } = recipeFeedbackExcerpts(item, session)
-    const hasFollowUp =
+    const { feedback, hasOwnerSpeech, hasOwnerReplies } = recipeFeedbackExcerpts(item, session)
+    if (!hasOwnerSpeech) return
+    const ownerExcerpts = feedback.excerpts.filter(e => e.speaker === 'owner')
+    const hasOwnerFollowUp =
       item.recipeSignals.userTurns >= 2 ||
-      feedback.excerpts.length >= 2 ||
-      feedback.excerpts.some(e => Boolean(e.priorAssistant)) ||
+      item.recipeSignals.corrections > 0 ||
+      ownerExcerpts.length >= 2 ||
+      ownerExcerpts.some(e => Boolean(e.priorAssistant)) ||
       hasOwnerReplies
-    if (!hasFollowUp || feedback.excerpts.length === 0) return
+    if (!hasOwnerFollowUp || ownerExcerpts.length === 0) return
     recipeChecked.set(item.id, gen)
     recipeChecks.get(item.id)?.abort()
     const controller = new AbortController()
@@ -1647,6 +1675,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       ) return
       if (outcome.source === 'model' && item.recipeSignals.corrections !== outcome.corrections) {
         item.recipeSignals = { ...item.recipeSignals, corrections: outcome.corrections }
+        item.recipeRevision = (item.recipeRevision ?? 0) + 1
         save()
       }
     }, error => {
@@ -1830,7 +1859,10 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
             return finish(item, 'interrupted', files, ending?.said, { code: 'goal-' + decision.action, reason: why + '，目标已暂停。' + decision.reason })
           }
         }
-        try { item.recipeSignals = recipeSignals(item, session, files) }
+        try {
+          item.recipeSignals = recipeSignals(item, session, files)
+          item.recipeRevision = (item.recipeRevision ?? 0) + 1
+        }
         catch (error) { delete item.recipeSignals; host.log('work recipes: ' + String(error)) }
       }
       finish(item, status, files, ending?.said, failure)
@@ -2172,6 +2204,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
     cancelJudge(item.id)
     delete item.goal
     delete item.recipeSignals
+    delete item.recipeRevision
     item.tainted = 'wechat-sensitive'
     item.label = sensitiveLabel
     delete item.verifiedFiles
@@ -2470,6 +2503,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
         const exiting = drainWorkGeneration(item, 'source-erased', sources)
         delete item.goal
         delete item.recipeSignals
+        delete item.recipeRevision
         cleanup.push(exiting.finally(() => purgeCheckpoints(item)))
         if (resultHit) {
           delete item.result
@@ -2530,6 +2564,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       delete item.goal
       delete item.sourceMessageId
       delete item.recipeSignals
+      delete item.recipeRevision
       delete item.launchSpec
       delete item.verifiedFiles
       delete item.gateVerdict
@@ -3386,9 +3421,9 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       }
       // Distill reusable workflow corrections via trusted local `taskText` only; discard personal/one-off items.
       const session = live(item.id)?.session ?? (await agentOf(item.id).catch(() => undefined))?.session
-      const { feedback, hasOwnerReplies } = recipeFeedbackExcerpts(item, session)
+      const { feedback, hasOwnerSpeech, hasOwnerReplies } = recipeFeedbackExcerpts(item, session)
       let reusableRules: DistilledCorrection[] = []
-      if (hasDistillableFeedback(feedback, { corrections: signals.corrections, hasOwnerReplies })) {
+      if (hasOwnerSpeech && hasDistillableFeedback(feedback, { corrections: signals.corrections, hasOwnerReplies })) {
         try {
           const distilledRaw = await taskText(buildCorrectionDistillPrompt(structure, feedback), request.signal)
           reusableRules = filterReusableCorrections(parseDistilledCorrections(distilledRaw))

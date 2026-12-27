@@ -228,6 +228,8 @@ test('settle runs background LLM correction check once, fixes regex false negati
   assert.equal(detectPromptText.includes('sk-demo1234567890abcdef'), false)
   assert.equal(detectPromptText.includes('alice.demo@example.invalid'), false)
   assert.equal(item.recipeSignals.corrections, 1)
+  assert.equal(item.recipeRevision, 2)
+  assert.equal((await f.get('work')).work[0].recipeRevision, 2)
 
   // GET /api/kin/skills/recipes reads cached signals without triggering any model calls.
   const firstGet = await f.get('skills/recipes')
@@ -327,6 +329,8 @@ test('settle rejects regex false positives and POST gracefully falls back on mal
   for (let i = 0; i < 20 && fp.prompts.length < 1; i++) await tick()
   await tick()
   assert.equal(itemFp.recipeSignals.corrections, 0)
+  assert.equal(itemFp.recipeRevision, 2)
+  assert.equal((await fp.get('work')).work[0].recipeRevision, 2)
   assert.equal((await fp.get('skills/recipes')).readyRecipes.some(r => r.id === 'repeatable-doc-task'), false)
 
   // 2. Offline / malformed settle check falls back to deterministic count, and malformed distillation JSON falls back to structure-only SKILL.md.
@@ -373,6 +377,117 @@ test('settle rejects regex false positives and POST gracefully falls back on mal
   assert.equal(savedDiscarded.name, 'weekly-summary-v2')
   assert.equal(fb.prompts[4].messages[0].content[0].text.includes('<distilled_rules>'), false)
   assert.equal(fb.prompts[4].messages[0].content[0].text.includes('减少感叹号'), false)
+})
+
+test('speaker provenance: Kin-only agent-message work never counts as owner correction, while mixed work tags owner vs kin cleanly', async t => {
+  // 1. Kin-only work (no owner room messages, 2 agent-messages including "改成按周汇总") yields corrections=0 and skips owner detection & distillation.
+  const kinOnly = fixture(t)
+  kinOnly.orch.saveConfig({ ...kinOnly.orch.config(), swarmEnabled: false })
+  const itemKin = await kinOnly.launch({ task: '先按日生成统计表', label: '后台统计', swarm: false })
+  itemKin.launchSpec = { ...(itemKin.launchSpec ?? { scratch: false, hasWechatQuery: false }), seedFiles: ['raw.csv'] }
+  const outKin = join(kinOnly.folder, 'weekly.md')
+  writeFileSync(outKin, '# Weekly\n')
+  itemKin.files = [outKin]
+  itemKin.verifiedFiles = [outKin]
+  itemKin.gateSkipped = true
+
+  await kinOnly.complete('已按周输出汇总。', [
+    { type: 'user/message', data: { content: [{ type: 'text', text: '先按日生成统计表' }], source: { kind: 'agent-message', form: 'relay', senderSessionId: 'parent' } } },
+    { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '已按日生成初版表格。' }] } } },
+    { type: 'user/message', data: { content: [{ type: 'text', text: '改成按周汇总' }], source: { kind: 'agent-message', form: 'relay', senderSessionId: 'parent' } } },
+    ...['read', 'bash', 'mcp__sheet__export'].flatMap(name => [
+      { type: 'tool/call', data: { name, callId: name } },
+      { type: 'tool/result', data: { message: { toolCallId: name, content: [] } } },
+    ]),
+  ])
+  for (let i = 0; i < 10; i++) await tick()
+
+  assert.equal(itemKin.state, 'done')
+  assert.equal(itemKin.recipeSignals.corrections, 0)
+  assert.equal(itemKin.recipeSignals.userTurns, 0)
+  assert.equal(itemKin.recipeRevision, 1)
+  assert.equal((await kinOnly.get('work')).work[0].recipeRevision, 1)
+  assert.equal(kinOnly.prompts.length, 0, 'Kin-only work must never trigger background owner correction check')
+  const kinReady = (await kinOnly.get('skills/recipes')).readyRecipes.map(r => r.id)
+  assert.equal(kinReady.includes('repeatable-doc-task'), false)
+  assert.equal(kinReady.includes('tool-pipeline'), true)
+
+  // Saving the structural tool-pipeline recipe skips owner-correction distillation completely (1 prompt = SKILL.md only).
+  kinOnly.replies.push('---\nname: weekly-pipeline\ndescription: "工具流水线"\n---\n\n按步骤调用工具并生成文件。')
+  const savedKin = await kinOnly.post('skills/recipes', { recipeId: 'tool-pipeline' })
+  assert.equal(savedKin.name, 'weekly-pipeline')
+  assert.equal(kinOnly.prompts.length, 1)
+  const kinSkillPrompt = kinOnly.prompts[0].messages[0].content[0].text
+  assert.equal(kinSkillPrompt.includes('<distilled_rules>'), false)
+  assert.equal(kinSkillPrompt.includes('改成按周汇总'), false)
+
+  // 2. Mixed non-swarm work (Kin agent-messages + real owner user message) tags speaker='owner' vs speaker='kin' cleanly
+  //    and increments recipeRevision when async correction detection refines corrections.
+  const mixed = fixture(t)
+  mixed.orch.saveConfig({ ...mixed.orch.config(), swarmEnabled: false })
+  const itemMixed = await mixed.launch({ task: '先整理原始表格', label: '表格核对', swarm: false })
+  itemMixed.launchSpec = { ...(itemMixed.launchSpec ?? { scratch: false, hasWechatQuery: false }), seedFiles: ['input.csv'] }
+  const outMixed = join(mixed.folder, 'report.md')
+  writeFileSync(outMixed, '# Report\n')
+  itemMixed.files = [outMixed]
+  itemMixed.verifiedFiles = [outMixed]
+  itemMixed.gateSkipped = true
+
+  mixed.replies.push('{"hasCorrection": true, "correctionCount": 1}')
+  await mixed.complete('已按最新口径更新汇总。', [
+    { type: 'user/message', data: { content: [{ type: 'text', text: '先整理原始表格' }], source: { kind: 'agent-message', form: 'relay', senderSessionId: 'parent' } } },
+    { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '已生成初版汇总。' }] } } },
+    { type: 'user/message', data: { content: [{ type: 'text', text: '请按时间段分栏展示，不要合并在一起' }], source: { kind: 'user' } } },
+    { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '已按时间段分栏展示。' }] } } },
+    { type: 'user/message', data: { content: [{ type: 'text', text: '改成按周汇总' }], source: { kind: 'agent-message', form: 'relay', senderSessionId: 'parent' } } },
+  ])
+  for (let i = 0; i < 20 && mixed.prompts.length < 1; i++) await tick()
+  await tick()
+
+  assert.equal(itemMixed.state, 'done')
+  assert.equal(itemMixed.recipeSignals.userTurns, 1, 'only verified user speech increments userTurns')
+  assert.equal(itemMixed.recipeSignals.corrections, 1)
+  assert.equal(itemMixed.recipeRevision, 2, 'recipeRevision increments when background correction check updates signals')
+  assert.equal((await mixed.get('work')).work[0].recipeRevision, 2)
+  assert.equal(mixed.prompts.length, 1)
+
+  const mixedDetectPrompt = mixed.prompts[0].messages[0].content[0].text
+  const detectPayload = JSON.parse(mixedDetectPrompt.match(/<session_excerpts>\n([\s\S]*?)\n<\/session_excerpts>/)[1])
+  assert.deepEqual(
+    detectPayload.excerpts.map(e => [e.speaker, e.text]),
+    [
+      ['kin', '先整理原始表格'],
+      ['owner', '请按时间段分栏展示，不要合并在一起'],
+      ['kin', '改成按周汇总'],
+    ],
+  )
+  assert.ok((await mixed.get('skills/recipes')).readyRecipes.some(r => r.id === 'repeatable-doc-task'))
+
+  mixed.replies.push(
+    JSON.stringify({
+      items: [
+        {
+          scenario: '周期报表汇总',
+          previousApproach: '将不同周期记录合并展示',
+          ownerCorrection: '按时间段分栏展示而不合并',
+          reason: '',
+          nextTimeRule: '输出周期汇总时按时间段独立分栏展示',
+          boundary: '存在多个统计时间段时适用',
+          scope: 'reusable_workflow',
+        },
+      ],
+    }),
+    '---\nname: period-report\ndescription: "周期分栏汇总流程"\n---\n\n按时间段独立分栏展示汇总结果。',
+  )
+  const savedMixed = await mixed.post('skills/recipes', { recipeId: 'repeatable-doc-task' })
+  assert.equal(savedMixed.name, 'period-report')
+  const distillPayload = JSON.parse(
+    mixed.prompts[1].messages[0].content[0].text.match(/<session_excerpts>\n([\s\S]*?)\n<\/session_excerpts>/)[1],
+  )
+  assert.deepEqual(
+    distillPayload.excerpts.map(e => e.speaker),
+    ['kin', 'owner', 'kin'],
+  )
 })
 
 test('opt-in idle cleanup retires only the clean idle worktree', async t => {

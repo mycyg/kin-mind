@@ -463,3 +463,212 @@ def test_reviewing_result_covers_exploration_result_and_plan_review_and_builds_c
         plan_targets=[{"event_id": "ev_1", "plan_id": "plan_1"}],
     )
     assert "Quarterly layout verification" in q_plan and "Verified docx layout" in q_plan
+
+
+def test_rejected_not_applied_outcome_blocks_alternate_internal_ids(env, tmp_path):
+    """After a result is rejected (`applied=False`), attempting to resubmit the same receipt via
+    any alternate valid internal ID — hashed `runtime_<digest>`, an `artifact-created` event
+    pointing to the same `task-result`, or `plan_run` id vs `<run_id>:result` in either direction —
+    is blocked and never enqueues a replay job."""
+    from eventmem.core.db import digest
+    from kin_mind.decision_context import appraisal_procedure
+    from test_autonomous_plans import create as create_plan, decide as decide_plan
+
+    mind, plans, source, clock, initial = env
+    memory = MemoryContinuity(mind)
+    memory.configure({
+        "records": True, "semantic": True, "autonomous_plans": True,
+        "creative_execution": True, "procedure_learning": True,
+    })
+    mind.engine.settings("execution_environment", {})
+    methods = Procedures(mind)
+    scope_key = mind.scope.key()
+
+    case1 = memory.ingest({
+        "id": "work:alt-1", "kind": "task-result", "task_id": "alt-1",
+        "at": mind.clock(), "text": "Executed synthetic checklist case 1.",
+        "verified": True, "operation_status": "completed",
+    })
+    other = memory.ingest({
+        "id": "work:other", "kind": "task-result", "task_id": "other",
+        "at": mind.clock(), "text": "Only checked index; did not apply checklist.",
+        "verified": True, "operation_status": "completed",
+    })
+    art_file = tmp_path / "other.md"
+    art_file.write_text("Synthetic output artifact for other task.\n", encoding="utf-8")
+    art_other = memory.ingest({
+        "id": "art:other", "kind": "artifact-created", "task_id": "other",
+        "at": mind.clock(), "text": "Synthetic output artifact for other task.",
+        "artifact": {"artifact_id": "art-other-1", "path": str(art_file)},
+    })
+    hashed_other = "runtime_" + digest([scope_key, "work:other"])[:32]
+    hashed_art_other = "runtime_" + digest([scope_key, "art:other"])[:32]
+    assert other["id"] == hashed_other
+    assert art_other["id"] == hashed_art_other
+
+    with mind.engine.db.connect() as conn:
+        assert methods.outcome(conn, "work:other") == methods.outcome(conn, hashed_other)
+        assert methods.outcome(conn, "work:other") == methods.outcome(conn, "art:other")
+        assert methods.outcome(conn, "work:other") == methods.outcome(conn, hashed_art_other)
+
+    base_fields = {
+        "key": "alt-id-blocking-method",
+        "title": "Synthetic alt-id checklist",
+        "applicable_when": "verifying synthetic checklist items",
+        "steps": ["Inspect rows", "Confirm counts"],
+        "tools": ["python"],
+        "environment": {},
+        "success_criteria": "Counts match",
+        "counterexamples": [],
+    }
+    with mind.engine.db.connect(write=True) as conn:
+        refs = mind._evidence(conn, [initial])
+        proc = methods.propose(conn, {
+            **base_fields, "evidence_ids": [initial], "result_ids": [case1["id"]],
+            "reason": "Initial verified case",
+        }, "alt-cmd-1", {"provider": "synthetic"}, refs)
+
+    # Reject raw `work:other` as applied=False.
+    rejected = review_additional_case(methods, proc, "work:other", applied=False)
+    assert rejected["status"] == "candidate"
+    assert rejected["result_ids"] == [case1["id"]]
+    assert rejected["not_applied_result_ids"] == ["work:other"]
+    assert rejected["not_applied_outcomes"] == [{"case_id": "other", "source_id": other["source_id"]}]
+    shown = appraisal_procedure(rejected, reviewing_result=True)
+    assert shown["result_ids"] == [case1["id"]]
+    assert "not_applied_outcomes" not in shown and "not_applied_result_ids" not in shown
+
+    def replay_job_count(conn, pid):
+        return conn.execute(
+            "SELECT COUNT(*) FROM jobs WHERE kind='procedure_replay' AND json_extract(payload,'$.id')=?",
+            (pid,),
+        ).fetchone()[0]
+
+    # Every alternate ID for `work:other` must be blocked both alone (Conflict) and alongside case1 (no-op).
+    with mind.engine.db.connect(write=True) as conn:
+        refs = mind._evidence(conn, [initial])
+        jobs_before = replay_job_count(conn, rejected["id"])
+        for idx, alt_id in enumerate((hashed_other, "art:other", hashed_art_other)):
+            with pytest.raises(Conflict, match="verified result"):
+                methods.propose(conn, {
+                    **base_fields, "id": rejected["id"], "expected_revision": rejected["revision"],
+                    "evidence_ids": [initial], "result_ids": [alt_id],
+                    "reason": f"Attempt solo resubmission via {alt_id}",
+                }, f"alt-solo-{idx}", {"provider": "synthetic"}, refs)
+            noop = methods.propose(conn, {
+                **base_fields, "id": rejected["id"], "expected_revision": rejected["revision"],
+                "evidence_ids": [initial], "result_ids": [case1["id"], alt_id],
+                "reason": f"Attempt paired resubmission via {alt_id}",
+            }, f"alt-pair-{idx}", {"provider": "synthetic"}, refs)
+            assert noop["revision"] == rejected["revision"]
+            assert noop["result_ids"] == [case1["id"]]
+        assert replay_job_count(conn, rejected["id"]) == jobs_before
+
+    # Also test `plan_run` id (`run2`) vs its completion event (`run2 + ":result"` & hashed form),
+    # and the reverse direction (`run3 + ":result"` rejected -> `run3` blocked).
+    def make_completed_run(tag):
+        res_src = source(f"alt-run-{tag}")
+        decide_plan(env, create_plan(env, actor="create", key=f"alt-plan-{tag}"))
+        claimed = plans.claim("create", f"worker-{tag}")["run"]
+        plans.settle(
+            claimed["id"], f"worker-{tag}", claimed["fence"],
+            state="completed", result={"verified": True, "source_id": res_src, "summary": f"run {tag} done"},
+        )
+        raw_result_id = claimed["id"] + ":result"
+        completion = memory.ingest({
+            "id": raw_result_id, "kind": "task-result", "task_id": claimed["id"],
+            "at": mind.clock(), "verified": True, "operation_status": "completed",
+            "text": f"Completed plan run {tag} without using checklist.",
+        })
+        return claimed["id"], raw_result_id, completion["id"]
+
+    run2, run2_result, hashed_run2_result = make_completed_run("two")
+    assert hashed_run2_result == "runtime_" + digest([scope_key, run2_result])[:32]
+    with mind.engine.db.connect() as conn:
+        assert methods.outcome(conn, run2) == methods.outcome(conn, run2_result)
+        assert methods.outcome(conn, run2) == methods.outcome(conn, hashed_run2_result)
+
+    rejected2 = review_additional_case(methods, rejected, run2, applied=False)
+    assert rejected2["result_ids"] == [case1["id"]]
+    assert set(rejected2["not_applied_result_ids"]) == {"work:other", run2}
+    with mind.engine.db.connect(write=True) as conn:
+        refs = mind._evidence(conn, [initial])
+        jobs_before = replay_job_count(conn, rejected2["id"])
+        for idx, alt_id in enumerate((run2_result, hashed_run2_result)):
+            with pytest.raises(Conflict, match="verified result"):
+                methods.propose(conn, {
+                    **base_fields, "id": rejected2["id"], "expected_revision": rejected2["revision"],
+                    "evidence_ids": [initial], "result_ids": [alt_id],
+                    "reason": f"Attempt solo run2 alias {alt_id}",
+                }, f"alt-run2-solo-{idx}", {"provider": "synthetic"}, refs)
+            noop = methods.propose(conn, {
+                **base_fields, "id": rejected2["id"], "expected_revision": rejected2["revision"],
+                "evidence_ids": [initial], "result_ids": [case1["id"], alt_id],
+                "reason": f"Attempt paired run2 alias {alt_id}",
+            }, f"alt-run2-pair-{idx}", {"provider": "synthetic"}, refs)
+            assert noop["revision"] == rejected2["revision"]
+            assert noop["result_ids"] == [case1["id"]]
+        assert replay_job_count(conn, rejected2["id"]) == jobs_before
+
+    # Reverse direction: reject `run3:result`, then attempt to resubmit `run3` (and hashed form).
+    run3, run3_result, hashed_run3_result = make_completed_run("three")
+    rejected3 = review_additional_case(methods, rejected2, run3_result, applied=False)
+    assert rejected3["result_ids"] == [case1["id"]]
+    with mind.engine.db.connect(write=True) as conn:
+        refs = mind._evidence(conn, [initial])
+        jobs_before = replay_job_count(conn, rejected3["id"])
+        for idx, alt_id in enumerate((run3, hashed_run3_result)):
+            with pytest.raises(Conflict, match="verified result"):
+                methods.propose(conn, {
+                    **base_fields, "id": rejected3["id"], "expected_revision": rejected3["revision"],
+                    "evidence_ids": [initial], "result_ids": [alt_id],
+                    "reason": f"Attempt solo {alt_id} after run3:result rejected",
+                }, f"alt-run3-solo-{idx}", {"provider": "synthetic"}, refs)
+            noop = methods.propose(conn, {
+                **base_fields, "id": rejected3["id"], "expected_revision": rejected3["revision"],
+                "evidence_ids": [initial], "result_ids": [case1["id"], alt_id],
+                "reason": f"Attempt paired {alt_id} after run3:result rejected",
+            }, f"alt-run3-pair-{idx}", {"provider": "synthetic"}, refs)
+            assert noop["revision"] == rejected3["revision"]
+            assert noop["result_ids"] == [case1["id"]]
+        assert replay_job_count(conn, rejected3["id"]) == jobs_before
+
+    # Submitting a genuinely new verified case alongside rejected alternate IDs strips only the
+    # rejected alternates, preserves `not_applied_*`, and graduates cleanly to `active`.
+    case2 = memory.ingest({
+        "id": "work:alt-2", "kind": "task-result", "task_id": "alt-2",
+        "at": mind.clock(), "text": "Executed synthetic checklist case 2.",
+        "verified": True, "operation_status": "completed",
+    })
+    with mind.engine.db.connect(write=True) as conn:
+        refs = mind._evidence(conn, [initial])
+        updated = methods.propose(conn, {
+            **base_fields, "id": rejected3["id"], "expected_revision": rejected3["revision"],
+            "evidence_ids": [initial],
+            "result_ids": [case1["id"], case2["id"], hashed_other, run2_result, run3],
+            "reason": "Second genuine case plus stale rejected aliases",
+        }, "alt-cmd-graduate", {"provider": "synthetic"}, refs)
+        assert updated["result_ids"] == [case1["id"], case2["id"]]
+        assert set(updated["not_applied_result_ids"]) == {"work:other", run2, run3_result}
+        assert len(updated["not_applied_outcomes"]) == 3
+        job = conn.execute(
+            "SELECT payload FROM jobs WHERE kind='procedure_replay' AND json_extract(payload,'$.id')=? "
+            "AND json_extract(payload,'$.revision')=?",
+            (updated["id"], updated["revision"]),
+        ).fetchone()
+        assert job is not None
+
+    class GradReviewer:
+        def structured(self, name, schema, system, context, **kwargs):
+            assert {c["result_id"] for c in context["cases"]} == {case1["id"], case2["id"]}
+            return schema.model_validate({"cases": [
+                {"result_id": c["result_id"], "applied": True, "passed": True, "reason": "Verified genuine case"}
+                for c in context["cases"]
+            ]}), {"provider": "synthetic"}
+
+    apply_grad = prepare_replay(mind.engine, json.loads(job[0]), GradReviewer())
+    with mind.engine.db.connect(write=True) as conn:
+        apply_grad(conn)
+        final_proc = methods.get(conn, updated["id"])
+        assert final_proc["status"] == "active"
+        assert methods.require_current(conn, updated["id"])["status"] == "active"
