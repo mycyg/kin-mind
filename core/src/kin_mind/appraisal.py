@@ -1028,6 +1028,109 @@ def appraisal_context(context):
     return for_model(_appraisal_context(context))
 
 
+_PROCEDURE_RESULT_STIMULI = frozenset({
+    "runtime-result", "creation-result", "exploration-result", "plan-review",
+})
+_PROCEDURE_RESULT_HOST_EVENTS = frozenset({
+    "task-result", "artifact-created", "exploration-result",
+    "internal-exploration-result", "internal-creation-result", "internal-plan-review",
+})
+
+
+def _is_reviewing_result(context):
+    if context.get("stimulus") in _PROCEDURE_RESULT_STIMULI:
+        return True
+    return any(
+        (source.get("metadata") or {}).get("host_event") in _PROCEDURE_RESULT_HOST_EVENTS
+        for source in context.get("new_evidence") or ()
+        if isinstance(source, dict)
+    )
+
+
+def _extract_procedure_query_fragments(raw):
+    if not isinstance(raw, str):
+        return []
+    text = raw.strip()
+    if not text:
+        return []
+    if text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            fragments = []
+            for key in ("label", "title", "goal", "topic", "summary", "text", "question", "reason"):
+                val = parsed.get(key)
+                if isinstance(val, str) and val.strip():
+                    fragments.append(val.strip()[:200])
+            nested = parsed.get("result")
+            if isinstance(nested, dict):
+                for key in ("summary", "text", "title"):
+                    val = nested.get(key)
+                    if isinstance(val, str) and val.strip():
+                        fragments.append(val.strip()[:200])
+            return fragments
+    return [text[:240]]
+
+
+def _procedure_read_query(stimulus, stimuli, new_evidence, *, memory_context=None, shown_plans=None, plan_targets=None, limit_chars=400):
+    """Compact query for surfacing relevant procedure candidates during result/plan reviews.
+
+    Returns an empty string on non-result turns so normal idle/chat prompts keep a cache-stable prefix.
+    """
+    all_stimuli = {s for s in (stimuli or ()) if s}
+    if stimulus:
+        all_stimuli.add(stimulus)
+    pending = (memory_context or {}).get("pending_events") or ()
+    has_result_stimulus = bool(all_stimuli & _PROCEDURE_RESULT_STIMULI)
+    result_sources = [
+        s for s in (new_evidence or ())
+        if isinstance(s, dict) and (s.get("metadata") or {}).get("host_event") in _PROCEDURE_RESULT_HOST_EVENTS
+    ]
+    result_pending = [
+        e for e in pending
+        if isinstance(e, dict) and e.get("kind") in {"task-result", "artifact-created"}
+    ]
+    if not (has_result_stimulus or result_sources or result_pending):
+        return ""
+    fragments = []
+    source_pool = list(new_evidence or ()) if has_result_stimulus else result_sources
+    for src in source_pool:
+        if isinstance(src, dict):
+            fragments.extend(_extract_procedure_query_fragments(src.get("text")))
+    for ev in result_pending:
+        for key in ("label", "title", "summary", "text"):
+            val = ev.get(key)
+            if isinstance(val, str) and val.strip():
+                fragments.append(val.strip()[:200])
+    if all_stimuli & {"plan-review", "creation-result"} and isinstance(shown_plans, dict):
+        plans_list = [p for p in (shown_plans.get("plans") or ()) if isinstance(p, dict)]
+        target_ids = {t.get("plan_id") for t in (plan_targets or ()) if isinstance(t, dict) and t.get("plan_id")}
+        chosen = [p for p in plans_list if p.get("id") in target_ids] if target_ids else plans_list[:2]
+        for plan in chosen[:2]:
+            if isinstance(plan.get("goal"), str) and plan["goal"].strip():
+                fragments.append(plan["goal"].strip()[:200])
+            for step in plan.get("steps") or ():
+                if not isinstance(step, dict):
+                    continue
+                receipts = [r for r in (step.get("receipts") or ()) if isinstance(r, dict)]
+                if step.get("state") == "completed" or receipts:
+                    if isinstance(step.get("goal"), str) and step["goal"].strip():
+                        fragments.append(step["goal"].strip()[:160])
+                    if receipts:
+                        summary = receipts[-1].get("summary")
+                        if isinstance(summary, str) and summary.strip():
+                            fragments.append(summary.strip()[:160])
+    seen, ordered = set(), []
+    for frag in fragments:
+        norm = " ".join(frag.split())
+        if norm and norm not in seen:
+            seen.add(norm)
+            ordered.append(norm)
+    return " ".join(ordered)[:limit_chars].strip()
+
+
 def _appraisal_context(context):
     result = dict(context)
     if isinstance(context.get("session_context"), dict) and context.get("recent_dialogue"):
@@ -1130,10 +1233,7 @@ def _appraisal_context(context):
         autonomy["plans"] = {**autonomy["plans"], "plans": [appraisal_plan(p) for p in autonomy["plans"]["plans"]]}
         procs = autonomy.get("procedures")
         if isinstance(procs, dict) and isinstance(procs.get("procedures"), list):
-            reviewing_result = context.get("stimulus") in {"runtime-result", "creation-result"} or any(
-                (source.get("metadata") or {}).get("host_event") == "task-result"
-                for source in context.get("new_evidence") or () if isinstance(source, dict)
-            )
+            reviewing_result = _is_reviewing_result(context)
             autonomy["procedures"] = {**procs, "procedures": [
                 appraisal_procedure(p, reviewing_result=reviewing_result) for p in procs["procedures"]
             ]}
@@ -4246,11 +4346,20 @@ class Appraisals:
                             ]
                         agendas[person] = entry
                     model_context["recipient_targets"] = agendas
+                    stimuli = set(data.get("stimuli") or [data.get("stimulus")])
+                    proc_query = _procedure_read_query(
+                        data.get("stimulus"),
+                        stimuli,
+                        sources,
+                        memory_context=memory_context,
+                        shown_plans=shown_plans,
+                        plan_targets=plan_targets,
+                    )
                     model_context["autonomy_context"] = {"semantic_actions": True,
                         "plans_enabled": settings["autonomous_plans"], "creation_enabled": settings["creative_execution"],
                         "procedure_learning": settings["procedure_learning"],
                         "plans": shown_plans,
-                        "procedures": Procedures(self.mind).read(limit=12),
+                        "procedures": Procedures(self.mind).read(query=proc_query, limit=12),
                         "execution_environment": self.engine.settings("execution_environment"),
                         "capabilities": self.exploration_capabilities,
                         "recall_budget": {"rounds": RECALL_ROUNDS, "seconds": RECALL_SECONDS},
@@ -4258,12 +4367,11 @@ class Appraisals:
                         "initiative_facts": initiative.facts(self.mind)}
                     # An idle review also sees Kin's interests and boredom (play.py).
                     from .play import context as play_context
-                    play = play_context(self.mind) if "idle-review" in set(data.get("stimuli") or [data.get("stimulus")]) else None
+                    play = play_context(self.mind) if "idle-review" in stimuli else None
                     if play:
                         model_context["autonomy_context"]["play"] = play
                     ws_act = getattr(self.mind, "workspace_activity", None)
                     ws_stimuli = {"idle-review", "plan-review", "creation-result", "exploration-result"}
-                    stimuli = set(data.get("stimuli") or [data.get("stimulus")])
                     if (ws_stimuli.intersection(stimuli)
                             and isinstance(ws_act, dict)
                             and (ws_act.get("recent_files") or ws_act.get("recent_commits") or ws_act.get("roots"))):

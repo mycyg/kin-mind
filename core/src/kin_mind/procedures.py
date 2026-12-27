@@ -7,6 +7,31 @@ from eventmem.core.models import RecordInput
 from . import evidence_refs
 from .autonomy_models import ProcedureCandidate
 
+_METHOD_FIELDS = ("applicable_when", "steps", "tools", "environment", "success_criteria", "counterexamples")
+_PROCEDURE_STOP_TERMS = frozenset({
+    "the", "and", "for", "with", "that", "this", "from", "into", "when", "then",
+    "are", "was", "were", "has", "have", "had", "not", "but", "all", "can",
+})
+
+
+def _procedure_terms(text):
+    if not isinstance(text, str) or not text.strip():
+        return set()
+    from .graph import query_terms
+    raw = query_terms(text, limit=64)
+    filtered = {t for t in raw if len(t) >= 2 and t not in _PROCEDURE_STOP_TERMS}
+    return filtered or set(raw)
+
+
+def _procedure_overlap(procedure, query_term_set):
+    fields = " ".join((
+        str(procedure.get("title") or ""),
+        str(procedure.get("key") or ""),
+        str(procedure.get("applicable_when") or ""),
+        " ".join(t for t in (procedure.get("tools") or ()) if isinstance(t, str)),
+    ))
+    return len(query_term_set & _procedure_terms(fields))
+
 
 def _env_compatible(declared, actual):
     """Subset compatibility: an environment-agnostic procedure (`{}`) matches any execution environment,
@@ -140,22 +165,38 @@ class Procedures:
             return json.loads(prior[0])
         p = ProcedureCandidate.model_validate(proposal)
         refs = AutonomousPlans(self.mind)._refs(conn, p.evidence_ids, allowed)
-        outcomes = [self.outcome(conn, identifier) for identifier in p.result_ids]
-        refs += self.mind._evidence(conn, [o["source_id"] for o in outcomes])
         identifier = p.id or "procedure_" + digest([self.scope, p.key])[:32]
         # Revisions use actual document concurrency, rather than comparing body fingerprints.
         old = conn.execute("SELECT data FROM mind_procedures WHERE scope=? AND id=?", (self.scope, identifier)).fetchone()
-        if old:
-            previous = json.loads(old[0])
+        previous = json.loads(old[0]) if old else None
+        if previous:
             if previous["command_id"] == command:
                 return previous
             if p.expected_revision != previous["revision"]:
                 raise Conflict("Procedure changed during evaluation", target=identifier,
                                expected=p.expected_revision, actual=previous["revision"])
-        version = (json.loads(old[0])["revision"] + 1) if old else 1
+        dumped = p.model_dump()
+        result_ids = list(dict.fromkeys(p.result_ids))
+        carried_rejected = []
+        if previous and all(previous.get(k) == dumped.get(k) for k in _METHOD_FIELDS):
+            carried_rejected = list(previous.get("not_applied_result_ids") or [])
+            if carried_rejected:
+                rejected_set = set(carried_rejected)
+                kept = [rid for rid in result_ids if rid not in rejected_set]
+                if not kept:
+                    raise Conflict("Method learning requires an actual verified result")
+                if len(kept) != len(result_ids):
+                    result_ids = kept
+                    if (set(result_ids) <= set(previous.get("result_ids") or [])
+                            and previous.get("title") == dumped.get("title")):
+                        return previous
+        outcomes = [self.outcome(conn, rid) for rid in result_ids]
+        refs += self.mind._evidence(conn, [o["source_id"] for o in outcomes])
+        version = (previous["revision"] + 1) if previous else 1
         from . import compat
-        result = {**p.model_dump(), "id": identifier, "revision": version, "status": "candidate", "evidence": refs,
-                  "command_id": command, "receipt": receipt, "outcomes": outcomes,
+        result = {**dumped, "result_ids": result_ids, "id": identifier, "revision": version, "status": "candidate",
+                  "evidence": refs, "command_id": command, "receipt": receipt, "outcomes": outcomes,
+                  **({"not_applied_result_ids": carried_rejected} if carried_rejected else {}),
                   "agent_version": self.mind._load(conn)["agent_version"], "compat": compat.stamp(self.mind, conn)}
         self._save(conn, result)
         if len({o["case_id"] for o in outcomes}) >= 2:
@@ -218,9 +259,30 @@ class Procedures:
         return trial
 
     def read(self, query="", identifier=None, *, limit=12, environment=None):
+        cap = min(100, max(1, limit))
+        q_terms = _procedure_terms(query) if not identifier else set()
         with self.engine.db.connect() as conn:
-            rows = [self.get(conn, identifier)] if identifier else [json.loads(r[0]) for r in conn.execute(
-                "SELECT data FROM mind_procedures WHERE scope=? ORDER BY updated_at DESC,id LIMIT ?", (self.scope, min(100, max(1, limit))))]
+            if identifier:
+                rows = [self.get(conn, identifier)]
+            elif q_terms:
+                rows = [json.loads(r[0]) for r in conn.execute(
+                    "SELECT data FROM mind_procedures WHERE scope=? "
+                    "ORDER BY CASE WHEN status='active' THEN 0 ELSE 1 END, updated_at DESC, id",
+                    (self.scope,),
+                )]
+                indexed = list(enumerate(rows))
+                indexed.sort(key=lambda pair: (
+                    0 if pair[1].get("status") == "active" else 1,
+                    -_procedure_overlap(pair[1], q_terms),
+                    pair[0],
+                ))
+                rows = [pair[1] for pair in indexed[:cap]]
+            else:
+                rows = [json.loads(r[0]) for r in conn.execute(
+                    "SELECT data FROM mind_procedures WHERE scope=? "
+                    "ORDER BY CASE WHEN status='active' THEN 0 ELSE 1 END, updated_at DESC, id LIMIT ?",
+                    (self.scope, cap),
+                )]
             # Supply bounded method candidates to DS; no lexical applicability
             # verdict is manufactured here.
             for p in rows:
@@ -284,13 +346,34 @@ def prepare_replay(engine, payload, provider=None):
                            expected=p["revision"], actual=current["revision"])
         # A review transition can change status without changing method content.
         # Reject any verdict prepared before that transition.
+        rejected = []
         for c in verdict.cases:
             # A method not demonstrated in the result is neither a success nor a counterexample.
             if not c.applied:
+                rejected.append(c)
                 continue
             methods._record_trial(conn, identifier=p["id"], revision=p["revision"], trial_id=digest([p["id"], p["revision"], c.result_id]),
                 result_id=c.result_id, passed=c.passed, environment=p["environment"],
                 verification={"reason": c.reason, "decision_receipt": receipt, "method": "independent-recorded-outcome-replay"})
+        if rejected:
+            # Reload fresh so `p` stays an immutable pre-replay snapshot for concurrency fencing
+            # and any status/validated_at transition recorded above is preserved.
+            latest = methods.get(conn, p["id"])
+            rejected_ids = [c.result_id for c in rejected]
+            rejected_set = set(rejected_ids)
+            old_ids = list(latest.get("result_ids") or [])
+            old_outcomes = list(latest.get("outcomes") or [])
+            latest["result_ids"] = [rid for rid in old_ids if rid not in rejected_set]
+            if len(old_outcomes) == len(old_ids):
+                latest["outcomes"] = [o for rid, o in zip(old_ids, old_outcomes) if rid not in rejected_set]
+            else:
+                latest["outcomes"] = [outcomes[rid] for rid in latest["result_ids"] if rid in outcomes]
+            prior_rejected = list(latest.get("not_applied_result_ids") or [])
+            latest["not_applied_result_ids"] = list(dict.fromkeys([*prior_rejected, *rejected_ids]))
+            conn.execute(
+                "UPDATE mind_procedures SET data=? WHERE scope=? AND id=?",
+                (dumps(evidence_refs.as_stored(conn, mind.scope.key(), "mind_procedures", latest)), mind.scope.key(), p["id"]),
+            )
     return apply
 
 

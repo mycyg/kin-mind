@@ -474,7 +474,11 @@ def appraisal_procedure(proc, *, reviewing_result=False):
                 "steps", "success_criteria", "tools", "counterexamples", "updated_at")
         if review_candidate:
             keys += ("environment", "result_ids")
-        return {k: proc[k] for k in keys if k in proc}
+        result = {k: proc[k] for k in keys if k in proc}
+        if review_candidate and isinstance(result.get("result_ids"), list) and proc.get("not_applied_result_ids"):
+            rejected = set(proc["not_applied_result_ids"])
+            result["result_ids"] = [rid for rid in result["result_ids"] if rid not in rejected]
+        return result
     keys = ("id", "key", "title", "revision", "status", "executable", "applicable_when",
             "waiting_reason", "updated_at")
     result = {k: proc[k] for k in keys if k in proc}

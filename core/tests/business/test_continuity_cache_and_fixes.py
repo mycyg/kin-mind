@@ -324,8 +324,13 @@ def test_procedures_subset_env_graduates_from_verified_worker_task_results(tmp_p
     # A successful task that didn't apply the method is neither a pass nor a counterexample.
     rejected = review_additional_case(methods, proc, other["id"], applied=False)
     assert rejected["status"] == "candidate"
-    # The next appraisal retains the original, supported case only.
-    proc = {**rejected, "result_ids": [t1["id"]]}
+    assert other["id"] not in rejected["result_ids"]
+    assert rejected["result_ids"] == [t1["id"]]
+    assert rejected["not_applied_result_ids"] == [other["id"]]
+    from kin_mind.decision_context import appraisal_procedure
+    shown_rejected = appraisal_procedure(rejected, reviewing_result=True)
+    assert shown_rejected["result_ids"] == [t1["id"]]
+    assert other["id"] not in shown_rejected["result_ids"]
     now[0] += timedelta(minutes=10)
     t2 = memory.ingest({
         "id": "work:w2:t2", "kind": "task-result", "at": mind.clock(), "task_id": "w2",
@@ -333,13 +338,174 @@ def test_procedures_subset_env_graduates_from_verified_worker_task_results(tmp_p
         "label": "Second synthetic report audit", "text": "Completed second synthetic report audit.",
     })
     with engine.db.connect() as conn:
-        assert methods.get(conn, proc["id"])["status"] == "candidate"
-    review_additional_case(methods, proc, t2["id"])
+        assert methods.get(conn, rejected["id"])["status"] == "candidate"
+    # Pass `rejected` directly without manually stripping `other["id"]`.
+    review_additional_case(methods, rejected, t2["id"])
     with engine.db.connect() as conn:
         graduated = Procedures(mind).get(conn, proc["id"])
         assert graduated["status"] == "active"
+        assert other["id"] not in graduated["result_ids"]
         # require_current succeeds despite non-empty execution_environment
         assert Procedures(mind).require_current(conn, proc["id"])["status"] == "active"
+
+
+def test_procedure_replay_not_applied_strips_rejected_ids_for_partial_and_all_false(tmp_path):
+    """Partial and all applied=False replays remove rejected result_ids, preserve history &
+    applied trials, keep replay fencing intact, and stop resubmission loops."""
+    import pytest
+    from eventmem.core.db import Conflict
+    from kin_mind import evidence_refs
+    from kin_mind.decision_context import appraisal_procedure
+    from kin_mind.procedures import prepare_replay
+
+    engine, mind, memory, now, _seed = _setup(tmp_path)
+    # Mark the records group slim so `evidence_refs.as_stored` path is exercised too.
+    with engine.db.connect(write=True) as conn:
+        for stmt in evidence_refs.SCHEMA.split(";"):
+            if stmt.strip():
+                conn.execute(stmt)
+        conn.execute(
+            f"INSERT OR REPLACE INTO {evidence_refs.MARKS} VALUES(?,?,?,?)",
+            (SCOPE.key(), "records", evidence_refs.SHAPE, mind.clock()),
+        )
+
+    methods = Procedures(mind)
+    tasks = [
+        memory.ingest({
+            "id": f"work:case-{i}:result", "kind": "task-result", "at": mind.clock(),
+            "task_id": f"case-{i}", "operation_status": "completed", "verified": True,
+            "label": f"Synthetic checklist {i}", "text": f"Completed synthetic checklist {i}.",
+        })
+        for i in range(1, 7)
+    ]
+
+    # --- Case 1: ALL applied=False ---
+    with engine.db.connect(write=True) as conn:
+        refs = mind._evidence(conn, [tasks[0]["source_id"]])
+        p_all = methods.propose(conn, {
+            "key": "all-false-method", "title": "Synthetic all-false checklist",
+            "applicable_when": "checklist verification", "steps": ["Check step A", "Check step B"],
+            "tools": ["bash"], "environment": {}, "success_criteria": "Checklist verified",
+            "reason": "Candidate with two unrelated results",
+            "evidence_ids": [refs[0]["record_id"]], "result_ids": [tasks[0]["id"], tasks[1]["id"]],
+        }, command="cmd-all-1", receipt={"provider": "synthetic"}, allowed=refs)
+
+    class AllFalseReviewer:
+        def structured(self, name, schema, system, context, **kwargs):
+            return schema.model_validate({"cases": [
+                {"result_id": c["result_id"], "applied": False, "passed": False, "reason": "Method not used"}
+                for c in context["cases"]
+            ]}), {"provider": "synthetic"}
+
+    apply_all = prepare_replay(
+        engine, {"scope": SCOPE.model_dump(), "id": p_all["id"], "revision": p_all["revision"]}, AllFalseReviewer()
+    )
+    with engine.db.connect(write=True) as conn:
+        apply_all(conn)
+        after_all = methods.get(conn, p_all["id"])
+        assert after_all["status"] == "candidate"
+        assert after_all["result_ids"] == []
+        assert after_all["outcomes"] == []
+        assert after_all["not_applied_result_ids"] == [tasks[0]["id"], tasks[1]["id"]]
+        # Trials table stays clean (0 rows for applied=False), history keeps original proposal.
+        assert conn.execute("SELECT COUNT(*) FROM mind_procedure_trials WHERE procedure_id=?", (p_all["id"],)).fetchone()[0] == 0
+        hist = json.loads(conn.execute(
+            "SELECT data FROM mind_procedure_history WHERE id=? AND revision=?", (p_all["id"], p_all["revision"])
+        ).fetchone()[0])
+        assert hist["result_ids"] == [tasks[0]["id"], tasks[1]["id"]]
+        # Stored evidence stays slim per `evidence_refs.as_stored`.
+        assert all(evidence_refs.is_slim(ref) for ref in after_all["evidence"])
+        # Re-running the same apply fails concurrency fencing (`current != p`).
+        with pytest.raises(Conflict, match="Procedure changed during replay"):
+            apply_all(conn)
+        # Resubmitting only previously rejected IDs for the same method is refused cleanly.
+        with pytest.raises(Conflict, match="verified result"):
+            methods.propose(conn, {
+                "id": p_all["id"], "expected_revision": after_all["revision"],
+                "key": "all-false-method", "title": "Synthetic all-false checklist",
+                "applicable_when": "checklist verification", "steps": ["Check step A", "Check step B"],
+                "tools": ["bash"], "environment": {}, "success_criteria": "Checklist verified",
+                "reason": "Accidentally resubmitting rejected cases",
+                "evidence_ids": [refs[0]["record_id"]], "result_ids": [tasks[0]["id"], tasks[1]["id"]],
+            }, command="cmd-all-resubmit", receipt={"provider": "synthetic"}, allowed=refs)
+
+    assert appraisal_procedure(after_all, reviewing_result=True)["result_ids"] == []
+    with pytest.raises(Conflict, match="Need independent result cases"):
+        prepare_replay(engine, {"scope": SCOPE.model_dump(), "id": p_all["id"], "revision": p_all["revision"]}, AllFalseReviewer())
+
+    # --- Case 2: Partial applied=False (1 applied + 1 rejected -> stays candidate; resubmission no-ops;
+    #     then 2 applied + 1 rejected -> graduates to active while stripping the rejected ID) ---
+    with engine.db.connect(write=True) as conn:
+        refs = mind._evidence(conn, [tasks[2]["source_id"]])
+        p_part = methods.propose(conn, {
+            "key": "partial-false-method", "title": "Synthetic partial checklist",
+            "applicable_when": "partial checklist audit", "steps": ["Inspect input", "Emit audit"],
+            "tools": ["python"], "environment": {}, "success_criteria": "Audit passes",
+            "reason": "Candidate with mixed results",
+            "evidence_ids": [refs[0]["record_id"]], "result_ids": [tasks[2]["id"], tasks[3]["id"]],
+        }, command="cmd-part-1", receipt={"provider": "synthetic"}, allowed=refs)
+
+    class PartialReviewer:
+        def __init__(self, rejected_ids):
+            self.rejected_ids = set(rejected_ids)
+
+        def structured(self, name, schema, system, context, **kwargs):
+            return schema.model_validate({"cases": [
+                {"result_id": c["result_id"], "applied": c["result_id"] not in self.rejected_ids,
+                 "passed": True, "reason": "Synthetic mixed verdict"}
+                for c in context["cases"]
+            ]}), {"provider": "synthetic"}
+
+    apply_part = prepare_replay(
+        engine, {"scope": SCOPE.model_dump(), "id": p_part["id"], "revision": p_part["revision"]},
+        PartialReviewer({tasks[3]["id"]}),
+    )
+    with engine.db.connect(write=True) as conn:
+        apply_part(conn)
+        after_part = methods.get(conn, p_part["id"])
+        assert after_part["status"] == "candidate"
+        assert after_part["result_ids"] == [tasks[2]["id"]]
+        assert len(after_part["outcomes"]) == 1
+        assert after_part["not_applied_result_ids"] == [tasks[3]["id"]]
+        trial_rows = conn.execute(
+            "SELECT data FROM mind_procedure_trials WHERE procedure_id=?", (p_part["id"],)
+        ).fetchall()
+        assert [json.loads(r[0])["result_id"] for r in trial_rows] == [tasks[2]["id"]]
+        # Resubmitting [applied, already_rejected] does not loop or enqueue a replay.
+        resubmitted = methods.propose(conn, {
+            "id": p_part["id"], "expected_revision": after_part["revision"],
+            "key": "partial-false-method", "title": "Synthetic partial checklist",
+            "applicable_when": "partial checklist audit", "steps": ["Inspect input", "Emit audit"],
+            "tools": ["python"], "environment": {}, "success_criteria": "Audit passes",
+            "reason": "Stale resubmission with rejected id",
+            "evidence_ids": [refs[0]["record_id"]], "result_ids": [tasks[2]["id"], tasks[3]["id"]],
+        }, command="cmd-part-resubmit", receipt={"provider": "synthetic"}, allowed=refs)
+        assert resubmitted["revision"] == after_part["revision"]
+        assert resubmitted["result_ids"] == [tasks[2]["id"]]
+        # Now submit 2 genuine cases + 1 new unapplied case -> graduates to active AND strips the rejected ID.
+        rev2 = methods.propose(conn, {
+            "id": p_part["id"], "expected_revision": after_part["revision"],
+            "key": "partial-false-method", "title": "Synthetic partial checklist",
+            "applicable_when": "partial checklist audit", "steps": ["Inspect input", "Emit audit"],
+            "tools": ["python"], "environment": {}, "success_criteria": "Audit passes",
+            "reason": "Three cases including one unapplied",
+            "evidence_ids": [refs[0]["record_id"]],
+            "result_ids": [tasks[2]["id"], tasks[4]["id"], tasks[5]["id"]],
+        }, command="cmd-part-2", receipt={"provider": "synthetic"}, allowed=refs)
+        assert rev2["not_applied_result_ids"] == [tasks[3]["id"]]
+
+    apply_part2 = prepare_replay(
+        engine, {"scope": SCOPE.model_dump(), "id": rev2["id"], "revision": rev2["revision"]},
+        PartialReviewer({tasks[5]["id"]}),
+    )
+    with engine.db.connect(write=True) as conn:
+        apply_part2(conn)
+        graduated = methods.get(conn, rev2["id"])
+        assert graduated["status"] == "active"
+        assert graduated.get("validated_at")
+        assert graduated["result_ids"] == [tasks[2]["id"], tasks[4]["id"]]
+        assert graduated["not_applied_result_ids"] == [tasks[3]["id"], tasks[5]["id"]]
+        assert methods.require_current(conn, rev2["id"])["status"] == "active"
 
 
 def test_daily_review_rebases_on_concurrent_revision_drift(tmp_path):

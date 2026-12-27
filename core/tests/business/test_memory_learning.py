@@ -288,3 +288,178 @@ def test_plain_chat_delivery_is_rejected_as_procedure_outcome(env):
                 "success_criteria": "收到 accepted 回执", "evidence_ids": [initial],
                 "result_ids": [delivery["id"]], "reason": "尝试把聊天回执当流程",
             }, "method-chat-1", {"provider": "synthetic"}, refs)
+
+
+def test_procedure_read_surfaces_older_relevant_candidates_and_preserves_active(env):
+    """Older workflow candidates buried behind >12 newer unrelated candidates surface when
+    `query` lexically matches `(title, key, applicable_when, tools)`, while `active`
+    procedures stay prioritized and read stays strictly read-only."""
+    mind, _, _, clock, initial = env
+    memory = MemoryContinuity(mind)
+    memory.configure({"procedure_learning": True})
+    mind.engine.settings("execution_environment", {})
+    methods = Procedures(mind)
+
+    def make_result(idx, text):
+        clock[0] += timedelta(minutes=1)
+        return memory.ingest({
+            "id": f"work:surf-{idx}:result", "kind": "task-result", "task_id": f"surf-{idx}",
+            "at": mind.clock(), "text": text, "verified": True, "operation_status": "completed",
+        })
+
+    # 1. One older active procedure (created earliest)
+    r_act1 = make_result(1, "Completed synthetic invoice export one")
+    r_act2 = make_result(2, "Completed synthetic invoice export two")
+    with mind.engine.db.connect(write=True) as conn:
+        refs = mind._evidence(conn, [initial])
+        active_proc = methods.propose(conn, {
+            "key": "invoice-export", "title": "Synthetic invoice export",
+            "applicable_when": "exporting monthly invoice CSV", "steps": ["Load rows", "Write CSV"],
+            "tools": ["python"], "environment": {}, "success_criteria": "Valid CSV file",
+            "evidence_ids": [initial], "result_ids": [r_act1["id"], r_act2["id"]],
+            "reason": "Verified invoice export workflow",
+        }, "cmd-active-1", {"provider": "synthetic"}, refs)
+    record_trial(methods, identifier=active_proc["id"], revision=active_proc["revision"],
+                 trial_id="t-act-1", result_id=r_act1["id"], passed=True,
+                 environment={}, verification="Synthetic review")
+    record_trial(methods, identifier=active_proc["id"], revision=active_proc["revision"],
+                 trial_id="t-act-2", result_id=r_act2["id"], passed=True,
+                 environment={}, verification="Synthetic review")
+
+    # 2. Two older genuine workflow candidates (one English, one Chinese)
+    r_old_en = make_result(3, "Audited synthetic telemetry schema with sqlite")
+    r_old_zh = make_result(4, "整理季度排版周报并核对指标口径")
+    with mind.engine.db.connect(write=True) as conn:
+        refs = mind._evidence(conn, [initial])
+        old_en = methods.propose(conn, {
+            "key": "telemetry-schema-audit", "title": "Telemetry schema audit",
+            "applicable_when": "verifying sqlite telemetry schema drift",
+            "steps": ["Inspect columns", "Compare snapshot"], "tools": ["sqlite3"],
+            "environment": {}, "success_criteria": "Schema diff verified",
+            "evidence_ids": [initial], "result_ids": [r_old_en["id"]],
+            "reason": "Reusable schema audit workflow",
+        }, "cmd-old-en", {"provider": "synthetic"}, refs)
+        clock[0] += timedelta(minutes=1)
+        old_zh = methods.propose(conn, {
+            "key": "weekly-layout-check", "title": "季度周报排版核对",
+            "applicable_when": "整理周报并核对指标口径与排版",
+            "steps": ["核对口径", "检查排版"], "tools": ["docx"],
+            "environment": {}, "success_criteria": "指标与排版无误",
+            "evidence_ids": [initial], "result_ids": [r_old_zh["id"]],
+            "reason": "可复用排版核对流程",
+        }, "cmd-old-zh", {"provider": "synthetic"}, refs)
+
+    # 3. Bury all three behind 15 newer unrelated candidates
+    for idx in range(15):
+        res = make_result(10 + idx, f"Unrelated synthetic note {idx}")
+        with mind.engine.db.connect(write=True) as conn:
+            refs = mind._evidence(conn, [initial])
+            methods.propose(conn, {
+                "key": f"unrelated-note-{idx}", "title": f"Unrelated doodle {idx}",
+                "applicable_when": f"casual doodle number {idx}",
+                "steps": [f"Draft note {idx}"], "tools": [], "environment": {},
+                "success_criteria": "Note written",
+                "evidence_ids": [initial], "result_ids": [res["id"]],
+                "reason": "Unrelated recent candidate",
+            }, f"cmd-unrel-{idx}", {"provider": "synthetic"}, refs)
+
+    # Empty query: active procedure is still preserved at slot 0; buried older candidates fall outside top 12.
+    plain = methods.read(query="", limit=12)
+    assert plain["selection"] == "DeepSeek assesses applicability; this read grants no action"
+    assert len(plain["procedures"]) == 12
+    assert plain["procedures"][0]["id"] == active_proc["id"]
+    assert plain["procedures"][0]["status"] == "active"
+    plain_ids = {p["id"] for p in plain["procedures"]}
+    assert old_en["id"] not in plain_ids and old_zh["id"] not in plain_ids
+
+    # English query surfaces the buried telemetry candidate while preserving active_proc at slot 0.
+    en_view = methods.read(query="Finished sqlite3 telemetry schema drift check", limit=12)
+    assert en_view["selection"] == "DeepSeek assesses applicability; this read grants no action"
+    assert len(en_view["procedures"]) == 12
+    assert en_view["procedures"][0]["id"] == active_proc["id"]
+    assert en_view["procedures"][1]["id"] == old_en["id"]
+    assert all("score" not in p and "relevance" not in p for p in en_view["procedures"])
+
+    # Chinese query surfaces the buried Chinese candidate while preserving active_proc at slot 0.
+    zh_view = methods.read(query="刚做完季度周报排版与指标口径核对", limit=12)
+    assert len(zh_view["procedures"]) == 12
+    assert zh_view["procedures"][0]["id"] == active_proc["id"]
+    assert zh_view["procedures"][1]["id"] == old_zh["id"]
+
+
+def test_reviewing_result_covers_exploration_result_and_plan_review_and_builds_compact_query():
+    """`exploration-result` and `plan-review` set `reviewing_result=True` in `appraisal_context`
+    and `_procedure_read_query` extracts compact task/plan queries only on result turns."""
+    from kin_mind.appraisal import _procedure_read_query
+
+    candidate = {
+        "id": "procedure_test_1",
+        "key": "report-audit",
+        "title": "Synthetic report audit",
+        "revision": 1,
+        "status": "candidate",
+        "executable": False,
+        "applicable_when": "auditing synthetic reports",
+        "steps": ["Read input", "Verify output"],
+        "tools": ["python"],
+        "environment": {},
+        "success_criteria": "Verified output",
+        "counterexamples": [],
+        "result_ids": ["work:w1:t1"],
+        "updated_at": "2026-12-01T08:00:00+00:00",
+    }
+
+    for stim in ("runtime-result", "creation-result", "exploration-result", "plan-review"):
+        projected = appraisal_context({
+            "stimulus": stim,
+            "autonomy_context": {"plans": {"plans": []}, "procedures": {"procedures": [candidate]}},
+            "new_evidence": [],
+        })
+        proc = projected["autonomy_context"]["procedures"]["procedures"][0]
+        assert proc["result_ids"] == ["work:w1:t1"], f"{stim} must expose candidate result_ids"
+        assert proc["steps"] == ["Read input", "Verify output"], f"{stim} must expose candidate steps"
+
+    # Merged batch carrying an exploration-result or internal-plan-review host_event also sets reviewing_result=True
+    for host_event in ("task-result", "exploration-result", "internal-plan-review"):
+        merged = appraisal_context({
+            "stimulus": "internal-batch",
+            "autonomy_context": {"plans": {"plans": []}, "procedures": {"procedures": [candidate]}},
+            "new_evidence": [{"id": "src_1", "metadata": {"host_event": host_event}, "text": "Synthetic result"}],
+        })
+        assert merged["autonomy_context"]["procedures"]["procedures"][0]["result_ids"] == ["work:w1:t1"]
+
+    # Non-result idle-review keeps candidate compact (detail_tool only, no result_ids/steps)
+    idle = appraisal_context({
+        "stimulus": "idle-review",
+        "autonomy_context": {"plans": {"plans": []}, "procedures": {"procedures": [candidate]}},
+        "new_evidence": [{"id": "src_idle", "metadata": {"host_event": "internal-idle-review"}, "text": "idle"}],
+    })
+    idle_proc = idle["autonomy_context"]["procedures"]["procedures"][0]
+    assert "result_ids" not in idle_proc and "steps" not in idle_proc
+    assert idle_proc["detail_tool"] == "read_procedure_memory"
+
+    # Compact query helper: empty on idle/plain chat (KV-cache friendly), populated on result/plan reviews.
+    assert _procedure_read_query("idle-review", {"idle-review"}, [{"metadata": {"host_event": "internal-idle-review"}, "text": "idle"}]) == ""
+    assert _procedure_read_query("interaction-batch", {"interaction-batch"}, [{"metadata": {"host_event": "message"}, "text": "Synthetic greeting"}]) == ""
+
+    q_task = _procedure_read_query(
+        "interaction-batch",
+        {"interaction-batch"},
+        [
+            {"metadata": {"host_event": "message"}, "text": "Unrelated chat text"},
+            {"metadata": {"host_event": "task-result"}, "text": json.dumps({"label": "Telemetry schema audit", "text": "Verified sqlite columns"})},
+        ],
+    )
+    assert "Telemetry schema audit" in q_task and "Unrelated chat text" not in q_task
+
+    q_plan = _procedure_read_query(
+        "plan-review",
+        {"plan-review"},
+        [{"metadata": {"host_event": "internal-plan-review"}, "text": json.dumps({"kind": "plan-review", "reason": "step completed"})}],
+        shown_plans={"plans": [{
+            "id": "plan_1", "goal": "Quarterly layout verification",
+            "steps": [{"id": "s1", "state": "completed", "goal": "Check formatting", "receipts": [{"summary": "Verified docx layout"}]}],
+        }]},
+        plan_targets=[{"event_id": "ev_1", "plan_id": "plan_1"}],
+    )
+    assert "Quarterly layout verification" in q_plan and "Verified docx layout" in q_plan

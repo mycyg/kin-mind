@@ -1,3 +1,12 @@
+## 2026-12-27 — Procedure Replay Cleanup, Candidate Surfacing, and Recipes LLM Correction Distillation
+
+- **Strip rejected `applied=False` procedure outcomes and improve candidate visibility** (`core/src/kin_mind/{procedures,appraisal,decision_context}.py`, `core/tests/business/{test_continuity_cache_and_fixes,test_memory_learning}.py`):
+  - Remove `applied=False` `result_id`s from `mind_procedures` `result_ids` / `outcomes` after replay while preserving `mind_procedure_history` and applied `mind_procedure_trials`, record `not_applied_result_ids` via `evidence_refs.as_stored`, prevent resubmission loops in `Procedures.propose()`, and exclude them from `appraisal_procedure()`.
+  - Extend `reviewing_result` to cover `exploration-result` and `plan-review` (plus merged result events), prioritize `active` procedures ahead of candidates in `Procedures.read()`, and lexically surface older relevant candidates within the bounded appraisal window on result turns (strictly read-only, zero auto-scoring, preserving idle/chat KV-cache prefix).
+- **Recipes background LLM correction detection and filtered correction distillation** (`kin/src/steward/{recipes,work}.ts`, `kin/test/{resilience-goal-recipes,swarm-v3-wiring}.test.mjs`):
+  - Keep deterministic structural recipes and `computeSessionSignals()` intact as offline fallback while adding a non-blocking once-per-generation background model correction check (`detectCorrectionsWithModel`) at `settle()` cached onto `item.recipeSignals` (catching natural corrections without regex keywords and rejecting casual regex false positives; zero LLM calls on `GET /api/kin/skills/recipes`).
+  - Add a lightweight correction distillation step on `POST /api/kin/skills/recipes` via trusted `taskText` with local path/secret/budget sanitization, strict 3-way scope filtering keeping only `reusable_workflow` for `SKILL.md` (discarding `personal_preference` and `one_off_task` with zero Core dual-writes), empty `reason` / optional `previousApproach` preservation (no hallucinated rationale), abstraction/de-identification rules, and graceful structure-only fallback.
+
 ## 2026-12-27 — Verify procedure use before learning from outcomes
 
 - Keep successful tasks and autonomous plans as evidence. A matching title, tool or goal can no longer certify a method. Appraisal links relevant outcomes, and replay checks actual use separately from success across independent cases.

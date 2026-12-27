@@ -193,6 +193,188 @@ test('recipe discovery uses actual successful tools without a model, click write
   assert.equal(f.prompts.length, 1)
 })
 
+test('settle runs background LLM correction check once, fixes regex false negatives/positives, and POST distills reusable_workflow rules only', async t => {
+  // 1. False negative caught at settle() (no regex keywords) + cached on GET + filtered distillation on POST.
+  const f = fixture(t)
+  const item = await f.launch({
+    task: '请根据附件汇总分析表，本地文件 /Users/demo/secret/raw.xlsx 密钥 sk-demo1234567890abcdef',
+    label: '汇总复核 /Users/demo/secret/raw.xlsx',
+  })
+  item.launchSpec = { ...(item.launchSpec ?? { scratch: false, hasWechatQuery: false }), seedFiles: ['raw.xlsx'] }
+  const outFile = join(f.folder, 'summary.md')
+  writeFileSync(outFile, '# Summary\n')
+  item.files = [outFile]
+  item.gateSkipped = true
+
+  const room = f.orch.room('worker')
+  room.speak({ runId: 'spec_1', specialistId: 'astra', generation: 1, purpose: 'ordinary' }, '已按可评估人群 42 人生成汇总表。')
+  room.speak(
+    { runId: 'owner_2', specialistId: 'owner', generation: 1, purpose: 'ordinary' },
+    '不能只算可评估人群，要核对全部入组人数和实际分析集；这次只排版原稿措辞和语气都别动，另外发给 alice.demo@example.invalid 审阅，以后汇报先给结论再给表。',
+  )
+
+  // Queue reply for the background settle() correction check (deterministic regex was 0!).
+  f.replies.push('{"hasCorrection": true, "correctionCount": 1}')
+  await f.complete('已按全入组与分析集口径更新并保留原稿措辞。')
+  for (let i = 0; i < 20 && f.prompts.length < 1; i++) await tick()
+  await tick()
+
+  assert.equal(item.state, 'done')
+  assert.equal(f.prompts.length, 1)
+  assert.equal(f.prompts[0].provider, 'kin')
+  assert.equal(f.prompts[0].model, 'task')
+  const detectPromptText = f.prompts[0].messages[0].content[0].text
+  assert.equal(detectPromptText.includes('/Users/demo/secret/raw.xlsx'), false)
+  assert.equal(detectPromptText.includes('sk-demo1234567890abcdef'), false)
+  assert.equal(detectPromptText.includes('alice.demo@example.invalid'), false)
+  assert.equal(item.recipeSignals.corrections, 1)
+
+  // GET /api/kin/skills/recipes reads cached signals without triggering any model calls.
+  const firstGet = await f.get('skills/recipes')
+  const secondGet = await f.get('skills/recipes')
+  assert.ok(firstGet.readyRecipes.some(r => r.id === 'repeatable-doc-task'))
+  assert.deepEqual(secondGet.readyRecipes, firstGet.readyRecipes)
+  assert.equal(f.prompts.length, 1)
+
+  // POST /api/kin/skills/recipes runs distillation -> 3-way filter -> SKILL.md generation (zero Core memory writes).
+  const runtimeBeforePost = f.runtime.length
+  f.replies.push(
+    JSON.stringify({
+      items: [
+        {
+          scenario: '数据统计汇总表复核',
+          previousApproach: '只按可评估子集列分母',
+          ownerCorrection: '同时核对全入组人数与实际分析集并注明缺失处理',
+          reason: '分母口径变化影响结果解读',
+          nextTimeRule: '核对全入组人数与实际分析集，标明 n/N 与缺失处理',
+          boundary: '涉及多口径样本量汇总时适用',
+          scope: 'reusable_workflow',
+        },
+        {
+          scenario: '原稿版式整理',
+          previousApproach: '在排版时顺手改写了原文',
+          ownerCorrection: '只排版，保留原稿观点、语气与措辞',
+          reason: '',
+          nextTimeRule: '区分只排版与改写，保留原稿语气与措辞',
+          boundary: '仅要求排版而非润色改写时适用',
+          scope: 'reusable_workflow',
+        },
+        {
+          scenario: '汇报顺序习惯',
+          previousApproach: '先列细节再给结论',
+          ownerCorrection: '以后汇报先给结论再给表',
+          reason: '',
+          nextTimeRule: '先给结论再给表',
+          boundary: '',
+          scope: 'personal_preference',
+        },
+        {
+          scenario: '本次收件安排',
+          previousApproach: '未标注交付对象',
+          ownerCorrection: '本次发给指定联系人审阅',
+          reason: '',
+          nextTimeRule: '发给指定联系人',
+          boundary: '仅本次任务',
+          scope: 'one_off_task',
+        },
+      ],
+    }),
+    '---\nname: doc-audit-flow\ndescription: "可复用文档与口径复核流程"\n---\n\n## 操作与核对\n1. 核对全入组人数与实际分析集，标明 n/N 与缺失处理。\n2. 区分只排版与改写，保留原稿语气与措辞。',
+  )
+
+  const saved = await f.post('skills/recipes', { recipeId: 'repeatable-doc-task' })
+  assert.equal(saved.name, 'doc-audit-flow')
+  assert.equal(f.prompts.length, 3)
+  assert.equal(f.prompts[1].provider, 'kin')
+  assert.equal(f.prompts[1].model, 'task')
+  assert.equal(f.prompts[2].provider, 'kin')
+  assert.equal(f.prompts[2].model, 'task')
+
+  const distillPromptText = f.prompts[1].messages[0].content[0].text
+  assert.equal(distillPromptText.includes('/Users/demo/secret/raw.xlsx'), false)
+  assert.equal(distillPromptText.includes('sk-demo1234567890abcdef'), false)
+  assert.equal(distillPromptText.includes('alice.demo@example.invalid'), false)
+
+  const skillPromptText = f.prompts[2].messages[0].content[0].text
+  assert.match(skillPromptText, /<distilled_rules>/)
+  assert.match(skillPromptText, /核对全入组人数与实际分析集，标明 n\/N 与缺失处理/)
+  assert.match(skillPromptText, /区分只排版与改写，保留原稿语气与措辞/)
+  assert.equal(skillPromptText.includes('以后汇报先给结论再给表'), false)
+  assert.equal(skillPromptText.includes('发给指定联系人'), false)
+  const embedded = JSON.parse(skillPromptText.match(/<distilled_rules>\n([\s\S]*?)\n<\/distilled_rules>/)[1])
+  assert.equal(embedded.length, 2)
+  assert.equal('reason' in embedded[1], false)
+
+  assert.equal(f.runtime.length, runtimeBeforePost, 'POST /api/kin/skills/recipes must not write to Core memory/traits')
+  const installed = scanKinSkills(join(f.data, 'KIN', 'skills'))
+  assert.equal(installed.some(s => s.name === 'doc-audit-flow'), true)
+  const content = readFileSync(installed.find(s => s.name === 'doc-audit-flow').path, 'utf8')
+  assert.match(content, /核对全入组人数与实际分析集/)
+})
+
+test('settle rejects regex false positives and POST gracefully falls back on malformed or empty distillation JSON', async t => {
+  // 1. Regex false positive ("辛苦了，注意休息") cleared to 0 by background model.
+  const fp = fixture(t)
+  const itemFp = await fp.launch({ task: '请整理会议纪要', label: '会议纪要' })
+  itemFp.launchSpec = { ...(itemFp.launchSpec ?? { scratch: false, hasWechatQuery: false }), seedFiles: ['notes.md'] }
+  const outA = join(fp.folder, 'minutes.md')
+  writeFileSync(outA, '# Minutes\n')
+  itemFp.files = [outA]
+  itemFp.gateSkipped = true
+  fp.orch.room('worker').speak({ runId: 'owner_2', specialistId: 'owner', generation: 1, purpose: 'ordinary' }, '辛苦了，注意休息')
+  fp.replies.push('{"hasCorrection": false, "correctionCount": 0}')
+  await fp.complete('整理好了。')
+  for (let i = 0; i < 20 && fp.prompts.length < 1; i++) await tick()
+  await tick()
+  assert.equal(itemFp.recipeSignals.corrections, 0)
+  assert.equal((await fp.get('skills/recipes')).readyRecipes.some(r => r.id === 'repeatable-doc-task'), false)
+
+  // 2. Offline / malformed settle check falls back to deterministic count, and malformed distillation JSON falls back to structure-only SKILL.md.
+  const fb = fixture(t)
+  const itemFb = await fb.launch({ task: '根据表格写周报', label: '周报' })
+  itemFb.launchSpec = { ...(itemFb.launchSpec ?? { scratch: false, hasWechatQuery: false }), seedFiles: ['input.csv'] }
+  const outB = join(fb.folder, 'weekly.md')
+  writeFileSync(outB, '# Weekly\n')
+  itemFb.files = [outB]
+  itemFb.gateSkipped = true
+  fb.orch.room('worker').speak({ runId: 'owner_2', specialistId: 'owner', generation: 1, purpose: 'ordinary' }, '标题改成第 12 周汇总')
+  fb.replies.push('not-valid-json-at-settle')
+  await fb.complete('已按要求更新标题。')
+  for (let i = 0; i < 20 && fb.prompts.length < 1; i++) await tick()
+  await tick()
+  assert.equal(itemFb.recipeSignals.corrections, 1, 'fallback preserves deterministic count when model reply is invalid')
+
+  fb.replies.push(
+    'not-valid-distill-json',
+    '---\nname: weekly-summary\ndescription: "周报汇总流程"\n---\n\n按附件整理周报并核对标题。',
+  )
+  const savedMalformed = await fb.post('skills/recipes', { recipeId: 'repeatable-doc-task' })
+  assert.equal(savedMalformed.name, 'weekly-summary')
+  assert.equal(fb.prompts[2].messages[0].content[0].text.includes('<distilled_rules>'), false)
+
+  // 3. Distillation returning only discarded scopes also falls back cleanly to structure-only SKILL.md.
+  fb.replies.push(
+    JSON.stringify({
+      items: [
+        {
+          scenario: '语气偏好',
+          previousApproach: '使用了感叹号',
+          ownerCorrection: '平时少用感叹号',
+          reason: '',
+          nextTimeRule: '减少感叹号',
+          boundary: '',
+          scope: 'personal_preference',
+        },
+      ],
+    }),
+    '---\nname: weekly-summary-v2\ndescription: "周报汇总流程"\n---\n\n按结构模板输出周报。',
+  )
+  const savedDiscarded = await fb.post('skills/recipes', { recipeId: 'repeatable-doc-task' })
+  assert.equal(savedDiscarded.name, 'weekly-summary-v2')
+  assert.equal(fb.prompts[4].messages[0].content[0].text.includes('<distilled_rules>'), false)
+  assert.equal(fb.prompts[4].messages[0].content[0].text.includes('减少感叹号'), false)
+})
+
 test('opt-in idle cleanup retires only the clean idle worktree', async t => {
   const f = fixture(t)
   assert.equal(f.orch.config().autoCleanupWorktrees, false)
