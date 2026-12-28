@@ -677,3 +677,319 @@ describe('wechatHint() and wechat-archive/preset.ts prompt wording', () => {
     assert.equal(guide.text(), '')
   })
 })
+
+describe('recent_chats preview pass-through, external_context changes, and kin_external_status helper integration', () => {
+  it('passes through latest_preview and recent_count_7d in recentChatsSnapshot() while redacting native IDs', async (t) => {
+    const { service, state, request } = createArchiveFixture(t)
+    await service.ready()
+    await request('config', { enabled: true })
+    await request('tier', { convId: CONV_ID, tier: 'query' })
+    state.recentChats = {
+      synced_at: '2026-12-28T09:00:00Z',
+      conversations: [
+        {
+          conv_id: CONV_ID,
+          name: '项目群',
+          kind: 'group',
+          tier: 'query',
+          last_message_at: '2026-12-28T08:50:00Z',
+          recent_count_24h: 3,
+          recent_count_7d: 14,
+          latest_preview: '今晚七点开会确认进度 wxid_synth_leak',
+        },
+      ],
+    }
+    const snap = await service.recentChatsSnapshot()
+    assert.ok(snap)
+    assert.equal(snap.conversations[0].recent_count_7d, 14)
+    assert.match(snap.conversations[0].latest_preview, /今晚七点开会确认进度/)
+    assert.doesNotMatch(snap.conversations[0].latest_preview, /wxid_synth_leak/)
+  })
+
+  it('forwards external_context.changes through Heartbeat.review() untouched', async (t) => {
+    const reviews = []
+    const extWithChanges = {
+      ...SAMPLE_EXTERNAL,
+      changes: ['手机状态更新：电量 82%', '家里状态更新：客厅此刻1人'],
+    }
+    const mind = {
+      keepWorker() {},
+      call: async () => ({ action: true }),
+      run: async (action, args) => {
+        if (action === 'review') reviews.push(args)
+        return { state: 'idle' }
+      },
+    }
+    const hb = new heartbeatMod.Heartbeat(
+      mind,
+      () => false,
+      () => {},
+      1,
+      async () => ({ 'person:person_a': {} }),
+      undefined,
+      undefined,
+      async () => extWithChanges,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      () => true,
+    )
+    t.after(() => hb.close())
+    await hb.review()
+    assert.equal(reviews.length, 1)
+    assert.deepEqual(reviews[0].external_context, extWithChanges)
+    assert.equal(reviews[0].external_tools_enabled, true)
+  })
+
+  it('wires kin_external_status through registerExternalStatusTool, runWithExternalStatus, and /v1/kin/helper with receipts and revocation', async (t) => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'kin-bg-ext-tool-'))
+    t.after(() => rmSync(dataDir, { recursive: true, force: true }))
+    mkdirSync(join(dataDir, 'state'), { recursive: true })
+    writeFileSync(join(dataDir, 'state', 'mind-exploration-request.json'), '{}')
+
+    const routes = new Map()
+    const lanes = new Map()
+    const prepArgs = []
+    const exploreArgs = []
+    const bridgesService = {
+      ready: async () => {},
+      hasBackgroundBridges: () => true,
+      backgroundSnapshot: async () => ({
+        ...SAMPLE_EXTERNAL,
+        changes: ['手机状态更新：电量 82%'],
+      }),
+      listReadOnlyBridges: async () => ([{
+        id: 'phone-status',
+        connected: true,
+        backgroundCalls: [{ label: '手机状态', tool: 'phone_status' }],
+        tools: [{ name: 'phone_status', description: 'Read phone status' }],
+      }]),
+      callReadOnlyTool: async (bridgeId, toolName, args) => {
+        if (bridgeId === 'phone-control' || toolName === 'toy_set') {
+          return { ok: false, error: '只读安全限制：不允许在后台探索中调用此工具或参数。', reason: 'blocked' }
+        }
+        return { ok: true, text: JSON.stringify({ bridgeId, toolName, args }) }
+      },
+    }
+    const services = { kinMcpBridges: bridgesService }
+    const host = {
+      config: { dataDir },
+      ownerName: () => '林溪',
+      ctx: { get: (name) => services[name], effect: (fn) => fn() },
+      bridge: { serve: (path, fn) => { routes.set(path, fn); return () => {} } },
+      load: (_name, empty) => empty,
+      log() {},
+      heartbeat: { every: (name, fn) => lanes.set(name, fn), note() {}, nudge() {} },
+      mind: {
+        run: async (action, args) => {
+          if (action === 'prepare-exploration') {
+            prepArgs.push(args)
+            return { state: 'ready', brief: '看看手机与家里', desire: { id: 'des_ext', topic: '状态' } }
+          }
+          if (action === 'explore') {
+            exploreArgs.push(args)
+            return { state: 'complete', result: { summary: 'ok' } }
+          }
+          return { state: 'idle' }
+        },
+      },
+    }
+
+    let capturedTask = null
+    let registeredTool = null
+    const fakeAgent = {
+      session: { id: 'helper-sess-1' },
+      ctx: {
+        get: (name) => (name === 'tools' ? {
+          register(def) {
+            registeredTool = def
+            return () => { registeredTool = null }
+          },
+        } : undefined),
+      },
+    }
+
+    const fakeRun = async (task) => {
+      capturedTask = task
+      if (task.externalStatusAccess) {
+        const unregister = helpersMod.registerExternalStatusTool(fakeAgent, task.externalStatusAccess, host.log)
+        try {
+          const listed = await registeredTool.execute({ op: 'list' }, { agent: fakeAgent })
+          assert.match(listed, /phone-status/)
+          const snapped = await registeredTool.execute({ op: 'snapshot' }, { agent: fakeAgent })
+          assert.match(snapped, /电量 82%/)
+          assert.match(snapped, /近期状态变化/)
+          const called = await registeredTool.execute(
+            { op: 'call', bridge: 'phone-status', tool: 'phone_status', args: { detail: true } },
+            { agent: fakeAgent },
+          )
+          assert.match(called, /phone_status/)
+          await assert.rejects(
+            () => registeredTool.execute({ op: 'call', bridge: 'phone-control', tool: 'toy_set', args: {} }, { agent: fakeAgent }),
+            /只读安全限制/,
+          )
+          await assert.rejects(
+            () => registeredTool.execute({ op: 'list' }, { agent: { session: { id: 'other-agent' } } }),
+            /授权已结束/,
+          )
+        } finally {
+          unregister()
+        }
+      }
+      return {
+        state: 'complete',
+        text: '{}',
+        session: 'helper-sess-1',
+        reads: [],
+        fileReads: [],
+        wechatReads: [],
+        externalReads: task.externalStatusAccess?.receipts() ?? [],
+      }
+    }
+
+    exploreMod.exploring(host, fakeRun)
+
+    // Exploration heartbeat forwards external_tools_enabled: true when background bridges exist.
+    await lanes.get('exploration')()
+    assert.equal(prepArgs[0].external_tools_enabled, true)
+    assert.equal(exploreArgs[0].external_tools_enabled, true)
+
+    // /v1/kin/helper wires externalStatusAccess, injects hint, and returns external_reads (3 successful reads, 0 blocked).
+    const helperRoute = routes.get('/v1/kin/helper')
+    const res = await helperRoute(
+      { label: '状态查看', prompt: '原提示', cwd: join(dataDir, 'run-1'), timeout_ms: 5000, mode: 'play' },
+      new AbortController().signal,
+    )
+    assert.match(capturedTask.prompt, /kin_external_status/)
+    assert.match(capturedTask.prompt, /林溪/)
+    assert.equal(res.external_reads.length, 3)
+    assert.deepEqual(res.external_reads.map(r => r.op), ['list', 'snapshot', 'call'])
+    assert.equal(res.external_reads[2].bridge, 'phone-status')
+    assert.equal(res.external_reads[2].tool, 'phone_status')
+
+    // Revoked grant rejects any late call after helper completes.
+    await assert.rejects(() => capturedTask.externalStatusAccess.list(), /授权已结束/)
+
+    // Respects explicit external_status: false override on /v1/kin/helper.
+    capturedTask = null
+    const disabledRes = await helperRoute(
+      { label: '纯网页', prompt: '原提示', cwd: join(dataDir, 'run-2'), timeout_ms: 5000, external_status: false },
+      new AbortController().signal,
+    )
+    assert.equal(capturedTask.externalStatusAccess, undefined)
+    assert.doesNotMatch(capturedTask.prompt, /kin_external_status/)
+    assert.equal('external_reads' in disabledRes, false)
+  })
+
+  it('permits kin_external_status inside scoped workspace helpers in helpers() pre-execute and blocks when absent or aborted', async (t) => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'kin-bg-helpers-preexec-'))
+    const wsRoot = mkdtempSync(join(tmpdir(), 'kin-bg-ws-'))
+    t.after(() => {
+      rmSync(dataDir, { recursive: true, force: true })
+      rmSync(wsRoot, { recursive: true, force: true })
+    })
+
+    const handlers = new Map()
+    const registeredOnChild = new Map()
+    let denyList = []
+    let activeChild = null
+    const services = {
+      tools: { include: () => () => {} },
+      sessionController: {
+        resolveAgent: async (id) => ({ agent: { session: { id, header: {} }, ctx: { get: () => undefined } } }),
+      },
+      subagents: {
+        startActivation: async ({ childId }) => {
+          const child = {
+            session: { id: childId, header: { parentSession: 'own-parent-1' } },
+            ctx: {
+              get: (name) => (name === 'tools' ? {
+                register(def) {
+                  registeredOnChild.set(def.name, def)
+                  return () => { registeredOnChild.delete(def.name) }
+                },
+                getAll: () => [...registeredOnChild.values()],
+                restrict({ deny = [] }) { denyList = deny },
+              } : undefined),
+            },
+          }
+          activeChild = child
+          for (const fn of handlers.get('agent/created') ?? []) await fn({ agent: child })
+          const preExec = handlers.get('tools/pre-execute')[0]
+          const allowedOutcome = await preExec(
+            { name: 'kin_external_status', arguments: { op: 'list' }, agent: child },
+            async () => ({ kind: 'allow' }),
+          )
+          assert.deepEqual(allowedOutcome, { kind: 'allow' })
+          assert.equal(denyList.includes('kin_external_status'), false)
+          const blockedUnknown = await preExec(
+            { name: 'some_unlisted_tool', arguments: {}, agent: child },
+            async () => ({ kind: 'allow' }),
+          )
+          assert.equal(blockedUnknown.kind, 'deny')
+          const listOut = await registeredOnChild.get('kin_external_status').execute({ op: 'list' }, { agent: child })
+          assert.match(listOut, /home/)
+          return {
+            childId,
+            dispose: async () => {},
+            result: Promise.resolve({ stopReason: 'completed', output: [{ type: 'text', text: '{}' }] }),
+          }
+        },
+      },
+    }
+    const host = {
+      config: { dataDir },
+      ownerName: () => '林溪',
+      ctx: {
+        get: (name) => services[name],
+        on: (event, fn) => {
+          const list = handlers.get(event) ?? []
+          list.push(fn)
+          handlers.set(event, list)
+          return () => {}
+        },
+      },
+      conversation: async () => ({ sessionId: 'own-parent-1', channel: 'own' }),
+      log() {},
+    }
+    services.kinMcpBridges = {
+      ready: async () => {},
+      hasBackgroundBridges: () => true,
+      backgroundSnapshot: async () => SAMPLE_EXTERNAL,
+      listReadOnlyBridges: async () => ([{
+        id: 'home',
+        connected: true,
+        backgroundCalls: [{ label: '家里状态', tool: 'api' }],
+        tools: [{ name: 'api', description: 'readonly api', note: 'readonly' }],
+      }]),
+      callReadOnlyTool: async () => ({ ok: true, text: 'ok' }),
+    }
+
+    const run = helpersMod.helpers(host, () => {})
+    const out = await helpersMod.runWithExternalStatus(host, run, {
+      label: '电脑探索',
+      prompt: '检查',
+      cwd: join(dataDir, 'work-1'),
+      timeoutMs: 5000,
+      signal: new AbortController().signal,
+      readOnlyRoots: [wsRoot],
+      writableDirs: [join(dataDir, 'work-1')],
+      allowBash: true,
+      allowedTools: ['read'],
+    })
+    assert.equal(out.state, 'complete')
+    assert.equal(out.externalReads.length, 1)
+    assert.equal(registeredOnChild.has('kin_external_status'), false)
+
+    // After helper finishes and cleans up, pre-execute denies kin_external_status for that session.
+    const preExec = handlers.get('tools/pre-execute')[0]
+    const afterOutcome = await preExec(
+      { name: 'kin_external_status', arguments: { op: 'list' }, agent: activeChild },
+      async () => ({ kind: 'allow' }),
+    )
+    assert.equal(afterOutcome.kind, 'deny')
+  })
+})

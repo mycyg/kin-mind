@@ -801,7 +801,12 @@ def _query(store, data_dir, request, engine):
                 owners = tuple(resolve_owner_ids(engine, scope=scope_obj))
             except Exception:
                 owners = ()
-        result = {"recent_chats": build_recent_chats(store, max_chats=capped, owner_ids=owners)}
+        include_preview = request.get("include_preview", True) is not False
+        result = {
+            "recent_chats": build_recent_chats(
+                store, max_chats=capped, owner_ids=owners, include_preview=include_preview
+            )
+        }
     elif op == "list":
         rows = store.list_conversations(include_off=request.get("include_off") is True)
         result = {"conversations": [_conversation(c) for c in rows]}

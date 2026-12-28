@@ -4,7 +4,7 @@
  * think again; what is left of today on her calendar; what is on her mind and what she wants.
  */
 import { useState } from 'react'
-import { activeWish, openConcern, type Beat, type Dimension, type Home, type WorkSummaryCounts } from './api.js'
+import { activeWish, openConcern, useNowTick, useSensitiveRefs, type Beat, type Dimension, type Home, type WorkSummaryCounts } from './api.js'
 import { Today } from './Calendar.js'
 import { Contact } from './Contact.js'
 import { HealthNote } from './Health.js'
@@ -12,7 +12,13 @@ import { Bubble, ChevronDown, Waves } from './icons.js'
 import { ago, soon } from './time.js'
 import { StaleBanner } from './StaleBanner.js'
 import { CONCERN_KINDS, Wishes, type Place } from './World.js'
-import { Work, needsAttention, type WorkItem } from './steward/Work.js'
+import { Work, activeWorkersOf, formatElapsed, formatWorkProgress, needsAttention, type WorkItem } from './steward/Work.js'
+import { SpecialistLogo, specialistLabel } from './steward/brand-icons.js'
+
+type LiveSummaryEntry =
+  | { key: string; kind: 'blind'; label: string; since: string }
+  | { key: string; kind: 'specialist'; specialistId: string; name: string; step: string; since: string }
+  | { key: string; kind: 'lead'; name: string; step: string; since: string }
 
 export function Now({ home, error, retry, go, talk, openHealth, workSummary, onOpenSwarm }: {
   workSummary?: { items: WorkItem[]; summary: WorkSummaryCounts }
@@ -21,6 +27,45 @@ export function Now({ home, error, retry, go, talk, openHealth, workSummary, onO
 }) {
   const [all, setAll] = useState(false)
   const [showEasing, setShowEasing] = useState(false)
+  const counts = workSummary?.summary
+  const now = useNowTick(Boolean(counts?.running))
+  const liveEntries: LiveSummaryEntry[] = (workSummary?.items ?? [])
+    .filter(item => item.state === 'running' && item.label !== '（内容已撤回）')
+    .flatMap<LiveSummaryEntry>(item => {
+      if (item.blind) {
+        return [{ key: item.id, kind: 'blind', label: `盲评中 · ${item.blind.completed}/${item.blind.total}`, since: item.still?.since ?? item.started }]
+      }
+      const workers = activeWorkersOf(item)
+      if (workers.length) {
+        return workers.map(w => ({
+          key: `${item.id}:${w.runId}`,
+          kind: 'specialist',
+          specialistId: w.specialistId,
+          name: specialistLabel(w.specialistId),
+          step: w.stepText || w.waitText || w.roleLabel,
+          since: w.startedAt ?? item.still?.since ?? item.started,
+        }))
+      }
+      const activeCrew = item.crew?.members.filter(m => m.status === 'running' || m.status === 'provisioning') ?? []
+      if (activeCrew.length) {
+        return activeCrew.map(m => ({
+          key: `${item.id}:${m.name}`,
+          kind: 'lead',
+          name: m.name === 'lead' ? '队长' : m.name,
+          step: m.job || '工作中',
+          since: item.still?.since ?? item.started,
+        }))
+      }
+      return [{
+        key: item.id,
+        kind: 'lead',
+        name: item.swarm ? 'Kin · 总指挥' : '帮手',
+        step: formatWorkProgress(item.progress) || (item.swarm ? '正在统筹安排' : '正在处理'),
+        since: item.still?.since ?? item.started,
+      }]
+    })
+    .slice(0, 3)
+  const { resolve } = useSensitiveRefs(liveEntries.map(entry => entry.kind === 'blind' ? undefined : entry.step))
   if (!home) {
     if (error) {
       return (
@@ -76,7 +121,6 @@ export function Now({ home, error, retry, go, talk, openHealth, workSummary, onO
     : ''
   const statusLine = [`此刻${feeling}${undertone && undertone !== feeling ? `，心底${undertone}` : ''}`, rhythm, driveNote].filter(Boolean).join(' · ')
 
-  const counts = workSummary?.summary
   const priority = workSummary?.items.find(item => item.pendingApprovalCount || item.pendingApproval)
     ?? workSummary?.items.find(needsAttention) ?? workSummary?.items.find(item => item.state === 'running')
   return (
@@ -182,9 +226,30 @@ export function Now({ home, error, retry, go, talk, openHealth, workSummary, onO
         </div>
       </div>
       {onOpenSwarm ? counts?.total ? (
-        <button type="button" className="kin-card kin-work-summary" data-sheen="" onClick={() => onOpenSwarm(counts.priorityWorkId ?? priority?.id)}>
-          {counts.running ? `她还在忙 ${counts.running} 件事` : '蜂群任务'}
-          {counts.attention ? `，有 ${counts.attention} 件等你看一下` : ''} →
+        <button type="button" className="kin-card kin-work-summary" data-sheen="" data-live={counts.running ? '' : undefined}
+          onClick={() => onOpenSwarm(counts.priorityWorkId ?? priority?.id)}>
+          <span className="kin-work-summary-head">
+            {counts.running ? <span className="kin-live-dot" aria-hidden="true" /> : null}
+            <span>
+              {counts.running ? `她还在忙 ${counts.running} 件事` : '蜂群任务'}
+              {counts.attention ? `，有 ${counts.attention} 件等你看一下` : ''} →
+            </span>
+          </span>
+          {counts.running && liveEntries.length ? (
+            <span className="kin-work-summary-live">
+              {liveEntries.map(entry => {
+                const elapsedText = formatElapsed(entry.since, now)
+                return <span key={entry.key} className="kin-work-summary-pill">
+                  {entry.kind === 'specialist' ? <SpecialistLogo id={entry.specialistId} size={15} /> : null}
+                  {entry.kind === 'blind' ? <span>{entry.label}</span> : <>
+                    <strong>{entry.name}</strong>
+                    <span>{resolve(entry.step)}</span>
+                  </>}
+                  {elapsedText ? <time>{elapsedText}</time> : null}
+                </span>
+              })}
+            </span>
+          ) : null}
         </button>
       ) : null : <Work />}
 

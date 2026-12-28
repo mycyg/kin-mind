@@ -230,7 +230,18 @@
 .kin-now-columns { display: grid; grid-template-columns: 1.2fr 1fr; gap: 20px; }
 .kin-now-columns > div { display: grid; gap: 16px; min-width: 0; align-content: start; }
 .kin-now-columns > div > * { margin: 0; min-width: 0; }
-.kin-work-summary { display: block; width: 100%; cursor: pointer; text-align: left; font: inherit; color: var(--kin-ink); border: 0; }
+.kin-work-summary { display: grid; gap: 8px; width: 100%; cursor: pointer; text-align: left; font: inherit; color: var(--kin-ink); border: 0; }
+.kin-work-summary-head { display: flex; align-items: center; gap: 8px; font-weight: 500; }
+.kin-work-summary-live { display: flex; flex-wrap: wrap; gap: 6px; }
+.kin-work-summary-pill {
+  display: inline-flex; align-items: center; gap: 5px; max-width: 100%; min-width: 0;
+  padding: 3px 9px; border-radius: 999px; font-size: 12px; color: var(--kin-ink-2);
+  background: color-mix(in srgb, var(--kin-accent-solid) 8%, var(--kin-fill-2));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--kin-accent-solid) 20%, var(--kin-hairline));
+}
+.kin-work-summary-pill strong { color: var(--kin-ink); font-weight: 600; flex: none; }
+.kin-work-summary-pill span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kin-work-summary-pill time { flex: none; font-size: 11px; color: var(--kin-ink-3); font-variant-numeric: tabular-nums; }
 .kin[data-section="world"] .kin-scroll > * { max-width: 1080px; margin-inline: auto; }
 .kin[data-section="world"] .kin-scroll:has(.kin-detail-head) > * { max-width: 740px; }
 .kin[data-wallpaper] :is(.kin-hero, .kin-collection-head, .kin-detail-head, .kin-footnote, .kin-more) {

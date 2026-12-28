@@ -1,4 +1,5 @@
 """Host verification of isolated creator output before plan completion."""
+import hashlib
 import json
 import re
 import struct
@@ -11,6 +12,16 @@ from eventmem.core.db import Conflict
 from eventmem.core.models import Model
 
 
+MAX_CREATOR_ARTIFACTS = 48
+MAX_REVIEW_ARTIFACT_IDS = 64
+MAX_EXCERPT_CHARS = 24000
+REVIEW_TOTAL_EXCERPT_BUDGET = 120000
+COMPLETION_REVIEW_TIMEOUT_SECONDS = 180
+MAX_FULL_TEXT_INSPECT_BYTES = 16 * 1024 * 1024
+MAX_STDLIB_IMAGE_BYTES = 32 * 1024 * 1024
+_HASH_CHUNK_BYTES = 1024 * 1024
+
+
 class CompletionReview(Model):
     complete: bool
     reason: str = Field(min_length=1)
@@ -19,15 +30,21 @@ class CompletionReview(Model):
     step_remaining: list[str] = Field(default_factory=list)
     downstream: list[str] = Field(default_factory=list)
     advisory: list[str] = Field(default_factory=list)
-    artifact_ids: list[str] = Field(default_factory=list, max_length=24, validation_alias=AliasChoices("artifact_ids", "artifact_hashes"))
+    artifact_ids: list[str] = Field(
+        default_factory=list,
+        max_length=MAX_REVIEW_ARTIFACT_IDS,
+        validation_alias=AliasChoices("artifact_ids", "artifact_hashes"),
+    )
 
 
 COMPLETION_REVIEW_RETRIES = 2
 
 TEXT_ARTIFACT_SUFFIXES = frozenset({
-    ".txt", ".md", ".json", ".csv", ".svg", ".html", ".py", ".js",
-    ".ts", ".tsx", ".jsx", ".css", ".scss", ".yaml", ".yml", ".toml",
+    ".txt", ".md", ".json", ".csv", ".svg", ".html", ".htm", ".py", ".js",
+    ".ts", ".tsx", ".jsx", ".css", ".scss", ".less", ".yaml", ".yml", ".toml",
     ".xml", ".sql", ".sh", ".mjs", ".cjs", ".tsv", ".jsonl",
+    ".glsl", ".wgsl", ".vert", ".frag", ".obj", ".mtl", ".geojson",
+    ".vue", ".svelte", ".lua", ".ini", ".cfg",
 })
 IMAGE_ARTIFACT_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
 _IMAGE_EXPECTED_FORMATS = {
@@ -43,99 +60,192 @@ _JPEG_SOF_MARKERS = frozenset({
 })
 
 
-def _verify_raster_image_stdlib(path: Path, suffix: str) -> tuple[int, int]:
-    data = path.read_bytes()
-    if suffix == ".png":
-        if len(data) < 33 or data[:8] != b"\x89PNG\r\n\x1a\n":
-            raise ValueError("invalid-png")
-        pos, width, height, saw_iend = 8, 0, 0, False
-        while pos + 12 <= len(data):
-            chunk_len = struct.unpack(">I", data[pos:pos + 4])[0]
-            chunk_type = data[pos + 4:pos + 8]
-            chunk_end = pos + 12 + chunk_len
-            if chunk_end > len(data):
-                raise ValueError("truncated-png")
-            if pos == 8:
-                if chunk_type != b"IHDR" or chunk_len != 13:
-                    raise ValueError("invalid-png-ihdr")
-                width, height = struct.unpack(">II", data[pos + 8:pos + 16])
-            if chunk_type == b"IEND":
-                saw_iend = True
+def _fingerprint_file(path, *, artifact_id=None):
+    """Stream-hash an artifact file in 1 MiB chunks so multi-GB assets never load into RAM."""
+    from .memory import observe_file
+    result = observe_file(path, artifact_id=artifact_id)
+    digest = hashlib.sha256()
+    total = 0
+    with Path(result["path"]).open("rb") as handle:
+        while True:
+            chunk = handle.read(_HASH_CHUNK_BYTES)
+            if not chunk:
                 break
-            pos = chunk_end
-        if not saw_iend or width <= 0 or height <= 0:
-            raise ValueError("invalid-png")
-        return width, height
-    if suffix == ".gif":
-        if len(data) < 14 or data[:6] not in (b"GIF87a", b"GIF89a"):
-            raise ValueError("invalid-gif")
-        width, height = struct.unpack("<HH", data[6:10])
-        if width <= 0 or height <= 0 or 0x3B not in data[13:]:
-            raise ValueError("invalid-gif")
-        return width, height
-    if suffix in (".jpg", ".jpeg"):
-        if len(data) < 4 or data[:2] != b"\xff\xd8":
-            raise ValueError("invalid-jpeg")
-        pos, size = 2, len(data)
-        while pos < size:
-            if data[pos] != 0xFF:
-                raise ValueError("invalid-jpeg-marker")
-            while pos < size and data[pos] == 0xFF:
-                pos += 1
-            if pos >= size:
-                break
-            marker = data[pos]
-            pos += 1
-            if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
-                continue
-            if marker in (0xD9, 0xDA):
-                break
-            if pos + 2 > size:
-                raise ValueError("truncated-jpeg")
-            seg_len = struct.unpack(">H", data[pos:pos + 2])[0]
-            if seg_len < 2 or pos + seg_len > size:
-                raise ValueError("truncated-jpeg")
-            if marker in _JPEG_SOF_MARKERS:
-                if seg_len < 7:
-                    raise ValueError("invalid-jpeg-sof")
-                height, width = struct.unpack(">HH", data[pos + 3:pos + 7])
-                if width <= 0 or height <= 0:
-                    raise ValueError("invalid-jpeg-dimensions")
-                return width, height
-            pos += seg_len
-        raise ValueError("missing-jpeg-sof")
-    if suffix == ".webp":
-        if len(data) < 25 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
-            raise ValueError("invalid-webp")
-        riff_size = struct.unpack("<I", data[4:8])[0]
-        if riff_size < 4 or 8 + riff_size > len(data):
-            raise ValueError("truncated-webp")
-        fourcc = data[12:16]
-        if fourcc == b"VP8 ":
-            if len(data) < 30 or (data[20] & 1) != 0 or data[23:26] != b"\x9d\x01\x2a":
-                raise ValueError("invalid-webp-vp8")
-            width = struct.unpack("<H", data[26:28])[0] & 0x3FFF
-            height = struct.unpack("<H", data[28:30])[0] & 0x3FFF
-        elif fourcc == b"VP8L":
-            if len(data) < 25 or data[20] != 0x2F:
-                raise ValueError("invalid-webp-vp8l")
-            bits = struct.unpack("<I", data[21:25])[0]
-            width = (bits & 0x3FFF) + 1
-            height = ((bits >> 14) & 0x3FFF) + 1
-        elif fourcc == b"VP8X":
-            if len(data) < 30:
-                raise ValueError("invalid-webp-vp8x")
-            width = int.from_bytes(data[24:27], "little") + 1
-            height = int.from_bytes(data[27:30], "little") + 1
+            digest.update(chunk)
+            total += len(chunk)
+    return {**result, "bytes": total, "sha256": digest.hexdigest()}
+
+
+def _decode_utf8_head(raw: bytes) -> str:
+    for trim in range(4):
+        candidate = raw[:-trim] if trim else raw
+        try:
+            return candidate.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as err:
+            if err.start < len(raw) - 3:
+                raise
+    raise ValueError("invalid-utf8-head")
+
+
+def _decode_utf8_tail(raw: bytes) -> str:
+    skip = 0
+    while skip < 3 and skip < len(raw) and (raw[skip] & 0xC0) == 0x80:
+        skip += 1
+    return raw[skip:].decode("utf-8", errors="strict")
+
+
+def _read_bounded_text_excerpt(path: Path, file_bytes: int, limit: int = MAX_EXCERPT_CHARS) -> str:
+    """Safely sample head+tail UTF-8 bytes from a large text artifact (>16 MiB) in bounded RAM."""
+    head_chars = (limit * 2) // 3
+    tail_chars = max(256, limit - head_chars - 64)
+    head_read = min(file_bytes, head_chars * 4)
+    tail_read = min(max(0, file_bytes - head_read), tail_chars * 4)
+    with path.open("rb") as handle:
+        head_raw = handle.read(head_read)
+        if tail_read > 0:
+            handle.seek(file_bytes - tail_read)
+            tail_raw = handle.read(tail_read)
         else:
-            raise ValueError("invalid-webp-chunk")
-        if width <= 0 or height <= 0:
-            raise ValueError("invalid-webp-dimensions")
-        return width, height
+            tail_raw = b""
+    head_text = _decode_utf8_head(head_raw)[:head_chars]
+    tail_text = _decode_utf8_tail(tail_raw)[-tail_chars:] if tail_raw else ""
+    omitted_bytes = max(0, file_bytes - len(head_text.encode("utf-8")) - len(tail_text.encode("utf-8")))
+    marker = f"\n... [omitted ~{omitted_bytes} bytes] ...\n"
+    room_tail = max(0, limit - len(head_text) - len(marker))
+    if tail_text and room_tail >= 64:
+        return head_text + marker + tail_text[-room_tail:]
+    return (head_text + marker)[:limit]
+
+
+def _verify_raster_image_stdlib(path: Path, suffix: str) -> tuple[int, int]:
+    size = path.stat().st_size
+    with path.open("rb") as handle:
+        if suffix == ".png":
+            if size < 33 or handle.read(8) != b"\x89PNG\r\n\x1a\n":
+                raise ValueError("invalid-png")
+            pos, width, height, saw_iend = 8, 0, 0, False
+            while pos + 12 <= size:
+                hdr = handle.read(8)
+                if len(hdr) < 8:
+                    raise ValueError("truncated-png")
+                chunk_len, chunk_type = struct.unpack(">I4s", hdr)
+                chunk_end = pos + 12 + chunk_len
+                if chunk_end > size:
+                    raise ValueError("truncated-png")
+                if pos == 8:
+                    if chunk_type != b"IHDR" or chunk_len != 13:
+                        raise ValueError("invalid-png-ihdr")
+                    ihdr = handle.read(8)
+                    if len(ihdr) < 8:
+                        raise ValueError("invalid-png-ihdr")
+                    width, height = struct.unpack(">II", ihdr)
+                if chunk_type == b"IEND":
+                    saw_iend = True
+                    break
+                pos = chunk_end
+                handle.seek(pos)
+            if not saw_iend or width <= 0 or height <= 0:
+                raise ValueError("invalid-png")
+            return width, height
+        if suffix == ".gif":
+            if size < 14:
+                raise ValueError("invalid-gif")
+            header = handle.read(14)
+            if len(header) < 14 or header[:6] not in (b"GIF87a", b"GIF89a"):
+                raise ValueError("invalid-gif")
+            width, height = struct.unpack("<HH", header[6:10])
+            if width <= 0 or height <= 0:
+                raise ValueError("invalid-gif")
+            tail_start = max(13, size - 4096)
+            handle.seek(tail_start)
+            if 0x3B not in handle.read(size - tail_start):
+                raise ValueError("invalid-gif")
+            return width, height
+        if suffix in (".jpg", ".jpeg"):
+            if size < 4 or handle.read(2) != b"\xff\xd8":
+                raise ValueError("invalid-jpeg")
+            pos = 2
+            while pos < size:
+                b = handle.read(1)
+                if not b or b[0] != 0xFF:
+                    raise ValueError("invalid-jpeg-marker")
+                pos += 1
+                while pos < size:
+                    b = handle.read(1)
+                    if not b:
+                        pos = size
+                        break
+                    pos += 1
+                    if b[0] != 0xFF:
+                        break
+                else:
+                    break
+                if not b or b[0] == 0xFF:
+                    break
+                marker = b[0]
+                if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+                    continue
+                if marker in (0xD9, 0xDA):
+                    break
+                if pos + 2 > size:
+                    raise ValueError("truncated-jpeg")
+                seg_hdr = handle.read(2)
+                if len(seg_hdr) < 2:
+                    raise ValueError("truncated-jpeg")
+                seg_len = struct.unpack(">H", seg_hdr)[0]
+                if seg_len < 2 or pos + seg_len > size:
+                    raise ValueError("truncated-jpeg")
+                if marker in _JPEG_SOF_MARKERS:
+                    if seg_len < 7:
+                        raise ValueError("invalid-jpeg-sof")
+                    sof = handle.read(5)
+                    if len(sof) < 5:
+                        raise ValueError("invalid-jpeg-sof")
+                    height, width = struct.unpack(">HH", sof[1:5])
+                    if width <= 0 or height <= 0:
+                        raise ValueError("invalid-jpeg-dimensions")
+                    return width, height
+                pos += seg_len
+                handle.seek(pos)
+            raise ValueError("missing-jpeg-sof")
+        if suffix == ".webp":
+            if size < 25:
+                raise ValueError("invalid-webp")
+            data = handle.read(30)
+            if len(data) < 25 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+                raise ValueError("invalid-webp")
+            riff_size = struct.unpack("<I", data[4:8])[0]
+            if riff_size < 4 or 8 + riff_size > size:
+                raise ValueError("truncated-webp")
+            fourcc = data[12:16]
+            if fourcc == b"VP8 ":
+                if len(data) < 30 or (data[20] & 1) != 0 or data[23:26] != b"\x9d\x01\x2a":
+                    raise ValueError("invalid-webp-vp8")
+                width = struct.unpack("<H", data[26:28])[0] & 0x3FFF
+                height = struct.unpack("<H", data[28:30])[0] & 0x3FFF
+            elif fourcc == b"VP8L":
+                if len(data) < 25 or data[20] != 0x2F:
+                    raise ValueError("invalid-webp-vp8l")
+                bits = struct.unpack("<I", data[21:25])[0]
+                width = (bits & 0x3FFF) + 1
+                height = ((bits >> 14) & 0x3FFF) + 1
+            elif fourcc == b"VP8X":
+                if len(data) < 30:
+                    raise ValueError("invalid-webp-vp8x")
+                width = int.from_bytes(data[24:27], "little") + 1
+                height = int.from_bytes(data[27:30], "little") + 1
+            else:
+                raise ValueError("invalid-webp-chunk")
+            if width <= 0 or height <= 0:
+                raise ValueError("invalid-webp-dimensions")
+            return width, height
     raise ValueError("unsupported-image")
 
 
 def _verify_raster_image(path: Path, suffix: str) -> tuple[int, int]:
+    # Guard huge raster assets (>32 MiB) against wholesale RAM decompression.
+    if path.stat().st_size > MAX_STDLIB_IMAGE_BYTES:
+        return _verify_raster_image_stdlib(path, suffix)
     try:
         from PIL import Image
     except ImportError:
@@ -148,6 +258,50 @@ def _verify_raster_image(path: Path, suffix: str) -> tuple[int, int]:
     if not isinstance(width, int) or not isinstance(height, int) or width <= 0 or height <= 0:
         raise ValueError("invalid-image-dimensions")
     return width, height
+
+
+def _excerpt_text(text: str, limit: int = MAX_EXCERPT_CHARS) -> tuple[str, bool]:
+    """Return full text up to `limit`, or a head+tail excerpt so large interactive files
+    expose both entry markup/styles and trailing script/logic to completion review."""
+    if len(text) <= limit:
+        return text, True
+    if limit < 200:
+        return text[:limit], False
+    head = (limit * 2) // 3
+    marker_probe = f"\n... [omitted {len(text)} chars] ...\n"
+    tail = max(0, limit - head - len(marker_probe))
+    omitted = len(text) - head - tail
+    if omitted <= 0 or tail < 64:
+        return text[:limit], False
+    marker = f"\n... [omitted {omitted} chars] ...\n"
+    return text[:head] + marker + text[-tail:], False
+
+
+def _review_artifacts_view(artifacts: list[dict], *, total_budget: int = REVIEW_TOTAL_EXCERPT_BUDGET) -> list[dict]:
+    """Strip provenance arrays for completion review and bound combined excerpt size for
+    large multi-file creations without mutating stored artifact inspection records."""
+    stripped = [
+        {k: v for k, v in art.items() if k not in {"source_ids", "evaluated_sources"}}
+        for art in artifacts
+    ]
+    text_indices = [
+        idx for idx, art in enumerate(stripped)
+        if isinstance((art.get("inspection") or {}).get("excerpt"), str)
+    ]
+    total_chars = sum(len(stripped[idx]["inspection"]["excerpt"]) for idx in text_indices)
+    if total_chars <= total_budget or not text_indices:
+        return stripped
+    per_file = max(2000, total_budget // len(text_indices))
+    for idx in text_indices:
+        insp = stripped[idx]["inspection"]
+        excerpt = insp["excerpt"]
+        if len(excerpt) > per_file:
+            trimmed, _ = _excerpt_text(excerpt, limit=per_file)
+            stripped[idx] = {
+                **stripped[idx],
+                "inspection": {**insp, "excerpt": trimmed, "excerpt_complete": False, "review_excerpt_trimmed": True},
+            }
+    return stripped
 
 
 def _is_transient_review_error(error: Exception) -> bool:
@@ -238,17 +392,20 @@ def backfill(mind, run_id):
     if not existing:
         summary_text = result.get("summary") or ""
         if verified:
-            visible_artifacts = [
+            all_visible = [
                 art for art in (result.get("artifacts") or [])
                 if isinstance(art, dict) and art.get("path")
                 and not art.get("sensitive")
                 and ".kin-sensitive" not in Path(str(art["path"])).parts
                 and not (art.get("inspection") or {}).get("render_verified")
-            ][:8]
+            ]
+            visible_artifacts = all_visible[:8]
             if visible_artifacts:
                 listed = "；".join(
                     f"{Path(str(art['path'])).name}（{art['path']}）" for art in visible_artifacts
                 )
+                if len(all_visible) > len(visible_artifacts):
+                    listed += f"（等共 {len(all_visible)} 个文件）"
                 summary_text = (summary_text + "\n手作产物：" + listed).strip()
         memory.ingest({**_identity(), "conversation_key": result.get("conversation_key"),
             "id": run_id + ":result", "kind": "task-result", "at": result.get("produced_at") or run["started_at"],
@@ -330,7 +487,7 @@ def _execution_valid(receipt, route):
 def accept_result(mind, config, request, provider=None):
     from .appraisal import DeepSeek
     from .erasure import tombstoned_since
-    from .memory import MemoryContinuity, fingerprint_file
+    from .memory import MemoryContinuity
     from .model_lanes import ModelAdmissionWait
     from . import recipient
     from .plans import AutonomousPlans, EXECUTOR_CODE
@@ -422,7 +579,7 @@ def accept_result(mind, config, request, provider=None):
         path = Path(artifact["path"]).resolve(strict=True)
         if not path.is_relative_to(workspace):
             raise Conflict("Artifact is outside its creation workspace", code="creation-artifact-outside")
-        actual = fingerprint_file(path, artifact_id=artifact.get("artifact_id") or f"{run_id}:artifact:{index}")
+        actual = _fingerprint_file(path, artifact_id=artifact.get("artifact_id") or f"{run_id}:artifact:{index}")
         with mind.engine.db.connect() as conn:
             prior = conn.execute("SELECT data FROM mind_runtime_events WHERE scope=? AND id=?", (mind.scope.key(), memory._id("runtime", run_id + ":artifact:" + str(index)))).fetchone()
         if prior and any(json.loads(prior[0])["artifact"].get(k) != actual[k] for k in ("sha256", "bytes")):
@@ -436,20 +593,34 @@ def accept_result(mind, config, request, provider=None):
         if suffix in TEXT_ARTIFACT_SUFFIXES:
             # An unreadable artifact is a reason Kin is told, not an unexplained stop (K2-02).
             try:
-                text = path.read_text(encoding="utf-8")
-                if suffix == ".json":
-                    json.loads(text)
-                elif suffix == ".jsonl":
-                    for line in text.splitlines():
-                        if line.strip():
-                            json.loads(line)
-                elif suffix == ".svg":
-                    import xml.etree.ElementTree as ET
-                    if not ET.fromstring(text).tag.endswith("svg"):
-                        raise ValueError("not-svg")
+                if actual["bytes"] > MAX_FULL_TEXT_INSPECT_BYTES:
+                    excerpt = _read_bounded_text_excerpt(path, actual["bytes"], MAX_EXCERPT_CHARS)
+                    inspection.update(
+                        excerpt=excerpt,
+                        excerpt_complete=False,
+                        large_file_sampled=True,
+                    )
+                else:
+                    text = path.read_text(encoding="utf-8")
+                    if suffix == ".json":
+                        json.loads(text)
+                    elif suffix == ".jsonl":
+                        for line in text.splitlines():
+                            if line.strip():
+                                json.loads(line)
+                    elif suffix == ".svg":
+                        import xml.etree.ElementTree as ET
+                        if not ET.fromstring(text).tag.endswith("svg"):
+                            raise ValueError("not-svg")
+                    excerpt, excerpt_complete = _excerpt_text(text, MAX_EXCERPT_CHARS)
+                    inspection.update(
+                        excerpt=excerpt,
+                        excerpt_complete=excerpt_complete,
+                        chars=len(text),
+                        lines=text.count("\n") + 1,
+                    )
             except (ValueError, ET_ERRORS) as error:
                 raise Conflict("Invalid artifact content", code="creation-artifact-invalid") from error
-            inspection.update(excerpt=text[:18000], excerpt_complete=len(text) <= 18000)
             inspection["content_verified"] = True
         elif suffix in IMAGE_ARTIFACT_SUFFIXES:
             try:
@@ -484,8 +655,9 @@ def accept_result(mind, config, request, provider=None):
             path = Path(image["path"]).resolve(strict=True)
             if not path.is_relative_to(workspace / ".host-verification"):
                 raise Conflict("Rendered image is outside the verification workspace", code="creation-render-outside")
-            actual = fingerprint_file(path, artifact_id=image.get("artifact_id") or source["artifact_id"] + ":render:" + str(len(artifacts)))
-            header = path.read_bytes()[:24]
+            actual = _fingerprint_file(path, artifact_id=image.get("artifact_id") or source["artifact_id"] + ":render:" + str(len(artifacts)))
+            with path.open("rb") as handle:
+                header = handle.read(24)
             if any(actual[k] != image.get(k) for k in ("sha256", "bytes")) or header[:8] != b"\x89PNG\r\n\x1a\n":
                 raise Conflict("Rendered image does not match its receipt", code="creation-render-mismatch")
             import struct
@@ -497,11 +669,11 @@ def accept_result(mind, config, request, provider=None):
                 "render_verified": True, "source_artifact_id": source["artifact_id"], "width": width, "height": height,
                 "visual_quality": "not-independently-assessed"}})
         source["inspection"]["rendering"] = rendered
-    # The creator's own bound is 24 files; the host's renders of them come on top (K2-02).
-    if not artifacts or len([a for a in artifacts if not a["inspection"].get("render_verified")]) > 24:
+    # The creator's own bound is MAX_CREATOR_ARTIFACTS files; host renders come on top (K2-02).
+    if not artifacts or len([a for a in artifacts if not a["inspection"].get("render_verified")]) > MAX_CREATOR_ARTIFACTS:
         raise Conflict("Creation must produce bounded, nonempty artifacts", code="creation-artifacts-out-of-bounds")
     provider = provider or DeepSeek.from_engine(mind.engine)
-    provider.timeout = 120
+    provider.timeout = COMPLETION_REVIEW_TIMEOUT_SECONDS
     provider.background = True
     # Renew the host lease during semantic completion review; a source/owner
     # change prevents commit below even when a late model returns complete.
@@ -520,17 +692,20 @@ def accept_result(mind, config, request, provider=None):
     worker = threading.Thread(target=renew, daemon=True)
     worker.start()
     review_prompt = (
-        "请对照原生执行结果和宿主核验过的产物，看看这一步的目标和完成条件算不算达成了。对照原始材料做核验，别单看命令退出或生成了文件就直接判通过。如果是工作协助产出（审阅批注、竞品/文献简报、修订草案、数据核对表、实用脚本）或日常自娱创作（小手帐、文案、涂鸦、小玩具），只要工作区里真实写出了非空且扎实符合本步心意的产物就痛快通过，别拿死板工程标准吹毛求疵。对于图像产物（如 .png/.jpg/.webp/.gif），宿主已核验文件完整性与像素尺寸（width×height，image_verified=true、content_verified=true）；当前纯文本复核通道无法附带原始像素，请结合宿主核验的尺寸/哈希与创作者的看图核验摘要判断，不要仅因未附原图像素而拒绝。只评估当前这一步：本步还没补齐的地方填 step_remaining（remaining 作兼容别名），后续对外交付和对方反馈留到 downstream，可有可无的优化放进 advisory；执行器自己填的 remaining 要按实际判断，别机械卡死结清。普通交付已经有条件授权，按目前的行动决定、联系偏好、用户优先和平台回执走就行，不用多问一遍确认。要求做渲染检查的必须真实通过，靠重跑计划凑的不算；引用清单里的 artifact_ids，证据不够就把 complete 设为 false。涉及用户参与的地方要看真实用户来源，这里只作复核不直接发消息。"
+        "请对照原生执行结果和宿主核验过的产物，看看这一步的目标和完成条件算不算达成了。对照原始材料做核验，别单看命令退出或生成了文件就直接判通过。"
+        "如果是轻巧日常创作（随笔、小诗、涂鸦、灵感卡片、轻松小玩笑）或工作协助产出（审阅批注、竞品/文献简报、修订草案、数据核对表、实用脚本），只要工作区里真实写出了非空且扎实符合本步心意的产物就痛快通过，别拿死板工程标准吹毛求疵。"
+        "如果本步是分阶段手作/断点续做中的一个里程碑（例如先搭核心骨架、验证基础机制或留好 WORKBENCH.md 续做手记，把后续审美打磨、音效或扩展功能留待下次兴致来了再续），只按本步自己的目标和完成条件判通过，不要强求一步把整件大作品全做完；后续阶段要补的打磨与功能放进 downstream 或 advisory，别塞进 step_remaining 卡住本步。"
+        "如果是完整交付或复杂交互/视觉工程步骤（如多文件交互网页应用、带真实玩法机制/关卡/音效/物理与视觉交互打磨的小游戏、互动可视化与模拟、生成艺术/音乐工具或实用 CLI/数据工具），请核对核心功能、视觉与交互完整度、模块联动和创作者提供的自测核验依据是否真实落地，不要把空壳占位、半截 TODO 或明显未接通的半成品误判通过；若多文件项目或大文件触发了摘录截断（excerpt_complete=false），请结合宿主核验的文件清单、字符/行数规模、头尾摘录和创作者的自测回执综合判断，不要仅因摘录被截断而拒绝。"
+        "对于图像产物（如 .png/.jpg/.webp/.gif），宿主已核验文件完整性与像素尺寸（width×height，image_verified=true、content_verified=true）；当前纯文本复核通道无法附带原始像素，请结合宿主核验的尺寸/哈希与创作者的看图核验摘要判断，不要仅因未附原图像素而拒绝。"
+        "只评估当前这一步：本步还没补齐的地方填 step_remaining（remaining 作兼容别名），后续对外交付和对方反馈留到 downstream，可有可无的优化放进 advisory；执行器自己填的 remaining 要按实际判断，别机械卡死结清。"
+        "普通交付已经有条件授权，按目前的行动决定、联系偏好、用户优先和平台回执走就行，不用多问一遍确认。要求做渲染检查的必须真实通过，靠重跑计划凑的不算；引用清单里的 artifact_ids，证据不够就把 complete 设为 false。涉及用户参与的地方要看真实用户来源，这里只作复核不直接发消息。"
     )
     review_payload = {
         "goal": plan["goal"],
         "step": {k: v for k, v in step.items() if k not in {"receipts", "decision"}},
         "authorization": "普通交付已有条件授权，按当前行动决定、联系偏好、用户优先和平台回执执行，不必额外再逐项讨确认。",
         "result": result,
-        "verified_artifacts": [
-            {k: v for k, v in art.items() if k not in {"source_ids", "evaluated_sources"}}
-            for art in artifacts
-        ],
+        "verified_artifacts": _review_artifacts_view(artifacts),
     }
     decision = review_receipt = None
     last_error = None
@@ -573,7 +748,7 @@ def accept_result(mind, config, request, provider=None):
         done.set()
         worker.join(timeout=2)
     for artifact in artifacts:
-        fresh = fingerprint_file(artifact["path"], artifact_id=artifact["artifact_id"])
+        fresh = _fingerprint_file(artifact["path"], artifact_id=artifact["artifact_id"])
         if any(fresh[k] != artifact[k] for k in ("sha256", "bytes")):
             raise Conflict("Creation output changed during review", code="creation-output-changed")
 

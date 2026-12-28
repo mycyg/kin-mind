@@ -110,6 +110,8 @@ export class Heartbeat {
     private readonly onRetryPendingCalendar?: () => Promise<void>,
     /** Optional cached read-only authorized WeChat recent conversations index for review awareness. */
     private readonly wechatRecentChatsSnapshot?: () => Record<string, unknown> | null | Promise<Record<string, unknown> | null>,
+    /** Whether at least one background-enabled read-only external status bridge is active. */
+    private readonly externalToolsEnabled?: () => boolean,
   ) {}
 
   /**
@@ -336,6 +338,7 @@ export class Heartbeat {
         const workspace = this.workspaceSnapshot?.()
         const external = await this.externalSnapshot?.()
           .catch((error: Error) => (this.log(`heartbeat external_context: ${error.message}`), null)) ?? null
+        const externalTools = this.externalToolsEnabled?.() === true
         const targets = await this.reviewTargets()
         const wechat = await this.wechatPulseSnapshot?.()
         const wechatEnabled = this.wechatArchiveEnabled?.() === true
@@ -351,6 +354,7 @@ export class Heartbeat {
           unified_targets: targets,
           ...(workspace ? { workspace_activity: workspace } : {}),
           ...(external ? { external_context: external } : {}),
+          ...(externalTools ? { external_tools_enabled: true } : {}),
           ...(wechat ? { wechat_events_pulse: wechat } : {}),
           ...(recentChats ? { wechat_recent_chats: recentChats } : {}),
           ...(wechatEnabled ? { wechat_archive_enabled: true } : {}),

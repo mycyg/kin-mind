@@ -1702,4 +1702,410 @@ describe('session-expiry recovery, concurrent reset, and background poll resilie
     assert.equal(siblingRes.content[0].text, 'ok')
     assert.equal(initCount, 1)
   })
+
+  it('surfaces isError: true total background poll failures in lastError/statuses with sanitized throttled logs and clears on recovery', async () => {
+    let now = 30_000_000
+    const logs = []
+    let mode = 'auth-expired'
+    const configs = bridgesMod.normalizeBridges([{
+      id: 'watch-health',
+      url: 'https://watch.invalid/mcp',
+      enabled: true,
+      background: {
+        enabled: true,
+        ttlSeconds: 300,
+        calls: [
+          { label: '睡眠', tool: 'get_sleep' },
+          { label: '心率', tool: 'get_hr' },
+        ],
+      },
+    }])
+    const client = new bridgesMod.StreamableMcpClient(() => configs, (msg) => logs.push(msg), async (_, init) => {
+      const { id, method, params } = JSON.parse(init.body)
+      if (method === 'initialize') return Response.json({ jsonrpc: '2.0', id, result: {} }, { headers: { 'Mcp-Session-Id': 'w-1' } })
+      if (method === 'notifications/initialized') return new Response(null, { status: 202 })
+      if (method === 'tools/list') {
+        return Response.json({
+          jsonrpc: '2.0', id,
+          result: { tools: ['get_sleep', 'get_hr'].map(name => ({ name, description: name, inputSchema: { type: 'object', properties: {} } })) },
+        })
+      }
+      if (mode === 'auth-expired') {
+        return Response.json({
+          jsonrpc: '2.0', id,
+          result: {
+            isError: true,
+            content: [{ type: 'text', text: 'HTTP 401 session expired Bearer secret-tok-999 /tmp/demo/auth.json' }],
+          },
+        })
+      }
+      if (mode === 'empty-error') {
+        return Response.json({ jsonrpc: '2.0', id, result: { isError: true, content: [] } })
+      }
+      return Response.json({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: `${params.name}=72` }] } })
+    }, () => now)
+
+    await client.discoverAll()
+    assert.equal(client.statuses()[0].connected, true)
+
+    // All background calls return HTTP 200 with isError: true -> must record sanitized lastError and mark connected: false.
+    const snap1 = await client.backgroundSnapshot()
+    assert.equal(snap1, null)
+    const st1 = client.statuses()[0]
+    assert.equal(st1.connected, false)
+    assert.match(st1.lastError, /HTTP 401 session expired/)
+    assert.doesNotMatch(st1.lastError, /secret-tok-999|\/tmp\/demo/)
+    const failLogs1 = logs.filter(l => l.includes('background poll failed'))
+    assert.equal(failLogs1.length, 1)
+    assert.doesNotMatch(failLogs1[0], /secret-tok-999|\/tmp\/demo/)
+
+    // Repeated poll after backoff with the same error must NOT spam kin.log.
+    now += 10_000
+    await client.backgroundSnapshot()
+    assert.equal(logs.filter(l => l.includes('background poll failed')).length, 1)
+    assert.equal(client.statuses()[0].connected, false)
+
+    // Empty isError content falls back to generic Chinese error and logs once on error transition.
+    mode = 'empty-error'
+    now += 65_000
+    await client.backgroundSnapshot()
+    assert.equal(client.statuses()[0].connected, false)
+    assert.equal(client.statuses()[0].lastError, '外部工具调用失败')
+    assert.equal(logs.filter(l => l.includes('background poll failed')).length, 2)
+
+    // Once re-authenticated and polling succeeds -> clears lastError, restores connected: true, logs recovery once.
+    mode = 'ok'
+    now += 65_000
+    const snapOk = await client.backgroundSnapshot()
+    assert.ok(snapOk)
+    assert.equal(snapOk.items.length, 2)
+    assert.equal(client.statuses()[0].connected, true)
+    assert.equal(client.statuses()[0].lastError, undefined)
+    assert.equal(logs.filter(l => l.includes('background poll recovered')).length, 1)
+  })
+
+  it('detects meaningful state changes across polls while ignoring trivial sync-time churn and renders summary changes', async () => {
+    let now = 40_000_000
+    let homeText = '11:00同步 | 客厅23℃/45% | 客厅此刻0人 | 亮灯:无 | 电视待机'
+    let phoneText = '手机在线，电量 82%，2分钟前同步\n数据时间：2026-12-28 11:00:00'
+    let failNow = false
+    const configs = bridgesMod.normalizeBridges([
+      {
+        id: 'home',
+        url: 'https://home.invalid/mcp',
+        enabled: true,
+        background: { enabled: true, ttlSeconds: 300, calls: [{ label: '家里状态', tool: 'api', args: { endpoint: 'brief' } }] },
+      },
+      {
+        id: 'phone-status',
+        url: 'https://phone.invalid/mcp',
+        enabled: true,
+        background: { enabled: true, ttlSeconds: 300, calls: [{ label: '手机状态', tool: 'phone_status' }] },
+      },
+    ])
+    const client = new bridgesMod.StreamableMcpClient(() => configs, () => {}, async (url, init) => {
+      const { id, method } = JSON.parse(init.body)
+      if (failNow) throw Error('temporary outage')
+      if (method === 'initialize') return Response.json({ jsonrpc: '2.0', id, result: {} })
+      if (method === 'notifications/initialized') return new Response(null, { status: 202 })
+      const text = String(url).includes('home.invalid') ? homeText : phoneText
+      return Response.json({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text }] } })
+    }, () => now)
+
+    // Baseline poll has no changes array.
+    const snap1 = await client.backgroundSnapshot()
+    assert.ok(snap1)
+    assert.equal('changes' in snap1, false)
+    assert.doesNotMatch(bridgesMod.renderExternalContextSummary(snap1), /近期状态变化/)
+
+    // Only sync timestamps / sync-age changed -> no meaningful change emitted.
+    now += 400_000
+    homeText = '11:07同步 | 客厅23℃/45% | 客厅此刻0人 | 亮灯:无 | 电视待机'
+    phoneText = '手机在线，电量 82%，9分钟前同步\n数据时间：2026-12-28 11:07:00'
+    const snap2 = await client.backgroundSnapshot()
+    assert.equal('changes' in snap2, false)
+
+    // Meaningful transitions -> emits concise change highlights without timestamp noise.
+    now += 400_000
+    homeText = '11:14同步 | 客厅23℃/45% | 客厅此刻1人 | 亮灯:客厅台灯(60%) | 电视待机'
+    phoneText = '手机在线，电量 75%，1分钟前同步\n数据时间：2026-12-28 11:14:00'
+    const snap3 = await client.backgroundSnapshot()
+    assert.ok(Array.isArray(snap3.changes))
+    assert.equal(snap3.changes.length, 2)
+    assert.match(snap3.changes[0], /家里状态更新：客厅此刻1人 \| 亮灯:客厅台灯\(60%\)/)
+    assert.doesNotMatch(snap3.changes[0], /11:14同步/)
+    assert.match(snap3.changes[1], /手机状态更新：手机在线，电量 75%/)
+    assert.doesNotMatch(snap3.changes[1], /1分钟前同步|数据时间/)
+    assert.ok(snap3.changes.every(c => c.length <= 140))
+
+    // Summary renderer includes recent changes cleanly for draft backgroundSummary().
+    const rendered = bridgesMod.renderExternalContextSummary(snap3)
+    assert.match(rendered, /【近期状态变化】/)
+    assert.match(rendered, /客厅台灯\(60%\)/)
+
+    // Cached read within TTL retains the latest changes; next unchanged poll clears them.
+    const cached = await client.backgroundSnapshot()
+    assert.deepEqual(cached.changes, snap3.changes)
+
+    now += 400_000
+    homeText = '11:21同步 | 客厅23℃/45% | 客厅此刻1人 | 亮灯:客厅台灯(60%) | 电视待机'
+    phoneText = '手机在线，电量 75%，8分钟前同步\n数据时间：2026-12-28 11:21:00'
+    const snap4 = await client.backgroundSnapshot()
+    assert.equal('changes' in snap4, false)
+
+    // Stale fallback on failure never emits phantom changes.
+    now += 400_000
+    failNow = true
+    const stale = await client.backgroundSnapshot()
+    assert.ok(stale)
+    assert.equal('changes' in stale, false)
+  })
+
+  it('ignores JSON-quoted volatile timestamps/age keys and preserves per-item baselines across partial poll failures', async () => {
+    let now = 50_000_000
+    let sleepPayload = JSON.stringify({
+      date: '2026-12-28',
+      total_min: 420,
+      updated_at: '2026-12-28T11:00:00Z',
+      fetched_at: '2026-12-28T11:00:01Z',
+      age_s: 12,
+      meta: { as_of: '2026-12-28T11:00:00Z', checked_at: '11:00', score: 85 },
+    })
+    let hrPayload = JSON.stringify({
+      bpm: 68,
+      synced_at: '2026-12-28T11:00:00Z',
+      timestamp: 1798426800,
+      age_sec: 5,
+    })
+    let failHr = false
+    const configs = bridgesMod.normalizeBridges([{
+      id: 'watch-health',
+      url: 'https://watch-json.invalid/mcp',
+      enabled: true,
+      background: {
+        enabled: true,
+        ttlSeconds: 300,
+        calls: [
+          { label: '睡眠', tool: 'get_sleep' },
+          { label: '心率', tool: 'get_hr' },
+        ],
+      },
+    }])
+    const client = new bridgesMod.StreamableMcpClient(() => configs, () => {}, async (_, init) => {
+      const { id, method, params } = JSON.parse(init.body)
+      if (method === 'initialize') return Response.json({ jsonrpc: '2.0', id, result: {} })
+      if (method === 'notifications/initialized') return new Response(null, { status: 202 })
+      if (params.name === 'get_hr') {
+        if (failHr) return Response.json({ jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: 'transient' }] } })
+        return Response.json({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: hrPayload }] } })
+      }
+      return Response.json({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: sleepPayload }] } })
+    }, () => now)
+
+    // Truncated JSON regex fallback also ignores quoted volatile keys.
+    assert.equal(
+      bridgesMod.normalizeExternalTextForDiff('{"battery":82,"updated_at":"2026-12-28T11:00:00Z","age_s":10,"as_of":"11:00","note":"long…'),
+      bridgesMod.normalizeExternalTextForDiff('{"battery":82,"updated_at":"2026-12-28T11:09:00Z","age_s":55,"as_of":"11:09","note":"long…'),
+    )
+
+    // Poll 1: baseline established for both items.
+    const snap1 = await client.backgroundSnapshot()
+    assert.equal(snap1.items.length, 2)
+    assert.equal('changes' in snap1, false)
+
+    // Poll 2: only volatile JSON timestamps & age fields tick -> zero false changes.
+    now += 400_000
+    sleepPayload = JSON.stringify({
+      meta: { score: 85, checked_at: '11:07', as_of: '2026-12-28T11:07:00Z' },
+      age_s: 44,
+      fetched_at: '2026-12-28T11:07:02Z',
+      updated_at: '2026-12-28T11:07:00Z',
+      total_min: 420,
+      date: '2026-12-28',
+    })
+    hrPayload = JSON.stringify({
+      bpm: 68,
+      synced_at: '2026-12-28T11:07:00Z',
+      timestamp: 1798427220,
+      age_sec: 19,
+    })
+    const snap2 = await client.backgroundSnapshot()
+    assert.equal(snap2.items.length, 2)
+    assert.equal('changes' in snap2, false)
+
+    // Poll 3: partial failure — get_hr fails while get_sleep succeeds unchanged.
+    now += 400_000
+    failHr = true
+    const snap3 = await client.backgroundSnapshot()
+    assert.deepEqual(snap3.items.map(i => i.label), ['睡眠'])
+    assert.equal('changes' in snap3, false)
+
+    // Poll 4: get_hr recovers with unchanged bpm (only newer synced_at/timestamp) -> MUST NOT report a false new change!
+    now += 400_000
+    failHr = false
+    hrPayload = JSON.stringify({
+      bpm: 68,
+      synced_at: '2026-12-28T11:20:00Z',
+      timestamp: 1798428000,
+      age_sec: 3,
+    })
+    const snap4 = await client.backgroundSnapshot()
+    assert.deepEqual(snap4.items.map(i => i.label), ['睡眠', '心率'])
+    assert.equal('changes' in snap4, false)
+
+    // Poll 5: get_hr genuinely changes bpm -> concise diff highlights only bpm=96 without timestamp keys.
+    now += 400_000
+    hrPayload = JSON.stringify({
+      bpm: 96,
+      synced_at: '2026-12-28T11:27:00Z',
+      timestamp: 1798428420,
+      age_sec: 2,
+    })
+    const snap5 = await client.backgroundSnapshot()
+    assert.ok(Array.isArray(snap5.changes))
+    assert.equal(snap5.changes.length, 1)
+    assert.equal(snap5.changes[0], '心率更新：bpm=96')
+  })
+
+  it('enforces strict read-only gate for listReadOnlyBridges and callReadOnlyTool (hiding non-background bridges and blocking mutations/injections)', async () => {
+    const called = []
+    const configs = bridgesMod.normalizeBridges([
+      {
+        id: 'home',
+        url: 'https://home.invalid/mcp',
+        enabled: true,
+        background: { enabled: true, ttlSeconds: 300, calls: [{ label: '家里状态', tool: 'api', args: { endpoint: 'brief' } }] },
+      },
+      {
+        id: 'phone-status',
+        url: 'https://phone.invalid/mcp',
+        enabled: true,
+        background: { enabled: true, ttlSeconds: 300, calls: [{ label: '手机状态', tool: 'phone_status' }] },
+      },
+      {
+        id: 'phone-control',
+        url: 'https://control.invalid/mcp',
+        enabled: true,
+      },
+      {
+        id: 'disabled-bg',
+        url: 'https://disabled.invalid/mcp',
+        enabled: true,
+        background: { enabled: false, ttlSeconds: 300, calls: [{ label: '关闭', tool: 'get_status' }] },
+      },
+    ])
+
+    const client = new bridgesMod.StreamableMcpClient(() => configs, () => {}, async (url, init) => {
+      const { id, method, params } = JSON.parse(init.body)
+      called.push({ url: String(url), method, name: params?.name, args: params?.arguments })
+      if (method === 'initialize') return Response.json({ jsonrpc: '2.0', id, result: {} })
+      if (method === 'notifications/initialized') return new Response(null, { status: 202 })
+      if (method === 'tools/list') {
+        if (String(url).includes('home.invalid')) {
+          return Response.json({
+            jsonrpc: '2.0', id,
+            result: {
+              tools: [
+                { name: 'api', description: 'home api set/action/say/brief', inputSchema: { type: 'object', properties: { endpoint: { type: 'string' } } } },
+                { name: 'set_light', description: 'mutate light', inputSchema: { type: 'object', properties: {} } },
+              ],
+            },
+          })
+        }
+        return Response.json({
+          jsonrpc: '2.0', id,
+          result: {
+            tools: [
+              { name: 'phone_status', description: 'status', inputSchema: { type: 'object', properties: {} } },
+              { name: 'phone_usage', description: 'usage', inputSchema: { type: 'object', properties: {} } },
+              { name: 'get_heart_rate', description: 'hr', inputSchema: { type: 'object', properties: {} } },
+              { name: 'toy_set', description: 'control toy', inputSchema: { type: 'object', properties: {} } },
+              { name: 'toy_stop', description: 'stop toy', inputSchema: { type: 'object', properties: {} } },
+              { name: 'login_start', description: 'auth', inputSchema: { type: 'object', properties: {} } },
+              { name: 'send_notification', description: 'notify', inputSchema: { type: 'object', properties: {} } },
+              { name: 'setBrightness', description: 'camelCase set', inputSchema: { type: 'object', properties: {} } },
+            ],
+          },
+        })
+      }
+      return Response.json({
+        jsonrpc: '2.0', id,
+        result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, tool: params.name, args: params.arguments }, null, 2) }] },
+      })
+    })
+
+    // listReadOnlyBridges only touches & exposes background-enabled bridges and filters out mutating tools.
+    const listed = await client.listReadOnlyBridges()
+    assert.deepEqual(listed.map(b => b.id).sort(), ['home', 'phone-status'])
+    assert.equal(called.some(c => c.url.includes('control.invalid') || c.url.includes('disabled.invalid')), false)
+    const homeInfo = listed.find(b => b.id === 'home')
+    assert.deepEqual(homeInfo.tools.map(t => t.name), ['api'])
+    assert.match(homeInfo.tools[0].note, /仅限只读 endpoint/)
+    const phoneInfo = listed.find(b => b.id === 'phone-status')
+    assert.deepEqual(phoneInfo.tools.map(t => t.name).sort(), ['get_heart_rate', 'phone_status', 'phone_usage'])
+
+    // Rejects non-background and disabled-background bridges without touching network.
+    const callsBeforeBlocked = called.filter(c => c.method === 'tools/call').length
+    for (const [bridgeId, toolName, args] of [
+      ['phone-control', 'toy_set', { level: 5 }],
+      ['phone-control', 'phone_status', {}],
+      ['disabled-bg', 'get_status', {}],
+      ['missing-bridge', 'get_status', {}],
+      ['phone-status', 'toy_set', {}],
+      ['phone-status', 'toy_stop', {}],
+      ['phone-status', 'login_start', {}],
+      ['phone-status', 'send_notification', {}],
+      ['phone-status', 'setBrightness', { value: 50 }],
+      ['phone-status', 'api', { endpoint: 'brief' }],
+      ['home', 'set_light', {}],
+      ['home', 'api', { endpoint: 'set/客厅台灯', body: { on: false } }],
+      ['home', 'api', { endpoint: 'set', body: { device: '灯', properties: { on: true } } }],
+      ['home', 'api', { endpoint: 'action/电视', body: { action: 'off' } }],
+      ['home', 'api', { endpoint: 'say', body: { text: 'hello' } }],
+      ['home', 'api', { endpoint: 'tv', body: { action: 'off' } }],
+      ['home', 'api', { endpoint: 'scene/晚安' }],
+      ['home', 'api', { endpoint: 'scene', body: { scene: '晚安' } }],
+      ['home', 'api', { endpoint: 'status/../set/lamp' }],
+      ['home', 'api', { endpoint: 'status/lamp?action=off' }],
+      ['home', 'api', { endpoint: 'brief:set' }],
+      ['home', 'api', { endpoint: 'status/lamp%2f..%2fset' }],
+      ['home', 'api', { endpoint: 'status/set_temp' }],
+      ['home', 'api', { endpoint: 'status/   ' }],
+      ['home', 'api', { endpoint: 'brief', action: 'toggle' }],
+      ['home', 'api', { endpoint: 'brief', args: { x: 1 } }],
+      ['home', 'api', { endpoint: 'brief', params: [1] }],
+      ['home', 'api', { endpoint: 'brief', value: 1 }],
+      ['home', 'api', { endpoint: 'brief', text: 'hi' }],
+      ['home', 'api', { endpoint: 'overview', body: { action: 'off' } }],
+      ['home', 'api', { endpoint: 'overview', body: { text: 'hi' } }],
+      ['home', 'api', { endpoint: 'overview', body: { value: 1 } }],
+      ['home', 'api', { endpoint: 'overview', body: { params: [] } }],
+      ['home', 'api', { endpoint: 'device/客厅空调', body: { on: true } }],
+      ['home', 'api', { endpoint: 'device', body: { device: '../set/lamp' } }],
+      ['home', 'api', { endpoint: 'device' }],
+    ]) {
+      const blocked = await client.callReadOnlyTool(bridgeId, toolName, args)
+      assert.equal(blocked.ok, false, `expected blocked for ${bridgeId}/${toolName} ${JSON.stringify(args)}`)
+    }
+    assert.equal(called.filter(c => c.method === 'tools/call').length, callsBeforeBlocked, 'blocked calls must never hit remote MCP server')
+
+    // Allows legitimate read-only tool calls and home read-only api endpoints.
+    for (const [bridgeId, toolName, args] of [
+      ['phone-status', 'phone_usage', { days: 1 }],
+      ['phone-status', 'get_heart_rate', { start_date: '2026-12-27', end_date: '2026-12-28' }],
+      ['home', 'api', { endpoint: 'brief' }],
+      ['home', 'api', { endpoint: 'overview', body: { force: false } }],
+      ['home', 'api', { endpoint: 'presence', body: { hours: 12 } }],
+      ['home', 'api', { endpoint: 'devices', body: { room: '客厅', online_only: true } }],
+      ['home', 'api', { endpoint: 'device/客厅空调' }],
+      ['home', 'api', { endpoint: 'device', body: { device: '客厅空调' } }],
+      ['home', 'api', { endpoint: 'status/bedroom_lamp' }],
+      ['home', 'api', { endpoint: 'scenes' }],
+      ['home', 'api', { endpoint: 'history', body: { from: '2026-12-27T00:00:00Z' } }],
+    ]) {
+      const res = await client.callReadOnlyTool(bridgeId, toolName, args)
+      assert.equal(res.ok, true, `expected allowed for ${bridgeId}/${toolName} ${JSON.stringify(args)}`)
+      assert.ok(res.text.includes(toolName))
+    }
+  })
 })

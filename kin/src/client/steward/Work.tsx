@@ -4,15 +4,20 @@
  * for work a team does, who is on the team and its task board. Nothing shows while there is nothing to show.
  */
 import { useLayoutEffect, useRef, useState } from 'react'
-import { api, invalidateApi, useApi, useSensitiveRefs, type OrchestratorStatusData, type WorkSummary, type WorkRoomResponse } from '../api.js'
-import { ago, clock, day, formatSize, workFileName, workFileUrl, workFolder, MEMBERS, STATES, TASKS, VERDICTS, approvals, seatOf, tellAttempt, type TellAttempt, type WorkItem } from './work-helpers.js'
+import { api, invalidateApi, useApi, useNowTick, useSensitiveRefs, type OrchestratorStatusData, type WorkSummary, type WorkRoomResponse } from '../api.js'
+import {
+  activeWorkersOf, ago, clock, day, formatElapsed, formatSize, formatWorkProgress, isSpecialistDispatchProgress,
+  workFileName, workFileUrl, workFolder, MEMBERS, STATES, TASKS, VERDICTS, approvals, seatOf, tellAttempt,
+  type TellAttempt, type WorkItem,
+} from './work-helpers.js'
 import { SpecialistLogo, specialistLabel } from './brand-icons.js'
 export * from './work-helpers.js'
 
 const mention = /^@([\w-][\w.-]*)(?:\s+|$)/
 
 export function Work() {
-  const { data, reload } = useApi<WorkSummary>('api/kin/work', 10_000)
+  const { data, reload } = useApi<WorkSummary>('api/kin/work', d =>
+    d?.work?.some(i => i.state === 'running') ? 2_000 : 10_000)
   const [stopping, setStopping] = useState<string>()
   const [answering, setAnswering] = useState<string>()
   const [telling, setTelling] = useState<Record<string, boolean>>({})
@@ -22,9 +27,12 @@ export function Work() {
   const tellReqRef = useRef<Record<string, TellAttempt>>({})
   const [error, setError] = useState<string>()
   const items = data?.work ?? []
+  const hasRunning = items.some(item => item.state === 'running')
+  const now = useNowTick(hasRunning)
   const [roomOpen, setRoomOpen] = useState<Record<string, boolean>>({})
   const { resolve } = useSensitiveRefs(items.flatMap(item => [
-    item.labelRef, item.label, ...(item.blind ? [] : [item.resultRef, item.result, item.progress]),
+    item.labelRef, item.label, ...(item.blind ? [] : [item.resultRef, item.result, item.progress,
+      ...activeWorkersOf(item).flatMap(w => [w.stepText, w.waitText])]),
     item.pendingApproval?.question, item.pendingApproval?.detail, item.pendingApproval?.fullDetail,
   ]))
   const choosing = items.some(item => item.swarm && !item.blind && tellOpen[item.id])
@@ -105,7 +113,12 @@ export function Work() {
         {items.map((item) => {
           const where = workFolder(item)
           const label = resolve(item.labelRef ?? item.label)
-          const note = item.blind ? '盲评中 · 已完成 ' + item.blind.completed + '/' + item.blind.total : item.state === 'running' ? item.progress : item.resultRef ?? item.result
+          const workers = activeWorkersOf(item)
+          const rawNote = item.blind ? '盲评中 · 已完成 ' + item.blind.completed + '/' + item.blind.total : item.state === 'running' ? item.progress : item.resultRef ?? item.result
+          const note = item.state === 'running' && !item.blind
+            ? (workers.length && isSpecialistDispatchProgress(rawNote) ? undefined : formatWorkProgress(rawNote ? resolve(rawNote) : undefined) || undefined)
+            : rawNote ? resolve(rawNote) : undefined
+          const runningElapsed = item.state === 'running' ? formatElapsed(item.still?.since ?? item.started, now) : ''
           const draft = tellDraft[item.id] ?? ''
           const changeDraft = (value: string) => {
             delete tellReqRef.current[item.id]
@@ -119,7 +132,10 @@ export function Work() {
             <li key={item.id} className="kin-work" data-state={item.state}>
               <div className="kin-work-main">
                 <p className="kin-work-what">
-                  <span className="kin-tag">{STATES[item.state]}</span>
+                  <span className="kin-tag">
+                    {item.state === 'running' && <span className="kin-live-dot" aria-hidden="true" />}
+                    {STATES[item.state]}
+                  </span>
                   {item.swarm ? <>
                     <span className="kin-tag kin-swarm-tag">蜂群 · g{item.generation ?? 1}</span>
                     {item.gateVerdict ? <span className="kin-tag kin-gate" data-verdict={item.gateVerdict}>
@@ -129,9 +145,30 @@ export function Work() {
                   {label}
                 </p>
                 <p className="kin-work-where" title={isTemp ? undefined : item.folder}>
-                  {where} · {item.state === 'running' ? `${ago(item.started)}开始` : ago(item.ended)}
+                  {where} · {item.state === 'running' ? (runningElapsed ? `已进行 ${runningElapsed}` : `${ago(item.started)}开始`) : ago(item.ended)}
                 </p>
-                {note ? <p className="kin-work-note">{resolve(note)}</p> : null}
+                {item.state === 'running' && !item.blind && (workers.length > 0 || item.swarm) ? (
+                  <div className="kin-work-live" role="status">
+                    {workers.length > 0 ? workers.map(w => {
+                      const runElapsed = formatElapsed(w.startedAt, now)
+                      const detail = w.stepText ? resolve(w.stepText) : w.waitText ? resolve(w.waitText) : w.roleLabel
+                      return <span key={w.runId} className="kin-work-live-pill" data-state={w.state}>
+                        <span className="kin-live-dot" aria-hidden="true" />
+                        <SpecialistLogo id={w.specialistId} size={15} />
+                        <strong>{specialistLabel(w.specialistId)}</strong>
+                        <span>{w.phaseLabel} · {detail}</span>
+                        {runElapsed ? <time>{runElapsed}</time> : null}
+                      </span>
+                    }) : (
+                      <span className="kin-work-live-pill" data-state="running">
+                        <span className="kin-live-dot" aria-hidden="true" />
+                        <strong>Kin · 总指挥</strong>
+                        <span>{note || '正在统筹处理'}</span>
+                      </span>
+                    )}
+                  </div>
+                ) : null}
+                {note && !(item.state === 'running' && !item.blind && item.swarm && !workers.length) ? <p className="kin-work-note">{note}</p> : null}
                 {approval ? (
                   <div className="kin-work-approval" role="alert">
                     <p className="kin-work-approval-q"><strong>需要你点头：</strong>{resolve(approval.question)}</p>
@@ -219,14 +256,17 @@ export function Work() {
 }
 
 function Room({ item }: { item: WorkItem }) {
-  const { data, error, reload } = useApi<WorkRoomResponse>(`api/kin/work/room?id=${encodeURIComponent(item.id)}`, 4_000)
+  const running = item.state === 'running'
+  const { data, error, reload } = useApi<WorkRoomResponse>(`api/kin/work/room?id=${encodeURIComponent(item.id)}`, running ? 2_000 : 12_000)
   const messages = !error && data?.workId === item.id && data.generation === (item.generation ?? 1) ? data.messages : []
-  const { resolve } = useSensitiveRefs(messages.map(event => event.message))
+  const workers = activeWorkersOf(item)
+  const now = useNowTick(running)
+  const { resolve } = useSensitiveRefs([...messages.map(event => event.message), ...workers.flatMap(w => [w.stepText, w.waitText])])
   const list = useRef<HTMLDivElement>(null)
   const pinned = useRef(true)
   useLayoutEffect(() => {
     if (list.current && pinned.current) list.current.scrollTop = list.current.scrollHeight
-  }, [messages.length, resolve])
+  }, [messages.length, workers.length, resolve])
   return (
     <div ref={list} className="kin-room" role="region" aria-label="任务群" tabIndex={0}
       onScroll={e => {
@@ -234,7 +274,7 @@ function Room({ item }: { item: WorkItem }) {
         pinned.current = scrollHeight - scrollTop - clientHeight < 12
       }}>
       {error ? <p className="kin-error">{error} <button type="button" className="kin-link" onClick={() => void reload()}>重试</button></p>
-        : !messages.length ? <p className="kin-dim">{data ? '还没有群消息' : '正在读取任务群…'}</p> : null}
+        : !messages.length && !running ? <p className="kin-dim">{data ? '还没有群消息' : '正在读取任务群…'}</p> : null}
       {messages.map(event => (
         <article key={event.seq} className="kin-room-message">
           <header>
@@ -247,6 +287,14 @@ function Room({ item }: { item: WorkItem }) {
           <p>{resolve(event.message)}</p>
         </article>
       ))}
+      {running && !item.blind ? (
+        <div className="kin-room-live" role="status">
+          <span className="kin-live-dot" aria-hidden="true" />
+          <span>{workers.length
+            ? workers.map(w => `${specialistLabel(w.specialistId)} · ${w.stepText ? resolve(w.stepText) : w.roleLabel}${w.startedAt ? ` (${formatElapsed(w.startedAt, now)})` : ''}`).join('；')
+            : `Kin · 总指挥正在推进（${formatElapsed(item.still?.since ?? item.started, now)}）`}</span>
+        </div>
+      ) : null}
     </div>
   )
 }

@@ -32,7 +32,7 @@ export type {
   ClaudeSummarizeDocumentHook,
   ClaudeSummarizeDocumentRequest,
 }
-import type { AttachResult, DeliveryEvent, OwnerQuestion, PrivateDispatch, QuotaResponse, SeatState, SpecialistQuota } from './swarm-contracts.js'
+import type { AttachResult, DeliveryEvent, OwnerQuestion, PrivateDispatch, QuotaResponse, RunState, SeatState, SpecialistQuota } from './swarm-contracts.js'
 import { createQuotaTracker, formatQuotaForKin, parseAgyUsageJson, quotaBandKey, type QuotaProbes } from './quota.js'
 import { approvalMode } from './orchestrator-config.js'
 import { writeCommitBackups, cleanupCommitBackups, directJournal } from './worktree.js'
@@ -160,6 +160,9 @@ export interface ActiveSpecialistRun {
   role: 'work' | 'polish' | 'audit'
   auditMode?: AuditMode
   startedAt: string
+  state?: RunState
+  lastActivityAt?: string
+  progress?: { text: string; count: number; at: number }
 }
 export interface HumanTarget { id: string; role: string; snapshot: ExecutionSnapshot }
 export interface GateTarget extends HumanTarget { role: '润色写入' | '只读终审' }
@@ -601,6 +604,78 @@ export function specialistMention(text: string, profiles: readonly SpecialistPro
 }
 
 const AUTH_FAILURE_RE = /\blogin(?:\s+required)?\b|oauth\s+access\s+token\s+has\s+expired|failed\s+to\s+authenticate|re-?authenticate|unauthorized|\b401\b/i
+
+function mapSpecialistToolActivity(toolName: string): string | undefined {
+  const name = toolName.trim()
+  if (!name) return undefined
+  if (/^(?:mcp__kin_swarm__)?(?:report_step|ask_kin|peer_ask)$/.test(name)) return undefined
+  if (/^(?:mcp__kin_swarm__)?read_output$/.test(name)) return '查阅任务群答复'
+  const lower = name.toLowerCase()
+  if (/^(?:read|read_file|view_file|notebookread|read_image)$/.test(lower)) return '读取文件'
+  if (/^(?:edit|multiedit|write|edit_file|write_file|notebookedit|replace_file_content|multi_replace_file_content)$/.test(lower)) return '编辑文件'
+  if (/^(?:bash|run_command|command_execution|shell)$/.test(lower)) return '运行命令'
+  if (/^(?:grep|glob|ls|search_files|grep_search|find_by_name|list_dir|list_directory|work_search_files)$/.test(lower)) return '检索代码与文件'
+  if (/^(?:websearch|webfetch|web_search|web_fetch|search_web|read_url_content)$/.test(lower)) return '联网查阅资料'
+  if (/^(?:todowrite|todo_write|todo)$/.test(lower)) return '规划执行步骤'
+  if (/^(?:task|agent|subagent)$/.test(lower)) return '协作子任务'
+  return '调用工具'
+}
+
+/** Extract a concise, privacy-safe live step label from a streaming specialist CLI JSON event. */
+export function extractCliActivity(backend: Backend, event: Record<string, unknown>): string | undefined {
+  if (backend === 'claude-cli') {
+    if (event.type === 'system') {
+      if (event.subtype === 'init') return '已启动会话'
+      if (event.subtype === 'api_retry') return '网络波动，自动重试中'
+      return undefined
+    }
+    if (event.type === 'content_block_start') {
+      const cb = event.content_block as { type?: unknown; name?: unknown } | undefined
+      if (cb?.type === 'tool_use' && typeof cb.name === 'string') return mapSpecialistToolActivity(cb.name)
+      if (cb?.type === 'thinking') return '深度思考中'
+      return undefined
+    }
+    if (event.type === 'assistant') {
+      const msg = event.message as { content?: unknown } | undefined
+      if (!Array.isArray(msg?.content)) return undefined
+      for (let i = msg.content.length - 1; i >= 0; i--) {
+        const block = msg.content[i] as { type?: unknown; name?: unknown; text?: unknown } | undefined
+        if (!block || typeof block !== 'object') continue
+        if (block.type === 'tool_use' && typeof block.name === 'string') return mapSpecialistToolActivity(block.name)
+        if (block.type === 'thinking') return '深度思考中'
+        if (block.type === 'text' && typeof block.text === 'string' && block.text.trim()) return '正在整理回复'
+      }
+    }
+    return undefined
+  }
+  if (backend === 'codex-cli') {
+    if (event.type === 'thread.started' || event.type === 'turn.started') return '开始分析任务'
+    if (event.type === 'item.started' || event.type === 'item.updated' || event.type === 'item.completed') {
+      const item = event.item as { type?: unknown; tool?: unknown } | undefined
+      if (item?.type === 'command_execution') return '运行命令检查'
+      if (item?.type === 'file_change') return '修改工作区文件'
+      if (item?.type === 'mcp_tool_call') return typeof item.tool === 'string' ? mapSpecialistToolActivity(item.tool) : '调用工具'
+      if (item?.type === 'web_search') return '联网检索资料'
+      if (item?.type === 'reasoning') return '深度推理中'
+      if (item?.type === 'agent_message') return '整理输出回复'
+    }
+    return undefined
+  }
+  if (backend === 'agy-cli') {
+    if (event.event === 'init') return '已启动会话'
+    if (event.event === 'tool' && typeof event.name === 'string') return mapSpecialistToolActivity(event.name)
+    if (event.event === 'step_update') {
+      const step = event.step_update as { step_type?: unknown; tool_info?: { name?: unknown } } | undefined
+      if (step?.step_type === 'tool') {
+        return typeof step.tool_info?.name === 'string' ? mapSpecialistToolActivity(step.tool_info.name) : '调用工具'
+      }
+      if (step?.step_type === 'thinking' || step?.step_type === 'thought') return '深度思考中'
+      if (step?.step_type === 'agent_response') return '正在整理回复'
+    }
+    return undefined
+  }
+  return undefined
+}
 
 // Read terminal diagnostics, never tool output or ordinary assistant prose from an earlier step.
 function cliFailure(r: ProcessResult) {
@@ -1071,6 +1146,35 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
     return outputs.readRunOutput({ scope: { workId, generation }, runId, offset })
   }
   const activeRuns = new Map<string, Map<string, ActiveSpecialistRun>>()
+  const setActiveRun = (workId: string, entry: ActiveSpecialistRun) => {
+    let runs = activeRuns.get(workId)
+    if (!runs) { runs = new Map(); activeRuns.set(workId, runs) }
+    runs.set(entry.runId, entry)
+    return entry
+  }
+  const removeActiveRun = (workId: string, rid: string) => {
+    const runs = activeRuns.get(workId)
+    if (runs?.delete(rid) && !runs.size) activeRuns.delete(workId)
+  }
+  const updateActiveRun = (entry: ActiveSpecialistRun | undefined, run: Running | undefined, patch: { state?: RunState; text?: string; clearProgress?: boolean }) => {
+    const now = Date.now()
+    const iso = new Date(now).toISOString()
+    if (entry) {
+      if (patch.state) entry.state = patch.state
+      entry.lastActivityAt = iso
+      if (patch.clearProgress) delete entry.progress
+      else if (patch.text) {
+        if (entry.progress?.text === patch.text) { entry.progress.count++; entry.progress.at = now }
+        else entry.progress = { text: patch.text, count: 1, at: now }
+      }
+    }
+    if (run && (!entry || run.key.runId === entry.runId)) {
+      if (patch.state) run.setDisplayState(patch.state)
+      if (patch.clearProgress) run.clearNote()
+      else if (patch.text) run.note(patch.text)
+      else if (!patch.state) run.touch()
+    }
+  }
   const claudeRunIds = new Map<string, Set<string>>()
   const recordClaudeRun = (workId: string, rid: string) => {
     let ids = claudeRunIds.get(workId)
@@ -1729,7 +1833,8 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
       const backend = erasable ? 'kin-ephemeral' : profile.backend
       if (args.useWorktree && backend === 'kin-ephemeral') return { ...result, stderr: 'worktree-unavailable' }
       const rid = tried.size ? runId() : result.runId
-      run?.attempt(rid, id, backend, chain)
+      const role: ActiveSpecialistRun['role'] = audit ? 'audit' : args.purpose === 'polish' ? 'polish' : 'work'
+      run?.attempt(rid, id, backend, chain, { role, auditMode: args.auditMode })
       const ids = args.dependencyIds ?? []
       b.recordSources?.(rid, ids)
       tried.add(id)
@@ -1746,6 +1851,12 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
         ? confirmedClaudePreviews.get(args.claudePreviewToken)
         : undefined
       if (id === first && args.claudePreviewToken) confirmedClaudePreviews.delete(args.claudePreviewToken)
+      const nowIso = new Date().toISOString()
+      const activeRun = setActiveRun(workId, {
+        runId: rid, specialistId: id, generation, startedAt: nowIso, lastActivityAt: nowIso,
+        role, ...(args.auditMode ? { auditMode: args.auditMode } : {}), state: 'preflight',
+      })
+      try {
       try {
         current(b)
         signal.throwIfAborted()
@@ -1766,6 +1877,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
           return { ...result, health: 'permission-denied', stderr: 'human-approval-required' }
         }
         if (!approved && mode === 'kin-approve') {
+          updateActiveRun(activeRun, run, { state: 'preflight', text: '安全审批评估中' })
           const policy = cfg.kinApprovalPolicy
           const policyVersion = policyRev
           const reqInfo: ApprovalReviewRequest = { workId, generation, specialistId: id, backend, model: profile.model,
@@ -1792,6 +1904,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
             if (!b.waitForHuman || erasable || sensitive(b.boundary)) {
               return { ...result, health: 'permission-denied', stderr: 'kin-approval-escalated: ' + decision.reason }
             }
+            updateActiveRun(activeRun, run, { state: 'parked', text: '等待人工确认' })
             const target: HumanTarget = { id, role: write ? '写入' : '只读', snapshot: expected }
             const ok = await b.waitForHuman([target], {
               name: relay ? 'work_room_relay' : 'work_call_specialist',
@@ -1802,6 +1915,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
             beforeStart()
             if (policy !== 'off' && policyRev !== policyVersion) throw Error('config-changed')
             if (!ok) return { ...result, health: 'permission-denied', stderr: 'human-approval-denied' }
+            updateActiveRun(activeRun, run, { state: 'preflight', clearProgress: true })
           } else if (outcome !== 'allow') {
             return { ...result, health: 'permission-denied', stderr: 'kin-approval-denied: ' + decision.reason }
           }
@@ -1810,6 +1924,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
           if (confirmedPreview) {
             resolvedPrompt = confirmedPreview.sanitizedPrompt
           } else if (!audit && args.purpose !== 'polish') {
+            updateActiveRun(activeRun, run, { state: 'preflight', text: '内容脱敏检查中' })
             const wsRootCanon = canonicalPath(b.boundary.workspaceRoot)
             const unmappedCandidatePaths = (args.candidatePaths ?? []).filter(rawPath => {
               const rel = normalizeWorkspaceRelPath(wsRootCanon, rawPath)
@@ -1841,9 +1956,11 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
       try {
         beforeStart()
         const t = ticket(b, profile, rid, abort, write || profile.approvalMode === 'yolo')
+        updateActiveRun(activeRun, run, { state: 'queued', clearProgress: true })
         run?.queued()
         const release = await slots.acquire(backend, workId, signal, rid)
         held.set(rid, backend)
+        updateActiveRun(activeRun, run, { state: 'starting', clearProgress: true })
         run?.starting()
         let ephemeralShadowDir: string | undefined
         try {
@@ -1851,10 +1968,6 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
           if (args.useWorktree) requireWorktrees(b)
           if (write && args.purpose !== 'polish') b.onGate?.()
           let ticket = relay?.reservation ?? budget.reserve()
-          const runs = activeRuns.get(workId) ?? new Map<string, ActiveSpecialistRun>()
-          activeRuns.set(workId, runs)
-          runs.set(rid, { runId: rid, specialistId: id, generation, startedAt: new Date().toISOString(),
-            role: audit ? 'audit' : args.purpose === 'polish' ? 'polish' : 'work', auditMode: args.auditMode })
           if (backend === 'kin-ephemeral') {
             if (write || args.purpose === 'polish') recordWrite(workId, generation, id)
             const verifyEphemeralWorkspace = () => {
@@ -1862,6 +1975,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
               b.verifyWorkspace?.()
             }
             const sourceIds = [...new Set([...(b.workSources?.() ?? b.sourceIds()), ...ids])]
+            updateActiveRun(activeRun, run, { state: 'running', clearProgress: true })
             run?.running()
             t.started()
             const r = await ephemeral.run({ runId: rid, workId, signal, boundary: { ...b.boundary, requireErasableStorage: true },
@@ -1881,6 +1995,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
             result.worktreeRunId = prior.worktreeRunId
           } else if (args.useWorktree) {
             if (!boundary.writableRoots.some(r => canonicalPath(r) === canonicalPath(boundary.workspaceRoot))) throw Error('unsupported')
+            updateActiveRun(activeRun, run, { text: '准备独立工作区' })
             const order = args.slotOrder ?? (slotOrders.get(workId) ?? 0) + 1
             slotOrders.set(workId, Math.max(order, slotOrders.get(workId) ?? 0))
             const wt = await worktrees.create({ workId, generation, role: 'slot', kind: 'kin_delegate', folder: boundary.workspaceRoot,
@@ -1905,6 +2020,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
             if (confirmedPreview) {
               syncedWs = confirmedPreview.syncedWs
             } else {
+              updateActiveRun(activeRun, run, { text: '准备脱敏工作区' })
               syncedWs = await syncClaudeWorkspaceDir({
                 sourceWorkspaceRoot: realWorkspaceRoot,
                 workId,
@@ -2078,6 +2194,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
             if (run && run.key.runId !== rid) return
             if (args.continueFrom && prior) prior.consumed = true
             t.started()
+            updateActiveRun(activeRun, run, { state: 'running', clearProgress: true })
             run?.running()
           }
           const announce = () => {
@@ -2102,10 +2219,17 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
           let req: SpecialistRequest = { ...limits, workId, generation, runId: rid,
             approvedMode: profile.approvalMode, onHealth: h => {
               // External CLIs acquire their own workspace lock before reporting 'starting'.
-              if (h === 'starting') announce()
+              if (h === 'starting') {
+                updateActiveRun(activeRun, run, { state: 'starting' })
+                announce()
+              }
               if (h === 'running') started()
             },
-            onCliEvent: event => quota.observe(profile, event),
+            onCliEvent: event => {
+              quota.observe(profile, event)
+              const step = extractCliActivity(backend, event)
+              updateActiveRun(activeRun, run, step ? { text: step } : {})
+            },
             onLockControl: run && (lock => { if (run.key.runId === rid) run.onLockControl(lock) }),
             onParkControl: run && (clock => { if (run.key.runId === rid) run.onParkControl(clock) }),
             ...(run && cfg.specialistMcp && { prepareLaunch: collaboration(b, run, rid, id, backend, signal) }), boundary: write ? boundary : { ...boundary, writableRoots: [] },
@@ -2166,6 +2290,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
             if (rawClaudeResponse) {
               claudeReviewer.recordSanitizedOutput(workId, rid, rawClaudeResponse)
               if (claudeReviewer.hasReversibleMappings(workId)) {
+                updateActiveRun(activeRun, run, { state: 'ending', text: '回改并整理回复' })
                 const restoredResp = await claudeReviewer.restore({
                   scopeId: workId,
                   text: rawClaudeResponse,
@@ -2345,8 +2470,6 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
           collaborations.get(rid)?.revoke()
           run?.ending()
           held.delete(rid)
-          const runs = activeRuns.get(workId)
-          if (runs?.delete(rid) && !runs.size) activeRuns.delete(workId)
           release()
         }
       } catch (error) {
@@ -2354,6 +2477,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
         const errMsg = message(error)
         result.stderr = errMsg === 'workspace-changed' ? errMsg : erasable ? result.health : errMsg
       } finally { tickets.delete(rid) }
+      } finally { removeActiveRun(workId, rid) }
       if (announced && result.health !== 'completed' && result.health !== 'work-stopped' &&
           result.stderr !== 'generation-changed' && !erasable && !sensitive(b.boundary)) {
         const statusId = runId()
@@ -2882,6 +3006,14 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
           }
 
           if (!claudePreviewToken) {
+            const previewRunId = 'preview_' + randomUUID()
+            const previewStartedAt = new Date().toISOString()
+            const previewActiveRun = setActiveRun(raw.workId, {
+              runId: previewRunId, specialistId, generation: raw.generation, role: 'work',
+              startedAt: previewStartedAt, lastActivityAt: previewStartedAt, state: 'preflight',
+              progress: { text: '发往 Claude 前脱敏预检中', count: 1, at: Date.now() },
+            })
+            try {
             const effectiveRawPrompt = args.continueFrom && prior
               ? 'Original task\n' + (prior.sanitizedPrompt ?? prior.args.prompt) + '\nProgress and open issues\n' + (prior.sanitizedResponse ?? prior.response) + '\nExecute only the following follow-up instruction\n' + prompt
               : prompt
@@ -2926,6 +3058,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
             addReplacements(reviewed.replacements)
 
             const previewTaskContext = resolvedRawPrompt.slice(0, 600)
+            updateActiveRun(previewActiveRun, undefined, { text: '同步脱敏影子工作区' })
             let syncedWs: SyncClaudeWorkspaceResult
             try {
               syncedWs = await syncClaudeWorkspaceDir({
@@ -2979,6 +3112,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
 
             let syncedInputs: SyncClaudeInputsResult | undefined
             if (raw.boundary.inputsDir) {
+              updateActiveRun(previewActiveRun, undefined, { text: '整理脱敏参考材料' })
               syncedInputs = await syncClaudeInputsDir({
                 inputsDir: raw.boundary.inputsDir,
                 workId: raw.workId,
@@ -3107,6 +3241,9 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
 
             claudePreviewToken = previewId
             confirmedClaudePreviews.set(claudePreviewToken, previewRecord)
+            } finally {
+              removeActiveRun(raw.workId, previewRunId)
+            }
           }
         }
 
@@ -3551,6 +3688,21 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
       stopQuotaContext,
       context.on('session/event', (session, event) => {
         if (session.isOwnSeq?.(event.seq) === false) return
+        const child = children.get(session.id)
+        if (child) {
+          const entry = activeRuns.get(child.workId)?.get(child.runId)
+          const live = child.generation !== undefined ? liveRuns.find(child.workId, child.generation, child.runId) : undefined
+          if (event.type === 'tool/call') {
+            const step = mapSpecialistToolActivity(event.data.name)
+            updateActiveRun(entry, live, step ? { text: step } : {})
+          } else if (event.type === 'turn/start') {
+            updateActiveRun(entry, live, { text: '思考分析中' })
+          } else if (event.type === 'assistant/message') {
+            updateActiveRun(entry, live, { text: '整理输出回复' })
+          } else {
+            updateActiveRun(entry, live, {})
+          }
+        }
         if (event.type === 'tool/result') {
           const m = event.data.message
           releaseStep(session, m.toolCallId, m.isError ? undefined : m.content.map(c => c.type === 'text' ? c.text : '').join(''))
@@ -3823,7 +3975,35 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
     },
     runTransactionalGate: input => track(input, (input as WorkMasterBinding & GateInput).dependencyIds?.() ?? [],
       signal => gate({ ...input, signal })),
-    activeRunsOf: id => Array.from(activeRuns.get(id)?.values() ?? []),
+    activeRunsOf(id) {
+      const merged = new Map<string, ActiveSpecialistRun>()
+      for (const entry of activeRuns.get(id)?.values() ?? []) {
+        merged.set(entry.runId, { ...entry, ...(entry.progress ? { progress: { ...entry.progress } } : {}) })
+      }
+      const gen = rooms.get(id)?.generation
+      if (gen !== undefined) {
+        for (const r of liveRuns.of(id, gen)) {
+          if (r.state() === 'ended') continue
+          const existing = merged.get(r.key.runId)
+          const next: ActiveSpecialistRun = {
+            ...(existing ?? {
+              runId: r.key.runId,
+              specialistId: r.key.specialistId,
+              generation: r.key.generation,
+              role: r.role,
+              ...(r.auditMode ? { auditMode: r.auditMode } : {}),
+              startedAt: r.startedAt,
+            }),
+            state: r.displayState(),
+            lastActivityAt: new Date(r.lastActivityAt).toISOString(),
+          }
+          if (r.progress) next.progress = { ...r.progress }
+          else delete next.progress
+          merged.set(r.key.runId, next)
+        }
+      }
+      return Array.from(merged.values())
+    },
     clearGeneration, recordWrite,
     eligibleSpecialists: binding => structuredClone(eligibleSpecialists(binding)),
     assertSpecialistAllowed: (binding, id) => structuredClone(assertSpecialistAllowed(binding, id)),

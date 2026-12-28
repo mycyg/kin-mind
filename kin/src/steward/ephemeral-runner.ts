@@ -184,7 +184,10 @@ export class EphemeralSwarmRunner {
             }
             case 'structured_output': {
               const artifacts = args.artifacts
-              if (!creation || !Array.isArray(artifacts) || !artifacts.length || artifacts.length > 24 ||
+              const schemaMax = (creation?.schema as { properties?: { artifacts?: { maxItems?: unknown } } } | undefined)
+                ?.properties?.artifacts?.maxItems
+              const maxArtifacts = typeof schemaMax === 'number' && Number.isInteger(schemaMax) && schemaMax > 0 ? schemaMax : 48
+              if (!creation || !Array.isArray(artifacts) || !artifacts.length || artifacts.length > maxArtifacts ||
                 new Set(artifacts).size !== artifacts.length || call !== calls.at(-1)) throw Error('invalid-artifacts')
               const structured = { ...args, artifacts: artifacts.map((name: string) => {
                 const entry = files.get(name)

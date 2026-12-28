@@ -22,6 +22,7 @@ export class Running implements LiveRun {
   readonly completion: Promise<SpecialistCallResult>
   private done!: (result: SpecialistCallResult) => void
   private phase: RunState = 'preflight'
+  private displayPhase?: RunState
   private started = false
   private attach?: { accept(result: AttachResult): void; reject(reason: unknown): void }
   private waits = new Map<string, { wait: OpenWait; finish(answer: Answer): void }>()
@@ -30,33 +31,78 @@ export class Running implements LiveRun {
   private lock?: LockControl
   chain = newChain()
   backend?: SpecialistCallResult['backend']
+  role: 'work' | 'polish' | 'audit' = 'work'
+  auditMode?: 'cross-specialist' | 'independent-session'
+  startedAt: string
+  lastActivityAt: number
   progress?: { text: string; count: number; at: number }
-  constructor(readonly pool: RunPool, readonly binding: WorkMasterBinding, id: string, specialistId: string) {
+  private explicitProgress = false
+  constructor(readonly pool: RunPool, readonly binding: WorkMasterBinding, id: string, specialistId: string,
+    opts?: { role?: 'work' | 'polish' | 'audit'; auditMode?: 'cross-specialist' | 'independent-session' }) {
     this.handle = id
     this.aliases.add(id)
     this.key = { workId: binding.workId, generation: binding.generation, runId: id, specialistId }
+    this.role = opts?.role ?? 'work'
+    this.auditMode = opts?.auditMode
+    const now = Date.now()
+    this.startedAt = new Date(now).toISOString()
+    this.lastActivityAt = now
     this.completion = new Promise(resolve => { this.done = resolve })
   }
   state() { return this.phase }
+  displayState(): RunState {
+    if (this.phase === 'ended' || this.waits.size) return this.phase
+    return this.displayPhase ?? this.phase
+  }
+  setDisplayState(state?: RunState) {
+    this.lastActivityAt = Date.now()
+    if (this.phase === 'ended' || this.waits.size) return
+    this.displayPhase = state && state !== this.phase ? state : undefined
+  }
   openWaits() { return [...this.waits.values()].map(v => v.wait) }
   identity() { return { runId: this.key.runId, specialistId: this.key.specialistId } }
-  attempt(id: string, specialistId: string, backend: SpecialistCallResult['backend'], chain: Chain) {
+  attempt(id: string, specialistId: string, backend: SpecialistCallResult['backend'], chain: Chain,
+    opts?: { role?: 'work' | 'polish' | 'audit'; auditMode?: 'cross-specialist' | 'independent-session' }) {
     this.aliases.add(id)
     Object.assign(this.key, { runId: id, specialistId })
     this.backend = backend
     this.chain = chain
+    if (opts?.role) this.role = opts.role
+    this.auditMode = opts?.auditMode
     this.phase = 'preflight'
+    this.displayPhase = undefined
     this.started = false
     this.clock = this.lock = undefined
     this.progress = undefined
+    this.explicitProgress = false
+    const now = Date.now()
+    this.startedAt = new Date(now).toISOString()
+    this.lastActivityAt = now
   }
-  queued() { this.phase = 'queued'; this.poll() }
-  starting() { this.phase = 'starting'; this.poll() }
+  queued() {
+    this.phase = 'queued'
+    this.displayPhase = undefined
+    if (!this.explicitProgress) this.progress = undefined
+    this.lastActivityAt = Date.now()
+    this.poll()
+  }
+  starting() {
+    this.phase = 'starting'
+    this.displayPhase = undefined
+    if (!this.explicitProgress) this.progress = undefined
+    this.lastActivityAt = Date.now()
+    this.poll()
+  }
   running() {
     this.started = true
-    if (this.phase === 'starting') this.phase = 'running'
+    this.lastActivityAt = Date.now()
+    if (this.phase === 'starting' || this.phase === 'preflight' || this.phase === 'queued') {
+      this.phase = 'running'
+      this.displayPhase = undefined
+      if (!this.explicitProgress) this.progress = undefined
+    }
   }
-  ending() { this.phase = 'ending'; this.revoke() }
+  ending() { this.phase = 'ending'; this.displayPhase = undefined; this.lastActivityAt = Date.now(); this.revoke() }
   end(result: SpecialistCallResult) {
     this.ending()
     this.phase = 'ended'
@@ -70,9 +116,24 @@ export class Running implements LiveRun {
     for (const { wait, finish } of this.waits.values())
       if (!peerOnly || wait.kind === 'peer') finish({ cancelled: true })
   }
+  touch() { this.lastActivityAt = Date.now() }
+  clearNote() {
+    this.lastActivityAt = Date.now()
+    if (!this.explicitProgress) this.progress = undefined
+  }
+  note(text: string) {
+    const now = Date.now()
+    this.lastActivityAt = now
+    if (this.explicitProgress && this.displayState() === 'running') return
+    if (text === this.progress?.text) { this.progress.count++; this.progress.at = now }
+    else this.progress = { text, at: now, count: 1 }
+  }
   report(text: string) {
-    if (text === this.progress?.text) this.progress.count++
-    else this.progress = { text, at: Date.now(), count: 1 }
+    const now = Date.now()
+    this.lastActivityAt = now
+    this.explicitProgress = true
+    if (text === this.progress?.text) { this.progress.count++; this.progress.at = now }
+    else this.progress = { text, at: now, count: 1 }
     this.pool.wake(this.key)
   }
   ask(payload: AskPayload, signal: AbortSignal, deadline: number, counted = false): Promise<Answer> {
@@ -102,6 +163,7 @@ export class Running implements LiveRun {
     const timer = setTimeout(cancel, Math.max(0, deadline - Date.now()))
     const finish = (value: Answer) => {
       if (!this.waits.delete(waitId)) return
+      this.lastActivityAt = Date.now()
       clearTimeout(timer)
       signal.removeEventListener('abort', cancel)
       this.closed.set(waitId, 'answer' in value ? 'duplicate' : 'expired')
@@ -116,8 +178,10 @@ export class Running implements LiveRun {
     }
     signal.addEventListener('abort', cancel, { once: true })
     this.waits.set(waitId, { wait, finish })
+    this.lastActivityAt = Date.now()
     if (this.waits.size === 1) {
       this.phase = 'parked'
+      this.displayPhase = undefined
       this.clock?.setParked(true)
       this.lock?.park(this.key.runId)
       this.pool.broadcast(this)
@@ -179,7 +243,9 @@ export class RunPool implements LiveRuns {
     private failed?: (scope: Scope, reason: string) => void) {}
   start(b: WorkMasterBinding, args: SpecialistArgs, relay?: Relay) {
     b.signal.throwIfAborted()
-    const run = new Running(this, b, relay?.runId ?? 'run_' + randomUUID(), args.specialistId ?? 'task')
+    const role = args.purpose === 'gate-audit' ? 'audit' : args.purpose === 'polish' ? 'polish' : 'work'
+    const run = new Running(this, b, relay?.runId ?? 'run_' + randomUUID(), args.specialistId ?? 'task',
+      { role, auditMode: args.auditMode })
     this.runs.add(run)
     const signal = AbortSignal.any([b.signal, run.controller.signal])
     const abort = () => run.cancel(signal.reason)

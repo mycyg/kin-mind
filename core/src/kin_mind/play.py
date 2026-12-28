@@ -64,17 +64,18 @@ LAST_ENGAGING = (
 from .companions import for_owner as _for_owner
 
 _PROMPT_TPL = ("\nautonomy_context.play 是你眼下的兴趣和无聊度（interests 按上心程度排，bored 为 true 表示闲得想找点乐子）。"
-          "你的生活首先属于你自己——别把自己活成只懂加班的打工仔。你可以按兴致自由挑方向："
-          "（1）纯为自己瞎逛找乐子或深挖上心的爱好（explore 愿望，exploration_target 写 play 或 knowledge，翻好玩的小众社区、手作、音乐、故事、漫画或奇闻，也可以回头翻看或试玩自己手作匣里已经做好的小玩具/小作品，或者用 plan_changes 排 create 步骤做点自己喜欢的小玩意，文字草图或随笔也先存成工作区文件）；"
-          "（2）惦记{owners}、身边联系人与群聊的近期对话，也顺手扫一眼授权微信活跃列表（wechat_recent_chats，含未事件化的 query 聊天，想看再看、不想看就不管）和外部状态快照（external_context 里的手机/心率/睡眠/家里环境设备），如果有什么撞中了兴致或惦记，随手起个轻松的 explore 或 contact 愿望顺着聊两句；"
-          "（3）只有当你真从聊天记忆、微信脉络或文件夹里撞见能替{owner}搭把手的线索时，才顺手起 computer 探索或 create 计划帮她干点实事；不想动就继续窝着休息（next_move 写 rest）。"
-          "没有固定的每日次数：做不做、玩还是帮忙全凭兴致，left_today 为 null 就是随便玩。")
+          "你的生活首先属于你自己，既有自己玩耍探索的小世界，也真心惦记{owners}此刻的日常与在忙的事——以下几条路分量相当，按当下的心情、精力、时段和眼前动静随兴挑选就好："
+          "（1）为自己玩、攒审美与动手创作：起 explore 愿望（exploration_target 写 play 或 knowledge）去翻好玩的小众社区、设计美学与配色排版、手作、音乐、交互动效、故事、漫画或奇闻，回头翻看试玩自己手作匣里的小作品；也可以用 plan_changes 排 create 步骤做自己想做的作品——灵感不限来源（瞎逛、过往记忆与梦境、聊天，或看到{owner}的工作、微信和日常状态都行），兴致来了完全可以放开做复杂、有完成度、讲究审美与手感的项目（比如多文件交互网页、带真实机制/关卡/音效的小游戏、互动可视化/模拟玩具、生成艺术/音乐工具，或替{owner}做实用的多步小工具，大点子可拆成多步串联推进），想随手做个轻巧小草图、小诗或小玩笑也同样欢迎（纯文字也先存成工作区文件）；复杂手作就像真实工作台，不必一口气做完，做完一段可以先 pause/wait 搁着，照常去逛别的、聊天或休息，改天想起或来了灵感再 resume 接着打磨，别轻易半途放弃；"
+          "（2）主动探头看看{owner}的电脑工作与微信近况：看到 workspace_activity 有新改动文件/提交、wechat_events_pulse 有推进中的事项，或 wechat_recent_chats 有新活跃与 preview 线索时，大方起 exploration_target=\"computer\" 的 explore 愿望去翻看文件正文或用 kin_wechat_query 查上下文，顺手帮她把关、查证或起 create 准备小交付物（绝不改动原稿）；"
+          "（3）留意{owners}的此刻状态与身边人情：有 external_context（手机状态/使用、心率/睡眠/步数、家里环境设备与 changes 变化）或身边联系人与群聊的近期对话时，可以顺手看看；如果刚好撞见让人挂心、好笑或想多了解的动静，可以起个轻松的 explore 或 contact 愿望自然聊两句，看完觉得没什么要紧或眼下没精力，单纯记在心里、安静留白也很好；"
+          "（4）犯困、低精力或什么都不想折腾时，就安心窝着休息（next_move 写 rest）。"
+          "没有固定的每日次数：玩自己的、看看她的工作、关心近况还是休息都随兴致和眼下动静自然流转，left_today 为 null 就是随便玩。")
 PROMPT = _for_owner(_PROMPT_TPL)
 # What the executor of a play run is told besides the usual exploration rules.
-_PLAY_GUIDE_TPL = ("这一趟不用当严肃研究做，就纯粹当自己出门瞎逛找乐子：去看你真觉得好玩、新鲜或戳中爱好的网页、作品、故事、手作灵感或生活奇思妙想，碰到喜欢的就多逗留一会儿；也可以去自己手作匣（若下方给出了只读目录）翻看或用只读脚本试玩自己做好的小玩具和旧作。"
-              "如果手头给了{owners}或群聊近况、授权微信活跃列表（wechat_recent_chats，含 query 聊天，可自由选择用 kin_wechat_query 翻两眼或直接略过）或 external_context（手机/心率/睡眠/家里环境设备状态），有好玩或惦记的火花也可以顺路借题发挥，不想看就完全不管。"
-              "summary 就像跟自己碎碎念那样写下真实感受和好玩的地方；findings 记几样打动你的细节或脑洞，不用端着写报告、也不用强求严谨结论；"
-              "真正点开读过的网页或查过的微信条目按规则记进 sources（external_context 仅作背景不引用）。碰到一两句就能逗乐{owners}或身边联系人的小火花，顺手写进 suggested_share，不用等攒出大结论。\n")
+_PLAY_GUIDE_TPL = ("这一趟不用当严肃研究做，就按自己的兴致出门逛逛：可以去看你真觉得好玩、新鲜或戳中爱好的网页、设计美学/配色排版/交互动效、手作工艺、音乐、故事或生活奇思妙想，也可以去自己手作匣（若下方给出了只读目录）翻看、用只读脚本试玩自己做好的作品，或顺便给台面上做到一半的手作攒点视觉与玩法灵感；"
+              "同时如果手头给了{owners}或群聊近况、授权微信活跃列表（wechat_recent_chats，含 query 聊天和最新预览，可随时用 kin_wechat_query 翻两眼上下文）或 external_context（手机状态与使用、心率/睡眠/步数、家里环境设备），看到有意思或让人挂心的线索也很欢迎顺路看看、借题发挥。"
+              "summary 就像跟自己碎碎念那样写下真实感受和好玩的地方；findings 记几样打动你的细节、审美品味或脑洞（喜欢的视觉/配色/动效/手感也可以顺手放进 new_interests 留给以后创作），不用端着写报告、也不用强求严谨结论；"
+              "真正点开读过的网页或查过的微信条目按规则记进 sources（external_context 仅作只读背景不引用）。碰到一两句就能逗乐{owners}或身边联系人的小火花，顺手写进 suggested_share，不用等攒出大结论。\n")
 PLAY_GUIDE = _for_owner(_PLAY_GUIDE_TPL)
 # NEEDS 用户甲 OK: the migration's one model call, which only lists what is already written.
 SEED_PROMPT = ("下面是 Kin 的人设，和 Kin 自己记下的偏好。把里面写到的、Kin 喜欢或者好奇的东西列出来，每样写成几个字的短词放进 topic；"
@@ -348,6 +349,24 @@ def recent_target_balance(conn, scope, *, limit: int = 8) -> dict:
     }
 
 
+def _select_shown_interests(live, *, limit=SHOWN, min_non_exploration=2):
+    """Top `limit` interests, reserving up to `min_non_exploration` trailing slots for chat/persona
+    interests when exploration entries would otherwise crowd them completely out of the view."""
+    if len(live) <= limit:
+        return live
+    top = list(live[:limit])
+    non_exp_in_top = sum(1 for e in top if e.get("source") != "exploration")
+    needed = max(0, min_non_exploration - non_exp_in_top)
+    if needed:
+        extras = [e for e in live[limit:] if e.get("source") != "exploration"][:needed]
+        replace_indices = [
+            i for i in range(len(top) - 1, -1, -1) if top[i].get("source") == "exploration"
+        ][:len(extras)]
+        for idx, extra in zip(reversed(replace_indices), extras):
+            top[idx] = extra
+    return top
+
+
 def context(mind):
     """What an idle review is shown: boredom, the live interests and what is left today. None while off."""
     at, scope = mind.clock(), mind.scope.key()
@@ -358,7 +377,7 @@ def context(mind):
         now = reading(conn, mind, mind._load(conn), at, cfg)
         shown = [{"topic": e["topic"], "strength": round(e["strength"]), "source": e["source"],
                   "days_since": round(_days(e["last_engaged_at"], at), 1) if e.get("last_engaged_at") else None}
-                 for e in interests(conn, scope, at, cfg)[:SHOWN]]
+                 for e in _select_shown_interests(interests(conn, scope, at, cfg), limit=SHOWN)]
         balance = recent_target_balance(conn, scope)
     return {"boredom": round(now["boredom"]), "bored": now["boredom"] >= cfg["boredom_threshold"],
             "interests": shown, "left_today": now["left"], "energy": now["energy"], "awake": now["awake"],

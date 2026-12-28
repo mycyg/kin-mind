@@ -256,3 +256,82 @@ def test_recent_chats_host_query_resolves_dynamic_owners_without_writing_observa
     assert len(observed["source_ids"]) == 2
     assert {o["conv_id"] for o in observed["observations"]} == {co_owner_conv, group_conv}
     assert conversation_id("wxid_co_owner") == co_owner_conv
+
+
+def test_recent_chats_latest_preview_sanitization_media_fallback_and_tombstones(tmp_path):
+    store = WeChatArchiveStore(tmp_path)
+    now = int(time.time())
+    store.set_meta(last_sync_at=_iso(now))
+
+    convs = store.register_conversations([
+        {"platform_key": "wxid_preview_text", "display_name": "林星", "kind": "p2p"},
+        {"platform_key": "50001@chatroom", "display_name": "项目小群", "kind": "group"},
+        {"platform_key": "wxid_preview_file", "display_name": "苏禾", "kind": "p2p"},
+        {"platform_key": "wxid_preview_off", "display_name": "未授权会话", "kind": "p2p"},
+    ])
+    text_id, group_id, file_id, off_id = [c.internal_id for c in convs]
+    store.set_tier(text_id, "query", "person:person_a")
+    store.set_tier(group_id, "memory")
+    store.set_tier(file_id, "query")
+    store.set_tier(off_id, "off")
+
+    store.upsert_messages(text_id, [
+        _msg(text_id, 1, now - 1200, "较早的消息"),
+        _msg(text_id, 2, now - 300, "wxid_leak99 50001@chatroom 刚把方案改完了，今晚要不要一起吃碗热汤面顺便聊聊周末计划？", sender="林星"),
+        _msg(text_id, 3, now - 60, "即将被删除的敏感消息", sender="林星"),
+    ])
+    # Tombstone the newest message; preview must fall back to message #2 cleanly.
+    store.tombstone_key("message", f"{text_id}:raw-3")
+
+    store.upsert_messages(group_id, [
+        WeChatMessage(
+            conv_id=group_id,
+            msg_id="raw-img",
+            local_id=1,
+            create_time=now - 240,
+            occurred_at=_iso(now - 240),
+            sender_name="周扬",
+            kind="image",
+            text="[图片]",
+            media_summary="一张咖啡馆窗边照片",
+        ),
+    ])
+    store.upsert_messages(file_id, [
+        WeChatMessage(
+            conv_id=file_id,
+            msg_id="raw-file",
+            local_id=1,
+            create_time=now - 180,
+            occurred_at=_iso(now - 180),
+            sender_name="苏禾",
+            kind="file",
+            text="",
+            file_name="季度复盘提纲.md",
+        ),
+    ])
+
+    with_preview = build_recent_chats(
+        store, max_chats=6, owner_ids=("person:person_a",), now_ts=now, include_preview=True
+    )
+    assert with_preview is not None
+    by_id = {c["conv_id"]: c for c in with_preview["conversations"]}
+    assert set(by_id) == {text_id, group_id, file_id}
+    assert off_id not in by_id
+
+    text_preview = by_id[text_id]["latest_preview"]
+    assert text_preview.startswith("林星：")
+    assert len(text_preview) <= 48
+    assert "即将被删除的敏感消息" not in text_preview
+    assert by_id[group_id]["latest_preview"] == "周扬：一张咖啡馆窗边照片"
+    assert by_id[file_id]["latest_preview"] == "苏禾：[文件] 季度复盘提纲.md"
+    _assert_clean_public(with_preview)
+
+    # service.query op="recent_chats" enables preview by default and supports include_preview=False.
+    rpc_default = service.query(tmp_path, {"op": "recent_chats"})
+    rpc_by_id = {c["conv_id"]: c for c in rpc_default["recent_chats"]["conversations"]}
+    assert "latest_preview" in rpc_by_id[text_id]
+    assert rpc_by_id[group_id]["latest_preview"] == "周扬：一张咖啡馆窗边照片"
+    _assert_clean_public(rpc_default)
+
+    rpc_no_preview = service.query(tmp_path, {"op": "recent_chats", "include_preview": False})
+    assert all("latest_preview" not in c for c in rpc_no_preview["recent_chats"]["conversations"])

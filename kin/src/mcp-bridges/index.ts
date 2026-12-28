@@ -8,6 +8,7 @@ import { createHash, timingSafeEqual } from 'node:crypto'
 import { request as httpsRequest } from 'node:https'
 import type { TLSSocket } from 'node:tls'
 import type { Host } from '../index.js'
+import { minifyMcpJsonResult } from './minify.js'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -84,6 +85,38 @@ export interface BackgroundContextItem {
 export interface ExternalContextSnapshot {
   captured_at: string
   items: BackgroundContextItem[]
+  changes?: string[]
+}
+
+export interface ReadOnlyExternalBridgeInfo {
+  id: string
+  connected: boolean
+  lastError?: string
+  backgroundCalls: Array<{ label: string; tool: string }>
+  tools: Array<{
+    name: string
+    description: string
+    inputSchema?: Record<string, unknown>
+    note?: string
+  }>
+}
+
+export interface ExternalStatusReadReceipt {
+  call: string
+  op: 'list' | 'snapshot' | 'call'
+  bridge?: string
+  tool?: string
+  endpoint?: string
+  text: string
+  at: string
+}
+
+export interface ExternalStatusAccess {
+  list(signal?: AbortSignal): Promise<string>
+  snapshot(signal?: AbortSignal): Promise<string>
+  call(bridgeId: string, toolName: string, args?: unknown, signal?: AbortSignal): Promise<string>
+  receipts(): ExternalStatusReadReceipt[]
+  revoke(): void
 }
 
 export interface BridgeRuntimeStatus {
@@ -111,6 +144,14 @@ export interface McpBridges {
   callTool(bridgeId: string, toolName: string, args: unknown, signal?: AbortSignal, revision?: number): Promise<RawMcpCallResult>
   backgroundSnapshot(): Promise<ExternalContextSnapshot | null>
   backgroundSummary(): Promise<string>
+  hasBackgroundBridges?(): boolean
+  listReadOnlyBridges?(): Promise<ReadOnlyExternalBridgeInfo[]>
+  callReadOnlyTool?(
+    bridgeId: string,
+    toolName: string,
+    args?: unknown,
+    signal?: AbortSignal,
+  ): Promise<{ ok: true; text: string; endpoint?: string } | { ok: false; error: string; reason: string }>
   statuses(): BridgeRuntimeStatus[]
   onReload(listener: () => void | Promise<void>): () => void
 }
@@ -336,9 +377,325 @@ export function compactExternalText(
 
 export function renderExternalContextSummary(snapshot: ExternalContextSnapshot | null): string {
   if (!snapshot?.items.length) return ''
-  return snapshot.items
-    .map((item) => `【${item.label}】\n${item.text}`)
-    .join('\n')
+  const sections = snapshot.items.map((item) => `【${item.label}】\n${item.text}`)
+  if (snapshot.changes?.length) {
+    sections.push(`【近期状态变化】\n${snapshot.changes.map((line) => `- ${line}`).join('\n')}`)
+  }
+  return sections.join('\n')
+}
+
+const MAX_CONTEXT_CHANGES = 6
+const MAX_CHANGE_CHARS = 140
+const VOLATILE_DIFF_KEYS = new Set([
+  'updated_at', 'fetched_at', 'captured_at', 'synced_at', 'checked_at',
+  'reported_at', 'timestamp', 'as_of', 'age_s', 'age_sec', 'sync_age_s',
+])
+
+function stripPlainSyncNoise(text: string): string {
+  return text
+    .replace(/(?:同步|数据|更新|上报|采集|检查)时间\s*[：:=]\s*(?:\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?|\d{1,2}:\d{2}(?::\d{2})?)/g, '')
+    .replace(/\b\d{1,2}:\d{2}(?::\d{2})?\s*(?:同步|更新|上报)/g, '')
+    .replace(/(?:同步于|更新于|上报于)\s*\d{1,2}:\d{2}(?::\d{2})?/g, '')
+    .replace(/\b\d+\s*(?:秒|分钟|分|小时)前(?:同步|更新|上报)?/g, '')
+    .replace(/"(?:synced_at|updated_at|checked_at|captured_at|fetched_at|reported_at|timestamp|as_of|age_sec|age_s|sync_age_s)"\s*:\s*(?:"[^"]*"|-?\d+(?:\.\d+)?|null)\s*,?/gi, '')
+    .replace(/\b(?:synced_at|updated_at|checked_at|captured_at|fetched_at|reported_at|timestamp|as_of)\s*[:=]\s*["']?[^"'\s,|;{}[\]]+["']?/gi, '')
+    .replace(/\b(?:age_sec|age_s|sync_age_s)\s*[:=]\s*-?\d+(?:\.\d+)?/gi, '')
+    .replace(/,\s*(?=[}\]])/g, '')
+    .replace(/[,，;；]\s*(?=[)）]|$)/g, '')
+    .replace(/[|｜]\s*(?=[|｜]|$)/g, '')
+    .replace(/^[|｜\s,，;；]+|[|｜\s,，;；]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function normalizeJsonValueForDiff(value: unknown): unknown {
+  if (typeof value === 'string') return stripPlainSyncNoise(value)
+  if (Array.isArray(value)) return value.map(normalizeJsonValueForDiff)
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {}
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      if (VOLATILE_DIFF_KEYS.has(key.toLowerCase())) continue
+      out[key] = normalizeJsonValueForDiff((value as Record<string, unknown>)[key])
+    }
+    return out
+  }
+  return value
+}
+
+function parseNormalizedJsonObject(text: string): Record<string, unknown> | null {
+  const trimmed = text.trim()
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return null
+  try {
+    const parsed = JSON.parse(trimmed)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    return normalizeJsonValueForDiff(parsed) as Record<string, unknown>
+  } catch {
+    return null
+  }
+}
+
+/** Strip trivial clock / sync-age churn (plain text and JSON) so change detection triggers only on meaningful state transitions. */
+export function normalizeExternalTextForDiff(text: string): string {
+  const trimmed = text.trim()
+  if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+    try {
+      return JSON.stringify(normalizeJsonValueForDiff(JSON.parse(trimmed)))
+    } catch {
+      // Fall through to plain-text / truncated-JSON regex normalization
+    }
+  }
+  return stripPlainSyncNoise(text)
+}
+
+function splitDiffSegments(text: string): string[] {
+  return text
+    .split(/\r?\n|\s*[|｜]\s*/)
+    .map(seg => seg.trim())
+    .filter(Boolean)
+}
+
+function trimChange(text: string, maxChars = MAX_CHANGE_CHARS): string {
+  const clean = text.replace(/\s+/g, ' ').trim()
+  return clean.length > maxChars ? clean.slice(0, maxChars - 1) + '…' : clean
+}
+
+/** Compare previous and current background items for a bridge and emit concise meaningful state changes. */
+export function detectExternalContextChanges(
+  prevItems: readonly BackgroundContextItem[] | undefined,
+  nextItems: readonly BackgroundContextItem[],
+): string[] {
+  if (!prevItems?.length || !nextItems.length) return []
+  const prevByKey = new Map(prevItems.map(item => [`${item.bridge}:${item.label}`, item]))
+  const changes: string[] = []
+  for (const item of nextItems) {
+    const prev = prevByKey.get(`${item.bridge}:${item.label}`)
+    if (!prev) {
+      const normNew = normalizeExternalTextForDiff(item.text)
+      if (normNew) changes.push(trimChange(`${item.label}更新：${normNew}`))
+      if (changes.length >= MAX_CONTEXT_CHANGES) break
+      continue
+    }
+    const prevNorm = normalizeExternalTextForDiff(prev.text)
+    const nextNorm = normalizeExternalTextForDiff(item.text)
+    if (prevNorm === nextNorm) continue
+
+    const prevObj = parseNormalizedJsonObject(prev.text)
+    const nextObj = parseNormalizedJsonObject(item.text)
+    if (prevObj && nextObj) {
+      const changedFields: string[] = []
+      for (const [k, v] of Object.entries(nextObj)) {
+        if (isDeepStrictEqual(prevObj[k], v)) continue
+        const rendered = typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean'
+          ? String(v)
+          : JSON.stringify(v)
+        changedFields.push(`${k}=${rendered}`)
+      }
+      const snippet = changedFields.length ? changedFields.join(', ') : nextNorm
+      changes.push(trimChange(snippet ? `${item.label}更新：${snippet}` : `${item.label}状态有变化`))
+      if (changes.length >= MAX_CONTEXT_CHANGES) break
+      continue
+    }
+
+    const prevSegNorms = new Set(
+      splitDiffSegments(prev.text).map(normalizeExternalTextForDiff).filter(Boolean),
+    )
+    const changedSegs: string[] = []
+    for (const seg of splitDiffSegments(item.text)) {
+      const segNorm = normalizeExternalTextForDiff(seg)
+      if (!segNorm || prevSegNorms.has(segNorm)) continue
+      changedSegs.push(segNorm)
+    }
+    const snippet = changedSegs.length ? changedSegs.join(' | ') : nextNorm
+    changes.push(trimChange(snippet ? `${item.label}更新：${snippet}` : `${item.label}状态有变化`))
+    if (changes.length >= MAX_CONTEXT_CHANGES) break
+  }
+  return changes.slice(0, MAX_CONTEXT_CHANGES)
+}
+
+const READONLY_TOOL_NAME_RE = /^[A-Za-z0-9_.:-]{1,64}$/
+const MUTATING_TOOL_TOKENS = new Set([
+  'set', 'put', 'post', 'patch', 'delete', 'del', 'remove', 'rm', 'drop',
+  'write', 'edit', 'modify', 'create', 'add', 'insert', 'update', 'upsert',
+  'control', 'ctrl', 'stop', 'start', 'pause', 'resume', 'restart', 'reboot', 'shutdown',
+  'run', 'exec', 'execute', 'eval', 'invoke', 'trigger', 'fire',
+  'say', 'speak', 'tts', 'play', 'send', 'reply', 'notify', 'ring', 'vibrate', 'buzz',
+  'toggle', 'unlock', 'arm', 'disarm',
+  'login', 'logout', 'signin', 'signout', 'auth', 'oauth', 'token', 'pair', 'bind', 'unbind',
+  'reset', 'format', 'wipe', 'clear', 'purge', 'calibrate', 'flash',
+  'command', 'cmd', 'action', 'actions', 'scene', 'script', 'macro', 'shell', 'bash',
+  'toy', 'click', 'tap', 'swipe', 'press', 'launch', 'kill', 'install', 'uninstall',
+])
+const SAFE_READONLY_TOOL_RE = /^(?:(?:get|list|read|fetch|check|describe|inspect|show|view)_[a-z0-9_]+|read|query(?:_[a-z0-9_]+)?|search(?:_[a-z0-9_]+)?|phone_status|phone_usage|status(?:_[a-z0-9_]+)?|overview|brief|health|summary|info|presence)$/i
+
+const API_READONLY_EXACT_ENDPOINTS = new Set([
+  'help', 'brief', 'overview', 'presence', 'devices', 'rooms', 'scenes',
+  'status', 'sensors', 'summary', 'info', 'health', 'history', 'log', 'logs',
+])
+const API_READONLY_PREFIX_RE = /^(?:status|device)\/([^\r\n\0/:?#%&;\\]{1,64})$/
+const API_FORBIDDEN_CHARS_RE = /(?:\.\.|\/\/|[:?#%&;\\\r\n\0])/
+const API_FORBIDDEN_ENDPOINT_SUBSTR_RE = /(?:set|action|say|exec|run|control|delete|write)/i
+const API_FORBIDDEN_ENDPOINT_TOKEN_RE = /(?:^|[\/_\s-])(?:put|post|patch|speak|tv|scene|ctrl|del|remove|edit|update|create|toggle|trigger|command|cmd|reset|format|reboot|start|stop|play|send|notify|auth|login|logout|unlock|toy)(?:$|[\/_\s-])/i
+const API_ALLOWED_BODY_KEYS = new Set([
+  'force', 'hours', 'days', 'limit', 'room', 'keyword', 'online_only',
+  'device', 'start_date', 'end_date', 'date', 'from', 'to',
+])
+const API_MUTATING_ARG_KEYS = new Set([
+  'args', 'params', 'value', 'values', 'text', 'action', 'actions',
+  'command', 'cmd', 'properties', 'props', 'on', 'power', 'brightness',
+  'mode', 'target_temperature', 'target-temperature', 'volume', 'mute',
+  'execute', 'execute_command', 'silent', 'scene', 'scene_id', 'input',
+  'key', 'method', 'url', 'script', 'code', 'payload',
+])
+export const READONLY_API_ENDPOINTS_NOTE = '仅限只读 endpoint：help | brief | overview | presence | devices | device/<设备名> | rooms | scenes | status | status/<设备名> | sensors | summary | info | health | history | log（严禁 set/action/say/tv/scene 等控制操作）。'
+
+export function isEligibleBackgroundBridge(
+  cfg: Pick<McpBridgeConfig, 'enabled' | 'background'> | undefined | null,
+): boolean {
+  return Boolean(cfg && cfg.enabled === true && cfg.background?.enabled === true && cfg.background.calls.length > 0)
+}
+
+export function isReadOnlyExternalToolName(
+  toolName: string,
+  cfg: Pick<McpBridgeConfig, 'allowTools' | 'denyTools' | 'background'>,
+): boolean {
+  const name = toolName.trim()
+  if (!READONLY_TOOL_NAME_RE.test(name)) return false
+  if (cfg.allowTools?.length && !cfg.allowTools.includes(name)) return false
+  if (cfg.denyTools?.includes(name)) return false
+  const tokens = name
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean)
+  if (!tokens.length || tokens.some(tok => MUTATING_TOOL_TOKENS.has(tok))) return false
+  if (name.toLowerCase() === 'api') {
+    return Boolean(cfg.background?.calls.some(c => c.tool.toLowerCase() === 'api'))
+  }
+  if (cfg.background?.calls.some(c => c.tool === name)) return true
+  return SAFE_READONLY_TOOL_RE.test(name)
+}
+
+export function validateReadOnlyApiArgs(
+  rawArgs: unknown,
+): { ok: true; args: Record<string, unknown>; endpoint: string } | { ok: false; reason: string } {
+  if (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) {
+    return { ok: false, reason: 'api-args-required' }
+  }
+  const input = rawArgs as Record<string, unknown>
+  for (const key of Object.keys(input)) {
+    if (key !== 'endpoint' && key !== 'body') {
+      return { ok: false, reason: `api-disallowed-arg:${key}` }
+    }
+  }
+  const rawEndpoint = input.endpoint
+  if (typeof rawEndpoint !== 'string' || !rawEndpoint.trim()) {
+    return { ok: false, reason: 'api-endpoint-required' }
+  }
+  const trimmed = rawEndpoint.trim()
+  if (trimmed.length > 120 || API_FORBIDDEN_CHARS_RE.test(trimmed)) {
+    return { ok: false, reason: 'api-endpoint-forbidden-chars' }
+  }
+  const ep = trimmed.replace(/^\//, '')
+  if (!ep || ep.startsWith('/') || ep.endsWith('/')) {
+    return { ok: false, reason: 'api-endpoint-malformed' }
+  }
+  if (API_FORBIDDEN_ENDPOINT_SUBSTR_RE.test(ep) || API_FORBIDDEN_ENDPOINT_TOKEN_RE.test(ep)) {
+    return { ok: false, reason: 'api-endpoint-mutating-forbidden' }
+  }
+  const lower = ep.toLowerCase()
+  const isExact = API_READONLY_EXACT_ENDPOINTS.has(lower)
+  const isSingleDeviceBody = lower === 'device'
+  const prefixMatch = API_READONLY_PREFIX_RE.exec(ep)
+  if (!isExact && !isSingleDeviceBody && (!prefixMatch || !prefixMatch[1].trim())) {
+    return { ok: false, reason: 'api-endpoint-not-allowlisted' }
+  }
+  let sanitizedBody: Record<string, unknown> | undefined
+  if (input.body !== undefined) {
+    if (!input.body || typeof input.body !== 'object' || Array.isArray(input.body)) {
+      return { ok: false, reason: 'api-body-must-be-object' }
+    }
+    const bodyObj = input.body as Record<string, unknown>
+    sanitizedBody = {}
+    for (const [k, v] of Object.entries(bodyObj)) {
+      const kl = k.toLowerCase()
+      if (API_MUTATING_ARG_KEYS.has(kl) || !API_ALLOWED_BODY_KEYS.has(kl)) {
+        return { ok: false, reason: `api-body-disallowed-key:${k}` }
+      }
+      if (v === undefined) continue
+      if (typeof v !== 'string' && typeof v !== 'number' && typeof v !== 'boolean') {
+        return { ok: false, reason: `api-body-invalid-value:${k}` }
+      }
+      if (typeof v === 'string') {
+        if (v.length > 120 || /(?:\.\.|[\r\n\0])/.test(v)) {
+          return { ok: false, reason: `api-body-forbidden-chars:${k}` }
+        }
+        if (kl === 'device' && (API_FORBIDDEN_CHARS_RE.test(v) || v.includes('/')
+            || API_FORBIDDEN_ENDPOINT_SUBSTR_RE.test(v) || API_FORBIDDEN_ENDPOINT_TOKEN_RE.test(v))) {
+          return { ok: false, reason: 'api-body-device-forbidden' }
+        }
+      }
+      sanitizedBody[k] = v
+    }
+  }
+  if (isSingleDeviceBody && !(typeof sanitizedBody?.device === 'string' && sanitizedBody.device.trim())) {
+    return { ok: false, reason: 'api-device-name-required' }
+  }
+  const canonicalEndpoint = isExact || isSingleDeviceBody ? lower : ep
+  const safeArgs: Record<string, unknown> = {
+    endpoint: canonicalEndpoint,
+    ...(sanitizedBody && Object.keys(sanitizedBody).length ? { body: sanitizedBody } : {}),
+  }
+  return { ok: true, args: safeArgs, endpoint: canonicalEndpoint }
+}
+
+export function validateReadOnlyExternalCall(
+  cfg: Pick<McpBridgeConfig, 'enabled' | 'allowTools' | 'denyTools' | 'background'> | undefined | null,
+  toolName: string,
+  rawArgs?: unknown,
+): { ok: true; args: Record<string, unknown>; endpoint?: string } | { ok: false; reason: string } {
+  if (!isEligibleBackgroundBridge(cfg)) {
+    return { ok: false, reason: 'bridge-not-background-enabled' }
+  }
+  const name = toolName.trim()
+  if (!isReadOnlyExternalToolName(name, cfg!)) {
+    return { ok: false, reason: 'tool-not-readonly' }
+  }
+  const isEndpointProxyTool = name.toLowerCase() === 'api'
+    || Boolean(cfg!.background?.calls.some(c => c.tool === name && c.args && typeof c.args.endpoint === 'string'))
+  if (isEndpointProxyTool) {
+    return validateReadOnlyApiArgs(rawArgs)
+  }
+  if (rawArgs === undefined || rawArgs === null) {
+    return { ok: true, args: {} }
+  }
+  if (typeof rawArgs !== 'object' || Array.isArray(rawArgs)) {
+    return { ok: false, reason: 'args-must-be-object' }
+  }
+  return { ok: true, args: rawArgs as Record<string, unknown> }
+}
+
+function sanitizeToolError(content: unknown): string | undefined {
+  if (!Array.isArray(content)) return undefined
+  const raw = content
+    .flatMap(b => b && typeof b === 'object' && (b as { type?: unknown }).type === 'text' && typeof (b as { text?: unknown }).text === 'string'
+      ? [(b as { text: string }).text]
+      : [])
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!raw) return undefined
+  const cleaned = raw
+    .replace(/Bearer\s+\S+/gi, 'Bearer [已隐藏]')
+    .replace(/\b(authorization|cookie|token|secret|password|api[_-]?key)\s*[:=]\s*[^\s,;]+/gi, '$1=[已隐藏]')
+    .replace(/https?:\/\/[^\s,;)"]+/gi, match => {
+      try { return safeBridgeAddress(match) } catch { return '[url]' }
+    })
+    .replace(/(?:\/(?:Users|home|private|var|tmp|etc)\/|[A-Za-z]:\\)[^\s,;)"']+/g, '[路径]')
+    .replace(/\b[a-f0-9]{32,}\b/gi, '[已隐藏]')
+    .replace(/wxid_[a-z0-9_-]+|[a-z0-9_-]+(?:@|%40)chatroom/gi, '[已隐藏]')
+    .trim()
+  if (!cleaned) return undefined
+  return cleaned.length > 140 ? cleaned.slice(0, 139) + '…' : cleaned
 }
 
 /** Parse either application/json or text/event-stream MCP Streamable HTTP response bodies. */
@@ -496,8 +853,9 @@ interface BridgeClientState {
   discovering?: Promise<RemoteMcpTool[]>
   lastError?: string
   retryAfter: number
-  bgCache?: { fetchedAt: number; items: BackgroundContextItem[] }
-  polling?: Promise<BackgroundContextItem[]>
+  bgCache?: { fetchedAt: number; items: BackgroundContextItem[]; changes?: string[] }
+  bgBaseline?: Map<string, BackgroundContextItem>
+  polling?: Promise<{ items: BackgroundContextItem[]; changes: string[] }>
 }
 
 function withoutUndefined(value: object): Record<string, unknown> {
@@ -830,7 +1188,7 @@ export class StreamableMcpClient {
     toolName: string,
     args: unknown,
     options: { signal?: AbortSignal; timeoutMs?: number; revision?: number; recordLastError?: boolean } = {},
-  ): Promise<{ result: RawMcpCallResult; lastError?: string; connectFailed?: boolean; reachedServer?: boolean }> {
+  ): Promise<{ result: RawMcpCallResult; lastError?: string; toolError?: string; connectFailed?: boolean; reachedServer?: boolean }> {
     const { signal, timeoutMs, revision, recordLastError = true } = options
     const state = await this.authorize(bridgeId)
     if (revision !== undefined && state?.revision !== revision) return { result: failed(retryMessage) }
@@ -855,7 +1213,12 @@ export class StreamableMcpClient {
             state.discoveryFailures = 0
             state.retryAfter = 0
           }
-          return { result: failed('外部工具执行失败，请检查参数与授权。'), reachedServer: true }
+          const toolError = sanitizeToolError(result.content)
+          return {
+            result: failed('外部工具执行失败，请检查参数与授权。'),
+            ...(toolError ? { toolError } : {}),
+            reachedServer: true,
+          }
         }
         if (recordLastError) {
           state.lastError = undefined
@@ -873,7 +1236,9 @@ export class StreamableMcpClient {
           const reason = this.states.get(bridgeId)?.lastError ?? retryMessage
           return { result: failed(calling ? '调用结果未知。' + reason : reason) }
         }
-        if (error instanceof RemoteError && calling) return { result: failed(error.message), reachedServer: true }
+        if (error instanceof RemoteError && calling) {
+          return { result: failed(error.message), toolError: error.message, reachedServer: true }
+        }
         if (session) this.invalidateSession(state, session.epoch)
         if (error instanceof SessionExpiredError && calling) {
           if (signal?.aborted) return { result: failed('外部工具调用已取消。') }
@@ -901,7 +1266,7 @@ export class StreamableMcpClient {
     return (await this.executeTool(bridgeId, toolName, args, { signal, timeoutMs, revision, recordLastError: true })).result
   }
 
-  private async poll(state: BridgeClientState, nowMs: number, softTimeoutMs?: number) {
+  private async poll(state: BridgeClientState, nowMs: number, softTimeoutMs?: number): Promise<{ items: BackgroundContextItem[]; changes: string[] }> {
     const bridge = state.connection!
     const bg = bridge.background!
     const fetchedIso = new Date(nowMs).toISOString()
@@ -910,8 +1275,8 @@ export class StreamableMcpClient {
       : (bridge.timeoutMs ?? BG_SOFT_TIMEOUT_MS)
     const fresh: BackgroundContextItem[] = []
     let succeeded = 0
-    let reachedServer = false
     let lastPollError: string | undefined
+    let lastToolError: string | undefined
     for (const spec of bg.calls) {
       if (!this.isCurrent(bridge.id, state.revision)) break
       const callArgs = { ...spec.args }
@@ -920,14 +1285,14 @@ export class StreamableMcpClient {
         callArgs[spec.dateWindow.startKey] = formatLocalDate(nowMs - lookback * 86_400_000)
         callArgs[spec.dateWindow.endKey] = formatLocalDate(nowMs)
       }
-      const { result: res, lastError, connectFailed, reachedServer: reached } = await this.executeTool(
+      const { result: res, lastError, toolError, connectFailed } = await this.executeTool(
         bridge.id,
         spec.tool,
         callArgs,
         { timeoutMs: perCallTimeout, revision: state.revision, recordLastError: false },
       )
-      if (reached) reachedServer = true
       if (lastError) lastPollError = lastError
+      if (toolError) lastToolError = toolError
       if (connectFailed) break
       if (res.isError) continue
       succeeded++
@@ -935,21 +1300,35 @@ export class StreamableMcpClient {
       const text = compactExternalText(rawText, spec)
       if (text) fresh.push({ bridge: bridge.id, label: spec.label, text, fetched_at: fetchedIso })
     }
-    if (await this.authorize(bridge.id) !== state) return []
-    if (succeeded > 0 || reachedServer) {
+    if (await this.authorize(bridge.id) !== state) return { items: [], changes: [] }
+    if (succeeded > 0) {
+      if (state.lastError) this.log(`mcp-bridge ${bridge.id} background poll recovered`)
       state.lastError = undefined
       state.discoveryFailures = 0
       state.retryAfter = 0
-    } else if (lastPollError) {
-      state.lastError = lastPollError
+    } else {
+      const prevError = state.lastError
+      const err = lastToolError ?? lastPollError ?? '外部工具调用失败'
+      state.lastError = err
+      if (prevError !== err) {
+        this.log(`mcp-bridge ${bridge.id} background poll failed: ${err}`)
+      }
     }
     if (fresh.length) {
+      const prevBaseline = state.bgBaseline ? [...state.bgBaseline.values()] : state.bgCache?.items
+      const changes = detectExternalContextChanges(prevBaseline, fresh)
+      const nextBaseline = state.bgBaseline ?? new Map<string, BackgroundContextItem>()
+      for (const item of fresh) {
+        nextBaseline.set(`${item.bridge}:${item.label}`, item)
+      }
+      state.bgBaseline = nextBaseline
       state.bgFailures = state.bgRetryAt = 0
-      state.bgCache = { fetchedAt: nowMs, items: fresh }
-      return fresh
+      state.bgCache = { fetchedAt: nowMs, items: fresh, ...(changes.length ? { changes } : {}) }
+      return { items: fresh, changes }
     }
     this.backoffBackground(state)
-    return state.bgCache && nowMs - state.bgCache.fetchedAt <= BG_STALE_MAX_MS ? state.bgCache.items : []
+    const staleItems = state.bgCache && nowMs - state.bgCache.fetchedAt <= BG_STALE_MAX_MS ? state.bgCache.items : []
+    return { items: staleItems, changes: [] }
   }
 
   private backoffBackground(state: BridgeClientState) {
@@ -962,16 +1341,18 @@ export class StreamableMcpClient {
 
   async backgroundSnapshot(softTimeoutMs?: number): Promise<ExternalContextSnapshot | null> {
     const nowMs = this.now()
-    const eligible = this.getConfigs().filter(b => b.enabled && b.background?.enabled && b.background.calls.length)
+    const eligible = this.getConfigs().filter(b => isEligibleBackgroundBridge(b))
     const results = await Promise.all(eligible.map(async ({ id }) => {
       const state = await this.authorize(id)
       const bg = state?.connection?.background
       if (!state || !bg?.enabled) return
       const ttlMs = (bg.ttlSeconds ?? DEFAULT_BG_TTL_SEC) * 1000
-      if (state.bgCache && nowMs - state.bgCache.fetchedAt < ttlMs) return { id, state, items: state.bgCache.items }
+      if (state.bgCache && nowMs - state.bgCache.fetchedAt < ttlMs) {
+        return { id, state, items: state.bgCache.items, changes: state.bgCache.changes ?? [] }
+      }
       if (nowMs < (state.bgRetryAt ?? 0)) {
         const items = state.bgCache && nowMs - state.bgCache.fetchedAt <= BG_STALE_MAX_MS ? state.bgCache.items : []
-        return { id, state, items }
+        return { id, state, items, changes: [] as string[] }
       }
       if (!state.polling) {
         const task = this.poll(state, nowMs, softTimeoutMs).finally(() => {
@@ -979,12 +1360,106 @@ export class StreamableMcpClient {
         })
         state.polling = task
       }
-      return { id, state, items: await state.polling }
+      const polled = await state.polling
+      return { id, state, items: polled.items, changes: polled.changes }
     }))
     const current = await Promise.all(results.map(async result =>
       result && await this.authorize(result.id) === result.state ? result : undefined))
-    const items = current.flatMap(r => r && this.isCurrent(r.id, r.state.revision) ? r.items : []).slice(0, 8)
-    return items.length ? { captured_at: new Date(nowMs).toISOString(), items } : null
+    const valid = current.filter((r): r is NonNullable<typeof r> => Boolean(r && this.isCurrent(r.id, r.state.revision)))
+    const items = valid.flatMap(r => r.items).slice(0, 8)
+    const changes = valid.flatMap(r => r.changes).slice(0, MAX_CONTEXT_CHANGES)
+    return items.length
+      ? { captured_at: new Date(nowMs).toISOString(), items, ...(changes.length ? { changes } : {}) }
+      : null
+  }
+
+  async listReadOnlyBridges(): Promise<ReadOnlyExternalBridgeInfo[]> {
+    const eligible = this.getConfigs().filter(b => isEligibleBackgroundBridge(b))
+    const results = await Promise.all(eligible.map(async ({ id }) => {
+      const state = await this.authorize(id)
+      const cfg = state?.connection
+      if (!state || !cfg || !isEligibleBackgroundBridge(cfg)) return
+      const discovered = state.tools ?? await this.discover(state, false)
+      if (await this.authorize(id) !== state) return
+      const readOnlyTools: ReadOnlyExternalBridgeInfo['tools'] = discovered
+        .filter(t => isReadOnlyExternalToolName(t.name, cfg))
+        .map(t => ({
+          name: t.name,
+          description: t.name.toLowerCase() === 'api'
+            ? '只读状态查询接口（需传 endpoint 参数）'
+            : t.description.slice(0, 200),
+          ...(t.name.toLowerCase() === 'api'
+            ? { note: READONLY_API_ENDPOINTS_NOTE }
+            : { inputSchema: t.inputSchema }),
+        }))
+      const bgCalls = cfg.background!.calls
+        .filter(c => isReadOnlyExternalToolName(c.tool, cfg))
+        .map(c => ({ label: c.label, tool: c.tool }))
+      if (!readOnlyTools.length && bgCalls.length) {
+        const seen = new Set<string>()
+        for (const c of bgCalls) {
+          if (seen.has(c.tool)) continue
+          seen.add(c.tool)
+          readOnlyTools.push({
+            name: c.tool,
+            description: `已配置后台只读项：${c.label}`,
+            ...(c.tool.toLowerCase() === 'api' ? { note: READONLY_API_ENDPOINTS_NOTE } : {}),
+          })
+        }
+      }
+      return {
+        id: cfg.id,
+        connected: Boolean(state.tools && !state.lastError),
+        ...(state.lastError ? { lastError: state.lastError } : {}),
+        backgroundCalls: bgCalls,
+        tools: readOnlyTools,
+      }
+    }))
+    return results.filter((r): r is ReadOnlyExternalBridgeInfo => Boolean(r))
+  }
+
+  async callReadOnlyTool(
+    bridgeId: string,
+    toolName: string,
+    rawArgs?: unknown,
+    signal?: AbortSignal,
+  ): Promise<{ ok: true; text: string; endpoint?: string } | { ok: false; error: string; reason: string }> {
+    const id = bridgeId.trim()
+    const name = toolName.trim()
+    const state = await this.authorize(id)
+    const cfg = state?.connection
+    if (!state || !cfg || !isEligibleBackgroundBridge(cfg)) {
+      return { ok: false, error: '该外部桥接未开放只读查询或不存在。', reason: 'bridge-not-eligible' }
+    }
+    const check = validateReadOnlyExternalCall(cfg, name, rawArgs)
+    if (!check.ok) {
+      this.log(`mcp-bridge external_status blocked (${id}/${name}): ${check.reason}`)
+      return { ok: false, error: '只读安全限制：不允许在后台探索中调用此工具或参数。', reason: check.reason }
+    }
+    const { result } = await this.executeTool(id, name, check.args, {
+      signal,
+      revision: state.revision,
+      recordLastError: false,
+    })
+    if (result.isError) {
+      const msg = result.content.flatMap(b => b?.type === 'text' && typeof b.text === 'string' ? [b.text] : []).join('\n').trim()
+      return { ok: false, error: msg || '外部只读查询失败。', reason: 'tool-error' }
+    }
+    const after = await this.authorize(id)
+    if (after !== state || !isEligibleBackgroundBridge(after?.connection)) {
+      return { ok: false, error: '外部桥接配置已变更，查询结果已放弃。', reason: 'bridge-changed' }
+    }
+    const minified = minifyMcpJsonResult(result)
+    const rawText = minified.content
+      .flatMap(b => b?.type === 'text' && typeof b.text === 'string' ? [b.text] : [])
+      .join('\n')
+      .trim()
+    const text = rawText.length > 12_000 ? rawText.slice(0, 11_999) + '…' : rawText
+    return {
+      ok: true,
+      text: text || '调用完成，无返回内容。',
+      ...(check.endpoint ? { endpoint: check.endpoint } : {}),
+    }
   }
 
   private publicConfig(saved: SavedBridge | McpBridgeConfig): PublicBridge {
@@ -1133,6 +1608,15 @@ export function mcpBridges(host: Host, memory?: Map<string, string>) {
       return client.backgroundSnapshot()
     },
     backgroundSummary: async () => renderExternalContextSummary(await service.backgroundSnapshot()),
+    hasBackgroundBridges: () => configs.some(b => isEligibleBackgroundBridge(b)),
+    async listReadOnlyBridges() {
+      try { await gate.ready() } catch { return [] }
+      return client.listReadOnlyBridges()
+    },
+    async callReadOnlyTool(id, name, args, signal) {
+      await gate.ready()
+      return client.callReadOnlyTool(id, name, args, signal)
+    },
     statuses: () => client.statuses(),
     onReload(listener) {
       listeners.add(listener)

@@ -1,7 +1,18 @@
+import type { OpenWait, RunState } from '../../steward/swarm-contracts.js'
 import type { ApprovalMode, SpecialistQuota, Work as WorkItem, WorkFile } from '../api.js'
 import { ago } from '../time.js'
 export type { Work as WorkItem, WorkFile, WorkApproval, WaitingApproval } from '../api.js'
 export { ago, clock, day } from '../time.js'
+
+const SPECIALIST_LABELS = new Map(Object.entries({
+  master: 'Kin', kin: 'Kin', 'kin-approver': 'Kin', owner: '你',
+  claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity', deepseek: 'DeepSeek',
+  opus: 'Opus', astra: 'Astra', neon: 'Neon',
+}))
+
+export function specialistLabel(id: string, _backend?: string) {
+  return SPECIALIST_LABELS.get(id) ?? id
+}
 
 export const hasEmbeddedAgyEffort = (modelId: string) => /-(?:none|minimal|xhigh|high|medium|low|max|ultra|persistent)$/i.test(modelId.trim())
 
@@ -12,6 +23,191 @@ export const formatSize = (bytes?: number) => (!bytes ? '' : bytes < 1024 ? `${b
 
 export const VERDICTS: Record<string, string> = {
   passed: '审核通过', needs_revision: '需要修改', worktree_merge_conflict: '合并冲突', failed: '审核失败', interrupted: '审核中断',
+}
+
+export const RUN_PHASES: Record<RunState, string> = {
+  preflight: '准备中',
+  queued: '排队中',
+  starting: '启动中',
+  running: '工作中',
+  parked: '等待回应',
+  ending: '收尾中',
+  ended: '已结束',
+}
+
+const RUN_ROLES = {
+  work: '正在执行任务',
+  audit: '正在只读复核',
+  polish: '正在润色',
+} as const
+
+const WORK_TOOL_LABELS: Record<string, string> = {
+  work_host_find: '正在查找本机材料',
+  work_host_read: '正在阅读参考文件',
+  work_stage_file: '正在投喂只读材料',
+  work_stage_note: '正在整理任务简报',
+  work_recall_memory: '正在检索相关记忆',
+  work_read_wechat_context: '正在查阅微信上下文',
+  work_search_files: '正在检索工作区文件',
+  work_exec_command: '正在执行工作区命令',
+  work_call_specialist: '正在调度专家处理',
+  work_room_relay: '正在向专家传话',
+  work_room_post: '正在同步群内进展',
+  work_room_status: '正在核对群内进展',
+  work_run_gate: '正在执行交付核验',
+  work_each: '正在发起独立盲评',
+  work_read_run: '正在阅读专家答复',
+  work_board: '正在检查任务进度',
+  read: '正在阅读文件',
+  read_image: '正在查看图片',
+  edit: '正在编辑文件',
+  write: '正在写入文件',
+  bash: '正在运行命令',
+  web_search: '正在联网搜索',
+  web_fetch: '正在查阅网页资料',
+}
+
+/** Format a live running duration like `18 秒`, `1 分 12 秒`, or `1 小时 05 分`. */
+export function formatElapsed(since?: string | number, nowMs = Date.now()): string {
+  if (since === undefined || since === null || since === '') return ''
+  const ms = typeof since === 'number' ? since : Date.parse(since)
+  if (!Number.isFinite(ms)) return ''
+  const seconds = Math.max(0, Math.floor((nowMs - ms) / 1000))
+  if (seconds < 60) return `${seconds} 秒`
+  const minutes = Math.floor(seconds / 60)
+  if (minutes < 60) return `${minutes} 分 ${String(seconds % 60).padStart(2, '0')} 秒`
+  const hours = Math.floor(minutes / 60)
+  return `${hours} 小时 ${String(minutes % 60).padStart(2, '0')} 分`
+}
+
+/** Map raw tool-call progress lines (e.g. `在用 work_host_find`) to concise human-friendly status text. */
+export function formatWorkProgress(text?: string): string {
+  const trimmed = text?.trim() ?? ''
+  if (!trimmed) return ''
+  const match = /^在用\s+([^\s]+)$/.exec(trimmed)
+  if (!match) return trimmed
+  return WORK_TOOL_LABELS[match[1]] ?? trimmed
+}
+
+export function isSpecialistDispatchProgress(text?: string): boolean {
+  return /^在用\s+(?:work_call_specialist|work_room_relay)$/.test(text?.trim() ?? '')
+}
+
+export interface LiveWorker {
+  runId: string
+  specialistId: string
+  role: 'work' | 'polish' | 'audit'
+  auditMode?: 'cross-specialist' | 'independent-session'
+  independent: boolean
+  mode?: ApprovalMode
+  state: RunState
+  startedAt?: string
+  lastActivityAt?: string
+  progress?: { text: string; count: number; at?: number }
+  waits: OpenWait[]
+  roleLabel: string
+  phaseLabel: string
+  stepText?: string
+  waitText?: string
+  title: string
+}
+
+function summarizeWaits(waits: readonly OpenWait[]): string | undefined {
+  if (!waits.length) return undefined
+  return waits.map(wait => {
+    if (wait.kind === 'permission') return '等审批'
+    if (wait.kind === 'peer') return '等 Kin 转问 ' + specialistLabel(wait.to) + ' · ' + wait.question
+    return '等 Kin 补充 · ' + [...wait.questions, ...wait.files, ...wait.wechat].join('、')
+  }).join(' / ')
+}
+
+/** Unified, deduplicated active specialist runs for the current generation (merges `activeRuns` and `doing`). */
+export function activeWorkersOf(item: WorkItem): LiveWorker[] {
+  if (item.blind || item.label === '（内容已撤回）' || item.state !== 'running') return []
+  const gen = item.generation ?? 1
+  const byRunId = new Map<string, {
+    runId: string
+    specialistId: string
+    role: 'work' | 'polish' | 'audit'
+    auditMode?: 'cross-specialist' | 'independent-session'
+    state: RunState
+    startedAt?: string
+    lastActivityAt?: string
+    progress?: { text: string; count: number; at?: number }
+    waits: OpenWait[]
+  }>()
+
+  for (const run of item.activeRuns ?? []) {
+    if (run.generation !== gen || run.state === 'ended') continue
+    byRunId.set(run.runId, {
+      runId: run.runId,
+      specialistId: run.specialistId,
+      role: run.role,
+      auditMode: run.auditMode,
+      state: run.state ?? 'running',
+      startedAt: run.startedAt,
+      lastActivityAt: run.lastActivityAt,
+      progress: run.progress,
+      waits: [],
+    })
+  }
+
+  for (const run of item.doing ?? []) {
+    if (run.state === 'ended') {
+      byRunId.delete(run.runId)
+      continue
+    }
+    const existing = byRunId.get(run.runId)
+    if (existing) {
+      byRunId.set(run.runId, {
+        ...existing,
+        specialistId: run.specialistId || existing.specialistId,
+        role: run.role ?? existing.role,
+        auditMode: run.auditMode ?? existing.auditMode,
+        state: run.state,
+        startedAt: run.startedAt ?? existing.startedAt,
+        lastActivityAt: run.lastActivityAt ?? existing.lastActivityAt,
+        progress: run.progress ?? (existing.state === run.state ? existing.progress : undefined),
+        waits: run.waits ?? existing.waits,
+      })
+    } else {
+      byRunId.set(run.runId, {
+        runId: run.runId,
+        specialistId: run.specialistId,
+        role: run.role ?? 'work',
+        auditMode: run.auditMode,
+        state: run.state,
+        startedAt: run.startedAt ?? item.still?.since ?? item.started,
+        lastActivityAt: run.lastActivityAt,
+        progress: run.progress,
+        waits: run.waits ?? [],
+      })
+    }
+  }
+
+  return [...byRunId.values()].map(entry => {
+    const independent = entry.role === 'audit' && (entry.auditMode ?? item.auditMode) === 'independent-session'
+    const mode = seatOf(item, entry.specialistId)?.mode
+    const roleLabel = independent
+      ? '正在独立会话复核'
+      : entry.role === 'audit' && mode === 'yolo'
+        ? '正在复核'
+        : RUN_ROLES[entry.role]
+    const stepText = entry.progress
+      ? entry.progress.text + (entry.progress.count > 1 ? ' ×' + entry.progress.count : '')
+      : undefined
+    const waitText = summarizeWaits(entry.waits)
+    return {
+      ...entry,
+      independent,
+      mode,
+      roleLabel,
+      phaseLabel: RUN_PHASES[entry.state],
+      stepText,
+      waitText,
+      title: specialistLabel(entry.specialistId) + ' ' + roleLabel,
+    }
+  })
 }
 
 /** Friendly label for scratch temp workspaces; otherwise last two path segments. */

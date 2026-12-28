@@ -981,3 +981,373 @@ def test_exploration_recent_chats_enforces_live_archive_and_erasure_lineage(tmp_
     with engine.db.connect() as db:
         row_after = db.execute("SELECT data FROM mind_explorations WHERE id=?", (completed["id"],)).fetchone()[0]
     assert post_marker not in row_after
+
+
+def test_compact_external_context_preserves_bounded_changes_and_omits_empty(tmp_path):
+    raw_with_changes = {
+        "captured_at": "2026-12-28T03:00:00+00:00",
+        "changes": [
+            "  家里状态更新：\n  客厅灯已打开  ",
+            "",
+            "   ",
+            12345,
+            "手机状态更新：" + ("a" * 200),
+            "手表心率变化：72 -> 86",
+            "步数更新：6200 步",
+            "空调模式变化：制热 24℃",
+            "门窗传感器：玄关门已关",
+            "超出上限的第7条变更",
+        ],
+        "items": [
+            {"bridge": "home", "label": "家里概览", "text": "客厅 23℃，灯光已开", "fetched_at": "2026-12-28T02:59:00+00:00"},
+        ],
+    }
+    compacted = compact_external_context(raw_with_changes)
+    assert compacted is not None
+    assert len(compacted["changes"]) == 6
+    assert compacted["changes"][0] == "家里状态更新： 客厅灯已打开"
+    assert len(compacted["changes"][1]) == 160
+    assert "超出上限的第7条变更" not in compacted["changes"]
+
+    # Empty or whitespace-only changes list is omitted cleanly.
+    no_changes = compact_external_context({
+        "captured_at": "2026-12-28T03:00:00+00:00",
+        "changes": ["", "   ", None],
+        "items": raw_with_changes["items"],
+    })
+    assert no_changes is not None and "changes" not in no_changes
+
+    # Flows through idle-review appraisal while preserving KV static block[0] identity.
+    _, mind, _, _, source = _make_world(tmp_path)
+    mind.external_context = raw_with_changes
+    res, seen = _run_appraisal(mind, source, "idle-review")
+    assert res["state"] == "complete", res
+    assert seen[0]["external_context"]["changes"] == compacted["changes"]
+
+    base = {
+        "context_projection": "affect-decision-v4",
+        "state": {"scope": {"world": "w"}},
+        "external_context": no_changes,
+    }
+    changed = {**base, "external_context": compacted}
+    b1 = DeepSeek._appraisal_user_blocks(dumps(base))
+    b2 = DeepSeek._appraisal_user_blocks(dumps(changed))
+    assert b1[0] == b2[0]
+    assert json.loads(b2[1]["text"])["external_context"]["changes"] == compacted["changes"]
+
+
+def test_compact_wechat_recent_chats_preserves_and_gracefully_drops_latest_preview(monkeypatch):
+    single = {
+        "synced_at": "2026-12-28T03:00:00+00:00",
+        "conversations": [
+            {
+                "conv_id": "wxconv_preview01",
+                "name": "林星",
+                "kind": "p2p",
+                "tier": "query",
+                "linked_person_id": "person:person_a",
+                "last_message_at": "2026-12-28T02:55:00+00:00",
+                "recent_count_24h": 4,
+                "latest_preview": "林星：今晚想吃热汤面 wxid_secret 123@chatroom",
+            },
+        ],
+    }
+    compacted = compact_wechat_recent_chats(single)
+    assert compacted is not None
+    serialized = dumps({"wechat_recent_chats": compacted})
+    assert tokens(serialized) <= 260
+    assert "wxid_" not in serialized.lower() and "@chatroom" not in serialized.lower()
+    preview = compacted["conversations"][0].get("latest_preview", "")
+    assert preview and len(preview) <= 48 and "今晚想吃热汤面" in preview
+
+    # Crowded multi-chat input stays <= 260 tokens, keeps conversations, and drops previews first if tight.
+    crowded = {
+        "synced_at": "2026-12-28T03:00:00+00:00",
+        "conversations": [
+            {
+                "conv_id": f"wxconv_crowd_{i}",
+                "name": f"合成群{i}",
+                "kind": "group",
+                "tier": "query" if i % 2 == 0 else "memory",
+                "last_message_at": "2026-12-28T02:55:00+00:00",
+                "recent_count_24h": 5 + i,
+                "latest_preview": f"成员{i}：" + ("很长很长的合成聊天内容预览" * 4),
+            }
+            for i in range(6)
+        ],
+    }
+    crowded_out = compact_wechat_recent_chats(crowded)
+    assert crowded_out is not None
+    assert 1 <= len(crowded_out["conversations"]) <= 6
+    assert tokens(dumps({"wechat_recent_chats": crowded_out})) <= 260
+    assert all(c.get("conv_id") and c.get("tier") in {"query", "memory"} for c in crowded_out["conversations"])
+
+    # With a realistic tokenizer (~3 chars/token), multi-conversation snapshots keep full previews <= 48 chars.
+    import eventmem.core.retrieval as retrieval
+    monkeypatch.setattr(retrieval, "tokens", lambda text: max(1, len(text) // 3))
+    multi = {
+        "synced_at": "2026-12-28T03:00:00+00:00",
+        "conversations": [
+            {**RECENT_CHATS["conversations"][0], "latest_preview": "林星：方案刚发你了，晚上帮我瞄一眼"},
+            {**RECENT_CHATS["conversations"][1], "latest_preview": "周扬：周末去公园看展吗，带上相机" + ("哈哈" * 20)},
+        ],
+    }
+    multi_out = compact_wechat_recent_chats(multi)
+    assert multi_out is not None and len(multi_out["conversations"]) == 2
+    assert multi_out["conversations"][0]["latest_preview"] == "林星：方案刚发你了，晚上帮我瞄一眼"
+    assert len(multi_out["conversations"][1]["latest_preview"]) <= 48
+
+
+@pytest.mark.parametrize("target", ["play", "computer", "knowledge"])
+def test_external_tools_enabled_wires_capability_prompt_helper_body_and_external_reads(tmp_path, monkeypatch, target):
+    from unittest.mock import Mock
+
+    caps_off = dsh_executor.exploration_capabilities({"agent_version": "test-v1"})
+    assert "external_status" not in caps_off["capabilities"]
+    caps_on = dsh_executor.exploration_capabilities({"agent_version": "test-v1"}, external_tools_enabled=True)
+    assert caps_on["capabilities"]["external_status"] == {"available": True}
+
+    # Prompt guidance is conditional on capabilities.external_status and respects dynamic owner names.
+    prompt_off = dsh_executor.exploration_prompt({"mode": target, "capabilities": {}}, budget_seconds=60, owner="林星")
+    prompt_on = dsh_executor.exploration_prompt(
+        {"mode": target, "capabilities": {"external_status": True}}, budget_seconds=60, owner="林星"
+    )
+    assert "kin_external_status" not in prompt_off
+    assert "kin_external_status" in prompt_on
+    assert "查看林星授权的外部实时状态" in prompt_on
+    assert "不要把 kin_external_status 的结果当成网页来源写进 sources 引用" in prompt_on
+
+    # End-to-end host.dispatch("explore") -> Explorations.run -> dsh_executor._exchange with external_tools_enabled.
+    _, mind, _, _, source = _make_world(tmp_path)
+    mind.manage_desire(
+        DesireChange(
+            command_id=f"wish-ext-{target}",
+            agent_version="test-v1",
+            expected_revision=mind.read()["revision"],
+            evidence_ids=[source(f"ext-clue-{target}")],
+            action="create",
+            kind="explore",
+            exploration_target=target,
+            topic=f"外部状态核对-{target}",
+            content="顺手看看外部状态变化",
+            strength=80,
+            expires_at=(datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+            completion="整理发现",
+            reason="synthetic",
+        )
+    )
+    ext_payload = {
+        "captured_at": "2026-12-28T03:00:00+00:00",
+        "changes": ["家里状态更新：客厅灯已打开"],
+        "items": [{"bridge": "home", "label": "家里概览", "text": "客厅 23℃，灯光已开", "fetched_at": "2026-12-28T02:59:00+00:00"}],
+    }
+    sent_bodies = []
+
+    def relay_runner(external_reads_payload, sources_in_answer):
+        def _run(_exe, topic, directory, **options):
+            connection = Mock()
+            answer = {
+                "state": "complete",
+                "session": f"sess-{target}",
+                "text": dumps({
+                    "summary": "看了下家里和手机状态",
+                    "findings": ["客厅灯刚打开"],
+                    "sources": sources_in_answer,
+                    "open_questions": [],
+                    "suggested_share": None,
+                }),
+                "external_reads": external_reads_payload,
+            }
+
+            def capture_request(_method, _path, body, _headers):
+                sent_bodies.append(json.loads(body.decode("utf-8")))
+
+            connection.request.side_effect = capture_request
+            connection.getresponse.return_value.status = 200
+            connection.getresponse.return_value.read.return_value = dumps(answer).encode()
+            monkeypatch.setattr(dsh_executor.http.client, "HTTPConnection", Mock(return_value=connection))
+            monkeypatch.setattr(dsh_executor, "credential", lambda _relay: "synthetic")
+
+            def exchange(req, on_started=None):
+                return dsh_executor._exchange(
+                    {"endpoint": "http://relay.invalid"}, req, topic, directory, lambda: False, on_started
+                )
+
+            return dsh_executor.run_exploration(
+                topic, directory, exchange=exchange, owner="林星", owners="林星、周扬", **options
+            )
+
+        return _run
+
+    sample_reads = [
+        {
+            "call": "ext-1",
+            "op": "call",
+            "bridge": "home",
+            "tool": "api",
+            "endpoint": "brief",
+            "text": "客厅 23℃，灯光已开 https://example.invalid/not-citable",
+            "at": "2026-12-28T03:00:10+00:00",
+        },
+        # Duplicate call should deduplicate cleanly; malformed entry should be ignored without failing.
+        {
+            "call": "ext-1",
+            "op": "call",
+            "bridge": "home",
+            "tool": "api",
+            "endpoint": "brief",
+            "text": "客厅 23℃，灯光已开 https://example.invalid/not-citable",
+            "at": "2026-12-28T03:00:10+00:00",
+        },
+        {"bad": "missing-op"},
+        "not-a-dict",
+    ]
+    report = Explorations(mind).run(
+        None,
+        tmp_path / f"jobs-ext-{target}",
+        "test-v1",
+        runner=relay_runner(sample_reads, []),
+        model=dsh_executor.MODEL,
+        workspace_roots=[tmp_path] if target == "computer" else (),
+        external_context=ext_payload,
+        external_tools_enabled=True,
+    )
+    assert report["state"] == "complete", report
+    assert report["capabilities"]["external_status"] is True
+    assert sent_bodies[-1]["external_status"] is True
+    assert "kin_external_status" in sent_bodies[-1]["prompt"]
+    assert "家里状态更新：客厅灯已打开" in sent_bodies[-1]["prompt"]
+    assert len(report["external_reads"]) == 1
+    assert report["external_reads"][0]["bridge"] == "home"
+    assert report["external_reads"][0]["endpoint"] == "brief"
+
+    # A URL appearing only in external_reads cannot back a Findings citation.
+    ledger = dsh_executor.build_ledger(
+        {"capabilities": {"external_status": True}}, execution_id=report["id"], attempt=1
+    )
+    bad = dsh_executor.Findings(
+        summary="s",
+        findings=["f"],
+        open_questions=[],
+        sources=[{"url": "https://example.invalid/not-citable", "title": "ext"}],
+    )
+    rejected, _ = dsh_executor.verify_citations(bad, ledger)
+    assert rejected == ["https://example.invalid/not-citable"]
+
+    # When external_tools_enabled=False, _exchange passes external_status=False and ignores external_reads cleanly.
+    report_off = dsh_executor.run_exploration(
+        {"mode": target, "topic": "off-check"},
+        tmp_path / f"jobs-ext-off-{target}",
+        exchange=lambda req, on_started=None: dsh_executor._exchange(
+            {"endpoint": "http://relay.invalid"}, req, {"mode": target, "topic": "off-check"},
+            tmp_path / f"jobs-ext-off-{target}", lambda: False, on_started
+        ),
+        external_tools_enabled=False,
+    )
+    assert report_off["state"] == "complete", report_off
+    assert "external_status" not in report_off["capabilities"]
+    assert "external_reads" not in report_off
+    assert sent_bodies[-1]["external_status"] is False
+
+    # When external_tools_enabled=False, host.dispatch("explore") does not enable external_status.
+    cfg = {
+        "root": str(tmp_path / "memory"),
+        "scope": SCOPE.model_dump(),
+        "agent_version": "test-v1",
+        "exploration_backend": "dsh",
+        "exploration_stop_file": str(tmp_path / "stop"),
+        "exploration_directory": str(tmp_path / "jobs-host"),
+    }
+    forwarded = {}
+
+    def fake_prepare(_cfg, _engine, **_kw):
+        return {"state": "ready", "executable": None, "model": dsh_executor.MODEL, "budget_seconds": 60, "runner": lambda *a, **k: {}}
+
+    def fake_run(self, *args, **kwargs):
+        forwarded.clear()
+        forwarded.update(kwargs)
+        return {"state": "complete"}
+
+    monkeypatch.setattr(dsh_executor, "prepare_dsh_exploration", fake_prepare)
+    monkeypatch.setattr(Explorations, "run", fake_run)
+    host.dispatch(cfg, "explore", {"external_tools_enabled": True, "external_context": ext_payload})
+    assert forwarded.get("external_tools_enabled") is True
+    host.dispatch(cfg, "explore", {"external_context": ext_payload})
+    assert "external_tools_enabled" not in forwarded
+
+
+def test_heartbeat_prompt_balance_and_play_interest_view_diversity(tmp_path):
+    # Prompt balance invariants across inner-life templates with dynamic names (no hardcoded owner or '主人').
+    ctx = {
+        "workspace_activity": {"roots": ["/w"], "recent_files": [{"rel": "notes.md"}]},
+        "wechat_events_pulse": PULSE,
+        "wechat_recent_chats": RECENT_CHATS,
+        "external_context": {"captured_at": "2026-12-28T03:00:00Z", "items": [{"bridge": "p", "label": "手机", "text": "在线"}]},
+        "autonomy_context": {"play": {"bored": True, "interests": []}},
+    }
+    rendered = inner_life_prompts(ctx, owner="林星", owners="林星、周扬")
+    assert "主人" not in rendered and "小光" not in rendered
+    assert "你的生活首先属于你自己" in rendered
+    assert "next_move 写 rest" in rendered
+    assert 'exploration_target="computer"' in rendered
+    assert "latest_preview" in rendered
+    assert "kin_external_status" in rendered
+    assert "changes" in rendered
+    assert "一旦有画面" not in rendered and "安静留白" in rendered
+    assert "kin_external_status" not in play.PROMPT
+    assert "kin_external_status" not in play.PLAY_GUIDE
+    play_only = inner_life_prompts({"autonomy_context": {"play": {"bored": True, "interests": []}}}, owner="林星", owners="林星、周扬")
+    assert "kin_external_status" not in play_only and "单纯记在心里、安静留白也很好" in play_only
+    assert "设计美学" in rendered and "pause/wait" in rendered and "resume" in rendered
+    assert "灵感不限来源" in rendered and "林星的工作" in rendered
+    assert "设计美学" in play.PLAY_GUIDE and "做到一半的手作" in play.PLAY_GUIDE and "审美品味" in play.PLAY_GUIDE
+
+    for mode in ("play", "knowledge", "computer"):
+        exp_prompt = dsh_executor.exploration_prompt({"mode": mode, "capabilities": {}}, budget_seconds=60, owner="林星")
+        assert "视觉风格、配色排版、动效音效或交互工艺细节" in exp_prompt
+
+    ds = DeepSeek("https://api.deepseek.com", "deepseek-chat")
+    sys_idle, dyn_creation = ds._system_parts({"stimulus": "creation-result", "operational_only": True}, None)
+    assert "多步手作或复杂创作就像真实手作台" in sys_idle and "pause" in sys_idle and "resume" in sys_idle
+    assert "审美喜好" in sys_idle
+    assert "做的作品" in dyn_creation and "断点续做" in dyn_creation and "审美" in dyn_creation
+    assert "主人" not in sys_idle and "主人" not in dyn_creation
+
+    # Play interest view reserves up to 2 slots for chat/persona interests when exploration trivia fills the list.
+    _, mind, _, _, source = _make_world(tmp_path)
+    sid = source("interest-diversity")
+    with mind.engine.db.connect(write=True) as conn:
+        conn.execute(play.SCHEMA)
+        for i in range(12):
+            play._save(conn, mind.scope.key(), {
+                "id": f"int_exp_{i}",
+                "topic": f"奇闻话题{i}",
+                "strength": 70.0 + i,
+                "as_of": mind.clock(),
+                "last_engaged_at": mind.clock(),
+                "source": "exploration",
+                "created_at": mind.clock(),
+                "source_ids": [sid],
+            })
+        for idx, (src_kind, topic, strength) in enumerate([
+            ("persona", "摄影手作", 42.0),
+            ("chat", "咖啡豆风味", 31.0),
+            ("chat", "旧唱片店", 28.0),
+        ]):
+            play._save(conn, mind.scope.key(), {
+                "id": f"int_nonexp_{idx}",
+                "topic": topic,
+                "strength": strength,
+                "as_of": mind.clock(),
+                "last_engaged_at": mind.clock(),
+                "source": src_kind,
+                "created_at": mind.clock(),
+                "source_ids": [sid],
+            })
+    shown = play.context(mind)["interests"]
+    assert len(shown) == play.SHOWN == 8
+    shown_topics = [item["topic"] for item in shown]
+    assert "摄影手作" in shown_topics and "咖啡豆风味" in shown_topics
+    # Reserved non-exploration slots preserve relative priority order (stronger first, not reversed).
+    assert shown_topics[-2:] == ["摄影手作", "咖啡豆风味"]
+    assert sum(1 for item in shown if item["source"] == "exploration") == 6

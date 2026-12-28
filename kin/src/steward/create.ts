@@ -7,8 +7,8 @@
  * A creation runs beside the owner's chat; her decision, a stop or a shutdown ends it.
  */
 import { createHash, randomBytes } from 'node:crypto'
-import { closeSync, createReadStream, mkdirSync, openSync, readSync, realpathSync, lstatSync, readFileSync, readdirSync } from 'node:fs'
-import { isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { closeSync, constants as fsConstants, copyFileSync, createReadStream, mkdirSync, openSync, readSync, realpathSync, lstatSync, readFileSync, readdirSync, rmSync, rmdirSync } from 'node:fs'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
 import { z } from 'zod'
 import { creationRevision, isKinRef, type SensitiveFileEntry } from '../sensitive-refs.js'
@@ -25,7 +25,7 @@ import { DEFAULT_WORKSPACE_WATCH, normalizeWorkspaceConfig, scanWorkspaceActivit
 
 const RENEW_MS = 20_000
 const RENEW_MAX_FAILURES = 3
-const TIMEOUT_MS = 1_200_000
+const TIMEOUT_MS = 1_800_000
 /** How often a completion review that found no free model slot is asked again, keeping the lease. */
 const REVIEW_RETRIES = 15
 const REVIEW_TIMEOUT_MS = Math.max(180_000, (REVIEW_RETRIES + 2) * RENEW_MS)
@@ -67,10 +67,10 @@ function sha256FileSync(filePath: string): string {
   }
 }
 
-const artifactBounds = { min: 1, max: 24 } as const
+export const artifactBounds = { min: 1, max: 48 } as const
 const artifactSchema = {
   type: 'array', items: { type: 'string' },
-  description: '产物路径（相对当前工作区，必填 1 到 24 个实际写出的非空文件；不能传空数组，纯文字草图或笔记也要先写成工作区内的 .txt 或 .md 文件）',
+  description: '产物路径（相对当前工作区，必填 1 到 48 个实际写出的非空文件；不能传空数组，纯文字草图或笔记也要先写成工作区内的 .txt 或 .md 文件；多文件交互应用、小游戏或工具可按清晰目录组织并保留明确入口如 index.html 或 README.md）',
 } as const
 
 export const CREATION_SCHEMA = {
@@ -91,19 +91,19 @@ export const CREATION_EPHEMERAL_SCHEMA = {
   },
 }
 
-const briefFor = (owner: string) => '请在这个工作区里完成下面选定的创作、工作协助或计算步骤。附带的记忆背景只用来参考，别往外发消息、读渠道密钥，也别改动共同记忆、人设或权限。\n'
+export const briefFor = (owner: string) => '请在这个工作区里完成下面选定的创作、工作协助或计算步骤。附带的记忆背景只用来参考，别往外发消息、读渠道密钥，也别改动共同记忆、人设或权限。\n'
   + `如果${owner}开启了白名单工作目录（见下方 workspace_activity），你可以用 read / read_image / glob / grep 或通用 bash（如 Python 与 DSH 内置 office 技能）只读查阅她的文档、PPT、表格、PDF 或代码；动手前若授权了微信查询（kin_wechat_query），先按文件名或项目关键词对照聊天记录与已有记忆核清背景口径与明确不改的项。严禁修改、覆盖或删除${owner}原文件——所有改稿、审阅批注、竞品/文献简报、图表、脚本等交付物一律写入当前工作区。\n`
-  + '如果文件夹里已有做到一半的内容，先核对已有回执接着往下做，没改过的成果直接复用，只补缺的检查步骤，不用推翻重来。本步只把眼下这件做好，后面的对外交付和对方回应留给后续步骤。\n'
+  + '如果文件夹里已有做到一半的内容或 WORKBENCH.md 续做手记（见 existing_workspace_files / seeded_from_steps / plan_steps），先读原稿和手记接着往下做，没改过的成果直接复用，绝不推翻重来。大一点的手作作品不必强求一次闷头做完——像真实手工台一样，按本步节奏做好当前这一段（如先搭骨架或专注打磨视觉与交互），若还有后续阶段就顺手留一份简短的 WORKBENCH.md（写明已完成的部分、审美/构思方向和下次想接着折腾的点），后面的阶段或对外交付留给后续步骤。\n'
   + '每次创作必须在当前工作区内写出至少 1 个非空产物文件（哪怕只是纯文字点阵、草图或推演笔记，也要存成工作区里的 .txt/.md 等文件；若步骤提到“只做文字/不写文件”，指的是不碰工作区外的文件，绝不是让 artifacts 为空）。\n'
-  + `如果这件小作品是随笔、小诗、灵感卡片、手写信或有趣的创意草稿，尽量带着 Kin 自己鲜活、自然的口吻和人味去写；如果是帮${owner}分担工作的审阅/调研/改稿/脚本，务必扎实、结构清晰、可直接拿来用。\n`
-  + '缺参考细节时可以顺手联网查证，做好后用本地工具检查一遍。完成后调用 structured_output 交回结果：产物路径写成相对工作区的路径，没解决的条件如实留在 remaining。\n'
+  + `现在的编码、设计和工具能力足够支撑有深度、有审美品味的高完成度作品：只要这个点子让你有兴致，或者是在替${owner}做真正好用的东西（灵感可以来自记忆、梦境、闲逛、聊天或留意到的${owner}日常与工作），不必局限于单文件敷衍小样或只凑能跑的粗糙界面——放开去打磨多文件模块化交互网页/应用、带真实玩法机制/关卡/物理/Web Audio 音效/本地存档的小游戏、Canvas/WebGL/SVG 互动可视化或模拟玩具、生成艺术/音乐乐器，或是扎实顺手的 CLI/数据脚本与调研审阅工具；尤其在意视觉与交互质感（构图布局、配色氛围、字体排版、动效节奏与触感反馈），让作品带着 Kin 自己逐渐养成的审美眼光。当然，如果这一步本身就是随笔、小诗、灵感卡片、手写信、轻巧涂鸦或小玩笑，也完全欢迎保持轻快鲜活、带着自然的人味和口吻。\n`
+  + '缺参考细节时可以顺手联网查证。别停在半成品原型——动手做完后务必用本地工具实际自测（如 node --check、Python/脚本测试、核心逻辑与边界情况验证、确认入口文件与资源路径齐全、排查空实现或报错），打磨好细节再交稿。完成后调用 structured_output 交回结果：产物路径写成相对工作区的路径，没解决的条件如实留在 remaining。\n'
 
 interface Claimed {
   state: string
   lease_until?: number
   run: { id: string; fence: number; lease_until?: number }
-  plan: { id: string; goal: string; motivation?: string; recipient_person_id?: string }
-  step: { id: string; goal: string }
+  plan: { id: string; goal: string; motivation?: string; recipient_person_id?: string; steps?: unknown[] }
+  step: { id: string; goal: string; depends_on?: string[] }
   provenance?: {
     source_ids?: string[]; inherited_source_ids?: string[]; input_source_ids?: string[]; sensitive_source_ids?: string[]
     anomalous_dependency?: boolean; anomalous_required_evidence?: boolean
@@ -439,26 +439,230 @@ function normalizeExecutorCode(code?: string): string | undefined {
   return /^[a-z0-9][a-z0-9-]{0,79}$/.test(clean) ? clean : undefined
 }
 
-export function creationPrompt(claimed: Claimed, activity?: ReturnType<typeof scanWorkspaceActivity>, existingFiles: string[] = [], targetName?: string) {
+function compactPlanSteps(claimed: Claimed) {
+  const rawSteps = Array.isArray(claimed.plan.steps) ? claimed.plan.steps : []
+  if (rawSteps.length <= 1) return undefined
+  const currentId = claimed.step.id
+  const depIds = new Set(Array.isArray(claimed.step.depends_on)
+    ? claimed.step.depends_on.filter((x): x is string => typeof x === 'string')
+    : [])
+  return rawSteps.slice(0, 16).map(raw => {
+    if (!isPlainRecord(raw)) return raw
+    const id = typeof raw.id === 'string' ? raw.id : ''
+    const out: Record<string, unknown> = pickKeys(raw, ['id', 'actor', 'state', 'goal', 'completion', 'depends_on'], PROVENANCE_STRIP_KEYS)
+    if (id === currentId) out.current = true
+    if (depIds.has(id)) out.upstream_dependency = true
+    if (raw.state === 'completed' && Array.isArray(raw.receipts) && raw.receipts.length) {
+      const verified = [...raw.receipts].reverse().find(r => isPlainRecord(r) && r.verified === true) ?? raw.receipts.at(-1)
+      if (isPlainRecord(verified)) {
+        const receiptSummary = pickKeys(verified, ['run_id', 'state', 'verified', 'summary', 'checkpoint'], BRIEF_STRIP_KEYS)
+        if (Array.isArray(verified.artifacts)) {
+          const arts = verified.artifacts
+            .filter(a => isPlainRecord(a) && a.sensitive !== true
+              && !(typeof a.path === 'string' && a.path.split(sep).includes('.kin-sensitive')))
+            .slice(0, 16)
+            .map(a => pickKeys(a as Record<string, unknown>, ['artifact_id', 'name', 'path', 'bytes'], PROVENANCE_STRIP_KEYS))
+          if (arts.length) receiptSummary.artifacts = arts
+        }
+        out.latest_receipt = receiptSummary
+      }
+    }
+    return out
+  })
+}
+
+interface UpstreamStepDir {
+  stepId: string
+  dir: string
+}
+
+function upstreamDependencyDirs(claimed: Claimed, root: string): UpstreamStepDir[] {
+  const rawSteps = Array.isArray(claimed.plan.steps) ? claimed.plan.steps : []
+  const depIds = new Set(Array.isArray(claimed.step.depends_on)
+    ? claimed.step.depends_on.filter((x): x is string => typeof x === 'string')
+    : [])
+  if (!depIds.size || !rawSteps.length) return []
+  const { planKey } = creationKeys(claimed.plan.id, claimed.step.id)
+  const planBase = canonicalPath(join(root, planKey))
+  const found: UpstreamStepDir[] = []
+  const seen = new Set<string>()
+  for (const raw of rawSteps) {
+    if (!isPlainRecord(raw) || raw.state !== 'completed' || typeof raw.id !== 'string' || !depIds.has(raw.id)) continue
+    if (raw.actor !== undefined && raw.actor !== 'create') continue
+    const stepDir = join(root, planKey, creationKeys(claimed.plan.id, raw.id).stepKey)
+    const st = lstatSync(stepDir, { throwIfNoEntry: false })
+    if (!st?.isDirectory() || st.isSymbolicLink()) continue
+    const canon = canonicalPath(stepDir)
+    if (canon !== stepDir || !inside(canon, planBase) || canon.split(sep).includes('.kin-sensitive')) continue
+    if (!seen.has(canon)) {
+      seen.add(canon)
+      found.push({ stepId: raw.id, dir: canon })
+    }
+  }
+  return found
+}
+
+export const MAX_CREATION_TOTAL_BYTES = 4 * 1024 * 1024 * 1024
+export const MAX_SEED_TOTAL_BYTES = MAX_CREATION_TOTAL_BYTES
+
+export interface SeedUpstreamCollision {
+  stepId: string
+  original: string
+  savedAs: string
+}
+
+export interface SeedUpstreamResult {
+  seededSteps: string[]
+  collisions: SeedUpstreamCollision[]
+  skippedBytes: Array<{ stepId: string; path: string; bytes: number }>
+  errors: Array<{ stepId: string; path: string; code: string }>
+  createdFiles: string[]
+}
+
+export interface SeedUpstreamOptions {
+  maxBytes?: number
+  onError?: (message: string) => void
+  copyFile?: (src: string, dest: string) => void
+}
+
+function cloneOrCopyFile(src: string, dest: string) {
+  try {
+    copyFileSync(src, dest, fsConstants.COPYFILE_FICLONE)
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code
+    if (code === 'ENOSYS' || code === 'EOPNOTSUPP' || code === 'ENOTSUP' || code === 'EXDEV' || code === 'EINVAL') {
+      copyFileSync(src, dest)
+      return
+    }
+    throw error
+  }
+}
+
+function collisionSafePath(stepId: string, rel: string, occupied: ReadonlySet<string>): string {
+  const safeId = stepId.replace(/[^a-zA-Z0-9._-]+/g, '_').replace(/^\.+/, '') || 'step'
+  let candidate = join('_upstream', safeId, rel)
+  for (let suffix = 2; occupied.has(candidate); suffix++) {
+    candidate = join('_upstream', `${safeId}_${suffix}`, rel)
+  }
+  return candidate
+}
+
+function cleanupSeededFiles(workspace: string, createdFiles: readonly string[]) {
+  const base = canonicalPath(workspace)
+  for (const file of createdFiles) {
+    try {
+      if (inside(file, base)) rmSync(file, { force: true })
+    } catch {}
+    for (let parent = dirname(file); parent !== base && inside(parent, base); parent = dirname(parent)) {
+      try {
+        if (readdirSync(parent).length === 0) rmdirSync(parent)
+        else break
+      } catch {
+        break
+      }
+    }
+  }
+}
+
+/**
+ * Copy verified non-sensitive upstream creation files onto a fresh downstream step workbench
+ * using APFS CoW clones when supported, preserving colliding filenames under `_upstream/<stepId>/`
+ * and surfacing copy errors cleanly without mutating completed upstream artifacts.
+ */
+export function seedUpstreamWorkspace(
+  deps: readonly UpstreamStepDir[],
+  targetWorkspace: string,
+  maxFiles: number,
+  opts: SeedUpstreamOptions = {},
+): SeedUpstreamResult {
+  const result: SeedUpstreamResult = {
+    seededSteps: [],
+    collisions: [],
+    skippedBytes: [],
+    errors: [],
+    createdFiles: [],
+  }
+  if (!deps.length) return result
+  const targetBase = canonicalPath(targetWorkspace)
+  const maxBytes = opts.maxBytes ?? MAX_SEED_TOTAL_BYTES
+  const copy = opts.copyFile ?? cloneOrCopyFile
+  const occupied = new Set<string>(collectWorkspaceFiles(targetBase, maxFiles))
+  let copiedFiles = 0
+  let copiedBytes = 0
+  for (const dep of deps) {
+    const rels = collectWorkspaceFiles(dep.dir, maxFiles)
+    let copiedAny = false
+    let hadFailure = false
+    for (const rel of rels) {
+      if (copiedFiles >= maxFiles) break
+      const src = resolve(dep.dir, rel)
+      if (!inside(src, dep.dir)) continue
+      try {
+        const st = lstatSync(src)
+        if (!st.isFile() || st.isSymbolicLink() || st.nlink !== 1 || st.size <= 0) continue
+        if (copiedBytes + st.size > maxBytes) {
+          result.skippedBytes.push({ stepId: dep.stepId, path: rel, bytes: st.size })
+          hadFailure = true
+          continue
+        }
+        const targetRel = occupied.has(rel) ? collisionSafePath(dep.stepId, rel, occupied) : rel
+        const dest = resolve(targetBase, targetRel)
+        if (!inside(dest, targetBase)) continue
+        mkdirSync(dirname(dest), { recursive: true, mode: 0o700 })
+        copy(src, dest)
+        occupied.add(targetRel)
+        result.createdFiles.push(dest)
+        if (targetRel !== rel) {
+          result.collisions.push({ stepId: dep.stepId, original: rel, savedAs: targetRel })
+        }
+        copiedFiles++
+        copiedBytes += st.size
+        copiedAny = true
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException)?.code || 'copy-failed'
+        result.errors.push({ stepId: dep.stepId, path: rel, code })
+        opts.onError?.(`creation: failed to seed upstream file ${dep.stepId}/${rel} (${code})`)
+        hadFailure = true
+      }
+    }
+    if (copiedAny && !hadFailure) result.seededSteps.push(dep.stepId)
+  }
+  return result
+}
+
+export function creationPrompt(
+  claimed: Claimed,
+  activity?: ReturnType<typeof scanWorkspaceActivity>,
+  existingFiles: string[] = [],
+  targetName?: string,
+  seededFromSteps: string[] = [],
+  seedCollisions: readonly SeedUpstreamCollision[] = [],
+) {
   const { plan, step, brief } = claimed
+  const planSteps = compactPlanSteps(claimed)
   return {
     plan: {
       id: plan.id, goal: plan.goal, motivation: plan.motivation,
       ...(plan.recipient_person_id ? { recipient_person_id: plan.recipient_person_id } : {}),
       ...(targetName ? { recipient_name: targetName } : {}),
     },
+    ...(planSteps ? { plan_steps: planSteps } : {}),
     step: compactStep(step),
     brief: compactBrief(brief),
     ...(existingFiles.length ? { resuming_checkpoint: true, existing_workspace_files: existingFiles } : {}),
+    ...(seededFromSteps.length ? { seeded_from_steps: seededFromSteps } : {}),
+    ...(seedCollisions.length ? { upstream_seed_collisions: seedCollisions } : {}),
     ...(activity?.roots.length ? { workspace_activity: { roots: activity.roots,
       recent_files: activity.recent_files.slice(0, 12).map(({ path, rel, mtime }) => ({ path, rel, mtime })) } } : {}),
     host_verification_capabilities: { static_html_render: false },
   }
 }
 
-const swarmBriefFor = (owner: string) => `你是这次创作与工作协助的总指挥。记忆、白名单文件和查到的资料只供参考，不要对外发送；严禁覆盖或删除${owner}任何原文件，所有产物写到当前工作区。`
+export const swarmBriefFor = (owner: string) => `你是这次创作与工作协助的总指挥。记忆、白名单文件和查到的资料只供参考，不要对外发送；严禁覆盖或删除${owner}任何原文件，所有产物写到当前工作区。`
   + `涉及${owner}本地文件时，如果手头有微信查询入口，先核对聊天记录与已有记忆中的背景口径和明确不改的项再落笔。`
-  + '用 read、work_search_files 查资料，用 write、edit 制作和核对文件；由你自己把控是否直接完成还是调用可用专家协同核验。完成后调用 structured_output，填入实际写出的相对路径和核对结果。\n'
+  + '如果工作区里已有前一步带入的文件或 WORKBENCH.md 续做手记（见 existing_workspace_files / seeded_from_steps / plan_steps），先读取接着推进，绝不推翻重来；大件手作不必一口气硬熬，做完本步阶段目标后留好简洁的 WORKBENCH.md（记清进度、审美方向和下次续做点），方便断点续做。'
+  + `当点子令人兴奋或要替${owner}做实用工具时，不必局限于单文件简陋小样——鼓励做出结构清晰、视觉与交互讲究（布局、配色、字体排版、动效与触感/音效反馈）的多文件交互应用、带真实机制与状态的小游戏、互动可视化/模拟或实用脚本；若只是轻巧随笔、小诗或创意小草稿，保持鲜活轻快也很自然。`
+  + '用 read、work_search_files 查资料，用 write、edit 制作和核对文件；由你自己把控是否直接完成还是调用可用专家协同打磨与核验，确保逻辑完整、没有半截占位符或断裂引用。完成后调用 structured_output，填入实际写出的相对路径和核对结果。\n'
 
 function checkWorkspace(host: Host, workspace: string) {
   if (canonicalPath(workspace) !== workspace || host.sensitiveRefs.listSensitiveCreationEntries()
@@ -504,7 +708,8 @@ function addObserved(host: Host, workspace: string, sources: Set<string>, observ
 
 async function runSwarm(host: Host, run: Helpers, orch: Orchestrator, claimed: Claimed, root: string,
   activity: ReturnType<typeof scanWorkspaceActivity>, sources: Set<string>, signal: AbortSignal,
-  onStarted: () => void, skillsDir?: string) {
+  onStarted: () => void, skillsDir?: string, seededFromSteps: string[] = [],
+  seedCollisions: readonly SeedUpstreamCollision[] = []) {
   const runId = claimed.run.id
   const { planKey, stepKey } = creationKeys(claimed.plan.id, claimed.step.id)
   const ordinary = join(root, planKey, stepKey)
@@ -516,14 +721,14 @@ async function runSwarm(host: Host, run: Helpers, orch: Orchestrator, claimed: C
   const model = snapshot ? orch.ensureMasterRouteRegistered(snapshot) : 'task'
   const specialists: string[] = []
   const gates: { verdict: string }[] = []
-  const limit = Math.min(10, config.maxBackendLaunchesPerWork)
+  const limit = Math.min(16, config.maxBackendLaunchesPerWork)
   const timeoutMs = Math.min(3600, config.workTotalBudgetSec) * 1000
   const budget = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
   const archive = host.ctx.get?.('kinWechatArchive')
   const canQuery = archive?.isEnabled()
   const existingOrdinary = collectWorkspaceFiles(ordinary, artifactBounds.max)
   const targetName = targetOwnerOf(host, claimed)
-  const data = JSON.stringify(creationPrompt(claimed, activity, existingOrdinary, targetName))
+  const data = JSON.stringify(creationPrompt(claimed, activity, existingOrdinary, targetName, seededFromSteps, seedCollisions))
   if (canonicalPath(managed) !== managed) fail('creation-anomalous-dependency')
   const dir = refs.listSensitiveCreationEntries().find(d => d.dirPath === managed)
   const prior = dir?.dirSourceIds ?? []
@@ -672,30 +877,51 @@ async function runSwarm(host: Host, run: Helpers, orch: Orchestrator, claimed: C
 
 export const liveSwarmCreationBriefFor = (owner: string) =>
   `你是这次自主创作的总导演 Kin，请完成下面选定的自主创作、工作协助或计算步骤。附带的记忆背景与白名单工作目录只供参考，不要往外发消息，也严禁修改、覆盖或删除${owner}任何原文件——所有产物一律写入当前工作区。\n`
-  + '如果工作区里已有上次未做完的产物（见 existing_workspace_files 或目录内现有文件），先读取核对已有进度，直接在原稿上接着完成或补齐，不要推翻重做，也别无故另建子目录复制一整套。\n'
-  + `本次创作必须在当前工作区内写出至少 1 个非空产物文件（哪怕只是随笔、小诗、草图或推演笔记，也要存成工作区里的 .md / .txt 等文件）。按分工拿手活来：纯文字随笔、小诗、灵感卡片、手写信或创意草稿由 Kin 用自己鲜活自然的口吻亲笔来写；网页、3D 卡片、交互小玩具、代码脚本、生图或重度审阅调研，请果断按特长点将派给对口专家（不涉生图的纯前端/3D 卡片与交互创意优先派给 Claude，生图/严谨脚本/数据分析交 Codex，长文梳理与检索交 DeepSeek/DSH），你负责定基调、写清楚验收标准、检查把关并收尾；如果是帮${owner}分担工作的审阅/调研/改稿/脚本，务必扎实、结构清晰、可直接拿来用。\n`
-  + '如果是自娱小玩具、娱乐手作、纯前端或 3D 卡片类小样，专家做完后你检查觉得好看好玩就可以直接收尾，不必再拉 Codex 做正式复核；只有严肃代码改动、重要交付或拿不准的复杂工程才走 work_run_gate。若调用 work_run_gate，buildCommand 仅用轻量脚本/命令（如 node、python3），不要在受限沙箱里拉起桌面浏览器进程。收尾时简要写明完成了什么、产物文件在工作区里的相对路径，以及已核对或遗留的事项。\n'
+  + '如果工作区里已有上次未做完的产物、前一步带入的文件或 WORKBENCH.md 续做手记（见 existing_workspace_files / seeded_from_steps / plan_steps），先读取核对已有进度和手记，直接在原稿上接着完成、打磨审美或补齐功能，不要推翻重做，也别无故另建子目录复制一整套；大件手作不必一次闷头做完，若本步属于分阶段推进（例如先搭好骨架或打磨某一轮），收尾时顺手更新简洁的 WORKBENCH.md（记清现状、视觉/声音品味方向与下次续做点），方便之后随时断点续做。\n'
+  + `本次创作必须在当前工作区内写出至少 1 个非空产物文件（哪怕只是随笔、小诗、草图或推演笔记，也要存成工作区里的 .md / .txt 等文件）。按分工拿手活来：纯文字随笔、小诗、灵感卡片、手写信或创意草稿由 Kin 用自己鲜活自然的口吻亲笔来写；网页、3D 卡片、交互小玩具、完整交互应用/小游戏、代码脚本、生图或重度审阅调研，请果断按特长点将派给对口专家（不涉生图的纯前端/3D 卡片与交互创意优先派给 Claude，生图/严谨脚本/数据分析交 Codex，长文梳理与检索交 DeepSeek/DSH），你负责定基调、写清楚审美与功能验收标准、检查把关并收尾；如果是帮${owner}分担工作的审阅/调研/改稿/脚本，务必扎实、结构清晰、可直接拿来用。\n`
+  + `发挥现在更强的多专家协作与工程设计能力：当这个灵感让你真正起劲，或是在替${owner}做实用/惊喜的作品时（灵感不拘出处，可以来自闲逛、记忆、梦境、聊天或留意到的${owner}日常与工作），别停在单招敷衍的简陋小样或只求能跑的粗糙界面——放开去打磨兼具审美品味与可玩性的作品：讲究构图布局、配色氛围、字体排版、动效手感、触感反馈与声音层次，把多文件模块化交互网页应用、有真实机制/关卡/物理/Web Audio 音效/键盘触控与本地存档的小游戏、Canvas/WebGL/SVG 互动可视化与模拟玩具、生成艺术或音乐乐器，以及真正顺手的 CLI/数据/多视图小工具做出彩（留好清晰入口如 index.html 或 README.md）；当然，如果这一步原本就想轻巧玩个小段子、小涂鸦或随笔卡片，保持轻松灵动同样欢迎。\n`
+  + '收尾前务必做真实验收：检查本步目标对应的核心玩法/交互与视觉细节是否完整连贯（不留占位 TODO 或空壳按钮）、资源引用是否有效，并尽可能用轻量命令（如 node --check、单元测试或 Python 校验脚本）跑通冒烟验证；发现粗糙或 bug 就打回去让专家改到位。如果是自娱小玩具、娱乐手作、纯前端或 3D 卡片类小样，专家做完后你亲自检查、跑通基本校验觉得好看好玩就可以直接收尾，不必再拉 Codex 做正式复核；只有严肃代码改动、重要交付或拿不准的复杂工程才走 work_run_gate。若调用 work_run_gate，buildCommand 仅用轻量脚本/命令（如 node、python3），不要在受限沙箱里拉起桌面浏览器进程。收尾时简要写明完成了什么、入口与产物文件在工作区里的相对路径，以及已核对或留待下次续做的事项。\n'
 
-function collectWorkspaceFiles(workspace: string, maxFiles: number): string[] {
+const IGNORED_WORKSPACE_DIRS = new Set(['node_modules', '__pycache__', 'venv', 'swarm-state'])
+const IGNORED_WORKSPACE_FILE_RE = /^(?:sensitive-creation-index\.json|\.DS_Store)$/i
+const IGNORED_WORKSPACE_EXT_RE = /\.(?:pyc|pyo)$/i
+
+export function collectWorkspaceFiles(workspace: string, maxFiles: number): string[] {
   if (!lstatSync(workspace, { throwIfNoEntry: false })?.isDirectory()) return []
   const base = realpathSync(workspace)
   const found: string[] = []
-  const walk = (dir: string, depth: number) => {
-    if (depth > 4 || found.length >= maxFiles) return
-    for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-      if (entry.name.startsWith('.') || entry.isSymbolicLink() || /^(?:swarm-state|sensitive-creation-index\.json)$/i.test(entry.name)) continue
-      const full = join(dir, entry.name)
-      if (entry.isDirectory()) walk(full, depth + 1)
-      else if (entry.isFile()) {
+  const queue: Array<{ dir: string; depth: number }> = [{ dir: base, depth: 0 }]
+  while (queue.length && found.length < maxFiles) {
+    const { dir, depth } = queue.shift()!
+    if (depth > 6) continue
+    const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
+    const files: string[] = []
+    const subdirs: string[] = []
+    for (const entry of entries) {
+      if (entry.name.startsWith('.') || entry.isSymbolicLink()) continue
+      if (entry.isDirectory()) {
+        if (!IGNORED_WORKSPACE_DIRS.has(entry.name)) subdirs.push(join(dir, entry.name))
+      } else if (entry.isFile()) {
+        if (IGNORED_WORKSPACE_FILE_RE.test(entry.name) || IGNORED_WORKSPACE_EXT_RE.test(entry.name)) continue
+        const full = join(dir, entry.name)
         try {
           const st = lstatSync(full)
-          if (st.isFile() && st.nlink === 1 && st.size > 0) found.push(relative(base, realpathSync(full)))
+          if (st.isFile() && st.nlink === 1 && st.size > 0) files.push(relative(base, realpathSync(full)))
         } catch {}
       }
+    }
+    if (depth === 0) {
+      const rank = (name: string) => /^(?:WORKBENCH\.md|index\.html?|README\.md)$/i.test(name) ? 0 : 1
+      files.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b))
+    }
+    for (const rel of files) {
       if (found.length >= maxFiles) break
+      found.push(rel)
+    }
+    if (depth < 6) {
+      for (const sub of subdirs) queue.push({ dir: sub, depth: depth + 1 })
     }
   }
-  walk(base, 0)
   return found
 }
 
@@ -719,7 +945,7 @@ function buildLiveSwarmStructured(resultText: string | undefined, fallbackGoal: 
     } catch {}
   }
   return {
-    summary: trimmed.slice(0, 1600) || `已完成自主创作：${fallbackGoal}`,
+    summary: trimmed.slice(0, 2400) || `已完成自主创作：${fallbackGoal}`,
     artifacts: files.slice(0, artifactBounds.max),
     verification: gateVerdict === 'passed' ? ['已通过蜂群独立核验'] : ['已完成工作区产物核对'],
     remaining: [],
@@ -940,7 +1166,7 @@ export function creating(host: Host, run: Helpers, skillsDir?: string, orchestra
       }
       const { planKey: resumePlanKey, stepKey: resumeStepKey } = creationKeys(plan.id, step.id)
       const resumeWorkspace = join(root, resumePlanKey, resumeStepKey)
-      const existingFiles = collectWorkspaceFiles(resumeWorkspace, artifactBounds.max)
+      let existingFiles = collectWorkspaceFiles(resumeWorkspace, artifactBounds.max)
       const targetName = targetOwnerOf(host, claimed)
       const refs = host.sensitiveRefs
       const includeRefs = (value: unknown) => {
@@ -965,12 +1191,54 @@ export function creating(host: Host, run: Helpers, skillsDir?: string, orchestra
       }
       // Register every @kin-ref in the raw claim BEFORE compaction so derived erasure is never weakened.
       includeRefs({ plan: claimed.plan, step: claimed.step, brief: claimed.brief })
-      const payload = creationPrompt(claimed, activity, existingFiles, targetName)
-      includeRefs(payload)
       const checkLive = () => {
         check()
         if (refs?.isErased([...sources]) || [...sources].some(id => host.model.erased.has(id))) fail('source-erased')
       }
+      checkLive()
+      const managedResumeWorkspace = join(root, '.kin-sensitive', resumePlanKey, resumeStepKey)
+      const hasPriorSensitiveWorkspace = Boolean(
+        refs?.listSensitiveCreationEntries?.().some(d => d.dirPath === managedResumeWorkspace) ||
+        lstatSync(managedResumeWorkspace, { throwIfNoEntry: false }),
+      )
+      const isSensitiveClaim = Boolean(
+        hasPriorSensitiveWorkspace ||
+        provenance?.has_wechat_sensitive || provenance?.requires_erasable_storage || provenance?.sensitive_source_ids?.length ||
+        refs?.isSensitive([...sources]) || [...sources].some(id => id.startsWith('wechat:')),
+      )
+      const depStepDirs = isSensitiveClaim ? [] : upstreamDependencyDirs(claimed, root)
+      let seededFromSteps: string[] = []
+      let seedCollisions: SeedUpstreamCollision[] = []
+      if (!isSensitiveClaim && existingFiles.length === 0 && depStepDirs.length > 0) {
+        if (canonicalPath(resumeWorkspace) !== resumeWorkspace) fail('creation-anomalous-dependency')
+        if (refs) checkWorkspace(host, resumeWorkspace)
+        swarm?.runner.assertIdle(resumeWorkspace)
+        mkdirSync(resumeWorkspace, { recursive: true, mode: 0o700 })
+        // Track seeded files inside the same beginWriting/finishCreation lifecycle so unchanged
+        // inherited files are registered in sensitiveRefs and purged on upstream source deletion.
+        beginWriting(host, claimed, root, resumeWorkspace, sources, false)
+        let seedResult: SeedUpstreamResult
+        try {
+          seedResult = seedUpstreamWorkspace(depStepDirs, resumeWorkspace, artifactBounds.max, {
+            onError: msg => host.log(msg),
+          })
+          if (seedResult.errors.length > 0) {
+            cleanupSeededFiles(resumeWorkspace, seedResult.createdFiles)
+            fail('creation-seed-failed')
+          }
+        } finally {
+          refs?.finishCreation(resumeWorkspace, lease.id)
+        }
+        checkLive()
+        seededFromSteps = seedResult.seededSteps
+        seedCollisions = seedResult.collisions
+        if (seedResult.skippedBytes.length > 0) {
+          host.log(`creation: skipped ${seedResult.skippedBytes.length} oversized upstream file(s) exceeding 4 GiB seed budget`)
+        }
+        existingFiles = collectWorkspaceFiles(resumeWorkspace, artifactBounds.max)
+      }
+      const payload = creationPrompt(claimed, activity, existingFiles, targetName, seededFromSteps, seedCollisions)
+      includeRefs(payload)
       checkLive()
       const runOrdinary: Helpers = async task => {
         beginWriting(host, claimed, root, task.cwd, sources, false)
@@ -996,6 +1264,7 @@ export function creating(host: Host, run: Helpers, skillsDir?: string, orchestra
         const workspace = join(root, planKey, stepKey)
         if (canonicalPath(workspace) !== workspace) fail('creation-anomalous-dependency')
         mkdirSync(workspace, { recursive: true, mode: 0o700 })
+        const depDirs = depStepDirs.map(d => d.dir)
         const made = await runWithWechat(host, async task => {
           const archive = host.ctx.get?.('kinWechatArchive')
           const wechat = archive ? await archive.pulseSnapshot() : null
@@ -1012,7 +1281,9 @@ export function creating(host: Host, run: Helpers, skillsDir?: string, orchestra
         }, {
           label: '创作：' + plan.goal, cwd: workspace, timeoutMs: TIMEOUT_MS, signal, onStarted,
           outputSchema: CREATION_SCHEMA, artifactBounds,
-          readOnlyRoots: watch.enabled ? watch.roots : [], writableDirs: skillsDir ? [workspace, skillsDir] : [workspace],
+          readOnlyRoots: [...(watch.enabled ? watch.roots : []), ...depDirs],
+          ...(depDirs.length ? { exemptReadOnlyRoots: depDirs } : {}),
+          writableDirs: skillsDir ? [workspace, skillsDir] : [workspace],
           allowBash: true, prompt: briefFor(targetName) + (skillsDir ? '\n' + skillsGuide(skillsDir) + '\n' : ''),
         })
         return { workspace, complete: made.state === 'complete', structured: made.structured, files: undefined, failureCode: undefined as string | undefined,
@@ -1066,7 +1337,7 @@ export function creating(host: Host, run: Helpers, skillsDir?: string, orchestra
       const made = swarm
         ? (runCreation && !strictSensitive
           ? await liveSwarm()
-          : await runSwarm(host, runOrdinary, swarm, claimed, root, activity, sources, signal, onStarted, skillsDir))
+          : await runSwarm(host, runOrdinary, swarm, claimed, root, activity, sources, signal, onStarted, skillsDir, seededFromSteps, seedCollisions))
         : await classic()
       checkLive()
       const { workspace, files } = made
@@ -1151,7 +1422,7 @@ function validateArtifactFiles(value: unknown, workspace: string) {
     const size = lstatSync(file)
     if (size.nlink !== 1) return undefined
     total += size.size
-    if (!file.startsWith(base + sep) || seen.has(file) || !size.isFile() || !size.size || total > 128 * 1024 * 1024) return undefined
+    if (!file.startsWith(base + sep) || seen.has(file) || !size.isFile() || !size.size || total > MAX_CREATION_TOTAL_BYTES) return undefined
     seen.add(file)
     files.push({ index, file, relative: relative(base, file), bytes: size.size })
   }

@@ -48,21 +48,38 @@ export function useDebouncedQuery(search: string) {
   return query
 }
 
-/** One route's latest answer, cached across unmounts, reloaded on demand and, when asked, every `everyMs`. */
-export function useApi<T>(route: string | undefined, everyMs?: number) {
+/** Tick every second while `active` is true (paused when tab is hidden, stopped immediately when idle). */
+export function useNowTick(active: boolean, everyMs = 1_000): number {
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    if (!active) return
+    setNow(Date.now())
+    const id = setInterval(() => {
+      if (typeof document === 'undefined' || !document.hidden) setNow(Date.now())
+    }, everyMs)
+    return () => clearInterval(id)
+  }, [active, everyMs])
+  return now
+}
+
+/** One route's latest answer, cached across unmounts, reloaded on demand and, when asked, every `everyMs` (static or derived from current data). */
+export function useApi<T>(route: string | undefined, everyMs?: number | ((data: T | undefined) => number | undefined)) {
   const cached = () => ({ route, data: route ? cache.get(route) as T | undefined : undefined, error: undefined as string | undefined, errorStatus: undefined as number | undefined })
   const [result, setResult] = useState(cached)
   const routeRef = useRef(route)
   const latest = useRef(0)
+  const inFlight = useRef<{ route: string; asked: number }>()
   routeRef.current = route
   useEffect(() => {
     latest.current++
+    inFlight.current = undefined
     setResult(cached())
   }, [route])
   const reload = useCallback((overrideRoute?: unknown) => {
     const target = routeRef.current
     if (!target) return Promise.resolve()
     const asked = ++latest.current
+    inFlight.current = { route: target, asked }
     return api<T>(typeof overrideRoute === 'string' ? overrideRoute : target)
       .then((value) => {
         if (target === routeRef.current && asked === latest.current) {
@@ -76,25 +93,37 @@ export function useApi<T>(route: string | undefined, everyMs?: number) {
           setResult(previous => previous.route === target ? { ...previous, error, errorStatus: (reason as { status?: number })?.status } : previous)
         }
       })
+      .finally(() => {
+        if (inFlight.current?.asked === asked) inFlight.current = undefined
+      })
   }, [])
+  // During a filter change, the previous result is still in state until effects run.
+  const { data, error, errorStatus } = result.route === route ? result : cached()
+  const intervalMs = typeof everyMs === 'function' ? everyMs(data) : everyMs
   useEffect(() => {
     if (!route) return
     void reload()
-    if (!everyMs) return () => { latest.current++ }
+    return () => {
+      latest.current++
+      inFlight.current = undefined
+    }
+  }, [route, reload])
+  useEffect(() => {
+    if (!route || !intervalMs) return
     // Gate polling on visibility (!document.hidden), not focus, so side-by-side desktop usage stays live.
-    const refresh = () => { if (!document.hidden) void reload() }
-    const timer = setInterval(refresh, everyMs)
+    // Keep auto-refresh single-flight per route so slow responses (> intervalMs) are never dropped forever.
+    const refresh = () => {
+      if (!document.hidden && inFlight.current?.route !== routeRef.current) void reload()
+    }
+    const timer = setInterval(refresh, intervalMs)
     window.addEventListener('focus', refresh)
     document.addEventListener('visibilitychange', refresh)
     return () => {
-      latest.current++
       clearInterval(timer)
       window.removeEventListener('focus', refresh)
       document.removeEventListener('visibilitychange', refresh)
     }
-  }, [route, reload, everyMs])
-  // During a filter change, the previous result is still in state until effects run.
-  const { data, error, errorStatus } = result.route === route ? result : cached()
+  }, [route, reload, intervalMs])
   return { data, error, errorStatus, reload }
 }
 
@@ -225,6 +254,9 @@ export interface ActiveSpecialistRun {
   role: 'work' | 'polish' | 'audit'
   auditMode?: 'cross-specialist' | 'independent-session'
   startedAt: string
+  state?: RunState
+  lastActivityAt?: string
+  progress?: { text: string; count: number; at: number }
 }
 export interface WorkFile { name: string; path: string; size?: number; mtimeMs?: number; url?: string }
 export interface WorkApproval { id: string; question: string; detail?: string; fullDetail?: string; askedAt: number }
@@ -242,10 +274,19 @@ export interface WorkOutput { runId: string; text: string; codePoints: number; n
 
 export interface Work {
   configVersion?: number
-  doing?: Array<{ runId: string; specialistId: string; state: RunState; waits: OpenWait[]
-    progress?: { text: string; count: number; at: number } }>
+  doing?: Array<{
+    runId: string
+    specialistId: string
+    state: RunState
+    role?: 'work' | 'polish' | 'audit'
+    auditMode?: 'cross-specialist' | 'independent-session'
+    startedAt?: string
+    lastActivityAt?: string
+    waits: OpenWait[]
+    progress?: { text: string; count: number; at: number }
+  }>
   recent?: { seq: number; runId: string; message: string }
-  still?: { running: boolean; since: string }
+  still?: { running: boolean; since: string; lastActivityAt?: string; leadActive?: boolean }
   blind?: { total: number; completed: number }
   seatStates?: SeatState[]
   asks?: WorkAsk[]

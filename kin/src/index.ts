@@ -772,7 +772,8 @@ export function apply(ctx: Context, config: Config) {
       return archive?.isEnabled() && archive?.hasAuthorizedConversations()
         ? (archive.recentChatsSnapshot?.() ?? null)
         : null
-    })
+    },
+    () => Boolean(ctx.get('kinMcpBridges')?.hasBackgroundBridges?.()))
   ctx.effect(() => () => heartbeat.close(), 'kin heartbeat')
 
   const RHYTHM_PRESETS = {

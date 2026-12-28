@@ -10,7 +10,8 @@ import { join } from 'node:path'
 import { sanitizeExploreRoots } from '../fs-picker.js'
 import { canonicalPath } from './workspace.js'
 import type { Host } from '../index.js'
-import { runWithWechat, type Helpers } from './helpers.js'
+import { isEligibleBackgroundBridge } from '../mcp-bridges/index.js'
+import { runWithExternalStatus, runWithWechat, type Helpers } from './helpers.js'
 import { DEFAULT_WORKSPACE_WATCH, normalizeWorkspaceConfig, scanWorkspaceActivity, WORKSPACE_WATCH_FILE, type WorkspaceWatchConfig } from './workspace-watch.js'
 import { skillsGuide } from './skills.js'
 
@@ -78,7 +79,10 @@ export function exploring(host: Host, run: Helpers, skillsDir?: string): Outing 
       ...(skillsDir ? [skillsDir] : []),
       ...(allowCopyInRoots ? watchCfg.roots : []),
     ]
-    const helper = await runWithWechat(host, run, {
+    const runHelper: Helpers = body.external_status === false
+      ? run
+      : (task) => runWithExternalStatus(host, run, task)
+    const helper = await runWithWechat(host, runHelper, {
       label: '出门：' + body.label, prompt: String(body.prompt ?? '') + skillHint + playCreationsHint, cwd: body.cwd, timeoutMs: body.timeout_ms, signal,
       ...(isComputer ? {
         readOnlyRoots: watchCfg.roots,
@@ -97,6 +101,7 @@ export function exploring(host: Host, run: Helpers, skillsDir?: string): Outing 
       text: helper.text, session: helper.session, reads: helper.reads,
       ...(helper.fileReads.length ? { file_reads: helper.fileReads } : {}),
       wechat_reads: helper.wechatReads ?? [],
+      ...(helper.externalReads?.length ? { external_reads: helper.externalReads } : {}),
     }
   }), 'kin helper route')
 
@@ -114,9 +119,14 @@ export function exploring(host: Host, run: Helpers, skillsDir?: string): Outing 
     const rawRecentChats = wechatArchiveEnabledBefore
       ? await Promise.resolve().then(() => archive?.recentChatsSnapshot?.() ?? null).catch(() => null)
       : null
+    const bridges = host.ctx.get?.('kinMcpBridges')
     const external = await Promise.resolve()
-      .then(() => host.ctx.get?.('kinMcpBridges')?.backgroundSnapshot?.() ?? null)
+      .then(() => bridges?.backgroundSnapshot?.() ?? null)
       .catch(() => null)
+    const externalToolsEnabled = Boolean(
+      bridges?.hasBackgroundBridges?.()
+      ?? (bridges?.listConfigs?.() ?? []).some(cfg => isEligibleBackgroundBridge(cfg)),
+    )
     const archiveActive = Boolean(archive && archive === host.ctx.get?.('kinWechatArchive') && archive.isEnabled())
     const wechatArchiveEnabled = Boolean(archiveActive && archive?.hasAuthorizedConversations())
     const recentChats = wechatArchiveEnabled && rawRecentChats
@@ -131,7 +141,10 @@ export function exploring(host: Host, run: Helpers, skillsDir?: string): Outing 
       || Boolean(recentChats && wechatArchiveEnabled && (recentChats as { conversations?: unknown[] }).conversations?.length),
     )
     // Nothing ready to explore after all (a wake can outlive the question it was for): an idle minute.
-    const context = await host.mind.run('prepare-exploration', { computer_available: computerAvailable })
+    const context = await host.mind.run('prepare-exploration', {
+      computer_available: computerAvailable,
+      ...(externalToolsEnabled ? { external_tools_enabled: true } : {}),
+    })
     for (const wake of wakes) rmSync(wake, { force: true })
     if (context.state !== 'ready') return
     current = { title: context.desire?.topic || context.brief, since: new Date().toISOString() }
@@ -148,6 +161,7 @@ export function exploring(host: Host, run: Helpers, skillsDir?: string): Outing 
         ...(recentChats && wechatArchiveEnabled ? { wechat_recent_chats: recentChats } : {}),
         ...(wechatArchiveEnabled ? { wechat_archive_enabled: true } : {}),
         ...(external ? { external_context: external } : {}),
+        ...(externalToolsEnabled ? { external_tools_enabled: true } : {}),
         brief: context.brief, desire_id: context.desire.id, budget_seconds: budgetSeconds,
         ...(workspaceActivity?.roots.length ? {
           workspace_roots: workspaceActivity.roots,

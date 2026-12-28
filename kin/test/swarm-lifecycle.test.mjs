@@ -22,21 +22,21 @@ await build({ stdin: { resolveDir: join(root, 'src'), loader: 'ts',
   contents: ['steward/live-runs', 'steward/blind', 'steward/orchestrator', 'steward/work', 'sensitive-refs']
     .map(m => "export * from './" + m + ".ts'").join('\n') },
   outfile, bundle: true, platform: 'node', format: 'esm', packages: 'external' })
-const { RunPool, BlindRound, createOrchestrator, SensitiveRefStore, work } = await import(outfile)
+const { RunPool, BlindRound, createOrchestrator, extractCliActivity, SensitiveRefStore, work } = await import(outfile)
 const signal = () => new AbortController().signal
 const scope = { workId: 'work', generation: 1 }
 const ask = (r, key) => r.ask({ kind: 'ask_kin', question: key, idempotencyKey: key }, signal(), Date.now() + 30000)
 const finish = response => ({ health: 'completed', code: 0, stdout: response, stderr: '', response })
-function runtime(t, synthetic, config = {}) {
+function runtime(t, synthetic, config = {}, deps = {}) {
   const data = mkdtempSync(join(tmp, 'data-')), ws = mkdtempSync(join(tmp, 'project-'))
-  const handlers = {}
+  const handlers = {}, routes = {}
   const ctx = { provide(name, value) { ctx[name] = value }, get: name => ctx[name], on(name, fn) { (handlers[name] ??= []).push(fn); return () => {} },
     effect(fn) { const dispose = fn(); if (typeof dispose === 'function') t.after(dispose) } }
   const refs = new SensitiveRefStore(data)
   const host = { ctx, ms: n => n, mind: { call: async () => ({}) }, config: { dataDir: data }, sensitiveRefs: refs, model: { erased: new Map() },
     load: (name, fallback) => name === 'orchestrator.json' ? { swarmEnabled: true, ...config } : fallback,
-    file: path => join(data, path), route() {}, log() {}, save() {}, ready: Promise.resolve() }
-  const api = createOrchestrator(host, { synthetic })
+    file: path => join(data, path), route(path, handler) { routes[path] = handler }, log() {}, save() {}, ready: Promise.resolve() }
+  const api = createOrchestrator(host, { synthetic, ...deps })
   const b = { ...scope, signal: signal(), sourceIds: () => [], isCurrent: () => true,
     room: api.createRoom('work', 1), boundary: { workspaceRoot: ws, dataDir: data, writableRoots: [ws], readableRoots: [ws] } }
   const services = new Context()
@@ -56,7 +56,7 @@ function runtime(t, synthetic, config = {}) {
     return { exec, pre: (next = () => ({ kind: 'allow' })) => handlers['tools/pre-execute'][0](exec, next),
       run: async () => JSON.parse(await agent.ctx.tools.get(name, agent).execute(args, exec)) }
   }
-  return { api, b, tool, host, handlers, agent, refs, unmount, services }
+  return { api, b, tool, host, handlers, routes, agent, refs, unmount, services }
 }
 
 test('E/B/D: one parked slot releases all affected callers, each incremental wait has a single owner', async t => {
@@ -254,8 +254,8 @@ test('preflight holds the dispatch intent until denial, cancellation or native r
   assert.equal(api.liveRuns.hasPendingDelivery('work', 1), false)
 })
 
-async function tree(t, synthetic) {
-  const f = runtime(t, synthetic, { maxGlobalSlots: 1, maxSlotsPerWork: 1 })
+async function tree(t, synthetic, config = {}, deps = {}) {
+  const f = runtime(t, synthetic, { maxGlobalSlots: 1, maxSlotsPerWork: 1, ...config }, deps)
   const { host, handlers } = f
   const { ctx } = host
   const sent = [], pending = new Map(), killed = []
@@ -562,4 +562,193 @@ test('kin_swarm MCP injects ELECTRON_RUN_AS_NODE=1 for codex-cli and claude-cli 
   assert.ok(mcpIdx >= 0)
   const mcpCfg = JSON.parse(captured['claude-cli'].argv[mcpIdx + 1])
   assert.equal(mcpCfg.mcpServers.kin_swarm.env.ELECTRON_RUN_AS_NODE, '1')
+})
+
+test('extractCliActivity maps streaming CLI events cleanly across claude, codex and agy without leaking details', () => {
+  assert.equal(extractCliActivity('claude-cli', { type: 'system', subtype: 'init' }), '已启动会话')
+  assert.equal(extractCliActivity('claude-cli', { type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Edit', input: { file_path: '/tmp/secret.ts' } }] } }), '编辑文件')
+  assert.equal(extractCliActivity('claude-cli', { type: 'assistant', message: { content: [{ type: 'tool_use', name: 'mcp__kin_swarm__report_step' }] } }), undefined)
+  assert.equal(extractCliActivity('claude-cli', { type: 'content_block_start', content_block: { type: 'thinking' } }), '深度思考中')
+  assert.equal(extractCliActivity('codex-cli', { type: 'turn.started' }), '开始分析任务')
+  assert.equal(extractCliActivity('codex-cli', { type: 'item.started', item: { type: 'command_execution' } }), '运行命令检查')
+  assert.equal(extractCliActivity('codex-cli', { type: 'item.completed', item: { type: 'file_change' } }), '修改工作区文件')
+  assert.equal(extractCliActivity('codex-cli', { type: 'item.started', item: { type: 'mcp_tool_call', tool: 'report_step' } }), undefined)
+  assert.equal(extractCliActivity('agy-cli', { event: 'init' }), '已启动会话')
+  assert.equal(extractCliActivity('agy-cli', { event: 'step_update', step_update: { step_type: 'tool', tool_info: { name: 'read_file' } } }), '读取文件')
+  assert.equal(extractCliActivity('agy-cli', { event: 'step_update', step_update: { step_type: 'thinking' } }), '深度思考中')
+  assert.equal(extractCliActivity('agy-cli', { event: 'step_update', step_update: { step_type: 'agent_response' } }), '正在整理回复')
+})
+
+test('activeRuns and /api/kin/work immediately publish live running state, CLI stream progress, explicit report_step precedence, and clear on completion', async t => {
+  const entered = Promise.withResolvers(), exit = Promise.withResolvers()
+  const f = await tree(t, async req => {
+    entered.resolve(req)
+    await exit.promise
+    return finish('done')
+  })
+  f.item.swarm = true
+  const b = { ...scope, signal: signal(), sourceIds: () => [], isCurrent: () => true,
+    room: f.api.createRoom('work', 1), boundary: { workspaceRoot: f.item.folder, dataDir: f.host.config.dataDir, writableRoots: [f.item.folder], readableRoots: [f.item.folder] } }
+  const liveRun = f.api.liveRuns.start(b, { specialistId: 'astra', prompt: 'inspect files' })
+  const req = await entered.promise
+
+  // Immediately visible while in flight via activeRunsOf and /api/kin/work
+  const midRuns = f.api.activeRunsOf('work')
+  assert.equal(midRuns.length, 1)
+  assert.equal(midRuns[0].specialistId, 'astra')
+  assert.equal(midRuns[0].state, 'running')
+  assert.ok(midRuns[0].startedAt)
+  assert.ok(midRuns[0].lastActivityAt)
+
+  // Streaming CLI event updates live progress immediately
+  req.onCliEvent?.({ type: 'item.started', item: { type: 'file_change' } })
+  const snap1 = await f.routes['/api/kin/work'].GET({ url: '/api/kin/work?id=work' })
+  const view1 = snap1.work[0]
+  assert.equal(view1.activeRuns[0].progress?.text, '修改工作区文件')
+  assert.equal(view1.doing[0].progress?.text, '修改工作区文件')
+  assert.equal(view1.doing[0].role, 'work')
+  assert.ok(view1.doing[0].startedAt)
+  assert.ok(view1.doing[0].lastActivityAt)
+  assert.equal(view1.still.running, true)
+  assert.equal(view1.still.leadActive, true)
+  assert.ok(view1.still.lastActivityAt)
+
+  // Explicit report_step takes precedence over subsequent passive CLI events while running
+  liveRun.report('正在核对核心指标')
+  req.onCliEvent?.({ type: 'item.started', item: { type: 'reasoning' } })
+  const snap2 = await f.routes['/api/kin/work'].GET({ url: '/api/kin/work?id=work' })
+  assert.equal(snap2.work[0].doing[0].progress?.text, '正在核对核心指标')
+  assert.equal(snap2.work[0].activeRuns[0].progress?.text, '正在核对核心指标')
+
+  exit.resolve()
+  await liveRun.completion
+  assert.deepEqual(f.api.activeRunsOf('work'), [])
+})
+
+test('claude pre-send review and direct runSpecialistTool publish live state immediately and clean up on completion', async t => {
+  const reviewEntered = Promise.withResolvers(), reviewRelease = Promise.withResolvers()
+  const directEntered = Promise.withResolvers(), directRelease = Promise.withResolvers()
+  const { api, b, tool } = runtime(t, async req => {
+    directEntered.resolve(req)
+    await directRelease.promise
+    return finish('audited')
+  }, { claudeCnDesensitize: true }, {
+    reviewClaudePayload: async req => {
+      reviewEntered.resolve(req)
+      await reviewRelease.promise
+      return { allowed: true, modified: true, text: 'sanitized task', replacements: [] }
+    },
+  })
+
+  // 1. Claude pre-send review publishes a preflight active run while DeepSeek-Flash review is in flight.
+  const previewCall = tool('work_call_specialist', { specialistId: 'opus', prompt: 'review draft' }).run()
+  await reviewEntered.promise
+  const duringPreview = api.activeRunsOf('work')
+  assert.equal(duringPreview.length, 1)
+  assert.equal(duringPreview[0].specialistId, 'opus')
+  assert.equal(duringPreview[0].state, 'preflight')
+  assert.match(duringPreview[0].progress?.text ?? '', /脱敏预检/)
+  reviewRelease.resolve()
+  const previewOut = await previewCall
+  assert.equal(previewOut.kind, 'claude_pre_send_review')
+  assert.deepEqual(api.activeRunsOf('work'), [], 'temporary preview activeRun must be removed after review returns')
+
+  // 2. Direct runSpecialistTool (outside LiveRuns, e.g. audit/polish/tell) also publishes live state & progress.
+  const directCall = api.runSpecialistTool(b, { specialistId: 'astra', prompt: 'audit changes', purpose: 'gate-audit', auditMode: 'independent-session' })
+  const directReq = await directEntered.promise
+  directReq.onCliEvent?.({ type: 'item.started', item: { type: 'command_execution' } })
+  const duringDirect = api.activeRunsOf('work')
+  assert.equal(duringDirect.length, 1)
+  assert.equal(duringDirect[0].specialistId, 'astra')
+  assert.equal(duringDirect[0].role, 'audit')
+  assert.equal(duringDirect[0].auditMode, 'independent-session')
+  assert.equal(duringDirect[0].state, 'running')
+  assert.equal(duringDirect[0].progress?.text, '运行命令检查')
+  directRelease.resolve()
+  await directCall
+  assert.deepEqual(api.activeRunsOf('work'), [])
+})
+
+test('human approval escalates displayState to parked without faking RunPool park, and queued clears stale approval progress', async t => {
+  const neonEntered = Promise.withResolvers(), neonExit = Promise.withResolvers()
+  const astraEntered = Promise.withResolvers(), astraExit = Promise.withResolvers()
+  const humanEntered = Promise.withResolvers(), humanGate = Promise.withResolvers()
+  const f = await tree(t, async req => {
+    if (req.profile.id === 'neon') {
+      neonEntered.resolve(req)
+      await neonExit.promise
+      return finish('neon-done')
+    }
+    astraEntered.resolve(req)
+    await astraExit.promise
+    return finish('astra-done')
+  }, { maxGlobalSlots: 1, maxSlotsPerWork: 1, kinApprovalPolicy: 'safe-auto' }, {
+    reviewApproval: async () => ({ decision: 'escalate', allow: false, reason: 'needs human confirmation' }),
+  })
+  f.item.swarm = true
+  const room = f.api.createRoom('work', 1)
+  const baseBinding = {
+    ...scope,
+    signal: signal(),
+    sourceIds: () => [],
+    isCurrent: () => true,
+    room,
+    boundary: { workspaceRoot: f.item.folder, dataDir: f.host.config.dataDir, writableRoots: [f.item.folder], readableRoots: [f.item.folder] },
+  }
+
+  // Occupy the single global slot with neon so astra must queue after human approval.
+  const neonRun = f.api.liveRuns.start(baseBinding, { specialistId: 'neon', prompt: 'hold slot' })
+  await neonEntered.promise
+
+  const astraRun = f.api.liveRuns.start({
+    ...baseBinding,
+    seatModes: { astra: 'kin-approve' },
+    waitForHuman: async () => {
+      humanEntered.resolve()
+      return await humanGate.promise
+    },
+  }, { specialistId: 'astra', prompt: 'needs confirmation' })
+  await humanEntered.promise
+
+  // 1. During human approval: displayState is 'parked' with '等待人工确认', while RunPool state() stays 'preflight'.
+  assert.equal(astraRun.state(), 'preflight')
+  assert.equal(astraRun.displayState(), 'parked')
+  const duringApprovalActive = f.api.activeRunsOf('work').find(r => r.runId === astraRun.key.runId)
+  assert.equal(duringApprovalActive?.state, 'parked')
+  assert.equal(duringApprovalActive?.progress?.text, '等待人工确认')
+  const snapApproval = (await f.routes['/api/kin/work'].GET({ url: '/api/kin/work?id=work' })).work[0]
+  const approvalDoing = snapApproval.doing.find(r => r.runId === astraRun.key.runId)
+  const approvalActive = snapApproval.activeRuns.find(r => r.runId === astraRun.key.runId)
+  assert.equal(approvalDoing?.state, 'parked')
+  assert.equal(approvalDoing?.progress?.text, '等待人工确认')
+  assert.equal(approvalActive?.state, 'parked')
+  assert.equal(approvalActive?.progress?.text, '等待人工确认')
+
+  // 2. After human approves, astra blocks on the single slot: state becomes 'queued' and stale approval progress clears.
+  humanGate.resolve(true)
+  await tick()
+  await tick()
+  assert.equal(astraRun.state(), 'queued')
+  assert.equal(astraRun.displayState(), 'queued')
+  const queuedActive = f.api.activeRunsOf('work').find(r => r.runId === astraRun.key.runId)
+  assert.equal(queuedActive?.state, 'queued')
+  assert.equal(queuedActive?.progress, undefined)
+  const snapQueued = (await f.routes['/api/kin/work'].GET({ url: '/api/kin/work?id=work' })).work[0]
+  const queuedDoing = snapQueued.doing.find(r => r.runId === astraRun.key.runId)
+  assert.equal(queuedDoing?.state, 'queued')
+  assert.equal(queuedDoing?.progress, undefined)
+  assert.equal(snapQueued.activeRuns.find(r => r.runId === astraRun.key.runId)?.progress, undefined)
+
+  // 3. Releasing neon unblocks astra into 'running' cleanly.
+  neonExit.resolve()
+  await neonRun.completion
+  await astraEntered.promise
+  assert.equal(astraRun.displayState(), 'running')
+  const snapRunning = (await f.routes['/api/kin/work'].GET({ url: '/api/kin/work?id=work' })).work[0]
+  assert.equal(snapRunning.doing.find(r => r.runId === astraRun.key.runId)?.state, 'running')
+  assert.equal(snapRunning.doing.find(r => r.runId === astraRun.key.runId)?.progress, undefined)
+
+  astraExit.resolve()
+  await astraRun.completion
+  assert.deepEqual(f.api.activeRunsOf('work'), [])
 })

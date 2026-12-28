@@ -317,7 +317,7 @@ class Explorations:
         model=None, runner, brief=None, budget_seconds=1200, desire_id=None, web=None,
         workspace_roots=(), workspace_activity=None, workspace_writable=False,
         wechat_events_pulse=None, wechat_recent_chats=None, wechat_archive_enabled=False,
-        wechat_archive_dir=None, external_context=None,
+        wechat_archive_dir=None, external_context=None, external_tools_enabled=False,
     ):
         from .actions import ActionEvents
         from .erasure import tombstone_mark
@@ -441,6 +441,8 @@ class Explorations:
                         options["workspace_writable"] = True
             if target in {"computer", "play"} and wechat_archive_enabled:
                 options["wechat_archive_enabled"] = True
+            if external_tools_enabled:
+                options["external_tools_enabled"] = True
             if getattr(runner, "wants_continuation", False):
                 # Explicit checkpoint continuation: a new attempt reads the previous
                 # one's recorded sources, gaps and partial findings. There is no

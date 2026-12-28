@@ -507,6 +507,7 @@ def _dispatch(config, action, request):
     jobs = Appraisals(mind, exploration_capabilities=exploration_capabilities(
         config, workspace_roots=workspace_roots, workspace_writable=workspace_writable,
         wechat_archive_enabled=bool(request.get("wechat_archive_enabled") or mind.wechat_events_pulse or has_wechat_recent),
+        external_tools_enabled=bool(request.get("external_tools_enabled")),
     ),
                       session_context=session_context)
     explorer = Explorations(mind)
@@ -1523,6 +1524,7 @@ def _dispatch(config, action, request):
             **({"wechat_events_pulse": mind.wechat_events_pulse} if mind.wechat_events_pulse else {}),
             **({"wechat_recent_chats": mind.wechat_recent_chats} if mind.wechat_recent_chats else {}),
             **({"external_context": mind.external_context} if mind.external_context else {}),
+            **({"external_tools_enabled": True} if request.get("external_tools_enabled") else {}),
         )
     if action == "contact-gate":
         return mind.observe_contact_gate(request)

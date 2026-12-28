@@ -194,7 +194,8 @@ export function createPage(ctx: Context) {
     const studio = useStudioSession()
     const [, setWorkId] = studio.selected
     const [, setDetail] = studio.detail
-    const work = useApi<WorkSummary>('api/kin/work?scope=all&state=all&limit=12', 10_000)
+    const work = useApi<WorkSummary>('api/kin/work?scope=all&state=all&limit=12', d =>
+      d?.summary?.running || d?.work?.some(i => i.state === 'running') ? 2_500 : 10_000)
     const navigated = useRef(false)
     const saved = useRef(false)
     const panel = useRef<HTMLElement>(null)

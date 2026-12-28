@@ -17,6 +17,7 @@ import { SessionId, type Session } from '@deepseek-ai/dsh-session'
 import { defineTool, type ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
 import type { Host } from '../index.js'
 import { DEFAULT_OWNER_NAME, ownerOf } from '../contact/people.js'
+import { isEligibleBackgroundBridge, type ExternalStatusAccess, type ExternalStatusReadReceipt } from '../mcp-bridges/index.js'
 import type { WeChatAccess, WeChatReadReceipt } from '../wechat-archive/index.js'
 import { PROVIDER } from '../models.js'
 import { applySwarmPermission, cordisService, preExecuteWorkCommand, withToolsService } from './backends.js'
@@ -156,6 +157,7 @@ export interface HelperTask {
   requestWechat?: (query: string) => void
   specialist?: (id: string, task: string, signal: AbortSignal, session: string) => Promise<string>
   wechatAccess?: WeChatAccess
+  externalStatusAccess?: ExternalStatusAccess
   /** Whitelisted local workspace exploration roots with host-enforced read-only path containment. */
   readOnlyRoots?: readonly string[]
   /** Explicit read-only directories under dataDir (e.g. non-sensitive creations box) exempted from dataDir read block. */
@@ -182,12 +184,14 @@ export interface HelperRun {
   reads: Read[]
   fileReads: FileRead[]
   wechatReads: WeChatReadReceipt[]
+  externalReads?: ExternalStatusReadReceipt[]
 }
 
 export type Helpers = (task: HelperTask) => Promise<HelperRun>
 
 const execNode = promisify(execFile)
 const wechatGrants = new WeakMap<Agent, WeChatAccess>()
+const externalStatusGrants = new WeakMap<Agent, ExternalStatusAccess>()
 const queryScript = () => new URL('scripts/wechat-query.mjs', import.meta.resolve('dsh-kin/package.json'))
 
 /** Only the old generated files in this task's directory may be removed. */
@@ -308,6 +312,162 @@ export async function runWithWechat(host: Host, run: Helpers, task: HelperTask):
   }
 }
 
+export function createExternalStatusAccess(host: Host, ownerId: string): ExternalStatusAccess | null {
+  const bridges = host.ctx.get?.('kinMcpBridges')
+  if (!bridges) return null
+  const hasBg = Boolean(
+    bridges.hasBackgroundBridges?.()
+    ?? (bridges.listConfigs?.() ?? []).some(cfg => isEligibleBackgroundBridge(cfg)),
+  )
+  if (!hasBg) return null
+  let revoked = false
+  const receipts: ExternalStatusReadReceipt[] = []
+  const ensureActive = (signal?: AbortSignal) => {
+    if (revoked || signal?.aborted) throw Error('外部状态只读查询授权已结束。')
+  }
+  const record = (entry: Omit<ExternalStatusReadReceipt, 'call' | 'at'>) => {
+    receipts.push({
+      call: `${ownerId}:ext:${receipts.length + 1}`,
+      ...entry,
+      at: new Date().toISOString(),
+    })
+  }
+  return {
+    async list(signal?: AbortSignal) {
+      ensureActive(signal)
+      const list = bridges.listReadOnlyBridges ? await bridges.listReadOnlyBridges() : []
+      ensureActive(signal)
+      const text = list.length
+        ? JSON.stringify({
+            readonly_only: true,
+            bridges: list,
+          }, null, 2)
+        : '当前没有开启后台只读感知的外部桥接。'
+      record({ op: 'list', text: text.slice(0, 4000) })
+      return text
+    },
+    async snapshot(signal?: AbortSignal) {
+      ensureActive(signal)
+      const snap = await bridges.backgroundSnapshot()
+      ensureActive(signal)
+      if (!snap?.items.length) {
+        const empty = '当前暂无可用的外部只读状态快照（相关桥接可能暂未同步或暂时不可达）。'
+        record({ op: 'snapshot', text: empty })
+        return empty
+      }
+      const sections = [
+        `captured_at: ${snap.captured_at}`,
+        ...snap.items.map(item => `【${item.label}】(${item.bridge}, fetched_at=${item.fetched_at})\n${item.text}`),
+      ]
+      if (snap.changes?.length) {
+        sections.push(`【近期状态变化】\n${snap.changes.map(line => `- ${line}`).join('\n')}`)
+      }
+      const text = sections.join('\n\n')
+      record({ op: 'snapshot', text: text.slice(0, 8000) })
+      return text
+    },
+    async call(bridgeId: string, toolName: string, args?: unknown, signal?: AbortSignal) {
+      ensureActive(signal)
+      if (!bridges.callReadOnlyTool) throw Error('外部只读查询服务不可用。')
+      const res = await bridges.callReadOnlyTool(bridgeId, toolName, args, signal)
+      ensureActive(signal)
+      if (!res.ok) throw Error(res.error)
+      record({
+        op: 'call',
+        bridge: bridgeId.trim(),
+        tool: toolName.trim(),
+        ...(res.endpoint ? { endpoint: res.endpoint } : {}),
+        text: res.text.slice(0, 8000),
+      })
+      return res.text
+    },
+    receipts: () => [...receipts],
+    revoke() { revoked = true },
+  }
+}
+
+export function registerExternalStatusTool(agent: Agent, access: ExternalStatusAccess, log?: Host['log']): () => void {
+  const tools = cordisService(agent.ctx, 'tools')
+  if (!tools) {
+    access.revoke()
+    throw Error('外部状态只读查询工具无法注册。')
+  }
+  const lifetime = new AbortController()
+  const tool = defineTool({
+    name: 'kin_external_status',
+    description: '只读查询已开放后台感知的外部状态（如手机状态/应用使用、手表睡眠/心率/步数、家里环境与设备只读状态）。op 可选 list（列出可用只读桥接与工具）、snapshot（获取最新状态快照）、call（调用指定桥接的只读工具，需提供 bridge、tool 及可选 args）。严格只读，不可用于控制或修改任何设备。',
+    parameters: {
+      op: { type: 'string', required: true, enum: ['list', 'snapshot', 'call'] },
+      bridge: { type: 'string' },
+      tool: { type: 'string' },
+      args: { type: 'object', additionalProperties: true },
+    },
+    output: { schema: { type: 'string' }, render: (_args, value: string) => [{ type: 'text', text: value }] },
+    async execute(args, exec) {
+      if (lifetime.signal.aborted || (exec.agent && exec.agent !== agent)) throw Error('外部状态只读查询授权已结束。')
+      const signal = exec.signal ? AbortSignal.any([exec.signal, lifetime.signal]) : lifetime.signal
+      try {
+        switch (args.op) {
+          case 'list':
+            return await access.list(signal)
+          case 'snapshot':
+            return await access.snapshot(signal)
+          case 'call': {
+            const bridge = typeof args.bridge === 'string' ? args.bridge.trim() : ''
+            const toolName = typeof args.tool === 'string' ? args.tool.trim() : ''
+            if (!bridge || !toolName) throw Error('外部状态查询 op=call 缺少 bridge 或 tool 参数。')
+            return await access.call(bridge, toolName, args.args, signal)
+          }
+          default:
+            throw Error('外部状态查询方式无效。')
+        }
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error)
+        log?.('external status query: ' + msg.slice(0, 200))
+        throw Error(signal.aborted ? '外部状态查询已停止。' : msg)
+      }
+    },
+  })
+  let unregister: () => void
+  try { unregister = tools.register(tool) }
+  catch (error) { access.revoke(); throw error }
+  externalStatusGrants.set(agent, access)
+  return () => {
+    if (lifetime.signal.aborted) return
+    lifetime.abort()
+    externalStatusGrants.delete(agent)
+    access.revoke()
+    unregister()
+  }
+}
+
+export function externalStatusHint(ownerName?: string): string {
+  const who = ownerName?.trim() || DEFAULT_OWNER_NAME
+  return `\n想进一步查看${who}已开放后台感知的只读外部状态（如手机状态/应用使用、手表睡眠/心率/步数、家里环境与设备概况）时，可调用 kin_external_status（op 可选 list、snapshot、call）；仅限只读查询，注意核对同步时间、不要编造缺失数值，且不要把它写进网页 sources 引用；用不上时跳过即可。\n`
+}
+
+export async function runWithExternalStatus(host: Host, run: Helpers, task: HelperTask): Promise<HelperRun> {
+  const bridges = host.ctx.get?.('kinMcpBridges')
+  try { await bridges?.ready?.() } catch { return run(task) }
+  const grant = createExternalStatusAccess(host, basename(task.cwd))
+  if (!grant) return run(task)
+  let released = false
+  const revoke = () => { if (!released) { released = true; grant.revoke() } }
+  task.signal.addEventListener('abort', revoke, { once: true })
+  try {
+    task.signal.throwIfAborted()
+    const result = await run({
+      ...task,
+      externalStatusAccess: { ...grant, revoke },
+      prompt: task.prompt + externalStatusHint(ownerOf(host)),
+    })
+    return { ...result, externalReads: grant.receipts() }
+  } finally {
+    task.signal.removeEventListener('abort', revoke)
+    revoke()
+  }
+}
+
 // DSH rc.2 rejects array bounds at activation. Enforce them in pre-execute before
 // structured_output captures the result, and pass only the native schema subset to DSH.
 function nativeOutputSchema(schema: ObjectJsonSchema) {
@@ -362,8 +522,14 @@ export function helpers(host: Host, permit: Permit): Helpers {
     wechatTools.get(id)?.()
     wechatTools.delete(id)
   }
+  const externalStatusTools = new Map<string, () => void>()
+  const unbindExternalStatus = (id: string) => {
+    externalStatusTools.get(id)?.()
+    externalStatusTools.delete(id)
+  }
   ctx.on('agent/disposed', ({ agent }) => {
     unbindWechat(agent.session.id)
+    unbindExternalStatus(agent.session.id)
     ownParents.delete(agent.session.id)
     swarmParents.delete(agent.session.id)
   })
@@ -377,6 +543,10 @@ export function helpers(host: Host, permit: Permit): Helpers {
       task.signal.throwIfAborted()
       wechatTools.set(id, registerWechatQueryTool(agent, task.wechatAccess, host.log))
     }
+    if (task?.externalStatusAccess) {
+      task.signal.throwIfAborted()
+      externalStatusTools.set(id, registerExternalStatusTool(agent, task.externalStatusAccess, host.log))
+    }
     if (!pending) {
       if (header.parentSession && (swarmParents.has(header.parentSession) ||
           (swarmCreationBoundaries.has(header.parentSession) && agentPresets?.composedPreset(agent.ctx) !== 'kin-swarm-isolated')))
@@ -384,11 +554,16 @@ export function helpers(host: Host, permit: Permit): Helpers {
       if (task?.allowedTools && agentTools) {
         const allow = new Set([...task.allowedTools, 'structured_output'])
         if (task.wechatAccess) allow.add('kin_wechat_query')
+        if (task.externalStatusAccess) allow.add('kin_external_status')
         agentTools.restrict({ deny: agentTools.getAll(agent).map(t => t.name).filter(n => !allow.has(n)) })
       }
       if (!task && header.parentSession && !swarmCreationBoundaries.has(header.parentSession) &&
           header.agentPreset !== 'kin-swarm-isolated' && agentTools) {
         const parent = ctx.get('agents')?.get(header.parentSession)
+        const inheritedExternal = parent && externalStatusGrants.get(parent)
+        if (inheritedExternal) {
+          externalStatusTools.set(id, registerExternalStatusTool(agent, { ...inheritedExternal, revoke() {} }, host.log))
+        }
         const inherited = parent && wechatGrants.get(parent)
         if (inherited) {
           // The task owns this grant. Disposing one child must not revoke its siblings.
@@ -527,6 +702,11 @@ export function helpers(host: Host, permit: Permit): Helpers {
       const task = tasks.get(helperId)
       if (task?.wechatAccess && !task.signal.aborted && exec.agent && wechatTools.has(exec.agent.session.id)) return next()
       return { kind: 'deny', reason: 'wechat-unavailable' }
+    }
+    if (exec.name === 'kin_external_status' && helperId) {
+      const task = tasks.get(helperId)
+      if (task?.externalStatusAccess && !task.signal.aborted && exec.agent && externalStatusTools.has(exec.agent.session.id)) return next()
+      return { kind: 'deny', reason: 'external-status-unavailable' }
     }
     const allowed = helperId && tasks.get(helperId)?.allowedTools
     if (allowed && exec.name !== 'structured_output' && !allowed.includes(exec.name))
@@ -688,7 +868,7 @@ export function helpers(host: Host, permit: Permit): Helpers {
 
   return async (task) => {
     const { label, prompt, cwd, timeoutMs, signal, outputSchema, readOnlyRoots, exemptReadOnlyRoots, writableDirs, noOverwriteRoots, allowBash,
-      workspaceWritable, onStarted, wechatAccess, swarmBoundary } = task
+      workspaceWritable, onStarted, wechatAccess, externalStatusAccess, swarmBoundary } = task
     signal.throwIfAborted()
     const conversation = swarmBoundary
       ? await host.conversation('own-swarm-creator', { channel: 'own', title: 'KIN 自己的事：蜂群创作' })
@@ -709,7 +889,7 @@ export function helpers(host: Host, permit: Permit): Helpers {
       if (preset?.id !== 'kin-swarm-master' || preset.broken) throw Error('unsupported')
     } else if (isScoped) permit(parent.session, 'danger-full-access')
     else permit(parent.session)
-    const childId = swarmBoundary || wechatAccess || task.allowedTools || task.onToolResult ? SessionId(randomUUID()) : undefined
+    const childId = swarmBoundary || wechatAccess || externalStatusAccess || task.allowedTools || task.onToolResult ? SessionId(randomUUID()) : undefined
     const bind = (session: string) => {
       activeHelpers.add(session)
       if (swarmBoundary) {
@@ -750,7 +930,9 @@ export function helpers(host: Host, permit: Permit): Helpers {
         agentPreset: swarmBoundary ? 'kin-swarm-master' : task.agentPreset ?? WORKER_PRESET,
         agentOptions: { provider: PROVIDER, model: task.model ?? 'task' }, ...(outputSchema ? { outputSchema: nativeOutputSchema(outputSchema) } : {}),
       })
-      if (childId && (activation.childId !== childId || pendingSwarmChildren.has(childId) || (wechatAccess && !wechatTools.has(childId)))) {
+      if (childId && (activation.childId !== childId || pendingSwarmChildren.has(childId)
+          || (wechatAccess && !wechatTools.has(childId))
+          || (externalStatusAccess && !externalStatusTools.has(childId)))) {
         await activation.dispose()
         throw Error('unbound-swarm-child')
       }
@@ -759,6 +941,7 @@ export function helpers(host: Host, permit: Permit): Helpers {
       let late = false
       const stop = () => {
         unbindWechat(activation.childId)
+        unbindExternalStatus(activation.childId)
         disposal ??= activation.dispose()
         void disposal.catch(error => host.log('helper disposal: ' + String(error)))
       }
@@ -775,6 +958,7 @@ export function helpers(host: Host, permit: Permit): Helpers {
           reads: reads.get(session) ?? [],
           fileReads: fileReads.get(session) ?? [],
           wechatReads: wechatAccess?.receipts() ?? [],
+          externalReads: externalStatusAccess?.receipts() ?? [],
         }
       } finally {
         clearTimeout(timer)
@@ -784,6 +968,7 @@ export function helpers(host: Host, permit: Permit): Helpers {
     } finally {
       if (session) {
         unbindWechat(session)
+        unbindExternalStatus(session)
         skillGrants.get(session)?.()
         skillGrants.delete(session)
         activeHelpers.delete(session)

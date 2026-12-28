@@ -1,7 +1,7 @@
 import type { Checkpoint, CheckpointChanges } from '../../steward/checkpoints.js'
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import {
-  api, extractClientKinRefs, useApi, useSensitiveRefs, type FsListData, type OrchestratorConfigData,
+  api, extractClientKinRefs, useApi, useNowTick, useSensitiveRefs, type FsListData, type OrchestratorConfigData,
   type QuotaResponse, type SpecialistProfile as Profile, type SpecialistQuota, type WorkRoomMessage, type WorkRoomResponse,
   type WorkSummary, type ApprovalMode, type SeatState, type WorkOutput, type OwnerReply,
 } from '../api.js'
@@ -11,8 +11,9 @@ import { Orb } from '../Orb.js'
 import { PathPicker, truncateMiddle } from '../PathPicker.js'
 import { copyText, RichText } from '../RichText.js'
 import {
-  ago, clock, day, folderName, formatSize, hasEmbeddedAgyEffort, needsAttention, quotaBadge, quotaInline, quotaTooltip,
-  workFileName, workFileUrl, workFolder, approvals, seatOf, tellAttempt, type TellAttempt, type WorkFile, type WorkItem,
+  activeWorkersOf, ago, clock, day, folderName, formatElapsed, formatSize, formatWorkProgress, hasEmbeddedAgyEffort,
+  isSpecialistDispatchProgress, needsAttention, quotaBadge, quotaInline, quotaTooltip,
+  workFileName, workFileUrl, workFolder, approvals, seatOf, tellAttempt, type LiveWorker, type TellAttempt, type WorkFile, type WorkItem,
 } from './work-helpers.js'
 
 type SpecialistProfile = Profile & { displayName?: string }
@@ -47,18 +48,8 @@ function expertName(id: string, profiles: SpecialistProfile[]) {
   return profiles.some(p => p.id !== id && p.id.toLowerCase() === id.toLowerCase())
     ? nameOf(id) + ' (' + id + ')' : nameOf(id)
 }
-const roles = { work: '正在执行任务', audit: '正在只读复核', polish: '正在润色' }
 const verdicts: Record<string, string> = {
   passed: '复核通过', needs_revision: '需要修改', worktree_merge_conflict: '合并冲突', failed: '复核未完成', interrupted: '复核未完成',
-}
-
-function actions(item: WorkItem) {
-  return (item.activeRuns ?? []).filter(run => run.generation === (item.generation ?? 1)).map(run => {
-    const independent = run.role === 'audit' && (run.auditMode ?? item.auditMode) === 'independent-session'
-    const mode = seatOf(item, run.specialistId)?.mode
-    const role = independent ? '正在独立会话复核' : run.role === 'audit' && mode === 'yolo' ? '正在复核' : roles[run.role]
-    return { id: run.runId, independent, mode, title: nameOf(run.specialistId) + ' ' + role }
-  })
 }
 
 function statusOf(item: WorkItem) {
@@ -70,7 +61,25 @@ function statusOf(item: WorkItem) {
   if (verdict && item.gateVerdict !== 'passed') return verdict
   if (item.state === 'failed') return '执行失败'
   if (item.state === 'interrupted') return '执行中断'
-  return actions(item)[0]?.title ?? (item.state === 'running' ? item.progress || '进行中' : item.state === 'done' ? '已完成' : '已停止')
+  const workers = activeWorkersOf(item)
+  if (workers.length) {
+    const first = workers[0]!
+    const base = first.stepText && !first.independent
+      ? `${nameOf(first.specialistId)} · ${first.stepText}`
+      : first.waitText && !first.independent
+        ? `${nameOf(first.specialistId)} · ${first.waitText}`
+        : first.title
+    return workers.length > 1 ? `${base} 等 ${workers.length} 位专家` : base
+  }
+  if (item.state === 'running') {
+    const activeCrew = item.crew?.members.filter(m => m.status === 'running' || m.status === 'provisioning')
+    if (activeCrew?.length) {
+      return activeCrew.map(m => (m.name === 'lead' ? '队长' : m.name)).slice(0, 2).join('、') + ' 工作中'
+    }
+    const friendly = formatWorkProgress(item.progress)
+    return friendly || (item.swarm ? 'Kin · 总指挥处理中' : '进行中')
+  }
+  return item.state === 'done' ? '已完成' : '已停止'
 }
 
 function issueReasonOf(item: WorkItem): string | undefined {
@@ -113,7 +122,8 @@ function Studio({ session, onSelect, onOpenSettings, onRefresh, warmth = .5 }: S
   const [filterInstant, setFilterInstant] = useState(false)
   // Refetch the whole visible prefix. Changes in server priority cannot strand duplicates between pages.
   const route = `api/kin/work?scope=all&state=${filter}&limit=${limit}&offset=0`
-  const list = useApi<WorkSummary>(route, 4_000)
+  const list = useApi<WorkSummary>(route, d =>
+    d?.summary?.running || d?.work?.some(i => i.state === 'running') ? 1_500 : 6_000)
   const last = useRef<{ filter: Filter; data: WorkSummary }>()
   useEffect(() => {
     if (list.data) last.current = { filter, data: list.data }
@@ -144,7 +154,8 @@ function Studio({ session, onSelect, onOpenSettings, onRefresh, warmth = .5 }: S
   // Exact lookup also covers notification targets beyond the visible page.
   const [dockId, setDockId] = useState<string>()
   const exact = selected && page && (!match || dockId === selected || page.summary?.priorityWorkId === selected || index >= 12)
-  const outside = useApi<WorkSummary>(exact ? 'api/kin/work?id=' + encodeURIComponent(selected) : undefined, 4_000)
+  const outside = useApi<WorkSummary>(exact ? 'api/kin/work?id=' + encodeURIComponent(selected) : undefined, d =>
+    d?.work?.some(i => i.state === 'running') ? 1_500 : 6_000)
   const located = outside.data?.work?.find(i => i.id === selected)
   const newest = match && located && (match.generation ?? 1) === (located.generation ?? 1)
     ? ((match.recipeRevision ?? 0) > (located.recipeRevision ?? 0) ? match : located)
@@ -153,7 +164,7 @@ function Studio({ session, onSelect, onOpenSettings, onRefresh, warmth = .5 }: S
   const running = page?.summary?.running ?? 0
   const incomplete = running > items.filter(i => i.state === 'running').length
   const activePage = useApi<WorkSummary>(incomplete
-    ? 'api/kin/work?scope=all&state=running&limit=' + running : undefined, 4_000)
+    ? 'api/kin/work?scope=all&state=running&limit=' + running : undefined, 2_000)
   const listed = new Set(items.map(i => i.id))
   const dockItems = items.concat(activePage.data?.work?.filter(i => !listed.has(i.id)) ?? [])
   const priority = page?.summary?.priorityWorkId
@@ -170,7 +181,12 @@ function Studio({ session, onSelect, onOpenSettings, onRefresh, warmth = .5 }: S
   const loading = !page || (!!exact && !outside.data)
   const item = created && created.id === selected && (created.generation ?? 1) > (current?.generation ?? 0)
     ? created : current ?? (loading ? prior : undefined)
-  const { resolve } = useSensitiveRefs(items.flatMap(i => [i.labelRef, i.label, i.blind ? undefined : i.progress, i.blind ? undefined : i.failureReason, i.blind ? undefined : i.gateReason]))
+  const runningCount = Math.max(running, dockItems.filter(i => i.state === 'running').length, item?.state === 'running' ? 1 : 0)
+  const now = useNowTick(runningCount > 0)
+  const { resolve } = useSensitiveRefs(items.flatMap(i => [
+    i.labelRef, i.label,
+    ...(i.blind ? [] : [i.progress, i.failureReason, i.gateReason, ...activeWorkersOf(i).flatMap(w => [w.stepText, w.waitText])]),
+  ]))
   useLayoutEffect(() => {
     if (rail.current?.clientHeight) rail.current.scrollTop = railTop.current
   }, [detail, !!page])
@@ -223,16 +239,18 @@ function Studio({ session, onSelect, onOpenSettings, onRefresh, warmth = .5 }: S
         </div>
         {error && <button className="ks-btn ks-danger" title={error} onClick={refresh}>任务刷新失败，重试</button>}
         <div className="ks-tasks" ref={rail} onScroll={e => { if (e.currentTarget.clientHeight) railTop.current = e.currentTarget.scrollTop }}>
-          <DockStack items={dockItems} selected={item} priority={urgent} select={id => {
+          <DockStack items={dockItems} selected={item} priority={urgent} runningCount={runningCount} now={now} select={id => {
             setDockId(id)
             select(id)
           }} />
           {items.map(row => {
             const reason = issueReasonOf(row)
+            const isRowRunning = row.state === 'running'
             return (
-              <button key={row.id} className="ks-task" aria-current={row.id === selected} onClick={() => select(row.id)}>
-                <strong>{resolve(row.labelRef ?? row.label)}</strong>
-                <time>{ago(row.ended ?? row.started)}</time>
+              <button key={row.id} className="ks-task" aria-current={row.id === selected}
+                data-running={isRowRunning ? '' : undefined} onClick={() => select(row.id)}>
+                <strong>{isRowRunning && <span className="ks-live-dot" aria-hidden="true" />}{resolve(row.labelRef ?? row.label)}</strong>
+                <time>{isRowRunning ? (formatElapsed(row.still?.since ?? row.started, now) || ago(row.started)) : ago(row.ended ?? row.started)}</time>
                 <span data-attention={needsAttention(row) || undefined} title={reason ? resolve(reason) : undefined}>
                   {resolve(statusOf(row))}{reason ? ' · ' + resolve(reason) : ''}
                 </span>
@@ -254,7 +272,7 @@ function Studio({ session, onSelect, onOpenSettings, onRefresh, warmth = .5 }: S
             select(next.id)
             refresh()
           }} />
-        {item ? <Room key={JSON.stringify([item.id, item.generation])} item={item} config={config.data} quotas={quotaMap} warmth={warmth} positions={positions.current}
+        {item ? <Room key={JSON.stringify([item.id, item.generation])} item={item} config={config.data} quotas={quotaMap} warmth={warmth} now={now} positions={positions.current}
           session={session} error={error} />
           : selected && <p className="ks-muted">{error ? '暂时无法读取任务' : loading ? '正在读取任务…' : '任务已不在列表中'}</p>}
       </section>
@@ -262,16 +280,6 @@ function Studio({ session, onSelect, onOpenSettings, onRefresh, warmth = .5 }: S
   )
 }
 
-
-function elapsed(since: string) {
-  const seconds = Math.max(0, Math.floor((Date.now() - Date.parse(since)) / 1000))
-  if (!Number.isFinite(seconds)) return ''
-  if (seconds < 60) return seconds + ' 秒'
-  const minutes = Math.floor(seconds / 60)
-  return minutes < 60 ? minutes + ' 分钟' : Math.floor(minutes / 60) + ' 小时 ' + minutes % 60 + ' 分钟'
-}
-
-const phases = { preflight: '准备中', queued: '排队中', starting: '启动中', running: '执行中', parked: '等待中', ending: '收尾中', ended: '已结束' }
 
 function plainPreview(text: string) {
   return text
@@ -283,29 +291,26 @@ function plainPreview(text: string) {
     .trim()
 }
 
-function Progress({ item }: { item: WorkItem }) {
-  const lines = item.blind ? [] : (item.doing ?? []).map(run => {
-    const progress = run.progress
-    const waits = run.waits?.map(wait => {
-      if (wait.kind === 'permission') return '等审批'
-      if (wait.kind === 'peer') return '等 Kin 转问 ' + nameOf(wait.to) + ' · ' + wait.question
-      return '等 Kin 补充 · ' + [...wait.questions, ...wait.files, ...wait.wechat].join('、')
-    })
-    const step = progress && progress.text + (progress.count > 1 ? ' ×' + progress.count : '')
-    return [nameOf(run.specialistId), step || phases[run.state], waits?.join(' / ')].filter(Boolean).join(' · ')
-  })
+function Progress({ item, now }: { item: WorkItem; now?: number }) {
+  const workers = activeWorkersOf(item)
+  const lines = item.blind ? [] : workers.map(run =>
+    [nameOf(run.specialistId), run.stepText || run.phaseLabel, run.waitText].filter(Boolean).join(' · '),
+  )
   const recent = !item.blind ? item.recent?.message : undefined
   const { resolve } = useSensitiveRefs([...lines, recent, item.blind ? undefined : item.progress])
-  if (item.blind) return <span>{statusOf(item)}</span>
+  if (item.blind) return <>
+    <span>{statusOf(item)}</span>
+    {item.state === 'running' && <small>已进行 {formatElapsed(item.still?.since ?? item.started, now)}</small>}
+  </>
   return <>
     {lines.length ? lines.map((line, index) => <span key={index}>{resolve(line)}</span>) : <span>{resolve(statusOf(item))}</span>}
     {recent && <span>最近 · {plainPreview(resolve(recent))}</span>}
-    {item.still?.running && <small>仍在运行 · {elapsed(item.still.since)}</small>}
+    {item.still?.running && <small>仍在运行 · {formatElapsed(item.still.since, now)}</small>}
   </>
 }
 
-function DockStack({ items, selected, priority, select }: {
-  items: WorkItem[]; selected?: WorkItem; priority?: WorkItem; select: (id: string) => void
+function DockStack({ items, selected, priority, runningCount, now, select }: {
+  items: WorkItem[]; selected?: WorkItem; priority?: WorkItem; runningCount: number; now: number; select: (id: string) => void
 }) {
   const rows = new Map(items.map(i => [i.id, i]))
   if (priority) rows.set(priority.id, priority)
@@ -315,10 +320,14 @@ function DockStack({ items, selected, priority, select }: {
   const { resolve } = useSensitiveRefs([...rows.values()].map(i => i.labelRef ?? i.label))
   return <div className="ks-dock-stack">
     <section className="ks-dock-card" aria-label="当前进展" data-live={active?.state === 'running' ? '' : undefined}>
-      <strong>{active?.state === 'running' && <span className="ks-live-dot" aria-hidden="true" />}当前进展</strong>
+      <strong>
+        {active?.state === 'running' && <span className="ks-live-dot" aria-hidden="true" />}
+        当前进展
+        {runningCount > 1 && <em className="ks-dock-count">{runningCount} 项进行中</em>}
+      </strong>
       {active ? <button onClick={() => select(active.id)}>
         <b>{resolve(active.labelRef ?? active.label)}</b>
-        <Progress item={active} />
+        <Progress item={active} now={now} />
       </button> : <span>暂无任务</span>}
     </section>
     <section className="ks-dock-card" aria-label="需处理的事项" data-pending={pending.length ? '' : undefined}>
@@ -629,17 +638,90 @@ function RecipeChip({ workId, recipeRevision }: { workId: string; recipeRevision
   </div>
 }
 
-function Room({ item, config, quotas, warmth, positions, session, error }: {
-  item: WorkItem; config?: OrchestratorConfigData; quotas?: Map<string, SpecialistQuota>; warmth: number; positions: Map<string, Position>
+function LiveBanner({ item, workers, profiles, asksCount, warmth, now, resolve }: {
+  item: WorkItem; workers: LiveWorker[]; profiles: SpecialistProfile[]; asksCount: number; warmth: number; now: number; resolve: Resolve
+}) {
+  if (item.state !== 'running' || item.label === '（内容已撤回）') return null
+  const totalElapsed = formatElapsed(item.still?.since ?? item.started, now)
+  if (item.blind) {
+    return <div className="ks-live-bar" data-blind="" role="status" aria-live="polite">
+      <div className="ks-live-bar-head">
+        <span className="ks-live-dot" aria-hidden="true" />
+        <strong>{statusOf(item)}</strong>
+        {totalElapsed && <time className="ks-live-timer">已进行 {totalElapsed}</time>}
+      </div>
+    </div>
+  }
+  if (workers.length) {
+    return <div className="ks-live-bar" data-active-workers={workers.length} role="status" aria-live="polite">
+      <div className="ks-live-bar-head">
+        <span className="ks-live-dot" aria-hidden="true" />
+        <strong>{workers.length > 1 ? `${workers.length} 位专家并行工作中` : '专家正在工作中'}</strong>
+        {totalElapsed && <time className="ks-live-timer">已进行 {totalElapsed}</time>}
+      </div>
+      <div className="ks-live-pills">
+        {workers.map(w => {
+          const profile = profiles.find(p => p.id === w.specialistId)
+          const step = w.stepText ? resolve(w.stepText) : w.waitText ? resolve(w.waitText) : w.roleLabel
+          const runElapsed = formatElapsed(w.startedAt, now)
+          return <span key={w.runId} className="ks-live-pill" data-state={w.state} data-brand={detectBrand(profile ?? w.specialistId)}>
+            <SpecialistLogo id={w.specialistId} backend={profile?.backend} model={profile?.model} size={17} />
+            <b>{expertName(w.specialistId, profiles)}</b>
+            <span className="ks-live-phase">{w.phaseLabel}</span>
+            <span className="ks-live-step">{step}</span>
+            {runElapsed && <time className="ks-live-timer">{runElapsed}</time>}
+          </span>
+        })}
+      </div>
+    </div>
+  }
+  const activeCrew = item.crew?.members.filter(m => m.status === 'running' || m.status === 'provisioning') ?? []
+  if (activeCrew.length) {
+    return <div className="ks-live-bar" data-active-workers={activeCrew.length} role="status" aria-live="polite">
+      <div className="ks-live-bar-head">
+        <span className="ks-live-dot" aria-hidden="true" />
+        <strong>团队成员工作中</strong>
+        {totalElapsed && <time className="ks-live-timer">已进行 {totalElapsed}</time>}
+      </div>
+      <div className="ks-live-pills">
+        {activeCrew.map(m => <span key={m.name} className="ks-live-pill" data-state="running">
+          <span className="ks-live-dot" aria-hidden="true" />
+          <b>{m.name === 'lead' ? '队长' : m.name}</b>
+          {m.job && <span className="ks-live-step">{m.job}</span>}
+        </span>)}
+      </div>
+    </div>
+  }
+  const waiting = asksCount > 0 || !!(item.awaitingAdjustment || item.adjustment)
+  const leadStep = asksCount > 0
+    ? '等待你的确认或答复'
+    : (item.awaitingAdjustment || item.adjustment)
+      ? '等待按门禁意见调整方案'
+      : formatWorkProgress(resolve(item.progress ?? '')) || (item.swarm ? '正在思考与统筹安排' : '正在处理任务')
+  return <div className="ks-live-bar" data-lead="" data-waiting={waiting ? '' : undefined} role="status" aria-live="polite">
+    <div className="ks-live-bar-head">
+      {item.swarm ? <Orb size={18} warmth={warmth} busy={!waiting} /> : <span className="ks-live-dot" aria-hidden="true" />}
+      <strong>{item.swarm ? 'Kin · 总指挥' : '帮手工作中'}</strong>
+      <span className="ks-live-step">{leadStep}</span>
+      {totalElapsed && <time className="ks-live-timer">已进行 {totalElapsed}</time>}
+    </div>
+  </div>
+}
+
+function Room({ item, config, quotas, warmth, now, positions, session, error }: {
+  item: WorkItem; config?: OrchestratorConfigData; quotas?: Map<string, SpecialistQuota>; warmth: number; now: number; positions: Map<string, Position>
   session: StudioSession; error?: string
 }) {
   const { id, generation = 1, files = [], stagedInputs = [] } = item
   const asks = cardsFor(item)
   const withdrawn = item.label === '（内容已撤回）'
   const concealed = withdrawn || !!item.blind
-  const room = useApi<WorkRoomResponse>(item.swarm && !concealed ? 'api/kin/work/room?id=' + encodeURIComponent(id) : undefined, 4_000)
+  const running = item.state === 'running'
+  const room = useApi<WorkRoomResponse>(item.swarm && !concealed ? 'api/kin/work/room?id=' + encodeURIComponent(id) : undefined, running ? 1_500 : 12_000)
   const messages = !concealed && room.data?.workId === id && room.data.generation === generation ? room.data.messages : []
-  const { resolve } = useSensitiveRefs([item.labelRef, item.label, ...(concealed ? [] : [item.progress, item.resultRef, item.result, item.failureReason, item.gateReason]),
+  const workers = concealed ? [] : activeWorkersOf(item)
+  const { resolve } = useSensitiveRefs([item.labelRef, item.label, ...(concealed ? [] : [item.progress, item.resultRef, item.result, item.failureReason, item.gateReason,
+    ...workers.flatMap(w => [w.stepText, w.waitText])]),
     ...asks.flatMap(q => [q.summary, q.reason, q.detail]), ...messages.flatMap(m => [m.message, m.approval?.action, m.approval?.reason])])
   const [stopping, setStopping] = useState<number>()
   const [stopError, setStopError] = useState<string>()
@@ -653,7 +735,6 @@ function Room({ item, config, quotas, warmth, positions, session, error }: {
       : !item.allowedSpecialists || item.allowedSpecialists.includes(p.id)))
       .map(p => ({ ...p, approvalMode: seatOf(item, p.id)?.mode ?? p.approvalMode })) ?? [] : []
   const artifact = files.find(file => file.path === preview)
-  const active = concealed ? [] : actions(item)
   const verdict = verdicts[item.gateVerdict ?? '']
   const issueReason = concealed ? undefined : issueReasonOf(item)
   const reload = (includeConfig = false) => { session.refresh.current?.(includeConfig); void room.reload() }
@@ -668,7 +749,6 @@ function Room({ item, config, quotas, warmth, positions, session, error }: {
     } finally { reload() }
   }
   const note = item.blind ? statusOf(item) : item.state === 'running' ? item.progress : item.resultRef ?? item.result
-  const running = item.state === 'running'
   const profiles = config?.specialists ?? []
   const mentions = buildMentionMap(profiles)
   const openFile = (href: string, label: string) => {
@@ -680,6 +760,7 @@ function Room({ item, config, quotas, warmth, positions, session, error }: {
       })()
     return match ? () => setPreview(match.path) : undefined
   }
+  const activeBySpecialist = new Map(workers.map(w => [w.specialistId, w]))
   return <div className="ks-room">
     <header className="ks-head" data-scrolled={scrolled ? '' : undefined}>
       <div className="ks-row">
@@ -694,25 +775,30 @@ function Room({ item, config, quotas, warmth, positions, session, error }: {
       </div>
       <div className="ks-row">
         {item.swarm && !concealed && <div className="ks-room-roster" role="group" aria-label="群成员">
-          <span className="ks-room-lead" title="Kin · 总指挥"><Orb size={20} warmth={warmth} /><em>Kin · 总指挥</em></span>
+          <span className="ks-room-lead" data-working={running && !workers.length && !asks.length ? 'running' : undefined} title="Kin · 总指挥">
+            <Orb size={20} warmth={warmth} busy={running && !workers.length && !asks.length} /><em>Kin · 总指挥</em>
+          </span>
           {allowed.map(p => {
             const labelText = expertName(p.id, allowed)
             const q = quotas?.get(p.id)
-            return <span key={p.id} title={quotaTooltip(labelText, q)}>
+            const w = activeBySpecialist.get(p.id)
+            const tip = [quotaTooltip(labelText, q), w ? `${w.phaseLabel}${w.stepText ? ' · ' + resolve(w.stepText) : ''}` : ''].filter(Boolean).join('\n')
+            return <span key={p.id} data-working={w ? w.state : undefined} title={tip}>
               <SpecialistLogo {...p} size={22} />
             </span>
           })}
         </div>}
-        <span className="ks-cut" title={issueReason ? resolve(issueReason) : undefined}>{folder} · 第 {generation} 轮{active.length ? ' · ' + active.map(a => a.title).join('、') : ''}
+        <span className="ks-cut" title={issueReason ? resolve(issueReason) : undefined}>{folder} · 第 {generation} 轮{workers.length ? ' · ' + workers.map(a => a.title).join('、') : ''}
           {!concealed && stagedInputs.length > 0 && ` · 已投喂 ${stagedInputs.length} 份资料`}
           {!running && issueReason && ` · ${resolve(issueReason)}`}</span>
         {(room.error || error || stopError) && <button className="ks-btn ks-danger" title={stopError || room.error || error}
           onClick={() => { setStopError(undefined); reload() }}>{stopError ? '叫停失败' : '刷新中断'}，重试刷新</button>}
       </div>
     </header>
+    <LiveBanner item={item} workers={workers} profiles={profiles} asksCount={asks.length} warmth={warmth} now={now} resolve={resolve} />
     {details && <Dialog panel title="任务详情" close={() => setDetails(false)}>
       <h3>{resolve(item.labelRef ?? item.label)}</h3>
-      <div className="ks-progress"><Progress item={item} /></div>
+      <div className="ks-progress"><Progress item={item} now={now} /></div>
       {!concealed && issueReason && (
         <div className="ks-issue-callout" role="status">
           <strong>{item.gateVerdict && item.gateVerdict !== 'passed' ? '复核说明' : '失败原因'}</strong>
@@ -724,7 +810,7 @@ function Room({ item, config, quotas, warmth, positions, session, error }: {
         <p>{folder === '临时工作区' ? folder : item.folder}</p>
         {item.swarm ? <p>总指挥 · Kin（主脑统筹）</p> : (item.team || item.crew) && <p>原生团队任务，不能同时启用蜂群。</p>}
         {item.tainted ? <p>隐私隔离模式</p> : item.swarm && <p>允许参与 · {allowed.map(p => expertName(p.id, allowed)).join('、') || '暂无'}</p>}
-        <p>正在执行 · {active.map(a => a.title).join('、') || '暂无'}</p>
+        <p>正在执行 · {workers.map(a => a.title + (a.stepText ? ' · ' + resolve(a.stepText) : '')).join('、') || '暂无'}</p>
         <p>已发言 · {item.spokenSpecialists?.map(nameOf).join('、') || '暂无'}</p>
         {!item.tainted && item.seatStates?.map(seat => <Seat key={seat.specialistId}
           item={item} seat={seat} quota={quotas?.get(seat.specialistId)} session={session} refresh={reload} />)}
@@ -742,12 +828,12 @@ function Room({ item, config, quotas, warmth, positions, session, error }: {
     <Feed id={id} profiles={profiles} positions={positions} messages={messages} resolve={resolve} warmth={warmth} mentions={mentions} openFile={openFile} onScrolled={setScrolled}>
       {note && !messages.some(m => m.message === note) && (item.blind ? (
         <div className="ks-blind-wait" role="status">
-          <Orb size={28} warmth={warmth} />
+          <Orb size={28} warmth={warmth} busy />
           <strong>{resolve(note)}</strong>
-          <small>各位专家正在独立思考，全部完成后同时揭晓</small>
+          <small>各位专家正在独立思考，全部完成后同时揭晓{running ? ` · 已进行 ${formatElapsed(item.still?.since ?? item.started, now)}` : ''}</small>
         </div>
       ) : running ? (
-        <div className="ks-action">{resolve(note)}</div>
+        !workers.length || isSpecialistDispatchProgress(note) ? null : <div className="ks-live-note">{formatWorkProgress(resolve(note))}</div>
       ) : (
         <article className="kin-room-message" data-from="kin">
           <Orb size={32} warmth={warmth} />
@@ -762,11 +848,46 @@ function Room({ item, config, quotas, warmth, positions, session, error }: {
         </article>
       ))}
       {!concealed && !room.data && item.swarm && !room.error && <p className="ks-muted">正在读取任务群…</p>}
-      {!messages.length && !note && !active.length && !room.error && (room.data || !item.swarm) && <p className="ks-muted">还没有消息</p>}
-      {active.map(run => <div key={run.id} className="ks-action">{run.title}
-        {run.independent && <small>使用全新{run.mode !== 'yolo' && '只读'}会话，不沿用刚才的工作上下文</small>}
-        {run.mode && <small>{approvals[run.mode]}</small>}
-      </div>)}
+      {!messages.length && !note && !workers.length && !running && !room.error && (room.data || !item.swarm) && <p className="ks-muted">还没有消息</p>}
+      {workers.map(run => {
+        const profile = profiles.find(p => p.id === run.specialistId)
+        const runElapsed = formatElapsed(run.startedAt, now)
+        return <div key={run.runId} className="ks-live-worker" data-state={run.state} data-brand={detectBrand(profile ?? run.specialistId)} role="status">
+          <span className="ks-live-avatar" aria-hidden="true">
+            <SpecialistLogo id={run.specialistId} backend={profile?.backend} model={profile?.model} size={32} />
+          </span>
+          <div className="ks-live-worker-body">
+            <div className="ks-live-worker-head">
+              <span className="ks-live-dot" aria-hidden="true" />
+              <strong>{run.title}</strong>
+              {run.independent && <small className="ks-live-independent">使用全新{run.mode !== 'yolo' && '只读'}会话，不沿用刚才的工作上下文</small>}
+            </div>
+            <div className="ks-live-worker-meta">
+              <span className="ks-live-phase">{run.phaseLabel}</span>
+              {run.stepText && <span className="ks-live-step">{resolve(run.stepText)}</span>}
+              {run.waitText && <span className="ks-live-wait">{resolve(run.waitText)}</span>}
+              {run.mode && <small>{approvals[run.mode]}</small>}
+              {runElapsed && <span className="ks-live-timer">已进行 {runElapsed}</span>}
+            </div>
+          </div>
+        </div>
+      })}
+      {running && !concealed && !workers.length && !asks.length && !messages.length && (
+        <div className="ks-live-worker" data-from="kin" data-state="running" role="status">
+          <span className="ks-live-avatar ks-live-avatar-dot" aria-hidden="true">
+            <span className="ks-live-dot" />
+          </span>
+          <div className="ks-live-worker-body">
+            <div className="ks-live-worker-head">
+              <strong>{item.swarm ? 'Kin · 总指挥正在统筹' : '帮手正在工作中'}</strong>
+            </div>
+            <div className="ks-live-worker-meta">
+              <span className="ks-live-step">{formatWorkProgress(resolve(note ?? '')) || (item.swarm ? '正在分析任务上下文并安排下一步' : '正在处理任务')}</span>
+              <span className="ks-live-timer">已进行 {formatElapsed(item.still?.since ?? item.started, now)}</span>
+            </div>
+          </div>
+        </div>
+      )}
       {!concealed && verdict && (!issueReason || item.gateVerdict === 'passed') && <p className="ks-action">{verdict}</p>}
       {!concealed && !running && issueReason && (
         <div className="ks-issue-callout" role="status">
@@ -811,8 +932,8 @@ function Seat({ item, seat, quota, session, refresh }: {
   const draft = drafts.get(key) ?? {}
   const update = (next: SeatDraft) => setDrafts(all => new Map(all).set(key, next))
   const mode = draft.mode ?? seat.mode
-  const rolesHere = item.activeRuns?.filter(run => run.generation === generation && run.specialistId === specialistId)
-    .map(run => ({ work: '执行', audit: '复核', polish: '润色' })[run.role])
+  const rolesHere = activeWorkersOf(item).filter(run => run.specialistId === specialistId)
+    .map(run => ({ work: '执行', audit: '复核', polish: '润色' })[run.role] + (run.stepText ? ` · ${run.stepText}` : ` · ${run.phaseLabel}`))
   const apply = async () => {
     if (!configVersion || draft.pending || !draft.mode) return
     const attempt = draft.attempt ?? { id, expectedGeneration: generation, specialistId,

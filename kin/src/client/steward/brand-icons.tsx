@@ -1,4 +1,5 @@
 import { useState } from 'react'
+export { specialistLabel } from './work-helpers.js'
 
 type Profile = { id?: string; backend?: string; model?: string }
 type Brand = 'claude' | 'openai' | 'gemini' | 'deepseek' | 'generic'
@@ -14,16 +15,6 @@ export function detectBrand(profileOrId: Profile | string): Brand {
   if (/agy|antigravity|gemini|neon|hydrogen/i.test(name)) return 'gemini'
   if (/deepseek/i.test(name)) return 'deepseek'
   return 'generic'
-}
-
-const labels = new Map(Object.entries({
-  master: 'Kin', kin: 'Kin', 'kin-approver': 'Kin', owner: '你',
-  claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity', deepseek: 'DeepSeek',
-  opus: 'Opus', astra: 'Astra', neon: 'Neon',
-}))
-
-export function specialistLabel(id: string, _backend?: string) {
-  return labels.get(id) ?? id
 }
 
 /*! Brand paths from Lobe Icons (https://github.com/lobehub/lobe-icons)

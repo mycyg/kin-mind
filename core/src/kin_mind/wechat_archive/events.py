@@ -642,8 +642,45 @@ def _parse_instant(value: str | None) -> float | None:
         return None
 
 
-def build_recent_chats(store, *, max_chats=6, owner_ids=(), now_ts=None):
-    """Compact activity index of authorized WeChat conversations (query + memory tiers only)."""
+_PLACEHOLDER_BODY = re.compile(r"^\[(?:图片|语音|视频|文件|动画表情|表情)\]$")
+
+
+def _latest_message_preview(rows) -> str:
+    """Build a short sanitized preview from the latest non-empty message rows."""
+    for row in rows:
+        raw_text = " ".join(_clean_chat_text(row["text"]).split()).strip()
+        raw_media = " ".join(_clean_chat_text(row["media_summary"]).split()).strip()
+        raw_file = " ".join(_clean_chat_text(row["file_name"]).split()).strip()
+        body = ""
+        if raw_text and not _PLACEHOLDER_BODY.fullmatch(raw_text):
+            body = raw_text
+        elif raw_media:
+            body = raw_media
+        elif raw_file:
+            body = f"[文件] {raw_file}"
+        elif raw_text:
+            body = raw_text
+        if not body:
+            continue
+        sender = " ".join(_clean_chat_text(row["sender_name"]).split()).strip()
+        if sender and sender != "[已隐藏]" and not body.startswith((sender + "：", sender + ":")):
+            preview = f"{sender[:12]}：{body}"
+        else:
+            preview = body
+        preview = _clean_chat_text(preview).strip()
+        if len(preview) > 48:
+            preview = preview[:47].rstrip() + "…"
+        if preview:
+            return preview
+    return ""
+
+
+def build_recent_chats(store, *, max_chats=6, owner_ids=(), now_ts=None, include_preview=False):
+    """Compact activity index of authorized WeChat conversations (query + memory tiers only).
+
+    Pass `include_preview=True` (used by `service.query(op="recent_chats")`) to include a short,
+    sanitized `latest_preview` snippet per selected conversation as a conversational hook.
+    """
     if max_chats <= 0:
         return None
     store.ensure_event_schema()
@@ -724,6 +761,25 @@ def build_recent_chats(store, *, max_chats=6, owner_ids=(), now_ts=None):
     selected = [item[0] for item in pool[:max_chats]]
     if not selected:
         return None
+    if include_preview:
+        with store._connect() as db:
+            for entry in selected:
+                cid = entry["conv_id"]
+                msg_rows = db.execute(
+                    f"""SELECT m.sender_name, m.text, m.media_summary, m.file_name, m.kind
+                        FROM wx_messages m
+                        WHERE m.conv_id=?
+                          AND NOT EXISTS (
+                              SELECT 1 FROM wx_tombstones tm
+                              WHERE tm.kind='message' AND tm.key=m.conv_id||':'||m.msg_id
+                          )
+                        ORDER BY {_order(True)}
+                        LIMIT 5""",
+                    (cid,),
+                ).fetchall()
+                preview = _latest_message_preview(msg_rows)
+                if preview:
+                    entry["latest_preview"] = preview
     clean_synced = _clean_chat_text(synced_at).strip() if synced_at else None
     return {"synced_at": clean_synced, "conversations": selected}
 

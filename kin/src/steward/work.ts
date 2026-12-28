@@ -436,6 +436,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       pendingLaunchText.delete(old.id)
       orchestrator?.purgeWork(old.id, old.materialRoot)
       tellRequests.delete(old.id)
+      lastActivity.delete(old.id)
       delete ledger[old.id]
       try { reclaimScratch(old) } catch (error) { host.log('scratch cleanup: ' + String(error)) }
     }
@@ -619,9 +620,11 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       } }
   }
   const revisions = new Map<string, number>()
+  const lastActivity = new Map<string, number>()
   const revision = (item: Work) => revisions.get(item.id) ?? 0
   function activity(item: Work) {
     worked(item)
+    lastActivity.set(item.id, Date.now())
     cancelJudge(item.id)
     revisions.set(item.id, revision(item) + 1)
   }
@@ -908,6 +911,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
     const internal = orchestrator?.internalChild(session.id)
     if (event.type === 'tool/call' && item.state === 'running') {
       worked(item)
+      lastActivity.set(item.id, Date.now())
       calls.get(agent)?.set(event.data.callId, dependencies(item))
     }
     if (event.type === 'job/registered' || event.type === 'job/settled') {
@@ -1372,6 +1376,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
   const unwatch = orchestrator?.onActivity(({ workId, generation }, failure) => {
     const item = ledger[workId]
     if (!item || generationOf(item) !== generation || item.state !== 'running') return
+    lastActivity.set(item.id, Date.now())
     if (failure) item.deliveryError = failure
     const stalled = item.notices?.filter(n => n.kind === 'stalled')
     if (stalled?.length) {
@@ -3262,17 +3267,38 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
     const asks = [...approvals.waiting.map(a => ({ ...a, kind: 'approval' })), ...item.questions?.map(q =>
       ({ ...q, kind: 'question', question: host.sensitiveRefs.get(q.question)?.text ?? WITHDRAWN })) ?? []]
     const recent = events.findLast(e => e.generation === generationOf(item) && !e.retracted)
+    const activeRuns = orchestrator?.activeRunsOf(item.id) ?? []
+    const lastActivityMs = Math.max(
+      lastActivity.get(item.id) ?? 0,
+      ...runs.map(r => r.lastActivityAt),
+      ...activeRuns.map(r => r.lastActivityAt ? Date.parse(r.lastActivityAt) : 0).filter(Number.isFinite),
+    )
+    const leadActive = live(item.id)?.status === 'running'
     return { ...currentView(item, events),
       ...(item.swarm && { configVersion: orchestrator?.configVersion(), gateRejections: item.gateRejections,
         awaitingAdjustment: !!item.adjustment, auditRunId: item.auditRunId, deliveryError: item.deliveryError, cleanupPending: item.cleanupPending,
         ...(asks.length && { asks }), ...(blind && { blind }),
-        ...(runs.length && { doing: runs.map(r => ({ ...r.identity(), state: r.state(), progress: r.progress, waits: r.openWaits() })) }),
+        ...(runs.length && { doing: runs.map(r => ({
+          ...r.identity(),
+          state: r.displayState(),
+          role: r.role,
+          ...(r.auditMode ? { auditMode: r.auditMode } : {}),
+          startedAt: r.startedAt,
+          lastActivityAt: new Date(r.lastActivityAt).toISOString(),
+          progress: r.progress,
+          waits: r.openWaits(),
+        })) }),
         ...(recent && { recent: { seq: recent.seq, runId: recent.runId, message: recent.message } }),
-        ...(item.state === 'running' && { still: { running: true, since: item.started } }) }),
+        ...(item.state === 'running' && { still: {
+          running: true,
+          since: item.started,
+          ...(lastActivityMs > 0 ? { lastActivityAt: new Date(lastActivityMs).toISOString() } : {}),
+          leadActive,
+        } }) }),
       ...(manifest?.entries.length && { stagedInputs: manifest.entries.map(({ name, bytes, note, stagedAt }) =>
         ({ name, bytes, ...(note !== undefined ? { note } : {}), stagedAt })) }),
       files: workFilesView(item), ...approvals,
-      activeRuns: orchestrator?.activeRunsOf(item.id) ?? [], spokenSpecialists, pendingApprovalCount: pendingApprovalCount(item) }
+      activeRuns, spokenSpecialists, pendingApprovalCount: pendingApprovalCount(item) }
   }
   const launchInput = z.object({
     sourceMessageId: internalId.optional(), task: z.string().trim().min(1), label: z.string().trim().optional(), folder: z.string().min(1).optional(),

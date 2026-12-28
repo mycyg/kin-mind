@@ -514,9 +514,11 @@ export class Reaching {
       try {
         const due = await this.host.mind.call('review-due', scope)
         if (due.action !== true) continue
+        const bridges = this.host.ctx?.get?.('kinMcpBridges')
         const external = await Promise.resolve()
-          .then(() => this.host.ctx?.get?.('kinMcpBridges')?.backgroundSnapshot?.() ?? null)
+          .then(() => bridges?.backgroundSnapshot?.() ?? null)
           .catch(() => null)
+        const externalToolsEnabled = Boolean(bridges?.hasBackgroundBridges?.())
         const rawArchive = this.host.ctx?.get?.('kinWechatArchive')
         const archive = rawArchive?.isEnabled?.() ? rawArchive : undefined
         const wechat = archive
@@ -540,6 +542,7 @@ export class Reaching {
           ...scope,
           unified_targets: unifiedTargets,
           ...(external ? { external_context: external } : {}),
+          ...(externalToolsEnabled ? { external_tools_enabled: true } : {}),
           ...(archiveStillActive && wechat ? { wechat_events_pulse: wechat } : {}),
           ...(recentChats ? { wechat_recent_chats: recentChats } : {}),
           ...(wechatEnabled ? { wechat_archive_enabled: true } : {}),

@@ -2948,3 +2948,250 @@ test('Swarm Studio RecipeChip hides cleanly when recipeRevision clears a false p
   assert.equal(f.requests(recipesRoute, 'GET').length, 2)
   assert.equal(tags(f.tree, 'button').some(b => text(b) === '沉淀为可复用 Skill'), false)
 })
+
+test('live worker UX helpers format elapsed times, translate raw tool progress, and unify activeRuns with doing', () => {
+  const baseMs = Date.parse('2026-12-28T10:00:00.000Z')
+  assert.equal(ui.formatElapsed('2026-12-28T09:59:42.000Z', baseMs), '18 秒')
+  assert.equal(ui.formatElapsed('2026-12-28T09:58:48.000Z', baseMs), '1 分 12 秒')
+  assert.equal(ui.formatElapsed('2026-12-28T08:55:00.000Z', baseMs), '1 小时 05 分')
+  assert.equal(ui.formatElapsed('invalid', baseMs), '')
+
+  assert.equal(ui.formatWorkProgress('在用 work_host_find'), '正在查找本机材料')
+  assert.equal(ui.formatWorkProgress('在用 work_call_specialist'), '正在调度专家处理')
+  assert.equal(ui.formatWorkProgress('正在核对目录'), '正在核对目录')
+
+  const merged = ui.activeWorkersOf({
+    ...task,
+    generation: 2,
+    activeRuns: [
+      { runId: 'stale', specialistId: 'astra', generation: 1, role: 'work', startedAt: task.started },
+      { runId: 'run-1', specialistId: 'neon', generation: 2, role: 'work', startedAt: '2026-12-28T09:58:48.000Z', state: 'starting' },
+    ],
+    doing: [
+      { runId: 'run-1', specialistId: 'neon', state: 'running', waits: [], progress: { text: '编辑文件', count: 2, at: baseMs } },
+      { runId: 'run-2', specialistId: 'astra', state: 'parked', waits: [{ waitId: 'w1', requestId: 'r1', askedAt: baseMs, deadline: baseMs + 60_000, kind: 'peer', to: 'neon', question: '确认接口' }] },
+    ],
+  })
+  assert.equal(merged.length, 2)
+  assert.equal(merged[0].runId, 'run-1')
+  assert.equal(merged[0].state, 'running')
+  assert.equal(merged[0].stepText, '编辑文件 ×2')
+  assert.equal(merged[0].startedAt, '2026-12-28T09:58:48.000Z')
+  assert.equal(merged[1].runId, 'run-2')
+  assert.equal(merged[1].phaseLabel, '等待回应')
+  assert.match(merged[1].waitText, /等 Kin 转问 Neon/)
+
+  assert.deepEqual(ui.activeWorkersOf({ ...task, state: 'done', activeRuns: [{ runId: 'r', specialistId: 'neon', generation: 2, role: 'work', startedAt: task.started }] }), [])
+  assert.deepEqual(ui.activeWorkersOf({ ...task, blind: { completed: 1, total: 2 }, doing: [{ runId: 'r', specialistId: 'neon', state: 'running', waits: [] }] }), [])
+
+  // When doing transitions phase (e.g. parked -> queued) without progress, stale activeRuns progress must not leak back.
+  const transitioned = ui.activeWorkersOf({
+    ...task,
+    generation: 2,
+    activeRuns: [
+      { runId: 'run-q', specialistId: 'astra', generation: 2, role: 'work', startedAt: task.started, state: 'parked', progress: { text: '等待人工确认', count: 1, at: baseMs } },
+      { runId: 'run-end', specialistId: 'neon', generation: 2, role: 'work', startedAt: task.started, state: 'running', progress: { text: '编辑文件', count: 1, at: baseMs } },
+    ],
+    doing: [
+      { runId: 'run-q', specialistId: 'astra', state: 'queued', waits: [] },
+      { runId: 'run-end', specialistId: 'neon', state: 'ended', waits: [] },
+    ],
+  })
+  assert.equal(transitioned.length, 1)
+  assert.equal(transitioned[0].runId, 'run-q')
+  assert.equal(transitioned[0].state, 'queued')
+  assert.equal(transitioned[0].phaseLabel, '排队中')
+  assert.equal(transitioned[0].stepText, undefined)
+})
+
+test('SwarmStudio, Work, and Now display live active workers, commander fallback, roster indicators, adaptive polling, and reduced-motion rules', async t => {
+  const startedAt = new Date(Date.now() - 72_000).toISOString()
+  let liveItem = {
+    ...task,
+    started: startedAt,
+    still: { running: true, since: startedAt, leadActive: true },
+    activeRuns: [{ runId: 'run-live', specialistId: 'neon', generation: 2, role: 'work', startedAt, state: 'running', progress: { text: '编辑文件', count: 1, at: Date.now() } }],
+    doing: [{ runId: 'run-live', specialistId: 'neon', state: 'running', role: 'work', startedAt, waits: [], progress: { text: '编辑文件', count: 1, at: Date.now() } }],
+    progress: '在用 work_call_specialist',
+  }
+  const f = fixture(t, {
+    ...homeRoutes,
+    [config]: team,
+    [work]: () => page([liveItem]),
+    [room]: () => ({ workId: liveItem.id, generation: liveItem.generation, messages: [] }),
+  })
+  const delays = []
+  const origSetInterval = window.setInterval
+  window.setInterval = (fn, ms) => { delays.push(ms); return origSetInterval(fn, ms) }
+  globalThis.setInterval = window.setInterval
+
+  await f.mount(ui.SwarmStudio, { initialWorkId: liveItem.id })
+  // Pinned live status banner shows active worker, phase, step, and elapsed time
+  const bar = cls(f.tree, 'ks-live-bar')
+  assert.match(text(bar), /专家正在工作中/)
+  assert.match(text(bar), /Neon.*工作中.*编辑文件/)
+  assert.match(text(bar), /已进行/)
+  // Active specialist avatar in room roster has data-working; idle specialist does not
+  const roster = cls(f.tree, 'ks-room-roster')
+  const workingSpans = hosts(roster, n => n.type === 'span' && n.props['data-working'] !== undefined)
+  assert.equal(workingSpans.length, 1)
+  assert.equal(workingSpans[0].props['data-working'], 'running')
+  // In-feed live worker card renders active worker cleanly (never "还没有消息")
+  const workerCard = cls(cls(f.tree, 'ks-feed'), 'ks-live-worker')
+  assert.match(text(workerCard), /Neon 正在执行任务/)
+  assert.match(text(workerCard), /编辑文件/)
+  assert.doesNotMatch(text(cls(f.tree, 'ks-feed')), /还没有消息/)
+  // Sidebar task row marks running state
+  assert.equal(cls(f.tree, 'ks-task').props['data-running'], '')
+  // Active polling cadence speeds up to 1500ms while running
+  assert.ok(delays.includes(1_500), 'expected fast 1500ms active polling cadence, saw: ' + JSON.stringify(delays))
+
+  // When no specialist is running yet, Kin commander live state is shown with friendly tool progress
+  liveItem = { ...liveItem, activeRuns: [], doing: [], progress: '在用 work_host_find' }
+  await f.poll()
+  assert.match(text(cls(f.tree, 'ks-live-bar')), /Kin · 总指挥.*正在查找本机材料/)
+  assert.match(text(cls(cls(f.tree, 'ks-feed'), 'ks-live-worker')), /Kin · 总指挥正在统筹/)
+  assert.doesNotMatch(text(cls(f.tree, 'ks-feed')), /还没有消息/)
+
+  // When finished, live banner & worker card disappear and polling relaxes to idle cadence (6000ms/12000ms) without spurious refetches
+  const workReqsBeforeDone = f.requests(work).length
+  delays.length = 0
+  liveItem = { ...liveItem, state: 'done', ended: new Date().toISOString(), still: undefined, progress: undefined, result: '已完成整理' }
+  await f.poll()
+  assert.equal(classes(f.tree, 'ks-live-bar').length, 0)
+  assert.equal(classes(f.tree, 'ks-live-worker').length, 0)
+  assert.ok(delays.includes(6_000) || delays.includes(12_000), 'expected relaxed idle cadence, saw: ' + JSON.stringify(delays))
+  assert.equal(f.requests(work).length, workReqsBeforeDone + 1, 'interval change must not trigger duplicate immediate reload')
+
+  // Work and Now also surface active specialists while running
+  liveItem = {
+    ...task,
+    started: startedAt,
+    still: { running: true, since: startedAt },
+    activeRuns: [{ runId: 'run-live', specialistId: 'neon', generation: 2, role: 'work', startedAt, state: 'running', progress: { text: '编写单元测试', count: 1, at: Date.now() } }],
+    doing: [{ runId: 'run-live', specialistId: 'neon', state: 'running', role: 'work', startedAt, waits: [], progress: { text: '编写单元测试', count: 1, at: Date.now() } }],
+  }
+  await f.mount(ui.Work)
+  assert.match(text(cls(f.tree, 'kin-work-live')), /Neon.*工作中 · 编写单元测试/)
+
+  await f.mount(ui.Now, { home, go() {}, workSummary: { items: [liveItem], summary: page([liveItem]).summary }, onOpenSwarm() {} })
+  const nowSummary = cls(f.tree, 'kin-work-summary')
+  assert.match(text(nowSummary), /她还在忙 1 件事/)
+  assert.match(text(cls(nowSummary, 'kin-work-summary-live')), /Neon.*编写单元测试/)
+
+  // Reduced-motion CSS disables pulse/spin animations cleanly
+  assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[^}]*\.kin-studio\s+\*::after[^}]*animation:\s*none\s*!important/)
+  assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[^}]*\.kin-live-dot[^}]*animation:\s*none\s*!important/)
+})
+
+test('useApi single-flight polling does not drop slow responses (> poll interval) while preserving stale protection on route change and manual reload', async t => {
+  const startedAt = new Date(Date.now() - 10_000).toISOString()
+  const runningItem = {
+    ...task,
+    started: startedAt,
+    still: { running: true, since: startedAt, leadActive: true },
+    activeRuns: [{ runId: 'run-slow', specialistId: 'neon', generation: 2, role: 'work', startedAt, state: 'running', progress: { text: '运行测试', count: 1, at: Date.now() } }],
+    doing: [{ runId: 'run-slow', specialistId: 'neon', state: 'running', role: 'work', startedAt, waits: [], progress: { text: '运行测试', count: 1, at: Date.now() } }],
+  }
+  const doneItem = {
+    ...task,
+    started: startedAt,
+    state: 'done',
+    ended: new Date().toISOString(),
+    still: undefined,
+    activeRuns: [],
+    doing: [],
+    result: '慢响应也顺利完成',
+  }
+  let pendingSlow = null
+  const f = fixture(t, {
+    [config]: team,
+    [work]: () => pendingSlow ? pendingSlow.promise : page([runningItem]),
+    [room]: () => ({ workId: task.id, generation: task.generation, messages: [] }),
+  })
+  const delays = []
+  const origSetInterval = window.setInterval
+  window.setInterval = (fn, ms) => { delays.push(ms); return origSetInterval(fn, ms) }
+  globalThis.setInterval = window.setInterval
+
+  await f.mount(ui.SwarmStudio, { initialWorkId: task.id })
+  assert.equal(classes(f.tree, 'ks-live-bar').length, 1)
+  assert.ok(delays.includes(1_500))
+
+  // Simulate api/kin/work taking longer than the 1.5s active poll interval before returning done.
+  pendingSlow = Promise.withResolvers()
+  const workBeforeSlow = f.requests(work).length
+  // First interval tick starts the slow poll.
+  for (const fn of [...f.intervals]) fn()
+  await f.flush()
+  assert.equal(f.requests(work).length, workBeforeSlow + 1)
+
+  // Overlapping ticks and focus events while slow poll is still in flight must NOT supersede or drop it.
+  for (const fn of [...f.intervals]) fn()
+  for (const fn of [...f.intervals]) fn()
+  window.dispatchEvent(new Event('focus'))
+  await f.flush()
+  assert.equal(f.requests(work).length, workBeforeSlow + 1, 'auto-polling must remain single-flight while a request is pending')
+
+  // When the slow response finally settles with done, SwarmStudio transitions cleanly and relaxes polling cadence.
+  delays.length = 0
+  const slow = pendingSlow
+  pendingSlow = null
+  slow.resolve(page([doneItem]))
+  await f.flush()
+  assert.equal(classes(f.tree, 'ks-live-bar').length, 0)
+  assert.match(text(f.tree), /慢响应也顺利完成/)
+  assert.ok(delays.includes(6_000) || delays.includes(12_000), 'expected relaxed idle cadence after slow done response')
+})
+
+test('useApi preserves stale-response protection on explicit manual reload and in-place route changes', async t => {
+  let staleA, freshA, routeB, hookReload, currentRoute = 'api/test/a'
+  function Probe() {
+    const res = ui.useApi(currentRoute, 1_500)
+    hookReload = res.reload
+    return ui.jsx('div', { className: 'probe-val', children: res.data?.label ?? 'empty' })
+  }
+  let routeACalls = 0
+  const f = fixture(t, {
+    'api/test/a': () => {
+      routeACalls++
+      if (routeACalls === 1) return { label: 'init-a' }
+      if (routeACalls === 2) return (staleA = Promise.withResolvers()).promise
+      return (freshA = Promise.withResolvers()).promise
+    },
+    'api/test/b': () => (routeB = Promise.withResolvers()).promise,
+  })
+  await f.mount(Probe)
+  assert.equal(text(cls(f.tree, 'probe-val')), 'init-a')
+
+  // 1. Background poll starts staleA; manual reload() supersedes it with freshA.
+  for (const fn of [...f.intervals]) fn()
+  await f.flush()
+  assert.ok(staleA)
+  const manual = hookReload()
+  await f.flush()
+  assert.ok(freshA)
+  freshA.resolve({ label: 'manual-fresh' })
+  await manual
+  await f.flush()
+  assert.equal(text(cls(f.tree, 'probe-val')), 'manual-fresh')
+  // Older slow response arriving later must be dropped.
+  staleA.resolve({ label: 'stale-poll' })
+  await f.flush()
+  assert.equal(text(cls(f.tree, 'probe-val')), 'manual-fresh')
+
+  // 2. Switching route in place while a request for route A is pending drops route A's late response.
+  routeACalls = 1 // next call creates a new staleA
+  for (const fn of [...f.intervals]) fn()
+  await f.flush()
+  const slowBeforeSwitch = staleA
+  currentRoute = 'api/test/b'
+  await f.render()
+  assert.ok(routeB)
+  routeB.resolve({ label: 'route-b' })
+  await f.flush()
+  assert.equal(text(cls(f.tree, 'probe-val')), 'route-b')
+  slowBeforeSwitch.resolve({ label: 'stale-route-a' })
+  await f.flush()
+  assert.equal(text(cls(f.tree, 'probe-val')), 'route-b')
+})

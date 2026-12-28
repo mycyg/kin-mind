@@ -111,14 +111,27 @@ def _minimal_erasure_sources(conn, scope, source_ids, *, threshold=64):
     return [*frontier, *other_ids]
 
 
+_PLAN_ARTIFACT_EXCERPT_CHARS = 2000
+
+
 def _compact_step_artifact(conn, scope, artifact):
     if not isinstance(artifact, dict):
         return artifact
     drop = {"evaluated_sources"}
     if artifact.get("per_artifact_provenance") is not True:
         drop.add("source_ids")
-        return {k: v for k, v in artifact.items() if k not in drop}
     compact = {k: v for k, v in artifact.items() if k not in drop}
+    # Multi-file creations can carry large code/HTML excerpts on mind_plan_runs; keep a bounded
+    # preview on mind_plans / mind_plan_history while preserving `excerpt` for erasure checks.
+    insp = compact.get("inspection")
+    if isinstance(insp, dict) and isinstance(insp.get("excerpt"), str) and len(insp["excerpt"]) > _PLAN_ARTIFACT_EXCERPT_CHARS:
+        compact["inspection"] = {
+            **insp,
+            "excerpt": insp["excerpt"][:_PLAN_ARTIFACT_EXCERPT_CHARS],
+            "excerpt_complete": False,
+        }
+    if artifact.get("per_artifact_provenance") is not True:
+        return compact
     own_sources = compact.get("source_ids")
     if isinstance(own_sources, list) and len(own_sources) > 64:
         art_sid = compact.get("artifact_source_id")
