@@ -174,6 +174,29 @@ class Findings(Model):
     )
 
 
+def exploration_energy_kind(data, conn=None, scope=None):
+    """Energy cost kind for an exploration run: 'play' for play targets, else 'explore'.
+
+    Respects stored `energy_kind` and preserves legacy in-flight rows that started under 'explore'.
+    """
+    if isinstance(data, dict):
+        explicit = data.get("energy_kind")
+        if explicit in {"explore", "play"}:
+            return explicit
+        if data.get("exploration_target") == "play":
+            aid = data.get("energy_activity_id")
+            if conn is not None and scope and isinstance(aid, str) and aid:
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE name='mind_energy_events'").fetchone():
+                    legacy = conn.execute(
+                        "SELECT 1 FROM mind_energy_events WHERE scope=? AND event_id=?",
+                        (scope, "explore:" + aid),
+                    ).fetchone()
+                    if legacy:
+                        return "explore"
+            return "play"
+    return "explore"
+
+
 class Explorations:
     def __init__(self, mind):
         self.mind, self.engine = mind, mind.engine
@@ -243,7 +266,7 @@ class Explorations:
                     continue
                 if data.get("execution_started_at") and data.get("energy_activity_id"):
                     from .energy import execution
-                    execution(conn, self.mind, "explore", data["energy_activity_id"], row["id"], "finished")
+                    execution(conn, self.mind, exploration_energy_kind(data, conn, scope), data["energy_activity_id"], row["id"], "finished")
                 conn.execute("UPDATE mind_explorations SET state='interrupted' WHERE id=? AND scope=? AND state='running'", (row["id"], scope))
                 desire = current["desires"].get(data.get("desire_id"))
                 if desire and desire["status"] == "in_progress":
@@ -421,9 +444,10 @@ class Explorations:
             # because a secondary state update briefly failed.
             data.setdefault("execution_started_at", self.mind.clock())
             data["energy_activity_id"] = "wish:" + digest([desire["id"], desire["content"]])[:40]
+            data["energy_kind"] = "play" if target == "play" else "explore"
             try:
                 with self.engine.db.connect(write=True) as conn:
-                    execution(conn, self.mind, "explore", data["energy_activity_id"], eid, "started")
+                    execution(conn, self.mind, data["energy_kind"], data["energy_activity_id"], eid, "started")
                     conn.execute("UPDATE mind_explorations SET data=? WHERE id=?", (dumps(data), eid))
             except DatabaseError:
                 pass  # The existing settlement transaction retries this same id.
@@ -637,7 +661,7 @@ class Explorations:
             from .erasure import drop_deleted, tombstoned
             if data.get("execution_started_at") and data.get("energy_activity_id"):
                 from .energy import execution
-                execution(conn, self.mind, "explore", data["energy_activity_id"], eid, "finished")
+                execution(conn, self.mind, exploration_energy_kind(data, conn, self.mind.scope.key()), data["energy_activity_id"], eid, "finished")
             # What was deleted since the run began: before it, nothing of it reached the run (CL6E-MM-02).
             data = drop_deleted(conn, data, since=mark)
             # A purge during continuation can also delete the previous run's report.

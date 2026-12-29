@@ -549,3 +549,134 @@ def test_tier_thresholds_and_new_activity_kinds(env):
     assert mind.read()["energy_context"]["reserve"] == 16
     with pytest.raises(ValueError):
         energy.activity(mind, {"kind": "nap", "activity_id": "x"})
+
+
+def test_play_execution_deducts_play_cost_deduplicates_and_reconciles(env):
+    mind, _, clock, _, _ = env
+    daytime(clock)
+    set_phase(mind, "resting", "rest-before-play")
+    energy.configure(mind, {"enabled": True, "night_penalty": 0, "awake_fatigue_per_hour": 0, "recovery_per_hour": 0})
+    started = energy.activity(mind, {
+        "kind": "play", "activity_id": "wish:play-1", "execution_id": "explore_play_1", "execution_state": "started",
+    })
+    assert started["state"] == "applied"
+    assert started["energy_context"]["reserve"] == 73.0
+    assert started["energy_context"]["active_execution_count"] == 1
+    assert started["energy_context"]["mode"] == "awake"
+
+    # Retried start with same logical activity_id deduplicates cost.
+    dup = energy.activity(mind, {
+        "kind": "play", "activity_id": "wish:play-1", "execution_id": "explore_play_1", "execution_state": "started",
+    })
+    assert dup["state"] == "duplicate"
+    assert dup["energy_context"]["reserve"] == 73.0
+
+    # Live running play exploration stays active during reconcile_executions; terminal one is released.
+    from kin_mind.exploration import Explorations
+    Explorations(mind)
+    with mind.engine.db.connect(write=True) as conn:
+        conn.execute(
+            "INSERT INTO mind_explorations VALUES(?,?,?,?,?)",
+            ("explore_play_1", mind.scope.key(), "running", mind.clock(),
+             json.dumps({"exploration_target": "play", "energy_kind": "play", "energy_activity_id": "wish:play-1"})),
+        )
+        assert energy.reconcile_executions(conn, mind) == []
+    assert mind.read()["energy_context"]["active_execution_count"] == 1
+
+    finished = energy.activity(mind, {
+        "kind": "play", "activity_id": "wish:play-1", "execution_id": "explore_play_1", "execution_state": "finished",
+    })
+    assert finished["energy_context"]["reserve"] == 73.0
+    assert finished["energy_context"]["active_execution_count"] == 0
+    assert finished["energy_context"]["mode"] == "resting"
+    with mind.engine.db.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM mind_energy_events WHERE kind='play'").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("target,expected_kind,expected_cost", [
+    ("play", "play", 2.0),
+    ("knowledge", "explore", 4.0),
+    ("computer", "explore", 4.0),
+])
+def test_exploration_target_routes_energy_cost_and_recovery_consistently(env, tmp_path, target, expected_kind, expected_cost):
+    from kin_mind.exploration import Explorations
+    from kin_mind.host import dispatch
+    from kin_mind.state import DesireChange
+
+    mind, _, clock, _, initial = env
+    daytime(clock)
+    energy.configure(mind, {
+        "enabled": True, "initial": 80.0, "night_penalty": 0, "awake_fatigue_per_hour": 0, "recovery_per_hour": 0,
+    })
+    mind.manage_desire(DesireChange(
+        command_id=f"wish-{target}", agent_version="energy-test", expected_revision=mind.read()["revision"],
+        evidence_ids=[initial], action="create", kind="explore", exploration_target=target,
+        content=f"Synthetic {target} outing", topic=f"topic-{target}", strength=80,
+        expires_at=(clock[0] + timedelta(days=1)).isoformat(), completion="Summary", reason="test",
+    ))
+
+    def runner(executable, brief, directory, **kwargs):
+        kwargs["on_started"]()
+        assert mind.read()["energy_context"]["active_execution_count"] == 1
+        return {
+            "state": "complete", "partial": False, "attempt": 1,
+            "result": {"summary": "done", "findings": ["note"], "sources": [], "open_questions": []},
+        }
+
+    runner.reports_start = True
+    out = Explorations(mind).run(
+        "unused", str(tmp_path / f"runs-{target}"), "energy-test",
+        runner=runner, workspace_roots=[str(tmp_path)] if target == "computer" else (),
+    )
+    assert out["state"] == "complete"
+    assert out["energy_kind"] == expected_kind
+    view = mind.read()["energy_context"]
+    assert view["reserve"] == 80.0 - expected_cost
+    assert view["active_execution_count"] == 0
+    with mind.engine.db.connect() as conn:
+        rows = [tuple(r) for r in conn.execute("SELECT kind, delta FROM mind_energy_events ORDER BY rowid").fetchall()]
+    assert rows == [(expected_kind, -expected_cost)]
+
+    # Dead exploration recovery (reclaim_dead & host recover) settles the exact started kind without double-charging.
+    if target == "play":
+        with mind.engine.db.connect(write=True) as conn:
+            dead_id = "explore_play_dead"
+            conn.execute(
+                "INSERT INTO mind_explorations VALUES(?,?,?,?,?)",
+                (dead_id, mind.scope.key(), "running", mind.clock(), json.dumps({
+                    "exploration_target": "play", "energy_kind": "play",
+                    "energy_activity_id": "wish:play-dead", "execution_started_at": mind.clock(),
+                    "liveness": {"pid": 999999, "started": None, "deadline": 0},
+                })),
+            )
+            energy.execution(conn, mind, "play", "wish:play-dead", dead_id, "started")
+        assert mind.read()["energy_context"]["reserve"] == 76.0
+        assert mind.read()["energy_context"]["active_execution_count"] == 1
+        assert Explorations(mind).reclaim_dead() == [dead_id]
+        after_reclaim = mind.read()["energy_context"]
+        assert after_reclaim["reserve"] == 76.0 and after_reclaim["active_execution_count"] == 0
+
+        # Host recover settles both a new play run and a legacy pre-upgrade play run started under 'explore'.
+        cfg = {"root": str(mind.engine.db.path.parent), "scope": mind.scope.model_dump(), "agent_version": "energy-test"}
+        for eid, kind, aid, extra, expected_reserve in (
+            ("explore_play_host_dead", "play", "wish:play-host-dead", {"energy_kind": "play"}, 74.0),
+            ("explore_play_legacy_dead", "explore", "wish:play-legacy-dead", {}, 70.0),
+        ):
+            with mind.engine.db.connect(write=True) as conn:
+                conn.execute(
+                    "INSERT INTO mind_explorations VALUES(?,?,?,?,?)",
+                    (eid, mind.scope.key(), "running", mind.clock(), json.dumps({
+                        "exploration_target": "play", "energy_activity_id": aid,
+                        "execution_started_at": mind.clock(),
+                        "liveness": {"pid": 999999, "started": None, "deadline": 0}, **extra,
+                    })),
+                )
+                energy.execution(conn, mind, kind, aid, eid, "started")
+            assert mind.read()["energy_context"]["reserve"] == expected_reserve
+            assert mind.read()["energy_context"]["active_execution_count"] == 1
+            dispatch(cfg, "recover", {})
+            after = mind.read()["energy_context"]
+            assert after["reserve"] == expected_reserve and after["active_execution_count"] == 0
+        with mind.engine.db.connect() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM mind_energy_events WHERE kind='explore'").fetchone()[0] == 1
+            assert conn.execute("SELECT COUNT(*) FROM mind_energy_events WHERE kind='play'").fetchone()[0] == 3

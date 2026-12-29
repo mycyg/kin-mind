@@ -1566,6 +1566,7 @@ def _dispatch(config, action, request):
             current = mind._load(conn)
             interrupted, retained = [], []
             from .energy import execution as energy_execution, reconcile_executions
+            from .exploration import exploration_energy_kind
             for row in running:
                 data = json.loads(row["data"])
                 if evidence and record_alive(data.get("liveness")):
@@ -1573,7 +1574,10 @@ def _dispatch(config, action, request):
                     continue
                 interrupted.append(row["id"])
                 if data.get("execution_started_at") and data.get("energy_activity_id"):
-                    energy_execution(conn, mind, "explore", data["energy_activity_id"], row["id"], "finished")
+                    energy_execution(
+                        conn, mind, exploration_energy_kind(data, conn, mind.scope.key()),
+                        data["energy_activity_id"], row["id"], "finished",
+                    )
                 desire = current["desires"].get(data.get("desire_id"))
                 if desire and desire["status"] == "in_progress":
                     desire.update(status="wanted", revision=desire["revision"]+1, updated_at=mind.clock())

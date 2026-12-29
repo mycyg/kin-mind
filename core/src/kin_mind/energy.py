@@ -225,8 +225,8 @@ def execution(conn, mind, kind, activity_id, execution_id, execution_state):
     Thus a finish arriving before its start can account once and mark it terminal,
     never leaving a late start busy. This does not authorize or cancel the job.
     """
-    if kind not in {"work", "explore"} or execution_state not in {"started", "finished"} or not isinstance(execution_id, str) or not execution_id.strip() or len(execution_id) > 240:
-        raise ValueError("Energy execution requires work/explore and a stable execution id/state")
+    if kind not in {"work", "explore", "play"} or execution_state not in {"started", "finished"} or not isinstance(execution_id, str) or not execution_id.strip() or len(execution_id) > 240:
+        raise ValueError("Energy execution requires work/explore/play and a stable execution id/state")
     scope = mind.scope.key()
     if execution_state == "started":
         # Recovery may settle the actual run before a durable host outbox
@@ -285,7 +285,7 @@ def reconcile_executions(conn, mind):
     for execution_id, meta in list(data["active_executions"].items()):
         kind = meta.get("kind") if isinstance(meta, dict) else None
         activity_id = meta.get("activity_id") if isinstance(meta, dict) else None
-        if kind == "explore":
+        if kind in {"explore", "play"}:
             row = (conn.execute("SELECT state FROM mind_explorations WHERE scope=? AND id=?", (scope, execution_id)).fetchone()
                    if has_explorations else None)
             if row and row["state"] == "running":
@@ -300,7 +300,7 @@ def reconcile_executions(conn, mind):
         return []
     released = []
     for execution_id, kind, activity_id in orphans:
-        if kind in {"explore", "work"} and isinstance(activity_id, str) and activity_id.strip():
+        if kind in {"explore", "play", "work"} and isinstance(activity_id, str) and activity_id.strip():
             execution(conn, mind, kind, activity_id, execution_id, "finished")
         revision, current = _load(conn, scope)
         if current and execution_id in current["active_executions"]:

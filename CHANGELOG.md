@@ -1,3 +1,9 @@
+## 2026-12-29 — Wire play energy cost for playful explorations
+
+- **Charge `costs.play` instead of `costs.explore` for `play` explorations across start, settlement, and crash recovery** (`core/src/kin_mind/{energy,exploration,host}.py`, `core/tests/business/test_energy_rhythm.py`):
+  - Allow `"play"` alongside `"work"` and `"explore"` in `energy.execution()` and `energy.reconcile_executions()` so playful outings deduct `costs.play` while keeping `DEFAULTS` unchanged.
+  - Add `exploration_energy_kind()` in `exploration.py` and persist `energy_kind` on execution start so `Explorations.run()`, `_settle()`, `reclaim_dead()`, and `host.py` `recover` consistently use `"play"` for `exploration_target == "play"` and `"explore"` for `"knowledge"` / `"computer"`, while preserving pre-upgrade in-flight `"play"` rows that started under `"explore"` without double-charging.
+
 ## 2026-12-28 — Heartbeat External Status, Balanced Play/Curiosity, 4 GiB Creation Workbench, and Swarm Live Worker UX
 
 - **External bridge error surfacing, JSON-aware state diffs, and strictly read-only `kin_external_status` in background explorations** (`kin/src/mcp-bridges/index.ts`, `kin/src/steward/{helpers,explore}.ts`, `kin/src/{heartbeat,index,contact/proactive}.ts`, `kin/test/{mcp-bridges,background-awareness}.test.mjs`):
