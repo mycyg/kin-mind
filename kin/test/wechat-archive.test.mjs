@@ -672,7 +672,9 @@ it('routes settings reads and writes, reschedules polling live, and invalidates 
   assert.deepEqual(await request('events?status=pending&query=proof&limit=4'), { events: [event] })
   const { config, ...filters } = calls.at(-1).args
   assert.deepEqual(filters, { op: 'events', status: 'pending', query: 'proof', limit: 4 })
-  const compact = await request('events?offset=20&compact=1&limit=20')
+  const compact = await request('events?offset=20&compact=1&limit=20&status=all')
+  assert.equal(calls.at(-1).args.status, 'unarchived')
+  assert.equal(calls.at(-1).args.limit, 21)
   assert.deepEqual(compact.events[0].timeline, [2, 3, 4])
   assert.equal(compact.next_offset, 21)
   assert.equal(compact.has_more, false)

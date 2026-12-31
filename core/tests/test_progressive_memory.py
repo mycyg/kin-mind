@@ -1,7 +1,8 @@
 import json
 
 from eventmem.core import Engine
-from eventmem.core.models import RecordInput, Scope
+from eventmem.core.db import dumps
+from eventmem.core.models import RecordInput, Scope, SourceInput
 from eventmem.core.organize import resolve_family_title
 from kin_mind import host
 from kin_mind.memory import MemoryContinuity
@@ -22,6 +23,9 @@ def test_preview_page(tmp_path):
     assert plan["archive_total"] == 2 and plan["has_more"]
     entry, = plan["archive_proposed"]
     assert entry["truncated"] and len(entry["content"]) <= 80
+    last = host.dispatch({"root": str(tmp_path)}, "memory-sleep-preview", dict(offset=1, limit=1))
+    assert last["offset"] == last["limit"] == 1 and not last["has_more"]
+    assert last["archive_proposed"][0]["original_id"] != entry["original_id"]
 
 
 def test_title_priority():
@@ -64,3 +68,44 @@ def test_event_pages(tmp_path):
         first = graph.read(**args)
         assert first["cursor"] == 1 and first["nodes"][0]["id"] == "b"
         assert graph.read(cursor=1, **args)["nodes"][0]["id"] == "a"
+
+
+def test_semantic_pages_after_runtime_burst(tmp_path):
+    engine = Engine(tmp_path)
+    graph = MemoryContinuity(Mind(engine, Scope())).graph
+    sid = engine.receive(SourceInput(namespace="synthetic", key="sky", text="rain", extract=False))["id"]
+    with engine.db.connect(write=True) as conn:
+        proof = graph.proof(conn, [sid])
+        for i in range(46):
+            graph._put(conn, dict(id=f"graph_rain_{i:02}", kind="event", occurred_at="2025-01-01T00:00:00Z",
+                                  title="rain", text=f"rain {i}", evidence=proof, source_ids=[sid]))
+        at = "2026-01-01T00:00:00Z"
+        conn.executemany("INSERT INTO mind_graph_nodes VALUES(?,?,?,?,?,?,?,?)", (
+            (str(i), Scope().key(), "event", 1, at, at, "active",
+             dumps(dict(id=str(i), kind="event", occurred_at=at, operation="delivery", state="active",
+                        title="delivery", text="", revision=1, evidence=[]))) for i in range(12001)))
+    for offset, count, cursor in [(0, 20, 20), (20, 20, 40), (40, 6, None)]:
+        page = graph.read(kind="event", limit=20, cursor=offset, exclude_runtime_events=True)
+        assert page["cursor"] == cursor
+        assert [n["id"] for n in page["nodes"]] == [f"graph_rain_{45-i:02}" for i in range(offset, offset + count)]
+        assert all(not n["needs_review"] for n in page["nodes"])
+
+
+def test_repair_preserves_titles_and_revisions(tmp_path):
+    engine = Engine(tmp_path)
+    title = '雨后 "Rain"'
+    rid = engine.add_record(RecordInput(kind="fact", content="rain", title=title), "rain")["id"]
+    with engine.db.connect(write=True) as conn:
+        for fid, name, members in [("f", "Topic", [rid]), ("g", "Valid", [rid]), ("h", "", None)]:
+            raw = json.dumps(dict(title=name, members=members, id=fid))
+            conn.execute("INSERT INTO families VALUES(?,?,'family','candidate',2,?)", (fid, Scope().key(), raw))
+            conn.execute("INSERT INTO family_revisions VALUES(?,2,?)", (fid, raw))
+        conn.execute("INSERT INTO families VALUES('empty',?,'family','candidate',1,'')", (Scope().key(),))
+        conn.execute("INSERT INTO family_revisions VALUES('f',1,?)", (dumps({"title": "Earlier"}),))
+    assert host.dispatch({"root": str(tmp_path)}, "repair-topic-titles", {}) == dict(scanned=2, updated=1, unresolvable=1)
+    with engine.db.connect() as conn:
+        expected = dumps(dict(id="f", title=title, members=[rid]))
+        assert conn.execute("SELECT data FROM families WHERE id='f'").fetchone()[0] == expected
+        assert conn.execute("SELECT data FROM family_revisions WHERE id='f' ORDER BY revision DESC").fetchone()[0] == expected
+        assert dict(conn.execute("SELECT id,json_extract(data,'$.title') FROM family_revisions WHERE revision=1 OR id='g'")) == {"f": "Earlier", "g": "Valid"}
+    assert not resolve_family_title({1: None, 2: {"attributes": [], "content": "Topic."}}, [1, 2])

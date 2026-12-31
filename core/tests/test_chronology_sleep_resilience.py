@@ -1307,6 +1307,8 @@ def test_sleep_archive_and_restore_memory_nodes_and_admission(tmp_path):
 
     assert ranked_recall() == ["work_dup", "work_keep"]
     assert host.dispatch(config, "memory-sleep-preview", {})["archive_total"] == 0
+    assert host.dispatch(config, "memory-sleep-run", {})["archived"] == 0
+    assert ranked_recall() == ["work_dup", "work_keep"]
     # Exercise restore of legacy work archives now excluded from automatic sleep.
     with engine.db.connect(write=True) as conn:
         memory_sleep.ensure_sleep_schema(conn)

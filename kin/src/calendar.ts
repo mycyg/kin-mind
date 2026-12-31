@@ -907,7 +907,10 @@ export function calendar(host: Host) {
   let finished: { at: number; items: Item[] } | undefined
   // Short-lived gather dedupe so concurrent widgets (<Today /> + <UseWeek />) share one Core read.
   const gatheredCache = new Map<string, { at: number; value: Promise<{ items: Item[]; partial: boolean }> }>()
-  const invalidateCalendar = () => gatheredCache.clear()
+  const invalidateCalendar = () => {
+    gatheredCache.clear()
+    host.invalidateLiving?.()
+  }
   // Backward-compatible calendar.json: marks, routine ids, daily plans, tracked reminders, and applied background events.
   const rawBook = host.load<Partial<CalendarBook>>('calendar.json', {})
   const book: CalendarBook = {
@@ -2473,9 +2476,9 @@ export function calendar(host: Host) {
             return pending
           })()
       const routines = await listRoutines()
-      const compact = to - from > 14 * DAY || query.get('compact') === '1'
+      const compact = query.has('compact') ? query.get('compact') === '1' : to - from > 14 * DAY
       const items = [...result.items, ...heldItems(from, to)]
-      const short = (text: string) => text.length > 64 ? text.slice(0, 63) + '…' : text
+      const short = (text: string) => text.length > 64 ? text.slice(0, 63).replace(/[\uD800-\uDBFF]$/, '') + '…' : text
       return { ...result, items: compact ? items.map(item => ({
         ...item, ...(item.title && { title: short(item.title) }),
         ...('note' in item && typeof item.note === 'string' && { note: short(item.note) }),

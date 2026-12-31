@@ -225,7 +225,7 @@ test('preview stays under 40 KB and advances by returned rows with raw or pagina
 })
 
 test('living reads share work, revalidate in background and respect refresh, date and writes', async t => {
-  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  t.mock.timers.enable({ apis: ['Date'], now: +new Date(2031, 0, 1, 12) })
   const h = fixture()
   h.body = async request => request.body
   let days = 0, reads = 0
@@ -237,6 +237,7 @@ test('living reads share work, revalidate in background and respect refresh, dat
   const get = (name, query = '') => h.routes[name].GET(new Request('https://host.invalid/' + name + query))
   await Promise.all([get('owner-state'), get('owner-state')])
   const before = reads
+  assert.equal(before, 2) // One opt-out probe and one shared state read.
   await get('owner-state')
   assert.equal(reads, before)
   await get('owner-state', '?refresh=1')
@@ -251,4 +252,18 @@ test('living reads share work, revalidate in background and respect refresh, dat
   assert.equal(days, 3)
   await h.routes['owner-state'].POST({method:'POST', body:{action:'clear-correction'}})
   assert.equal((await day()).asOf, 4)
+  const other = fixture()
+  other.conversations = h.conversations
+  other.mind = h.mind
+  api.registerLivingRoutes(other, {})
+  const request = new Request('https://host.invalid/day-timeline?date=2031-01-01')
+  assert.equal((await other.routes['day-timeline'].GET(request)).asOf, 5)
+  t.mock.timers.setTime(+new Date(2031, 0, 1, 23, 59, 58))
+  await get('owner-state')
+  const yesterday = reads
+  await day()
+  t.mock.timers.tick(3000)
+  await get('owner-state')
+  assert.ok(reads > yesterday)
+  assert.equal((await day()).asOf, 7)
 })

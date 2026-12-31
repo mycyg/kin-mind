@@ -3,7 +3,7 @@ import { finishSuite } from './env.mjs'
 import assert from 'node:assert/strict'
 import { Context } from '@deepseek-ai/cordis'
 import LlmRuntime, { LlmAdapter, createUserMessage, createAssistantMessage, assistantStreamChunks } from '@deepseek-ai/dsh-llm'
-import { SessionId, checkSessionLog } from '@deepseek-ai/dsh-session'
+import { SessionId, buildSessionHeader, checkSessionLog } from '@deepseek-ai/dsh-session'
 import { ArraySessionData, SessionDataService } from '@deepseek-ai/dsh-session-data'
 import SessionStore from '@deepseek-ai/dsh-session-store'
 import { createTestSession } from '../test/helpers/session.mjs'
@@ -60,7 +60,9 @@ try {
     seed.append('assistant/message', { turn, step: 1, stream: [], message: createAssistantMessage({ content: [{ type: 'text', text: 'Recorded synthetic answer.' }], source: { provider: 'kin', model: 'task' } }) }, { surfaceOp: 'append' })
     seed.append('step/end', { turn, step: 1 }); seed.append('turn/end', { turn, reason: { kind: 'completed' } })
   }
-  const { agent } = await ctx.agents.create({ sessionId: SessionId('synthetic-budget'), seed: seed.snapshotEvents(), agentOptions: { provider: 'kin', model: 'task' } })
+  const id = SessionId('synthetic-budget')
+  const history = new ArraySessionData(checkSessionLog(id, buildSessionHeader(id), seed.snapshotEvents(), 0, 'snapshot'), ctx.sessionData)
+  const { agent } = await ctx.agents.createFromData(history, { agentOptions: { provider: 'kin', model: 'task' } })
   const runtimeText = 'Synthetic runtime context appended after the user.'
   let contextAdded = false
   ctx.on('agent/pre-step', async (_, next) => {

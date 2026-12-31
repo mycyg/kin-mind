@@ -206,6 +206,7 @@ export interface Host extends CompactionServices {
   file(name: string): string
   load<T>(name: string, empty: T): T
   save(name: string, value: unknown): void
+  invalidateLiving?(): void
   log(message: string): void
   /** One of the host's waits, in milliseconds, at the dev pace (Config `pace`, 1 in use). */
   ms(duration: number): number
@@ -917,7 +918,10 @@ export function apply(ctx: Context, config: Config) {
   const load = <T>(name: string, empty: T): T => loadJsonFile(file(name), empty, logError)
   let relay: ReturnType<typeof phoneRelay> | undefined
   const save = (name: string, value: unknown) => {
-    if (name === 'work.json' || name === 'calendar.json') relay?.changed()
+    if (name === 'work.json' || name === 'calendar.json') {
+      relay?.changed()
+      if (name === 'work.json') host.invalidateLiving?.()
+    }
     writeAtomic(file(name), (COMPACT_FILES.has(name) ? JSON.stringify(value) : JSON.stringify(value, null, 2)) + '\n')
   }
 
@@ -1937,13 +1941,22 @@ export function apply(ctx: Context, config: Config) {
       const query = search.get('query')?.trim()
       const limit = pageNumber(search.get('limit'), 20, 1, 60)
       const offset = pageNumber(search.get('offset') ?? search.get('cursor'), 0)
-      const { nodes } = await mind.call<{ nodes: MemoryEventNode[] }>('graph', {
-        kind: 'event', ...(query ? { query } : {}), limit: limit + 1, cursor: offset, hops: 0, exclude_runtime_events: true,
-      })
-      const events = (Array.isArray(nodes) ? nodes : []).filter(n => activeEvent(n) && n.operation == null
-        && (n.text?.trim() || !isNoiseMemoryText(n.title ?? ''))).map(eventItem)
-      const page = events.slice(0, limit)
-      return { events: page, has_more: events.length > limit, next_offset: offset + page.length }
+      const events: ReturnType<typeof eventItem>[] = []
+      let cursor = offset, more = false
+      // The graph cursor counts rows consumed, including those hidden by policy or display filters.
+      do {
+        const page = await mind.call<{ nodes: MemoryEventNode[]; cursor: number | null }>('graph', {
+          kind: 'event', ...(query ? { query } : {}), limit: limit - events.length, cursor, hops: 0, exclude_runtime_events: true,
+        })
+        for (const node of page.nodes) {
+          if (activeEvent(node) && node.operation == null && (node.text?.trim() || !isNoiseMemoryText(node.title ?? ''))) {
+            events.push(eventItem(node))
+          }
+        }
+        more = page.cursor != null && page.cursor > cursor
+        cursor = page.cursor ?? cursor + page.nodes.length
+      } while (more && events.length < limit)
+      return { events, has_more: more, next_offset: cursor }
     },
   })
   route('/api/kin/memories/event', {
@@ -2758,6 +2771,8 @@ export function registerLivingRoutes(host: Host, sources: Pick<ReturnType<typeof
   const dayEnd = (start: Date) => new Date(start.getFullYear(), start.getMonth(), start.getDate() + 1)
   type Cached = { at: number; data?: unknown; pending?: Promise<unknown> }
   const responses = new Map<string, Cached>()
+  host.invalidateLiving = () => responses.clear()
+  host.onForgot?.(host.invalidateLiving)
   function cached(key: string, request: Request, load: () => Promise<unknown>) {
     const now = Date.now()
     if (!request.url) return load()

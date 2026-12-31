@@ -969,6 +969,16 @@ def _seed_events(store, count, *, private=0):
     return {e["title"]: e["event_id"] for e in search_events(store, limit=count + private)}
 
 
+def test_unarchived_pages_filter_before_offset(tmp_path):
+    store = _memory(tmp_path)
+    ids = _seed_events(store, 5)
+    with store._connect() as db:
+        db.execute("UPDATE wx_events SET status='archived' WHERE id=?", (ids["议题4"],))
+    pages = [search_events(store, status="unarchived", limit=2, offset=i) for i in (0, 2)]
+    assert [row["title"] for page in pages for row in page] == ["议题5", "议题3", "议题2", "议题1"]
+    assert search_events(store, status="archived")[0]["event_id"] == ids["议题4"]
+
+
 def test_v2_upgrade_backfills_revision_timeline_once_and_indexes_notes(tmp_path):
     store = _memory(tmp_path)
     key = _seed_events(store, 1)["议题1"]

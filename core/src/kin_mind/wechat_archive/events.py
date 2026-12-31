@@ -489,6 +489,8 @@ def search_events(
     clauses, values = [_VISIBLE], []
     if status == "active":
         clauses.append("e.status IN ('ongoing','pending')")
+    elif status == "unarchived":
+        clauses.append("e.status != 'archived'")
     elif status and status != "all":
         clauses.append("e.status=?")
         values.append(status)

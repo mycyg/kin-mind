@@ -234,7 +234,8 @@ export type CalendarResult =
 
 export function calendarUrl(from: string, to: string, ahead = false): string {
   // The host tests for the presence of ahead, even if its value is "false".
-  return queryUrl('api/kin/calendar', { from, to, ahead: ahead ? 1 : undefined })
+  // The day editor uses these titles verbatim when changing the date or time.
+  return queryUrl('api/kin/calendar', { from, to, ahead: ahead ? 1 : undefined, compact: ahead ? undefined : 0 })
 }
 export const getCalendar = (from: string, to: string, ahead = false) => get<CalendarData>(calendarUrl(from, to, ahead))
 export const updateCalendar = (change: CalendarChange) => post<CalendarResult>('api/kin/calendar', change)

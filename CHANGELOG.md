@@ -3,6 +3,9 @@
 - Exclude operational records from sleep and runtime events from memory lists. Return bounded sleep previews and paginated events, topics and WeChat summaries.
 - Resolve topic names across family members. The optional `repair-topic-titles` action updates placeholder titles and their matching revisions in the requested scope.
 - Cache owner state and daily timelines per host, slim exploration and month responses, and load earlier Studio messages in batches of 40.
+- Advance event pages past hidden rows, filter archived conversations before paging, and merge overlapping previews by record ID.
+- Keep full titles for calendar edits, invalidate daily views after writes, and skip unusable records during topic repair.
+- Show dispatch messages for isolated DSH specialists that start without a separate startup notification.
 
 ## 2026-12-31 — Fix AGY read-only mode & recovery, Codex local quota cache, and Claude domain/IP restoration
 

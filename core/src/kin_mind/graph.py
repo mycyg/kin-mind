@@ -644,25 +644,30 @@ class EventGraph:
         return {"node_ids": [aliases[n.key] for key, n in zip(node_keys, proposal.nodes) if items.kept(key)],
                 "edge_count": sum(items.kept(key) for key in edge_keys)}
 
+    def _semantic_rows(self, conn, query, limit, kind, cursor, since, until):
+        words = query_terms(query)
+        if query and not words:
+            return []
+        join = "JOIN mind_graph_search f ON f.id=n.id" if words else ""
+        match = "AND mind_graph_search MATCH ?" if words else ""
+        order = "bm25(mind_graph_search)," if words else ""
+        args = [self.scope.key(), kind, kind, since, since, until, until]
+        if words:
+            args.append(" OR ".join('"' + w.replace('"', '""') + '"' for w in words))
+        rows = conn.execute(
+            f"SELECT n.data FROM mind_graph_nodes n {join} WHERE n.scope=? AND n.state='active' "
+            "AND (? IS NULL OR n.kind=?) AND (? IS NULL OR n.occurred_at>=?) AND (? IS NULL OR n.occurred_at<=?) "
+            "AND n.kind!='share' AND n.id NOT GLOB 'share_*' AND json_extract(n.data,'$.operation') IS NULL "
+            f"{match} ORDER BY {order} n.occurred_at DESC,n.id DESC LIMIT ? OFFSET ?", [*args, limit, cursor])
+        nodes = [json.loads(r[0]) for r in rows]
+        return nodes
+
     def candidates(self, conn, query="", limit=40, policy=None, *, include_recent_fallback: bool = True,
                    exclude_runtime_events: bool = False, kind=None, cursor=0, since=None, until=None):
         policy = self.policy(conn, policy=policy)
         if exclude_runtime_events:
-            words = query_terms(query)
-            if query and not words:
-                return []
-            join = "JOIN mind_graph_search f ON f.id=n.id" if words else ""
-            match = "AND mind_graph_search MATCH ?" if words else ""
-            order = "bm25(mind_graph_search)," if words else ""
-            args = [self.scope.key(), kind, kind, since, since, until, until]
-            if words:
-                args.append(" OR ".join('"' + w.replace('"', '""') + '"' for w in words))
-            rows = conn.execute(
-                f"SELECT n.data FROM mind_graph_nodes n {join} WHERE n.scope=? AND n.state='active' "
-                "AND (? IS NULL OR n.kind=?) AND (? IS NULL OR n.occurred_at>=?) AND (? IS NULL OR n.occurred_at<=?) "
-                "AND n.kind!='share' AND n.id NOT LIKE 'share_%' AND json_extract(n.data,'$.operation') IS NULL "
-                f"{match} ORDER BY {order} n.occurred_at DESC,n.id DESC LIMIT ? OFFSET ?", [*args, limit, cursor])
-            return self.visible(conn, [json.loads(r[0]) for r in rows], policy)
+            rows = self._semantic_rows(conn, query, limit, kind, cursor, since, until)
+            return self.visible(conn, rows, policy)
         limit = min(40, max(1, limit))
         words = query_terms(query)
         found = []
@@ -736,8 +741,8 @@ class EventGraph:
                         break
                 values = [known[i] for i in sorted(ids)]
             elif exclude_runtime_events and (not query or not hops):
-                values = self.candidates(conn, query, limit + 1, policy, exclude_runtime_events=True,
-                                         cursor=cursor, kind=kind, since=since, until=until)
+                rows = self._semantic_rows(conn, query, limit + 1, kind, cursor, since, until)
+                paged, values = len(rows) > limit, self.visible(conn, rows[:limit], policy)
             elif query:
                 values = self.candidates(
                     conn, query, cursor + limit + 1 if exclude_runtime_events else 40, policy,

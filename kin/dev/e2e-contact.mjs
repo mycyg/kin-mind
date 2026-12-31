@@ -11,7 +11,7 @@ const out = join(repo, '.dev', 'e2e-contact', 'report.json')
 const dataDir = join(repo, '.dev', 'e2e-contact', 'kin-data')
 const OWNER = 'person:person_a'
 const kinFiles = {
-  'models.json': { chat: [{ provider: 'kin-test', model: 'chat' }], task: [{ provider: 'kin-test', model: 'scripted' }] },
+  'models.json': { chat: [{ provider: 'kin-test', model: 'chat' }], task: [{ provider: 'kin-test', model: 'scripted' }, { provider: 'kin-test', model: 'deepseek-flash' }] },
   'people.json': {
     people: [
       { id: OWNER, name: '小光', proactive: true, accounts: { wechat: 'wx-owner', feishu: 'fs-owner' } },

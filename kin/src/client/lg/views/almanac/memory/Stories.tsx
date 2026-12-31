@@ -39,7 +39,7 @@ export function Stories({ onTalk, search }: { readonly search?: import('./Search
     error: threads?.status === 'rejected' ? threads.reason : search.error, reload: search.reload } : single
   const { over } = stories.use()
   const last = useRef<readonly Story[]>()
-  const more = useMore(live.data, offset => getMemoryEvents(asked || undefined, 20, offset))
+  const more = useMore(live.data, offset => getMemoryEvents(asked || undefined, 20, offset), event => event.id)
   if (search || more.page) last.current = more.page?.events
   const all = over(last.current ?? []).filter((story) => asWritten(story.title)) as Story[]
   const [open, setOpen] = useState('')

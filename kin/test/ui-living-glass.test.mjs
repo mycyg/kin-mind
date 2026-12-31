@@ -1499,7 +1499,8 @@ test('Studio | shared reads, older pages and incremental catch-up on visibility'
   const row = seq => ({seq,generation:2,kind:'speech',specialistId:'alpha',message:'第'+seq+'句',runId:'r'})
   const f = await studio(t,[work],[],{'work/room':({params})=>{
     const older = params.has('beforeSeq'), newer = params.has('sinceSeq')
-    return {workId:work.id,generation:2,hasMore:!older&&!newer,messages:[row(older?1:newer?3:2)]}
+    const seq = older ? 1 : newer ? Number(params.get('sinceSeq')) + 1 : 2
+    return {workId:work.id,generation:2,hasMore:seq===2||seq===3,events:[row(seq)]}
   }})
   assert.equal(f.requests('work').length,1)
   const calls = ()=>f.requests('work/room').map(c=>Object.fromEntries(c.params))
@@ -1515,7 +1516,8 @@ test('Studio | shared reads, older pages and incremental catch-up on visibility'
   document.dispatchEvent(new Event('visibilitychange'))
   await f.flush()
   assert.deepEqual(calls()[2],{id:work.id,sinceSeq:'2',limit:'40'})
-  includes(feed,'第1句','第2句','第3句')
+  assert.deepEqual(calls()[3],{id:work.id,sinceSeq:'3',limit:'40'})
+  assert.deepEqual(text(feed).match(/第[0-9]句/g),['第1句','第2句','第3句','第4句'])
 })
 
 test('API | concurrent normalized GETs share a response, failures preserve the code',async t=>{
@@ -1842,12 +1844,13 @@ test('Almanac | progressive sleep preview and event history', async t => {
     'memories/topics': {topics:[{id:'a', title:'Topic'}]},
     'memories/events': ({params}) => {
       const n = Number(params.get('offset'))
-      return {events:[{id:'graph_' + n, title:'记录' + n, occurred_at: at(-n)}], has_more: !n, next_offset: 20}
+      const row = id => ({id:'graph_' + id, title:'记录' + id, occurred_at: at(-id)})
+      return {events:n ? [row(0), row(n)] : [row(0)], has_more: !n, next_offset: 20}
     },
     'memory/sleep/preview': ({params}) => {
       const n = Number(params.get('offset'))
       return {examined:100, archive_total:45, has_more: !n, synthesis_proposed:[],
-        archive_proposed:Array.from({length:n ? 15 : 30}, (_, i) => ({original_id:String(n+i),content:'笔记' + (n+i)}))}
+        archive_proposed:Array.from({length:n ? 16 : 30}, (_, i) => ({original_id:String(n ? n+i-1 : i),content:'笔记' + (n ? n+i-1 : i)}))}
     },
     'memory/sleep/archive': {items:[],total:0}, 'memory/sleep/last': {run:null}, recall:{memories:[]},
   }})
@@ -1855,6 +1858,7 @@ test('Almanac | progressive sleep preview and event history', async t => {
   assert.doesNotMatch(text(panel), /Topic/)
   await f.click(btn(panel, '加载更早'))
   includes(panel, '记录0','记录20')
+  assert.equal(text(panel).split('记录0').length, 2)
   assert.equal(classes(panel, 'mem-change').length, 3)
   await f.click(btn(panel, /^还有/))
   assert.equal(classes(panel, 'mem-change').length, 23)
@@ -1863,6 +1867,7 @@ test('Almanac | progressive sleep preview and event history', async t => {
   assert.equal(classes(panel, 'mem-change').length, 43)
   await f.click(btn(panel, '加载更多'))
   assert.equal(classes(panel, 'mem-change').length, 45)
+  assert.deepEqual(classes(panel, 'mem-change').map(row => text(row)), Array.from({length:45}, (_, i) => '笔记 ' + i))
 })
 
 test('Almanac | large sticker shelf renders in batches', async t => {
@@ -1875,4 +1880,23 @@ test('Almanac | large sticker shelf renders in batches', async t => {
   assert.equal(count(), 36)
   await f.click(btn(panel, '显示更多'))
   assert.equal(count(), 72)
+})
+
+test('Almanac | a compact WeChat page opens the complete event', async t => {
+  const timeline = ['初次讨论', '第二次讨论', '第三次讨论', '完成讨论'].map((note, i) => ({note, at:at(i-4)}))
+  const event = {event_id:'ev1', title:'讨论记录', summary:'讨论安排', open_items:[], related_files:[], key_decisions:[], revision:1, status:'pending', last_at:at(-1), timeline}
+  const f = await page(t, {routes:{
+    'memories/topics':{topics:[]}, 'memories/events':{events:[]}, recall:{memories:[]},
+    'memory/sleep/preview':{archive_proposed:[], synthesis_proposed:[]},
+    'memory/sleep/archive':{items:[], total:0}, 'memory/sleep/last':{run:null},
+    'wechat-archive/status':{enabled:false},
+    'wechat-archive/events':{events:[{...event, timeline:timeline.slice(-3)}]},
+    'wechat-archive/event':{event},
+  }})
+  const panel = await almanac(f, '记忆')
+  await f.click(btn(panel,'微信里'))
+  assert.equal(f.requests('wechat-archive/events').at(-1).params.get('compact'), '1')
+  await f.click(btn(panel,/讨论记录/))
+  assert.equal(f.requests('wechat-archive/event').at(-1).params.get('eventId'), 'ev1')
+  includes(panel,'初次讨论','完成讨论')
 })

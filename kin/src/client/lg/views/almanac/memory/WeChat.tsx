@@ -42,7 +42,7 @@ export function WeChat({ from, onTalk, onBusy, onSettings }: {
   const { asked, filter } = useStore(roomStore, (room) => room)
   const read = useCallback((offset = 0) => getWeChatEvents({ status: filter, query: asked || undefined, limit: 20, offset, compact: 1 }), [filter, asked])
   const live = useLive(`wechat:${filter}:${asked}`, read, 60_000)
-  const more = useMore(live.data, read)
+  const more = useMore(live.data, read, event => event.event_id)
   const { over } = events.use()
   const last = useRef<readonly WeChatArchiveEvent[]>()
   if (more.page) last.current = more.page.events

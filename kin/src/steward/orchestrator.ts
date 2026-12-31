@@ -2409,7 +2409,11 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
                 updateActiveRun(activeRun, run, { state: 'starting' })
                 announce()
               }
-              if (h === 'running') started()
+              if (h === 'running') {
+                // Isolated DSH sessions go straight to running. announce() deduplicates CLI starts.
+                announce()
+                started()
+              }
             },
             onWorkspaceWait: () => updateActiveRun(activeRun, run, { state: 'waiting-workspace' }),
             onQuiet: state => { if (activeRun.state !== state) updateActiveRun(activeRun, run, { state }) },

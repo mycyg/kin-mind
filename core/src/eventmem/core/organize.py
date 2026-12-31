@@ -18,17 +18,21 @@ def _title(value):
 
 
 def resolve_family_title(records_map, members):
-    records = [records_map[m] for m in members if m in records_map]
-    topics = Counter(t for r in records if (t := _title((r.get("attributes") or {}).get("topic"))))
+    records = [r for m in members or () if isinstance(m, (str, int)) and isinstance(r := records_map.get(m), dict)]
+    topics = Counter(t for r in records if isinstance(r.get("attributes"), dict)
+                     and (t := _title(r["attributes"].get("topic"))))
     if topics:
         return topics.most_common(1)[0][0]
-    semantic = {"episode", "fact", "preference", "knowledge", "procedure"}
+    semantic = ("episode", "fact", "preference", "knowledge", "procedure")
     records.sort(key=lambda r: r.get("kind") not in semantic)
     for record in records:
         if title := _title(record.get("title")):
             return title
     for record in records:
-        text = str(record.get("content") or "").strip()
+        text = record.get("content")
+        if not isinstance(text, str):
+            continue
+        text = text.strip()
         if re.match(r"[\[{/]|<path>|Fetched\s+http|## Memory Writing Agent:|内部探索选题事件，不是", text, re.I):
             continue
         line = text.partition("\n")[0].strip()
@@ -43,21 +47,24 @@ def resolve_family_title(records_map, members):
 def repair_placeholder_family_titles(engine, scope):
     scanned = updated = 0
     with engine.db.connect(write=True) as conn:
-        rows = conn.execute("SELECT id,revision,data FROM families WHERE scope=? AND kind='family'",
+        rows = conn.execute("SELECT id,revision,data FROM families WHERE scope=? AND kind='family' AND json_valid(data)",
                             (scope.key(),)).fetchall()
         for fid, revision, raw in rows:
             family = json.loads(raw)
-            if _title(family.get("title")):
+            if not isinstance(family, dict) or _title(family.get("title")):
                 continue
             scanned += 1
-            members = family.get("members", [])
+            members = family.get("members")
+            if not isinstance(members, list) or not members:
+                continue
             records = {rid: json.loads(data) for rid, data in conn.execute(
                 "SELECT id,data FROM records WHERE scope=? AND deleted=0 AND status='active' "
-                "AND id IN (SELECT value FROM json_each(?))", (scope.key(), dumps(members)))}
+                "AND json_valid(data) AND id IN (SELECT value FROM json_each(?))", (scope.key(), dumps(members)))}
             if title := resolve_family_title(records, members):
-                for table in ("families", "family_revisions"):
-                    conn.execute(f"UPDATE {table} SET data=json_set(data,'$.title',?) WHERE id=? AND revision=?",
-                                 (title, fid, revision))
+                family["title"] = title
+                params = (dumps(family), fid, revision)
+                conn.execute("UPDATE families SET data=? WHERE id=? AND revision=?", params)
+                conn.execute("UPDATE family_revisions SET data=? WHERE id=? AND revision=?", params)
                 updated += 1
     return {"scanned": scanned, "updated": updated, "unresolvable": scanned - updated}
 

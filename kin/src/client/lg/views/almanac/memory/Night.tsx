@@ -71,7 +71,7 @@ export function Night({ onChanged }: { readonly onChanged: () => void }) {
   const [done, setDone] = useState('')
   const box = useRef<HTMLElement>(null)
   useCascade(box, '.mem-away > li', 'away')
-  const [tail, setTail] = useState<{ first: MemorySleepPreview; plan: MemorySleepPreview }>()
+  const [tail, setTail] = useState<{ first: MemorySleepPreview; plan: MemorySleepPreview; nextOffset: number }>()
   const [shown, setShown] = useState(SHOWN + 20)
   const [loading, setLoading] = useState(false)
   const plan = live.data && tail?.first === live.data ? tail.plan : live.data
@@ -80,9 +80,13 @@ export function Night({ onChanged }: { readonly onChanged: () => void }) {
     setLoading(true)
     try {
       if (shown + 20 > changes.length && plan.has_more) {
-        const next = await previewMemorySleep(plan.archive_proposed.length)
-        setTail({ first: live.data, plan: { ...plan, has_more: next.has_more,
-          archive_proposed: [...plan.archive_proposed, ...next.archive_proposed] } })
+        const offset = tail?.first === live.data ? tail.nextOffset : plan.archive_proposed.length
+        const next = await previewMemorySleep(offset)
+        const rows = new Map(plan.archive_proposed.map(row => [row.original_id, row]))
+        for (const row of next.archive_proposed) rows.set(row.original_id, row)
+        setTail({ first: live.data, nextOffset: offset + next.archive_proposed.length, plan: { ...plan, archive_total: next.archive_total ?? plan.archive_total,
+          has_more: next.has_more && next.archive_proposed.length > 0,
+          archive_proposed: [...rows.values()] } })
       }
       setShown(n => n + 20)
     } catch (error) { sorry(error, 'read') } finally { setLoading(false) }

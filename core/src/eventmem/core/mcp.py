@@ -143,7 +143,7 @@ def create_mcp(engine, *, instructions=DEFAULT_INSTRUCTIONS):
                 rows = conn.execute(
                     "SELECT id,kind,json_extract(data,'$.title'),json_array_length(data,'$.members'),"
                     "coalesce(json_extract(data,'$.updated_at'),json_extract(data,'$.generated_at')) "
-                    "FROM families WHERE scope=? ORDER BY id", (scope.key(),))
+                    "FROM families WHERE scope=? AND json_valid(data) ORDER BY id", (scope.key(),))
                 return {"items": [dict(id=i, kind=k, title=t, member_count=n, updated_at=at)
                                   for i, k, t, n, at in rows]}
         return (

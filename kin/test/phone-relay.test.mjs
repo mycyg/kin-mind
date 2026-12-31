@@ -783,8 +783,10 @@ test('W1.3 owner-state parses structured {format:"json"} phone signals, logs dis
         }
       }
       if (action === 'graph') {
+        assert.equal(args.exclude_runtime_events, true)
         return {
           nodes: [
+            { id: 'graph_receipt', operation: 'tool', kind: 'event', text: 'synthetic tool', occurred_at: '2030-01-06T08:00:00Z' },
             { id: 'graph_newest', kind: 'event', state: 'active', title: '去公园散步', text: '下午天气很好', revision: 2, occurred_at: '2030-01-03T08:00:00Z', basis: 'observed' },
             { id: 'graph_archived', kind: 'event', state: 'archived', title: '已归档', text: '不应出现', revision: 1, occurred_at: '2030-01-04T08:00:00Z' },
             { id: 'graph_erased', kind: 'event', state: 'active', title: '已撤回', text: '不应出现', revision: 1, occurred_at: '2030-01-04T09:00:00Z' },
