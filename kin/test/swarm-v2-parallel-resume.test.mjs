@@ -203,8 +203,10 @@ for (const [seat, flag] of [['neon', '--resume'], ['astra', 'resume'], ['task', 
     assert.equal(saved().state, 'ready')
     if (seat === 'neon') {
       const first = cliArguments(calls[0])
-      assert.equal(first[first.indexOf('--mode') + 1], 'plan')
+      assert.equal(first[first.indexOf('--mode') + 1], 'auto')
+      assert.equal(first.includes('--dangerously-skip-permissions'), false)
       assert.equal(argv[argv.indexOf('--mode') + 1], 'auto')
+      assert.equal(argv.includes('--dangerously-skip-permissions'), false)
     }
     if (seat === 'opus') {
       assert.notEqual(calls[1].boundary.workspaceRoot, f.b.boundary.workspaceRoot)

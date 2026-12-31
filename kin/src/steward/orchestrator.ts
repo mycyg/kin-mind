@@ -43,7 +43,7 @@ export type {
   ClaudeSummarizeDocumentRequest,
 }
 import type { AttachResult, DeliveryEvent, OwnerQuestion, PrivateDispatch, QuotaResponse, ActivityState as RunState, SeatState, SpecialistQuota } from './swarm-contracts.js'
-import { createQuotaTracker, formatQuotaForKin, parseAgyUsageJson, quotaBandKey, type QuotaProbes } from './quota.js'
+import { createQuotaTracker, formatQuotaForKin, parseAgyUsageJson, quotaBandKey, readLatestCodexRollout, type QuotaProbes } from './quota.js'
 import { approvalMode } from './orchestrator-config.js'
 import { writeCommitBackups, cleanupCommitBackups, directJournal } from './worktree.js'
 import { createHash, randomUUID } from 'node:crypto'
@@ -1125,6 +1125,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
     for (const [token, entry] of confirmedClaudePreviews) if (entry.workId === workId) confirmedClaudePreviews.delete(token)
   }
   const quota = createQuotaTracker({
+    cachePath: join(data, 'swarm-state', 'quota-cache.json'),
     isExternalExecDisabled: () => isExternalExecDisabled(),
     resolveBinary: p => p.binaryPath ?? (p.backend.endsWith('-cli') ? listCliCandidates(p.backend as 'claude-cli' | 'codex-cli' | 'agy-cli')[0]?.path : undefined),
     probeAgy: async (profile, signal) => {
@@ -1138,9 +1139,11 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
       const parsed = parseAgyUsageJson(result.stdout, new Date().toISOString())
       return parsed.size ? parsed : undefined
     },
+    probeCodexLocal: () => readLatestCodexRollout(),
     log: msg => host.log(msg),
     ...deps.quotaProbes,
   })
+  ctx.effect?.(() => () => quota.dispose(), 'kin swarm quota')
   const quotaEnabled = () => cfg.swarmEnabled && (cfg.quotaAwareDispatch || cfg.showSpecialistQuota)
   const recordSpecialistOutcome = (profile: SpecialistProfile, r: Pick<ProcessResult, 'health' | 'code' | 'stderr'>) => {
     const health = r.health === 'completed' && r.code !== 0 ? 'failed' : r.health

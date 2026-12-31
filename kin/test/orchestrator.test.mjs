@@ -2011,7 +2011,7 @@ test('#37a exact CLI arguments and actual execution of both roles at all four ap
           : write ? [...standard, '--permission-mode', 'acceptEdits']
           : [...standard, '--restricted', '--tools', 'Read,Glob,Grep', '--disallowedTools', 'Bash,Edit,Write'],
         'agy-cli': yolo ? [...agy, '--dangerously-skip-permissions', '--mode', 'auto', '--print=check']
-          : [...agy, '--mode', write ? 'auto' : 'plan', '--print=check'],
+          : [...agy, '--mode', 'auto', '--print=check'],
         'codex-cli': codex,
       }
       for (const [backend, args] of Object.entries(expected)) {
@@ -2300,7 +2300,8 @@ test('S01b AGY reaches the confined launch after real write and read-only CLI pr
   const audit = calls[1]
   coldAudit(audit)
   assert.deepEqual(audit.agy.candidates, candidatePaths)
-  assert.equal(audit.argv[audit.argv.indexOf('--mode') + 1], 'plan')
+  assert.equal(audit.argv[audit.argv.indexOf('--mode') + 1], 'auto')
+  assert.equal(audit.argv.includes('--dangerously-skip-permissions'), false)
   assert.equal(read(join(f.ws, candidatePaths[0])), 'generated')
 })
 

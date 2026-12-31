@@ -1,3 +1,16 @@
+## 2026-12-31 — Fix AGY read-only mode & recovery, Codex local quota cache, and Claude domain/IP restoration
+
+- **Fix AGY read-only invocation, Turn-1 Seatbelt conversation persistence, and recovered tool-step evaluation** (`kin/src/steward/backends.ts`, `kin/test/{swarm-backends-auth-agy,orchestrator,swarm-v2-parallel-resume}.test.mjs`):
+  - Pass `--mode auto` for non-yolo `agy-cli` read-only and write runs (keeping `--dangerously-skip-permissions` strictly yolo-only; outer Seatbelt enforces read-only when `!write`).
+  - Grant Turn-1 `agy-cli` runs canonical subpath write access to `~/.gemini/{antigravity-cli,antigravity}/conversations` (rejecting symlinks and workspace/data overlaps) while keeping `--resume` and `conversations clean` scoped to literal `<id>.db{,-wal,-shm,-journal}` files.
+  - Allow recovered non-denied intermediate tool-step errors in `assessAgy()` so completed `status: "SUCCESS"` runs are not discarded when an optional file probe (such as an absent `MANIFEST.json`) returns `TOOL_ERROR`, while preserving denial tracking and hard failure checks.
+- **Restore Codex local rollout quota probe, add `0o600` persistent quota cache, and honor future `resetAt`** (`kin/src/steward/{quota,orchestrator}.ts`, `kin/test/quota.test.mjs`):
+  - Add pure read-only `readLatestCodexRollout()` scanning recent `${CODEX_HOME || ~/.codex}/sessions/YYYY/MM/DD/rollout-*.jsonl` tails with `O_NOFOLLOW` / `nlink === 1` / root-containment guards (zero subprocesses or network I/O) and wire `probeCodexLocal` into `orchestrator.ts` (3-minute TTL, 2-second manual debounce).
+  - Persist sanitized numeric/ISO quota buckets atomically (`0o600`) to `swarm-state/quota-cache.json` under path-free `<backend>::<bucket>` keys, dispose the quota tracker with host teardown, and keep windows with a valid future `resetAt` active past 90 minutes until reset.
+- **Restore workspace `.cn` domains & IPv4 addresses and resolve same-brand Claude alias collisions** (`kin/src/steward/{claude-neutral,claude-alias-ledger}.ts`, `kin/test/claude-desensitize-and-coordinator.test.mjs`):
+  - Keep outbound `.cn` domains and workspace IPv4s mapped to distinct RFC 2606 / RFC 5737 aliases while promoting `ip-or-domain` entries to `reversible: true` (without prose `originalEn`) so workspace commits restore endpoints and IPs verbatim, while keeping `host-path`, owner names, `+86` phones, and resident IDs strictly non-reversible.
+  - Allow compatible same-entity long/short variants within the same non-address category to share a reversible alias, add trailing-noun deduplication guidance to `RESTORE_INSTRUCTION`, and strengthen collision retry feedback with refreshed scope mappings and `forbiddenAliases`.
+
 ## 2026-12-31 — Deduplicate ambient weather warnings, refresh Living Glass GitHub showcase & Kin Bridge funnel, and slim mobile sync
 
 - **Deduplicate regional weather warnings across QWeather ingestion, ambient prompt summaries, and coarse context** (`kin/src/{weather-qweather,ambient}.ts`, `kin/test/ambient-weather.test.mjs`):

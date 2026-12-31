@@ -1,7 +1,7 @@
 import childProcess from 'node:child_process'
 import { syncBuiltinESMExports } from 'node:module'
 import { randomUUID } from 'node:crypto'
-import { mkdirSync, writeFileSync, symlinkSync } from 'node:fs'
+import { linkSync, mkdirSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 /**
  * Offline unit & integration tests for Swarm specialist subscription quota awareness
  * (quota.ts parsers/caching/TTL, orchestrator dynamic context/routes/config, and client helpers).
@@ -155,7 +155,7 @@ describe('quota.ts caching, 30-min TTL, dedup, staleness, and offline guard', ()
     t.mock.method(globalThis, 'fetch', trap)
     syncBuiltinESMExports()
     t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports() })
-    for (const options of [{}, { probeClaude: trap, probeCodex: trap, probeCodexLocal: trap }]) {
+    for (const options of [{}, { probeClaude: trap, probeCodex: trap }]) {
       let clock = Date.now()
       const tracker = quotaMod.createQuotaTracker({ ...options, now: () => clock })
       const targets = profiles.slice(2, 4)
@@ -170,6 +170,29 @@ describe('quota.ts caching, 30-min TTL, dedup, staleness, and offline guard', ()
       assert.equal(quota.state, 'unknown')
       assert.equal(quota.observedAt, observedAt)
     }
+
+    // Pure read-only probeCodexLocal runs without spawning subprocesses or network fetches, while Claude stays passive.
+    const codexHome = mkdtempSync(join(buildDir, 'codex-local-zero-proc-'))
+    const dayDir = join(codexHome, 'sessions', '2026', '12', '22')
+    mkdirSync(dayDir, { recursive: true })
+    writeFileSync(join(dayDir, 'rollout-2026-12-22T09-55-00-sample.jsonl'), JSON.stringify({
+      timestamp: '2026-12-22T09:55:00Z',
+      payload: {
+        type: 'token_count',
+        rate_limits: { limit_id: 'codex', primary: { used_percent: 24, window_minutes: 300, resets_at: '2026-12-22T14:55:00Z' } },
+      },
+    }) + '\n')
+    const localTracker = quotaMod.createQuotaTracker({
+      now: () => Date.parse('2026-12-22T10:00:00Z'),
+      probeCodexLocal: () => quotaMod.readLatestCodexRollout(codexHome),
+    })
+    assert.equal(await localTracker.refresh(profiles.slice(2, 4), { force: true }), true)
+    const [codexSnap, claudeSnap] = localTracker.snapshot(profiles.slice(2, 4))
+    assert.equal(codexSnap.state, 'available')
+    assert.equal(codexSnap.remainingPercent, 76)
+    assert.equal(codexSnap.windows[0].source, 'local-session')
+    assert.equal(claudeSnap.state, 'unknown')
+    localTracker.dispose()
     assert.deepEqual(calls, [])
   })
 
@@ -262,11 +285,281 @@ describe('quota.ts caching, 30-min TTL, dedup, staleness, and offline guard', ()
     const offline = quotaMod.createQuotaTracker({
       isExternalExecDisabled: () => true,
       probeAgy: async () => { offlineCalls++; return undefined },
+      probeCodexLocal: () => { offlineCalls++; return undefined },
     })
     assert.equal(await offline.refresh(profiles, { force: true }), false)
     assert.equal(offlineCalls, 0)
     tracker.dispose()
     offline.dispose()
+  })
+
+  it('readLatestCodexRollout picks newest valid rollout, skips empty files, rejects symlinks/hardlinks, and handles missing dirs safely', t => {
+    // Missing directory is safe.
+    assert.equal(quotaMod.readLatestCodexRollout(join(buildDir, 'missing-codex-home')), undefined)
+
+    // Symlinked sessions root is rejected.
+    const symlinkHome = mkdtempSync(join(buildDir, 'codex-sym-root-'))
+    const outsideSessions = mkdtempSync(join(buildDir, 'codex-outside-'))
+    mkdirSync(join(outsideSessions, '2026', '12', '22'), { recursive: true })
+    writeFileSync(join(outsideSessions, '2026', '12', '22', 'rollout-outside.jsonl'), JSON.stringify({
+      timestamp: '2026-12-22T12:00:00Z',
+      payload: { type: 'token_count', rate_limits: { primary: { used_percent: 5, window_minutes: 300 } } },
+    }) + '\n')
+    symlinkSync(outsideSessions, join(symlinkHome, 'sessions'))
+    assert.equal(quotaMod.readLatestCodexRollout(symlinkHome), undefined)
+
+    // Real sessions tree with multiple dates, empty newer rollout, symlinked file/dir, hardlink, and >64KiB tail.
+    const home = mkdtempSync(join(buildDir, 'codex-latest-'))
+    const dOld = join(home, 'sessions', '2026', '12', '20')
+    const dNew = join(home, 'sessions', '2026', '12', '22')
+    mkdirSync(dOld, { recursive: true })
+    mkdirSync(dNew, { recursive: true })
+
+    const oldFile = join(dOld, 'rollout-2026-12-20T08-00-00-a.jsonl')
+    writeFileSync(oldFile, JSON.stringify({
+      timestamp: '2026-12-20T08:00:00Z',
+      payload: { type: 'token_count', rate_limits: { primary: { used_percent: 91, window_minutes: 300 } } },
+    }) + '\n')
+    utimesSync(oldFile, new Date('2026-12-20T08:00:00Z'), new Date('2026-12-20T08:00:00Z'))
+
+    // > 64 KiB file: stale record at head, fresher record in tail.
+    const latestFile = join(dNew, 'rollout-2026-12-22T09-30-00-b.jsonl')
+    const headRecord = JSON.stringify({
+      timestamp: '2026-12-22T07:00:00Z',
+      payload: { type: 'token_count', rate_limits: { primary: { used_percent: 99, window_minutes: 300 } } },
+    })
+    const padding = '{"type":"noise","text":"' + 'x'.repeat(70 * 1024) + '"}'
+    const tailRecord = JSON.stringify({
+      timestamp: '2026-12-22T09:30:00Z',
+      payload: {
+        type: 'token_count',
+        rate_limits: {
+          limit_id: 'codex',
+          primary: { used_percent: 22, window_minutes: 300, resets_at: '2026-12-22T14:30:00Z' },
+          secondary: { used_percent: 45, window_minutes: 10080, resets_at: '2026-12-29T00:00:00Z' },
+        },
+      },
+    })
+    writeFileSync(latestFile, `${headRecord}\n${padding}\n${tailRecord}\n`)
+    utimesSync(latestFile, new Date('2026-12-22T09:30:00Z'), new Date('2026-12-22T09:30:00Z'))
+
+    // Newer rollout file with no rate_limits must be skipped cleanly.
+    const emptyLimits = join(dNew, 'rollout-2026-12-22T09-59-00-c.jsonl')
+    writeFileSync(emptyLimits, JSON.stringify({
+      timestamp: '2026-12-22T09:59:00Z',
+      payload: { type: 'token_count', rate_limits: { primary: null, secondary: null, credits: { hasCredits: true } } },
+    }) + '\n')
+    utimesSync(emptyLimits, new Date('2026-12-22T09:59:00Z'), new Date('2026-12-22T09:59:00Z'))
+
+    // Symlinked rollout file and symlinked date dir with newer timestamps must be rejected.
+    const evilExternal = join(buildDir, 'evil-rollout.jsonl')
+    writeFileSync(evilExternal, JSON.stringify({
+      timestamp: '2026-12-22T11:59:00Z',
+      payload: { type: 'token_count', rate_limits: { primary: { used_percent: 1, window_minutes: 300 } } },
+    }) + '\n')
+    symlinkSync(evilExternal, join(dNew, 'rollout-2026-12-22T11-59-00-symlink.jsonl'))
+    symlinkSync(join(outsideSessions, '2026', '12', '22'), join(home, 'sessions', '2026', '12', '25'))
+
+    // Hardlinked rollout file (nlink > 1) with newer timestamp must be rejected.
+    const hardlinkSrc = join(buildDir, 'hardlink-src.jsonl')
+    writeFileSync(hardlinkSrc, JSON.stringify({
+      timestamp: '2026-12-22T11:58:00Z',
+      payload: { type: 'token_count', rate_limits: { primary: { used_percent: 2, window_minutes: 300 } } },
+    }) + '\n')
+    linkSync(hardlinkSrc, join(dNew, 'rollout-2026-12-22T11-58-00-hardlink.jsonl'))
+
+    const obs = quotaMod.readLatestCodexRollout(home)
+    assert.ok(obs)
+    assert.equal(obs.windows.find(w => w.window === '5h').remainingPercent, 78)
+    assert.equal(obs.windows.find(w => w.window === 'weekly').remainingPercent, 55)
+    assert.equal(obs.windows[0].source, 'local-session')
+
+    // CODEX_HOME env var is honored when argument is omitted.
+    const oldCodexHome = process.env.CODEX_HOME
+    t.after(() => { if (oldCodexHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = oldCodexHome })
+    process.env.CODEX_HOME = home
+    assert.equal(quotaMod.readLatestCodexRollout().windows.find(w => w.window === '5h').remainingPercent, 78)
+  })
+
+  it('probeCodexLocal respects LOCAL_ROLLOUT_TTL_MS (3m) and MANUAL_DEBOUNCE_MS (2s)', async () => {
+    let clock = Date.parse('2026-12-22T10:00:00Z')
+    let calls = 0
+    const tracker = quotaMod.createQuotaTracker({
+      now: () => clock,
+      probeCodexLocal: () => {
+        calls++
+        return {
+          group: 'codex',
+          windows: [{
+            window: '5h',
+            windowMinutes: 300,
+            remainingPercent: 80 - calls,
+            resetAt: '2026-12-22T15:00:00Z',
+            observedAt: new Date(clock).toISOString(),
+            source: 'local-session',
+          }],
+        }
+      },
+    })
+    assert.equal(await tracker.refresh([profiles[2]]), true)
+    assert.equal(calls, 1)
+    assert.equal(tracker.snapshot([profiles[2]])[0].remainingPercent, 79)
+
+    // Within 3-minute TTL, non-force refresh skips.
+    clock += quotaMod.LOCAL_ROLLOUT_TTL_MS - 1_000
+    assert.equal(await tracker.refresh([profiles[2]]), false)
+    assert.equal(calls, 1)
+
+    // After 3-minute TTL, non-force refresh runs again.
+    clock += 1_000
+    assert.equal(await tracker.refresh([profiles[2]]), true)
+    assert.equal(calls, 2)
+    assert.equal(tracker.snapshot([profiles[2]])[0].remainingPercent, 78)
+
+    // Immediate forced refresh within 2s debounce skips, then runs after 2s.
+    clock += quotaMod.MANUAL_DEBOUNCE_MS - 100
+    assert.equal(await tracker.refresh([profiles[2]], { force: true }), false)
+    assert.equal(calls, 2)
+    clock += 100
+    assert.equal(await tracker.refresh([profiles[2]], { force: true }), true)
+    assert.equal(calls, 3)
+    tracker.dispose()
+  })
+
+  it('persists observed quotas across tracker restart with 0o600 permissions, drops past resetAt on load, and ignores corrupt cache', async () => {
+    const cacheDir = mkdtempSync(join(buildDir, 'quota-cache-'))
+    const cachePath = join(cacheDir, 'swarm-state', 'quota-cache.json')
+    let clock = Date.parse('2026-12-22T10:00:00Z')
+
+    const t1 = quotaMod.createQuotaTracker({
+      cachePath,
+      now: () => clock,
+      resolveBinary: p => `/synthetic/private-bin/${p.backend}`,
+      probeAgy: async () => quotaMod.parseAgyUsageJson(JSON.stringify({
+        command: {
+          data: {
+            groups: [{
+              name: 'Gemini Models',
+              buckets: [
+                { window: '5h', remaining_fraction: 0.9, reset_time: '2026-12-22T11:00:00Z' },
+                { window: 'weekly', remaining_fraction: 0.65, reset_time: '2026-12-28T00:00:00Z' },
+              ],
+            }],
+          },
+        },
+      }), new Date(clock).toISOString()),
+    })
+
+    await t1.refresh([profiles[0]], { force: true })
+    // Passive Claude events (both 5h and opus weekly) & Codex stream.
+    t1.observe(profiles[3], {
+      type: 'rate_limit_event',
+      rate_limit_info: { status: 'allowed', rateLimitType: 'five_hour', utilization: 0.4, resetsAt: '2026-12-22T11:00:00Z' },
+    })
+    t1.observe(profiles[3], {
+      type: 'rate_limit_event',
+      rate_limit_info: { status: 'allowed', rateLimitType: 'seven_day_opus', utilization: 0.25, resetsAt: '2026-12-28T00:00:00Z' },
+    })
+    t1.observe(profiles[2], {
+      rate_limits: {
+        limit_id: 'codex',
+        primary: { used_percent: 30, window_minutes: 300, resets_at: '2026-12-22T11:00:00Z' },
+        secondary: { used_percent: 18, window_minutes: 10080, resets_at: '2026-12-29T00:00:00Z' },
+      },
+    })
+    // Transient rate-limit then completion must persist cleared rate-limit.
+    t1.markLimited(profiles[2], { stderr: 'retry-after: 300s', reason: 'rate-limit' })
+    assert.equal(t1.snapshot([profiles[2]])[0].state, 'limited')
+    t1.observeCompleted(profiles[2])
+    assert.equal(t1.snapshot([profiles[2]])[0].state, 'available')
+    t1.dispose()
+
+    // Cache file uses 0o600 permissions and stores zero binary paths or stderr text.
+    assert.equal(statSync(cachePath).mode & 0o777, 0o600)
+    const rawCache = readFileSync(cachePath, 'utf8')
+    assert.ok(!rawCache.includes('/synthetic/private-bin'))
+    assert.ok(!rawCache.includes('retry-after'))
+
+    // Restart 2 hours later (past 5h reset at 11:00Z, well past 90m MAX_STALE_AGE_MS, before weekly reset).
+    clock = Date.parse('2026-12-22T12:00:00Z')
+    const t2 = quotaMod.createQuotaTracker({
+      cachePath,
+      now: () => clock,
+      resolveBinary: p => `/different/bin/${p.backend}`,
+    })
+    const snaps = t2.snapshot(profiles)
+    const agyQ = snaps.find(s => s.specialistId === 'neon')
+    const codexQ = snaps.find(s => s.specialistId === 'astra')
+    const claudeQ = snaps.find(s => s.specialistId === 'opus')
+
+    // Past 5h windows were dropped on load; future weekly windows survive restart!
+    assert.equal(agyQ.state, 'available')
+    assert.equal(agyQ.remainingPercent, 65)
+    assert.deepEqual(agyQ.windows.map(w => w.window), ['weekly'])
+
+    assert.equal(codexQ.state, 'available')
+    assert.equal(codexQ.remainingPercent, 82)
+    assert.deepEqual(codexQ.windows.map(w => w.window), ['weekly'])
+
+    assert.equal(claudeQ.state, 'available')
+    assert.equal(claudeQ.remainingPercent, 75)
+    assert.deepEqual(claudeQ.windows.map(w => w.window), ['weekly'])
+    t2.dispose()
+
+    // Corrupt JSON and symlink cache files are ignored gracefully.
+    writeFileSync(cachePath, '{not valid json')
+    const tCorrupt = quotaMod.createQuotaTracker({ cachePath, now: () => clock })
+    assert.equal(tCorrupt.snapshot([profiles[3]])[0].state, 'unknown')
+    tCorrupt.dispose()
+
+    const symCache = join(cacheDir, 'symlink-cache.json')
+    symlinkSync(cachePath, symCache)
+    const tSym = quotaMod.createQuotaTracker({ cachePath: symCache, now: () => clock })
+    assert.equal(tSym.snapshot([profiles[3]])[0].state, 'unknown')
+    tSym.dispose()
+  })
+
+  it('keeps future resetAt windows active past 90m MAX_STALE_AGE_MS, expires them at resetAt, and applies 90m cap when resetAt is absent', () => {
+    let clock = Date.parse('2026-12-22T10:00:00Z')
+    const tracker = quotaMod.createQuotaTracker({ now: () => clock })
+    // Codex with both 5h (resets in 4h) and weekly (resets in 3d).
+    tracker.observe(profiles[2], {
+      rate_limits: {
+        limit_id: 'codex',
+        primary: { used_percent: 40, window_minutes: 300, resets_at: '2026-12-22T14:00:00Z' },
+        secondary: { used_percent: 20, window_minutes: 10080, resets_at: '2026-12-25T10:00:00Z' },
+      },
+    })
+    // Claude passive event with NO resetAt.
+    tracker.observe(profiles[3], {
+      type: 'rate_limit_event',
+      rate_limit_info: { status: 'allowed', rateLimitType: 'five_hour', utilization: 0.3 },
+    })
+
+    // At +91m (past 90m MAX_STALE_AGE_MS): future resetAt windows stay active; no-resetAt window becomes stale!
+    clock += quotaMod.MAX_STALE_AGE_MS + 60_000
+    const [codex91, claude91] = tracker.snapshot([profiles[2], profiles[3]])
+    assert.equal(codex91.state, 'available')
+    assert.equal(codex91.stale, false)
+    assert.equal(codex91.remainingPercent, 60)
+    assert.deepEqual(codex91.windows.map(w => [w.window, w.stale]), [['5h', false], ['weekly', false]])
+    assert.equal(claude91.state, 'unknown')
+    assert.equal(claude91.stale, true)
+
+    // At 14:00:01Z (past 5h reset, before weekly reset): 5h becomes stale, weekly stays active!
+    clock = Date.parse('2026-12-22T14:00:01Z')
+    const [codexAfter5h] = tracker.snapshot([profiles[2]])
+    assert.equal(codexAfter5h.state, 'available')
+    assert.equal(codexAfter5h.stale, false)
+    assert.equal(codexAfter5h.remainingPercent, 80)
+    assert.deepEqual(codexAfter5h.windows.map(w => [w.window, w.stale]), [['5h', true], ['weekly', false]])
+
+    // At 2026-12-25T10:00:01Z (past weekly reset too): all windows stale -> unknown.
+    clock = Date.parse('2026-12-25T10:00:01Z')
+    const [codexExpired] = tracker.snapshot([profiles[2]])
+    assert.equal(codexExpired.state, 'unknown')
+    assert.equal(codexExpired.stale, true)
+    tracker.dispose()
   })
 })
 
@@ -313,6 +606,7 @@ describe('Orchestrator quota wiring & client restrained helpers', () => {
       },
       quotaProbes: {
         isExternalExecDisabled: () => false,
+        probeCodexLocal: () => undefined,
         probeAgy: async () => new Map([
           ['Gemini Models', {
             group: 'Gemini Models',
@@ -394,5 +688,77 @@ describe('Orchestrator quota wiring & client restrained helpers', () => {
     assert.equal(helpersMod.quotaInline(taskQ), '')
     assert.ok(helpersMod.quotaInline(neonQ).includes('5h 84%'))
     assert.ok(helpersMod.quotaTooltip('Gemini', neonQ).includes('每周剩余 68%'))
+  })
+
+  it('orchestrator wires default probeCodexLocal, persists swarm-state/quota-cache.json across restarts, and disposes via ctx.effect', async t => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'kin-orch-quota-persist-')))
+    const codexHome = realpathSync(mkdtempSync(join(tmpdir(), 'kin-codex-home-')))
+    t.after(() => {
+      rmSync(dir, { recursive: true, force: true })
+      rmSync(codexHome, { recursive: true, force: true })
+    })
+
+    const oldCodexHome = process.env.CODEX_HOME
+    t.after(() => { if (oldCodexHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = oldCodexHome })
+    process.env.CODEX_HOME = codexHome
+
+    const futureReset = new Date(Date.now() + 6 * 3600_000).toISOString()
+    const dayDir = join(codexHome, 'sessions', '2026', '12', '31')
+    mkdirSync(dayDir, { recursive: true })
+    writeFileSync(join(dayDir, 'rollout-2026-12-31T09-00-00-sample.jsonl'), JSON.stringify({
+      timestamp: new Date().toISOString(),
+      payload: {
+        type: 'token_count',
+        rate_limits: { limit_id: 'codex', primary: { used_percent: 27, window_minutes: 300, resets_at: futureReset } },
+      },
+    }) + '\n')
+
+    const files = {
+      'orchestrator.json': {
+        swarmEnabled: true,
+        configVersion: 1,
+        specialists: [
+          { id: 'astra', enabled: true, approvalMode: 'auto', backend: 'codex-cli', model: 'gpt-6.3-astra', strengths: '编码', weaknesses: '', notes: '' },
+          { id: 'opus', enabled: true, approvalMode: 'auto', backend: 'claude-cli', model: 'opus', strengths: '架构', weaknesses: '', notes: '' },
+        ],
+      },
+    }
+    const effectDisposers = []
+    const makeHost = () => ({
+      config: { dataDir: dir },
+      ctx: {
+        get: () => undefined,
+        on: () => () => {},
+        effect: fn => { const d = fn(); if (typeof d === 'function') effectDisposers.push(d) },
+      },
+      sensitiveRefs: { resolveText: text => ({ text }), get: () => undefined, put: x => x, isSensitive: () => false, sourceIdsIn: () => [] },
+      model: { erased: new Set(), routes: () => [], registerRouteProfile: () => {} },
+      load: (k, d) => (k in files ? structuredClone(files[k]) : d),
+      save: (k, v) => { files[k] = structuredClone(v) },
+      log: () => {},
+      route: () => {},
+      body: async req => req.json(),
+    })
+
+    const orch1 = orchMod.createOrchestrator(makeHost(), {
+      quotaProbes: { isExternalExecDisabled: () => false, probeAgy: async () => undefined },
+    })
+    assert.equal((await orch1.refreshQuota({ force: true })).accepted, true)
+    const snap1 = orch1.quotaSnapshot().quotas
+    assert.equal(snap1.find(q => q.specialistId === 'astra').remainingPercent, 73)
+    assert.equal(snap1.find(q => q.specialistId === 'opus').state, 'unknown')
+    assert.equal(statSync(join(dir, 'swarm-state', 'quota-cache.json')).mode & 0o777, 0o600)
+
+    // Dispose via ctx.effect cleanly stops tracker.
+    for (const d of effectDisposers.splice(0)) d()
+
+    // Restart orchestrator with missing CODEX_HOME: persisted Codex quota loads immediately from quota-cache.json!
+    process.env.CODEX_HOME = join(codexHome, 'absent')
+    const orch2 = orchMod.createOrchestrator(makeHost(), {
+      quotaProbes: { isExternalExecDisabled: () => false, probeAgy: async () => undefined },
+    })
+    const snap2 = orch2.quotaSnapshot().quotas
+    assert.equal(snap2.find(q => q.specialistId === 'astra').remainingPercent, 73)
+    for (const d of effectDisposers.splice(0)) d()
   })
 })

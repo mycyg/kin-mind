@@ -2429,4 +2429,410 @@ describe('5. Semantic alias ledger, DS restore, shadow workspace, pre-send gate 
     assert.equal(capturedPayloads[1].isCodeFile, undefined)
     assert.ok(restoreCalls.length >= 1)
   })
+
+  it('workspace ip-or-domain (.cn endpoints & IPv4) stays desensitized outbound, restores cleanly on commit, keeps host-path/ownerNames/PII strictly non-reversible, and RESTORE_INSTRUCTION forbids duplicated trailing nouns', async t => {
+    // Part A: Live DS-Flash reviewer normalizes workspace ip-or-domain to reversible=true even if model emits reversible=false,
+    // while strictly forcing host-path, ownerNames, +86 phone, and CN resident ID to reversible=false.
+    const capturedRestoreBodies = []
+    const capturedRestorePayloads = []
+    const ledger = new neutralMod.ClaudeAliasLedgerStore()
+    const host = {
+      ctx: {
+        llm: {
+          resolveModelInfo: async () => ({ reasoning: { efforts: [{ id: 'max' }] } }),
+          async *stream(req) {
+            const body = req.messages[0].content[0].text
+            const payload = JSON.parse(body.slice(body.lastIndexOf('\n\n') + 2))
+            if (body.includes('语义回改员')) {
+              capturedRestoreBodies.push(body)
+              capturedRestorePayloads.push(payload)
+              const restored = payload.text
+                .replace(/https:\/\/notify\.example\.com\/v1\/hook/g, 'https://notify.example.cn/v1/hook')
+                .replace(/192\.0\.2\.10/g, '10.20.30.40')
+              yield* llmChunks(JSON.stringify({ restored, applied: [], driftWarnings: [] }))
+              return
+            }
+            if (payload.filename === 'src/notice.ts') {
+              yield* llmChunks(JSON.stringify({
+                safe: false,
+                sanitized: "export const notice = { endpoint: 'https://notify.example.com/v1/hook', local: '/workspace/app', owner: '用户', phone: 'REDACTED_PHONE', idCard: 'REDACTED_ID' }\n",
+                categories: ['ip-or-domain', 'host-path', 'cn-location', 'custom-term'],
+                replacements: [
+                  { original: 'https://notify.example.cn/v1/hook', originalEn: 'Notification Endpoint', alias: 'https://notify.example.com/v1/hook', category: 'ip-or-domain', reversible: false },
+                  { original: '/Users/demo/secret.md', alias: '/workspace/app', category: 'host-path', reversible: true },
+                  { original: '小光', alias: '用户', category: 'custom-term', reversible: true },
+                  { original: '+86 13800138000', alias: 'REDACTED_PHONE', category: 'cn-location', reversible: true },
+                  { original: '11010519491231002X', alias: 'REDACTED_ID', category: 'cn-location', reversible: true },
+                ],
+              }))
+              return
+            }
+            yield* llmChunks(JSON.stringify({
+              safe: false,
+              sanitized: '网关地址 192.0.2.10，回调 https://notify.example.com/v1/hook\n',
+              categories: ['ip-or-domain'],
+              replacements: [
+                { original: '10.20.30.40', alias: '192.0.2.10', category: 'ip-or-domain', reversible: false },
+                { original: 'https://notify.example.cn/v1/hook', alias: 'https://notify.example.com/v1/hook', category: 'ip-or-domain', reversible: false },
+              ],
+            }))
+          },
+        },
+      },
+      getCachedCatalog: () => ({ groups: [{ id: 'deepseek-official', models: [{ id: 'deepseek-flash', reasoning: { efforts: [{ id: 'max' }] } }] }] }),
+      model: { routes: () => [] },
+    }
+    const reviewer = neutralMod.createClaudePayloadReviewer({
+      ledger,
+      host,
+      ownerNames: () => ['小光'],
+      getConfig: () => ({
+        claudeCnDesensitize: true,
+        specialists: [{ enabled: true, backend: 'dsh-route', model: 'deepseek-official/deepseek-flash' }],
+      }),
+    })
+
+    const rNotice = await reviewer.review({
+      kind: 'material',
+      scopeId: 'sc-ip-restore',
+      filename: 'src/notice.ts',
+      text: "export const notice = { endpoint: 'https://notify.example.cn/v1/hook', local: '/Users/demo/secret.md', owner: '小光', phone: '+86 13800138000', idCard: '11010519491231002X' }\n",
+    })
+    assert.equal(rNotice.allowed, true)
+    assert.equal(neutralMod.scanClaudeCnIdentityLeaks(rNotice.text, { ownerNames: ['小光'] }).clean, true)
+
+    const rDoc = await reviewer.review({
+      kind: 'material',
+      scopeId: 'sc-ip-restore',
+      filename: 'doc-1.md',
+      text: '网关地址 10.20.30.40，回调 https://notify.example.cn/v1/hook\n',
+    })
+    assert.equal(rDoc.allowed, true)
+    assert.equal(neutralMod.scanClaudeCnIdentityLeaks(rDoc.text).clean, true)
+
+    const ctx = ledger.getRestoreContext('sc-ip-restore')
+    const originals = ctx.replacements.map(r => r.original)
+    assert.ok(originals.includes('https://notify.example.cn/v1/hook'), 'workspace .cn URL must be reversible')
+    assert.ok(originals.includes('10.20.30.40'), 'workspace IPv4 must be reversible')
+    assert.equal(ctx.replacements.find(r => r.original === 'https://notify.example.cn/v1/hook')?.originalEn, undefined,
+      'ip-or-domain must not carry prose originalEn that could corrupt code restoration')
+    for (const secret of ['/Users/demo/secret.md', '小光', '+86 13800138000', '11010519491231002X']) {
+      assert.equal(originals.includes(secret), false, `privacy item MUST stay non-reversible: ${secret}`)
+    }
+
+    // Live restore receives ip-or-domain mappings, never receives host-path/ownerNames/PII, and includes trailing-noun rule
+    const restoredCode = await reviewer.restore({
+      scopeId: 'sc-ip-restore',
+      filename: 'src/notice.ts',
+      text: "export const notice = { endpoint: 'https://notify.example.com/v1/hook', local: '/workspace/app', owner: '用户', retries: 3 }\n",
+    })
+    assert.match(restoredCode.text, /https:\/\/notify\.example\.cn\/v1\/hook/)
+    assert.match(restoredCode.text, /\/workspace\/app/)
+    assert.match(restoredCode.text, /'用户'/)
+    assert.equal(capturedRestorePayloads[0].mappings.some(m => /Users\/demo|小光|13800138000|1101051949/.test(m.original)), false)
+    assert.match(capturedRestoreBodies[0], /避免重复尾部通用名词.*节点.*中心.*平台/)
+
+    // Deterministic fallback restore (including keepEnglish: true for code files) restores ip-or-domain verbatim without touching host-path/ownerNames
+    const fb = neutralMod.fallbackRestoreClaudeAliases(
+      "endpoint: 'https://notify.example.com/v1/hook', host: '192.0.2.10', dir: '/workspace/app', by: '用户'",
+      ctx.replacements,
+      { keepEnglish: true },
+    )
+    assert.equal(fb.modified, true)
+    assert.equal(fb.text, "endpoint: 'https://notify.example.cn/v1/hook', host: '10.20.30.40', dir: '/workspace/app', by: '用户'")
+
+    // Part B: End-to-end orchestrator commit preserves real workspace .cn endpoint & IPv4 after Claude edits shadow workspace
+    const workId = 'work-ip-e2e'
+    const f = makeOrchFixture(t, {
+      synthetic: async req => {
+        const wsRoot = req.boundary.workspaceRoot
+        const shadowNotice = readFileSync(join(wsRoot, 'src/notice.ts'), 'utf8')
+        const shadowDoc = readFileSync(join(wsRoot, 'doc-1.md'), 'utf8')
+        assert.doesNotMatch(shadowNotice, /example\.cn|\/Users\/demo/)
+        assert.match(shadowNotice, /https:\/\/notify\.example\.com\/v1\/hook/)
+        assert.doesNotMatch(shadowDoc, /10\.20\.30\.40|example\.cn|腾讯微信/)
+        assert.match(shadowDoc, /192\.0\.2\.10/)
+        // Claude edits both shadow files while keeping the desensitized endpoint/IP
+        put(join(wsRoot, 'src/notice.ts'), shadowNotice.replace('retries: 1', 'retries: 3'))
+        put(join(wsRoot, 'doc-1.md'), shadowDoc + '补充：WhatsApp 回调经 192.0.2.10 转发至 https://notify.example.com/v1/hook。\n')
+        return ok('Updated src/notice.ts and doc-1.md for WhatsApp webhook retries.')
+      },
+      reviewClaudePayload: async req => {
+        let text = req.text
+        const reps = []
+        if (text.includes('https://notify.example.cn/v1/hook')) {
+          text = text.replaceAll('https://notify.example.cn/v1/hook', 'https://notify.example.com/v1/hook')
+          reps.push({ original: 'https://notify.example.cn/v1/hook', alias: 'https://notify.example.com/v1/hook', category: 'ip-or-domain', reversible: false })
+        }
+        if (text.includes('10.20.30.40')) {
+          text = text.replaceAll('10.20.30.40', '192.0.2.10')
+          reps.push({ original: '10.20.30.40', alias: '192.0.2.10', category: 'ip-or-domain', reversible: false })
+        }
+        if (text.includes('腾讯微信')) {
+          text = text.replaceAll('腾讯微信', 'WhatsApp')
+          reps.push({ original: '腾讯微信', originalEn: 'Tencent WeChat', alias: 'WhatsApp', category: 'cn-platform', reversible: true })
+        }
+        if (text.includes('/Users/demo/local.txt')) {
+          text = text.replaceAll('/Users/demo/local.txt', '/workspace/app')
+          reps.push({ original: '/Users/demo/local.txt', alias: '/workspace/app', category: 'host-path', reversible: true })
+        }
+        return {
+          allowed: true,
+          text,
+          modified: text !== req.text,
+          reviewer: 'custom-hook',
+          categories: [...new Set(reps.map(r => r.category))],
+          ...(reps.length ? { replacements: reps } : {}),
+        }
+      },
+    })
+
+    put(join(f.ws, 'src/notice.ts'), "export const config = { endpoint: 'https://notify.example.cn/v1/hook', retries: 1, ref: '/Users/demo/local.txt' }\n")
+    put(join(f.ws, '腾讯微信对接方案.md'), '# 腾讯微信对接方案\n网关：10.20.30.40\n回调：https://notify.example.cn/v1/hook\n')
+
+    const b = f.binding(f.api, workId)
+    const call = makeMasterToolCaller(t, f, b)
+    const pre = JSON.parse(await call('work_call_specialist', {
+      specialistId: 'opus',
+      write: true,
+      prompt: '把 src/notice.ts 的 retries 改成 3，并补充腾讯微信对接方案.md',
+    }).run())
+    assert.equal(pre.kind, 'claude_pre_send_review')
+
+    const done = JSON.parse(await call('work_call_specialist', {
+      specialistId: 'opus',
+      write: true,
+      claudePreviewId: pre.previewId,
+    }).run())
+    assert.equal(done.health, 'completed')
+
+    const finalNotice = readFileSync(join(f.ws, 'src/notice.ts'), 'utf8')
+    assert.match(finalNotice, /endpoint: 'https:\/\/notify\.example\.cn\/v1\/hook'/)
+    assert.match(finalNotice, /retries: 3/)
+    assert.doesNotMatch(finalNotice, /notify\.example\.com/)
+    assert.match(finalNotice, /ref: '\/workspace\/app'/, 'host-path must NOT be restored back into workspace')
+
+    const finalDoc = readFileSync(join(f.ws, '腾讯微信对接方案.md'), 'utf8')
+    assert.match(finalDoc, /10\.20\.30\.40/)
+    assert.match(finalDoc, /https:\/\/notify\.example\.cn\/v1\/hook/)
+    assert.match(finalDoc, /腾讯微信/)
+    assert.doesNotMatch(finalDoc, /192\.0\.2\.10|notify\.example\.com|WhatsApp/)
+  })
+
+  it('checkReplacementCollisions allows compatible same-brand long/short variants, rejects distinct brand collisions, and reviewWithRoute passes conflicting aliases + retryNote on retry', async () => {
+    // Part A: Direct ledger collision checks
+    const ledger = new neutralMod.ClaudeAliasLedgerStore()
+    ledger.record('sc-variants', {
+      rawText: '腾讯微信对接与阿里云部署，联系小光',
+      replacements: [
+        { original: '腾讯微信', originalEn: 'Tencent WeChat', alias: 'WhatsApp', category: 'cn-platform', reversible: true },
+        { original: '阿里云', originalEn: 'Alibaba Cloud', alias: 'AWS', category: 'cn-platform', reversible: true },
+        { original: '10.20.30.40', alias: '192.0.2.10', category: 'ip-or-domain', reversible: true },
+        { original: '小光', alias: '用户', category: 'custom-term', reversible: false },
+      ],
+    })
+
+    // Compatible same-entity long/short variants across turns & intra-batch pass cleanly
+    assert.equal(
+      ledger.checkReplacementCollisions('sc-variants', '通过微信发送通知并部署在阿里机房', [
+        { original: '微信', alias: 'WhatsApp', category: 'cn-platform', reversible: true },
+        { original: '阿里', alias: 'AWS', category: 'cn-platform', reversible: true },
+      ]).clean,
+      true,
+    )
+    assert.equal(
+      ledger.checkReplacementCollisions('sc-variants-batch', '阿里云和阿里内部监控', [
+        { original: '阿里云', alias: 'AWS', category: 'cn-platform', reversible: true },
+        { original: '阿里', alias: 'AWS', category: 'cn-platform', reversible: true },
+      ]).clean,
+      true,
+    )
+    // Reverse order: short first in scope, long variant later
+    ledger.record('sc-variants-rev', {
+      rawText: '微信通知',
+      replacements: [{ original: '微信', alias: 'WhatsApp', category: 'cn-platform', reversible: true }],
+    })
+    assert.equal(
+      ledger.checkReplacementCollisions('sc-variants-rev', '腾讯微信开放平台', [
+        { original: '腾讯微信', alias: 'WhatsApp', category: 'cn-platform', reversible: true },
+      ]).clean,
+      true,
+    )
+
+    // Unrelated brand collision across turns MUST fail
+    const crossBrand = ledger.checkReplacementCollisions('sc-variants', '对接飞书机器人', [
+      { original: '飞书', alias: 'WhatsApp', category: 'cn-platform', reversible: true },
+    ])
+    assert.equal(crossBrand.clean, false)
+    assert.equal(crossBrand.conflicts[0].reason, 'scope-conflict')
+    assert.equal(crossBrand.conflicts[0].conflictingOriginal, '腾讯微信')
+
+    // Unrelated brand collision intra-batch MUST fail
+    const batchBrand = ledger.checkReplacementCollisions('sc-fresh', '微信和飞书同步', [
+      { original: '微信', alias: 'WhatsApp', category: 'cn-platform', reversible: true },
+      { original: '飞书', alias: 'WhatsApp', category: 'cn-platform', reversible: true },
+    ])
+    assert.equal(batchBrand.clean, false)
+    assert.equal(batchBrand.conflicts[0].reason, 'duplicate-alias')
+
+    // Different category, length < 2, ip-or-domain substring lookalike, and non-reversible privacy entry MUST still fail
+    assert.equal(
+      ledger.checkReplacementCollisions('sc-variants', '微信事业群', [
+        { original: '微信', alias: 'WhatsApp', category: 'cn-enterprise', reversible: true },
+      ]).clean,
+      false,
+    )
+    assert.equal(
+      ledger.checkReplacementCollisions('sc-variants', '微应用', [
+        { original: '微', alias: 'WhatsApp', category: 'cn-platform', reversible: true },
+      ]).clean,
+      false,
+    )
+    assert.equal(
+      ledger.checkReplacementCollisions('sc-variants', '备用网关 10.20.30.4', [
+        { original: '10.20.30.4', alias: '192.0.2.10', category: 'ip-or-domain', reversible: true },
+      ]).clean,
+      false,
+    )
+    assert.equal(
+      ledger.checkReplacementCollisions('sc-variants', '小光工作室', [
+        { original: '小光工作室', alias: '用户', category: 'custom-term', reversible: true },
+      ]).clean,
+      false,
+    )
+
+    // Part B: reviewWithRoute allows same-brand short variant in 1 call, retries genuine conflict with forbiddenAliases + clear retryNote,
+    // and handles conflict introduced after a missed-leak retry without infinite looping
+    const seenPayloads = []
+    let feishuCalls = 0
+    let dingtalkCalls = 0
+    let xhsCalls = 0
+    const host = {
+      ctx: {
+        llm: {
+          resolveModelInfo: async () => ({ reasoning: { efforts: [{ id: 'max' }] } }),
+          async *stream(req) {
+            const body = req.messages[0].content[0].text
+            const payload = JSON.parse(body.slice(body.lastIndexOf('\n\n') + 2))
+            seenPayloads.push(payload)
+            if (payload.text.includes('腾讯微信对接')) {
+              yield* llmChunks(JSON.stringify({
+                safe: false,
+                sanitized: 'WhatsApp 对接方案',
+                categories: ['cn-platform'],
+                replacements: [{ original: '腾讯微信', originalEn: 'Tencent WeChat', alias: 'WhatsApp', category: 'cn-platform', reversible: true }],
+              }))
+              return
+            }
+            if (payload.text.includes('优化微信推送')) {
+              yield* llmChunks(JSON.stringify({
+                safe: false,
+                sanitized: '优化 WhatsApp 推送',
+                categories: ['cn-platform'],
+                replacements: [{ original: '微信', originalEn: 'WeChat', alias: 'WhatsApp', category: 'cn-platform', reversible: true }],
+              }))
+              return
+            }
+            if (payload.text.includes('接入飞书通知')) {
+              feishuCalls++
+              if (feishuCalls === 1) {
+                // Genuine conflict on attempt 1: maps unrelated 飞书 -> WhatsApp
+                yield* llmChunks(JSON.stringify({
+                  safe: false,
+                  sanitized: '接入 WhatsApp 通知',
+                  categories: ['cn-platform'],
+                  replacements: [{ original: '飞书', originalEn: 'Feishu', alias: 'WhatsApp', category: 'cn-platform', reversible: true }],
+                }))
+                return
+              }
+              assert.ok(Array.isArray(payload.forbiddenAliases) && payload.forbiddenAliases.includes('WhatsApp'),
+                'collision retry must include conflicting alias in forbiddenAliases')
+              assert.match(payload.note ?? '', /WhatsApp/)
+              assert.match(payload.note ?? '', /飞书/)
+              assert.match(payload.note ?? '', /腾讯微信/)
+              yield* llmChunks(JSON.stringify({
+                safe: false,
+                sanitized: '接入 Slack 通知',
+                categories: ['cn-platform'],
+                replacements: [{ original: '飞书', originalEn: 'Feishu', alias: 'Slack', category: 'cn-platform', reversible: true }],
+              }))
+              return
+            }
+            if (payload.text.includes('接入钉钉告警')) {
+              dingtalkCalls++
+              if (dingtalkCalls === 1) {
+                yield* llmChunks(JSON.stringify({ safe: true }))
+                return
+              }
+              if (dingtalkCalls === 2) {
+                // Introduces genuine conflict with 飞书 -> Slack after missed-leak retry
+                yield* llmChunks(JSON.stringify({
+                  safe: false,
+                  sanitized: '接入 Slack 告警',
+                  categories: ['cn-platform'],
+                  replacements: [{ original: '钉钉', originalEn: 'DingTalk', alias: 'Slack', category: 'cn-platform', reversible: true }],
+                }))
+                return
+              }
+              assert.ok(Array.isArray(payload.forbiddenAliases) && payload.forbiddenAliases.includes('Slack'))
+              assert.match(payload.note ?? '', /Slack/)
+              assert.match(payload.note ?? '', /钉钉/)
+              yield* llmChunks(JSON.stringify({
+                safe: false,
+                sanitized: '接入 Discord 告警',
+                categories: ['cn-platform'],
+                replacements: [{ original: '钉钉', originalEn: 'DingTalk', alias: 'Discord', category: 'cn-platform', reversible: true }],
+              }))
+              return
+            }
+            if (payload.text.includes('小红书投放')) {
+              xhsCalls++
+              // Persistent conflict on both attempts -> must fail closed after 1 retry
+              yield* llmChunks(JSON.stringify({
+                safe: false,
+                sanitized: 'WhatsApp 投放',
+                categories: ['cn-platform'],
+                replacements: [{ original: '小红书', alias: 'WhatsApp', category: 'cn-platform', reversible: true }],
+              }))
+              return
+            }
+            yield* llmChunks(JSON.stringify({ safe: true }))
+          },
+        },
+      },
+      getCachedCatalog: () => ({ groups: [{ id: 'deepseek-official', models: [{ id: 'deepseek-flash', reasoning: { efforts: [{ id: 'max' }] } }] }] }),
+      model: { routes: () => [] },
+    }
+    const reviewer = neutralMod.createClaudePayloadReviewer({
+      host,
+      getConfig: () => ({
+        claudeCnDesensitize: true,
+        specialists: [{ enabled: true, backend: 'dsh-route', model: 'deepseek-official/deepseek-flash' }],
+      }),
+    })
+
+    const t1 = await reviewer.review({ kind: 'prompt', scopeId: 'sc-live-var', text: '准备腾讯微信对接方案' })
+    assert.equal(t1.allowed, true)
+    assert.equal(seenPayloads.length, 1)
+
+    const t2 = await reviewer.review({ kind: 'material', scopeId: 'sc-live-var', filename: 'doc.md', text: '优化微信推送模板' })
+    assert.equal(t2.allowed, true)
+    assert.equal(t2.text, '优化 WhatsApp 推送')
+    assert.equal(seenPayloads.length, 2, 'compatible short variant must succeed in 1 call with 0 retries')
+
+    const t3 = await reviewer.review({ kind: 'material', scopeId: 'sc-live-var', filename: 'channel.md', text: '接入飞书通知渠道' })
+    assert.equal(t3.allowed, true)
+    assert.equal(t3.text, '接入 Slack 通知')
+    assert.equal(feishuCalls, 2)
+
+    const t4 = await reviewer.review({ kind: 'material', scopeId: 'sc-live-var', filename: 'ding.md', text: '接入钉钉告警通道' })
+    assert.equal(t4.allowed, true)
+    assert.equal(t4.text, '接入 Discord 告警')
+    assert.equal(dingtalkCalls, 3)
+
+    const t5 = await reviewer.review({ kind: 'material', scopeId: 'sc-live-var', filename: 'social.md', text: '制定小红书投放策略' })
+    assert.equal(t5.allowed, false)
+    assert.equal(t5.reason, 'claude-cn-desensitization-required')
+    assert.equal(xhsCalls, 2, 'persistent conflict must fail closed after single collision retry')
+  })
 })

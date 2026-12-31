@@ -164,6 +164,18 @@ function textContainsTerm(text: string, term: string): boolean {
   return text.toLowerCase().includes(trimmed.toLowerCase())
 }
 
+function isCompatibleEntityVariant(
+  a: { original: string; category: ClaudeLeakCategory },
+  b: { original: string; category: ClaudeLeakCategory },
+): boolean {
+  if (a.category !== b.category) return false
+  if (a.category === 'ip-or-domain' || a.category === 'host-path') return false
+  const origA = normalizeKey(a.original)
+  const origB = normalizeKey(b.original)
+  if (origA.length < 2 || origB.length < 2 || origA === origB) return false
+  return textContainsTerm(origA, origB) || textContainsTerm(origB, origA)
+}
+
 function stripTerms(text: string, terms: readonly (string | undefined)[]): string {
   let out = text
   for (const raw of terms) {
@@ -402,7 +414,7 @@ export class ClaudeAliasLedgerStore {
     const scope = scopeId ? this.load(scopeId) : undefined
     const existing = scope?.mappings ?? []
     const conflicts: ClaudeAliasCollision[] = []
-    const seenInBatch = new Map<string, string>()
+    const seenInBatch = new Map<string, Array<{ original: string; category: ClaudeLeakCategory }>>()
     const byOriginal = new Map(existing.filter(m => m.reversible).map(m => [normalizeKey(m.original), normalizeKey(m.alias)]))
 
     for (const candidate of candidates) {
@@ -422,13 +434,20 @@ export class ClaudeAliasLedgerStore {
         m => normalizeKey(m.original) === origKey && normalizeKey(m.alias) === aliasKey,
       )
       if (exactReuse) {
-        if (!seenInBatch.has(aliasKey)) seenInBatch.set(aliasKey, candidate.original)
+        const batchEntries = seenInBatch.get(aliasKey)
+        const entry = { original: candidate.original, category: candidate.category }
+        if (batchEntries) batchEntries.push(entry)
+        else seenInBatch.set(aliasKey, [entry])
         continue
       }
 
-      // 1. Cross-turn scope conflict: alias already bound to a different original.
+      // 1. Cross-turn scope conflict: alias already bound to an incompatible different original.
+      //    Compatible same-entity long/short variants (e.g. 腾讯微信 / 微信 -> WhatsApp) may share an alias.
       const scopeConflict = existing.find(
-        m => normalizeKey(m.alias) === aliasKey && normalizeKey(m.original) !== origKey,
+        m =>
+          normalizeKey(m.alias) === aliasKey &&
+          normalizeKey(m.original) !== origKey &&
+          (!m.reversible || !isCompatibleEntityVariant(m, candidate)),
       )
       if (scopeConflict) {
         conflicts.push({
@@ -439,17 +458,24 @@ export class ClaudeAliasLedgerStore {
         continue
       }
 
-      // 2. Intra-batch duplicate alias for two different originals.
-      const batchOrig = seenInBatch.get(aliasKey)
-      if (batchOrig !== undefined && normalizeKey(batchOrig) !== origKey) {
+      // 2. Intra-batch duplicate alias for two incompatible different originals.
+      const batchEntries = seenInBatch.get(aliasKey)
+      const batchConflict = batchEntries?.find(
+        entry =>
+          normalizeKey(entry.original) !== origKey &&
+          !isCompatibleEntityVariant(entry, candidate),
+      )
+      if (batchConflict) {
         conflicts.push({
           candidate,
           reason: 'duplicate-alias',
-          conflictingOriginal: batchOrig,
+          conflictingOriginal: batchConflict.original,
         })
         continue
       }
-      seenInBatch.set(aliasKey, candidate.original)
+      const batchEntry = { original: candidate.original, category: candidate.category }
+      if (batchEntries) batchEntries.push(batchEntry)
+      else seenInBatch.set(aliasKey, [batchEntry])
 
       // 3. Raw-text collision: alias or its bilingual overseas peer equivalent already exists in rawText
       //    outside of candidate.original itself.
@@ -499,17 +525,20 @@ export class ClaudeAliasLedgerStore {
         m => normalizeKey(m.original) === origKey && normalizeKey(m.alias) === aliasKey,
       )
       if (existing) {
-        if (!existing.originalEn && raw.originalEn?.trim()) {
+        if (!existing.originalEn && raw.originalEn?.trim() && existing.category !== 'ip-or-domain') {
           existing.originalEn = raw.originalEn.trim()
         }
         if ((!existing.domainRisk || existing.domainRisk === 'none') && raw.domainRisk && raw.domainRisk !== 'none') {
           existing.domainRisk = raw.domainRisk
         }
         if (!raw.reversible) existing.reversible = false
+        else if (existing.category === 'ip-or-domain' && raw.category === 'ip-or-domain') {
+          existing.reversible = true
+        }
       } else {
         scope.mappings.push({
           original,
-          ...(raw.originalEn?.trim() ? { originalEn: raw.originalEn.trim() } : {}),
+          ...(raw.category !== 'ip-or-domain' && raw.originalEn?.trim() ? { originalEn: raw.originalEn.trim() } : {}),
           alias,
           category: raw.category,
           reversible: raw.reversible,
@@ -671,7 +700,10 @@ export function fallbackRestoreClaudeAliases(
   const restored = text.replace(re, match => {
     const entry = byAliasKey.get(match.toLowerCase())
     if (!entry) return match
-    const target = opts?.keepEnglish && entry.originalEn ? entry.originalEn : entry.original
+    const target =
+      entry.category !== 'ip-or-domain' && opts?.keepEnglish && entry.originalEn
+        ? entry.originalEn
+        : entry.original
     const appliedKey = `${entry.original}\0${entry.alias.toLowerCase()}`
     if (!appliedSeen.has(appliedKey)) {
       appliedSeen.add(appliedKey)

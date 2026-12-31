@@ -204,17 +204,24 @@ export async function confine(sandbox: Sandbox, argv: string[], boundary: Execut
   if (backend === 'agy-cli') {
     const clean = argv[1] === 'conversations' && argv[2] === 'clean'
     const resume = argv.indexOf('--resume')
+    const diagnostic = ['models', 'usage', 'login', '--version'].includes(argv[1] ?? '')
     const id = clean ? argv.at(-1) : resume >= 0 ? argv[resume + 1] : undefined
     for (const name of ['antigravity-cli', 'antigravity']) {
       const root = join(home, '.gemini', name)
       if (!existsSync(root) || canonicalPath(root) !== root || intersects(root, data)) continue
       const databases = join(root, 'conversations')
-      if (canonicalPath(databases) !== databases) continue
-      if (id && internalId.safeParse(id).success) {
-        for (const suffix of ['', '-wal', '-shm', '-journal']) {
-          const file = join(databases, id + '.db' + suffix)
-          scratchRule += ' (allow file-write* (literal ' + JSON.stringify(file) + '))'
+      const dbStat = lstatSync(databases, { throwIfNoEntry: false })
+      if ((dbStat && !dbStat.isDirectory()) || canonicalPath(databases) !== databases ||
+          intersects(databases, data) || (!write && intersects(databases, workspaceRoot))) continue
+      if (clean || resume >= 0) {
+        if (id && internalId.safeParse(id).success) {
+          for (const suffix of ['', '-wal', '-shm', '-journal']) {
+            const file = join(databases, id + '.db' + suffix)
+            scratchRule += ' (allow file-write* (literal ' + JSON.stringify(file) + '))'
+          }
         }
+      } else if (!diagnostic) {
+        scratchRule += ' (allow file-write* (subpath ' + JSON.stringify(databases) + '))'
       }
       for (const suffix of ['', '-wal', '-shm', '-journal'])
         scratchRule += ' (allow file-write* (literal ' + JSON.stringify(join(root, 'conversation_summaries.db' + suffix)) + '))'
@@ -923,9 +930,9 @@ export function cliArguments(req: SpecialistRequest) {
           : ['--permission-mode', 'acceptEdits']),
         ...(resume ? ['--resume', resume] : [])]
     case 'agy-cli':
+      // Outer Seatbelt enforces read-only when !write; --mode plan is ignored with --disable-slash-commands.
       return [binary, '--model', model, '--output-format', 'stream-json',
-        '--disable-slash-commands', ...(bypass ? ['--dangerously-skip-permissions', '--mode', 'auto']
-          : ['--mode', write ? 'auto' : 'plan']),
+        '--disable-slash-commands', ...(bypass ? ['--dangerously-skip-permissions'] : []), '--mode', 'auto',
         ...(p.reasoningEffort && !hasEmbeddedAgyEffort(model) ? ['--effort', p.reasoningEffort] : []), ...(resume ? ['--resume', resume] : []),
         '--print=' + (req.prompt ?? '')]
     default: throw Error('unsupported')
@@ -1090,7 +1097,8 @@ export function assessAgy(result: ProcessResult, changed: boolean, purpose: bool
       if (denied.test(JSON.stringify([step.state, step.error, toolError]))) {
         if (step.step_type === 'tool' && step.tool_info) actions.add(step.tool_info.name || '工具调用')
         else globalDenial = true
-      } else if (step.state === 'ERROR' || step.state === 'FAILED' || step.error || toolError) failed = true
+      } else if (step.error || (!(step.step_type === 'tool' && step.tool_info) &&
+          (step.state === 'ERROR' || step.state === 'FAILED' || toolError))) failed = true
     }
   }
   if (payload?.error) failed = true

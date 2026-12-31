@@ -1,7 +1,7 @@
 import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -277,7 +277,7 @@ test('sandbox-exec permits scoped OAuth writes and blocks unrelated files', {
   }
 })
 
-test('agy-cli cliArguments uses --mode auto for non-yolo writes (without dangerously-skip-permissions) and --mode plan for read-only', t => {
+test('agy-cli cliArguments uses --mode auto for both read-only and write non-yolo runs and keeps dangerously-skip-permissions yolo-only', t => {
   const { boundary } = makeBoundary(t)
   const base = {
     workId: 'w-agy',
@@ -311,16 +311,144 @@ test('agy-cli cliArguments uses --mode auto for non-yolo writes (without dangero
     const readArgs = cliArguments({ ...base, write: false, approvedMode: mode, profile: makeProfile(mode) })
     assert.deepEqual(readArgs, [
       'agy', '--model', 'gemini-4-neon-xhigh', '--output-format', 'stream-json',
-      '--disable-slash-commands', '--mode', 'plan', '--print=check',
+      '--disable-slash-commands', '--mode', 'auto', '--print=check',
     ])
     assert.equal(readArgs.includes('--dangerously-skip-permissions'), false)
+    assert.equal(readArgs.includes('plan'), false)
   }
 
-  const yoloArgs = cliArguments({ ...base, write: true, approvedMode: 'yolo', profile: makeProfile('yolo') })
-  assert.deepEqual(yoloArgs, [
-    'agy', '--model', 'gemini-4-neon-xhigh', '--output-format', 'stream-json',
-    '--disable-slash-commands', '--dangerously-skip-permissions', '--mode', 'auto', '--print=check',
-  ])
+  for (const write of [false, true]) {
+    const yoloArgs = cliArguments({ ...base, write, approvedMode: 'yolo', profile: makeProfile('yolo') })
+    assert.deepEqual(yoloArgs, [
+      'agy', '--model', 'gemini-4-neon-xhigh', '--output-format', 'stream-json',
+      '--disable-slash-commands', '--dangerously-skip-permissions', '--mode', 'auto', '--print=check',
+    ])
+  }
+})
+
+test('confine grants agy-cli Turn-1 conversation DB persistence while keeping resume/clean literal and non-conversation paths blocked', async t => {
+  const { dir, boundary, dataDir, workspaceRoot } = makeBoundary(t)
+  const originalHome = process.env.HOME
+  const home = join(dir, 'synthetic-agy-home')
+  const cliRoot = join(home, '.gemini', 'antigravity-cli')
+  const guiRoot = join(home, '.gemini', 'antigravity')
+  const cliConv = join(cliRoot, 'conversations')
+  const guiConv = join(guiRoot, 'conversations')
+  mkdirSync(cliRoot, { recursive: true })
+  mkdirSync(guiConv, { recursive: true })
+  process.env.HOME = home
+  try {
+    assert.equal(homedir(), home)
+    const id = '11111111-2222-4333-8444-555555555555'
+    const turn1Args = ['agy', '--model', 'demo', '--output-format', 'stream-json', '--disable-slash-commands', '--mode', 'auto', '--print=check']
+    const resumeArgs = [...turn1Args.slice(0, -1), '--resume', id, '--print=check']
+    const cleanArgs = ['agy', 'conversations', 'clean', '--yes', id]
+
+    // Turn 1 (read-only): allows canonical conversations subpath (including not-yet-created cliConv) and keeps workspace/home/data write-denied.
+    const [, , turn1Profile] = await confine(fakeSandbox, turn1Args, boundary, false, undefined, undefined, 'agy-cli')
+    assert.ok(turn1Profile.includes(`(allow file-write* (subpath ${JSON.stringify(cliConv)}))`))
+    assert.ok(turn1Profile.includes(`(allow file-write* (subpath ${JSON.stringify(guiConv)}))`))
+    assert.ok(turn1Profile.includes(`(allow file-write* (literal ${JSON.stringify(join(cliRoot, 'conversation_summaries.db'))}))`))
+    assert.equal(turn1Profile.includes(`(allow file-write* (subpath ${JSON.stringify(workspaceRoot)}))`), false)
+    assert.equal(turn1Profile.includes(`(allow file-write* (subpath ${JSON.stringify(cliRoot)}))`), false)
+    assert.equal(turn1Profile.includes(`(allow file-write* (subpath ${JSON.stringify(home)}))`), false)
+    assert.ok(turn1Profile.includes(`(deny file-read* (subpath ${JSON.stringify(dataDir)}))`))
+    assert.ok(turn1Profile.includes(`(deny file-read* (subpath ${JSON.stringify(join(home, '.ssh'))}))`))
+
+    // Resume & clean: stay tightly scoped to literal <id>.db* (no broad conversations subpath).
+    for (const args of [resumeArgs, cleanArgs]) {
+      const [, , p] = await confine(fakeSandbox, args, boundary, false, undefined, undefined, 'agy-cli')
+      assert.equal(p.includes(`(allow file-write* (subpath ${JSON.stringify(cliConv)}))`), false)
+      assert.equal(p.includes(`(allow file-write* (subpath ${JSON.stringify(guiConv)}))`), false)
+      for (const suffix of ['', '-wal', '-shm', '-journal']) {
+        assert.ok(p.includes(`(allow file-write* (literal ${JSON.stringify(join(cliConv, id + '.db' + suffix))}))`))
+      }
+    }
+
+    // Diagnostics & invalid resume IDs must not get conversations subpath writes.
+    for (const args of [['agy', 'models'], ['agy', 'usage', '--json'], ['agy', 'login', '--status'], ['agy', '--version'], ['agy', '--resume', '../escape']]) {
+      const [, , p] = await confine(fakeSandbox, args, boundary, false, undefined, undefined, 'agy-cli')
+      assert.equal(p.includes(`(allow file-write* (subpath ${JSON.stringify(cliConv)}))`), false)
+      assert.equal(p.includes(`(allow file-write* (subpath ${JSON.stringify(guiConv)}))`), false)
+    }
+
+    // Symlinked conversations directory or dataDir intersection must be skipped.
+    const outsideTarget = join(dir, 'outside-target')
+    mkdirSync(outsideTarget, { recursive: true })
+    symlinkSync(outsideTarget, cliConv)
+    const [, , symlinkProfile] = await confine(fakeSandbox, turn1Args, boundary, false, undefined, undefined, 'agy-cli')
+    assert.equal(symlinkProfile.includes(`(allow file-write* (subpath ${JSON.stringify(cliConv)}))`), false)
+    assert.equal(symlinkProfile.includes(JSON.stringify(outsideTarget)), false)
+    assert.ok(symlinkProfile.includes(`(allow file-write* (subpath ${JSON.stringify(guiConv)}))`))
+    rmSync(cliConv, { force: true })
+
+    const overlapBoundary = { ...boundary, dataDir: guiConv }
+    const [, , overlapProfile] = await confine(fakeSandbox, turn1Args, overlapBoundary, false, undefined, undefined, 'agy-cli')
+    assert.equal(overlapProfile.includes(`(allow file-write* (subpath ${JSON.stringify(guiConv)}))`), false)
+    assert.ok(overlapProfile.includes(`(allow file-write* (subpath ${JSON.stringify(cliConv)}))`))
+  } finally {
+    process.env.HOME = originalHome
+  }
+})
+
+test('sandbox-exec enforces agy-cli read-only workspace while permitting Turn-1 conversation DB creation and resume literal isolation', {
+  skip: process.platform !== 'darwin' && 'macOS sandbox-exec only',
+}, async t => {
+  const { dir, boundary, dataDir, workspaceRoot } = makeBoundary(t)
+  const originalHome = process.env.HOME
+  const home = join(dir, 'synthetic-agy-live')
+  const cliRoot = join(home, '.gemini', 'antigravity-cli')
+  const cliConv = join(cliRoot, 'conversations')
+  mkdirSync(cliRoot, { recursive: true })
+  const wsFile = join(workspaceRoot, 'note.txt')
+  writeFileSync(wsFile, 'original')
+  process.env.HOME = home
+  try {
+    const id = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+    const otherId = '11111111-2222-4333-8444-555555555555'
+    const turn1Args = ['/bin/sh', '-c', 'true']
+    const [, , turn1Profile] = await confine(fakeSandbox, turn1Args, boundary, false, undefined, undefined, 'agy-cli')
+
+    // Turn 1 can create conversations/ + <id>.db + -wal + conversation_summaries.db and read workspace.
+    const dbPath = join(cliConv, id + '.db')
+    const walPath = join(cliConv, id + '.db-wal')
+    const summaryPath = join(cliRoot, 'conversation_summaries.db')
+    execFileSync('/usr/bin/sandbox-exec', [
+      '-p', turn1Profile, '--', '/bin/sh', '-c',
+      `cat ${JSON.stringify(wsFile)} > /dev/null && mkdir -p ${JSON.stringify(cliConv)} && echo db > ${JSON.stringify(dbPath)} && echo wal > ${JSON.stringify(walPath)} && echo sum > ${JSON.stringify(summaryPath)}`,
+    ])
+    assert.equal(existsSync(dbPath), true)
+    assert.equal(existsSync(walPath), true)
+    assert.equal(existsSync(summaryPath), true)
+
+    // Turn 1 read-only must block writes to workspace, sibling paths in antigravity-cli, home, and dataDir.
+    for (const forbidden of [
+      wsFile,
+      join(workspaceRoot, 'new.txt'),
+      join(cliRoot, 'settings.json'),
+      join(cliRoot, 'conversations_evil'),
+      join(home, 'escape.txt'),
+      join(dataDir, 'escape.txt'),
+    ]) {
+      assert.throws(() => execFileSync('/usr/bin/sandbox-exec', [
+        '-p', turn1Profile, '--', '/bin/sh', '-c', `echo x > ${JSON.stringify(forbidden)}`,
+      ], { stdio: 'pipe' }), `expected Seatbelt to deny write to ${forbidden}`)
+    }
+    assert.equal(readFileSync(wsFile, 'utf8'), 'original')
+
+    // Resume profile allows writing only the resumed conversation DB and denies sibling DBs and workspace writes.
+    const [, , resumeProfile] = await confine(fakeSandbox, ['/bin/sh', '--resume', id], boundary, false, undefined, undefined, 'agy-cli')
+    execFileSync('/usr/bin/sandbox-exec', [
+      '-p', resumeProfile, '--', '/bin/sh', '-c', `echo resumed >> ${JSON.stringify(dbPath)}`,
+    ])
+    for (const forbidden of [join(cliConv, otherId + '.db'), wsFile]) {
+      assert.throws(() => execFileSync('/usr/bin/sandbox-exec', [
+        '-p', resumeProfile, '--', '/bin/sh', '-c', `echo x > ${JSON.stringify(forbidden)}`,
+      ], { stdio: 'pipe' }), `expected resume Seatbelt to deny write to ${forbidden}`)
+    }
+  } finally {
+    process.env.HOME = originalHome
+  }
 })
 
 test('agy-cli Seatbelt state logs (~/.gemini/antigravity and antigravity-cli) do not poison exit health or assessAgy', () => {
@@ -361,6 +489,81 @@ test('agy-cli Seatbelt state logs (~/.gemini/antigravity and antigravity-cli) do
     classifyProcessHealth(1, '', seatbeltStderr + '\npermission denied: /etc/shadow', 'agy-cli'),
     'permission-denied',
   )
+})
+
+test('assessAgy tolerates recovered intermediate tool errors while preserving denials and hard failures', () => {
+  const mk = (...frames) => ({
+    code: 0,
+    health: 'completed',
+    stdout: frames.map(f => JSON.stringify(f)).join('\n'),
+    stderr: '',
+  })
+  const init = { event: 'init', conversation_id: 'conv-recover-1' }
+  const missingManifest = {
+    event: 'step_update',
+    step_update: {
+      state: 'ERROR',
+      step_type: 'tool',
+      tool_name: 'read_file',
+      tool_info: {
+        name: 'read_file',
+        parameters: { Path: '/tmp/ws/inputs/w1/MANIFEST.json' },
+        error: { type: 'TOOL_ERROR', message: 'file does not exist' },
+      },
+    },
+  }
+  const okFinal = { event: 'result', result: { status: 'SUCCESS', conversation_id: 'conv-recover-1', response: 'review complete' } }
+
+  // Recovered non-denied tool error succeeds across ordinary, specialist, audit, blind, and polish (with edit).
+  for (const [purpose, changed] of [
+    ['ordinary', false],
+    ['specialist', false],
+    ['audit', false],
+    ['gate-audit', false],
+    ['blind', false],
+    ['opinion', false],
+    ['polish', true],
+  ]) {
+    const out = assessAgy(mk(init, missingManifest, okFinal), changed, purpose)
+    assert.equal(out.health, 'completed', `purpose=${purpose}`)
+    assert.equal(out.nativeId, 'conv-recover-1')
+    assert.equal(out.response, 'review complete')
+  }
+
+  // Recovered tool error still fails if the overall run failed (polish without change, non-zero exit, non-SUCCESS, empty response).
+  assert.equal(assessAgy(mk(init, missingManifest, okFinal), false, 'polish').health, 'failed')
+  assert.equal(assessAgy({ ...mk(init, missingManifest, okFinal), code: 1 }, false, 'ordinary').health, 'failed')
+  assert.equal(assessAgy(mk(init, missingManifest, { event: 'result', result: { status: 'FAILED', response: 'partial' } }), false, 'ordinary').health, 'failed')
+  assert.equal(assessAgy(mk(init, missingManifest, { event: 'result', result: { status: 'SUCCESS', response: '   ' } }), false, 'ordinary').health, 'failed')
+
+  // Denied tool error still triggers permission-denied for non-ordinary and refusal note for ordinary.
+  const deniedTool = {
+    event: 'step_update',
+    step_update: {
+      state: 'ERROR',
+      step_type: 'tool',
+      tool_name: 'write_file',
+      tool_info: { name: 'write_file', error: { type: 'TOOL_ERROR', message: 'operation not permitted' } },
+    },
+  }
+  assert.equal(assessAgy(mk(init, missingManifest, deniedTool, okFinal), true, 'polish').health, 'permission-denied')
+  assert.equal(assessAgy(mk(init, missingManifest, deniedTool, okFinal), false, 'audit').health, 'permission-denied')
+  const ordinaryWithDenial = assessAgy(mk(init, missingManifest, deniedTool, okFinal), false, 'ordinary')
+  assert.equal(ordinaryWithDenial.health, 'completed')
+  assert.match(ordinaryWithDenial.response ?? '', /以下操作未获授权，未能完成：write_file/)
+
+  // Step-level error on a tool step, non-tool step error, malformed tool step without tool_info, and top-level error still fail.
+  for (const badStep of [
+    { event: 'step_update', step_update: { state: 'ERROR', step_type: 'tool', error: 'step crashed', tool_info: { name: 'read_file' } } },
+    { event: 'step_update', step_update: { state: 'ERROR', step_type: 'agent_response' } },
+    { event: 'step_update', step_update: { state: 'FAILED', step_type: 'thinking' } },
+    { event: 'step_update', step_update: { state: 'ERROR', step_type: 'tool' } },
+    { event: 'error', message: 'fatal stream error' },
+  ]) {
+    const out = assessAgy(mk(init, badStep, okFinal), true, 'ordinary')
+    assert.equal(out.health, 'failed', JSON.stringify(badStep))
+    assert.equal(out.response, undefined)
+  }
 })
 
 test('Claude yolo still requires full Seatbelt enforcement before launch', async t => {

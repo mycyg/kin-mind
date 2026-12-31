@@ -1,5 +1,7 @@
-import { constants, globSync, openSync, readSync, closeSync, fstatSync, realpathSync } from 'node:fs'
-import { join } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { chmodSync, closeSync, constants, fstatSync, globSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join, sep } from 'node:path'
 import type { SpecialistProfile } from './orchestrator-config.js'
 import type { QuotaSource, QuotaWindow, QuotaWindowKind, SpecialistQuota, SpecialistQuotaState } from './swarm-contracts.js'
 
@@ -13,6 +15,15 @@ export const DEFAULT_RATE_LIMIT_COOLDOWN_MS = 2 * 60_000
 const BACKOFF_MS = [60_000, 120_000, 5 * 60_000, 15 * 60_000]
 const PROBE_TIMEOUT_MS = 30_000
 const ROLLOUT_TAIL_BYTES = 64 * 1024
+const MAX_LATEST_ROLLOUT_FILES = 8
+const MAX_ROLLOUT_DATE_DIRS_SCANNED = 60
+const MAX_ROLLOUT_NONEMPTY_DAYS = 14
+const QUOTA_CACHE_VERSION = 1
+const MAX_QUOTA_CACHE_BYTES = 1024 * 1024
+const SAFE_BUCKET_KEY_RE = /^(?:agy-cli|codex-cli|claude-cli)::[^/\\]{1,100}$/
+const VALID_WINDOWS = new Set<QuotaWindowKind>(['5h', 'weekly', 'other'])
+const VALID_SOURCES = new Set<QuotaSource>(['live-probe', 'stream-passive', 'local-session', 'rate-limit-fallback'])
+const VALID_LIMIT_REASONS = new Set<'rate-limit' | 'quota-exhausted'>(['rate-limit', 'quota-exhausted'])
 
 export type QuotaObservation = {
   windows: Array<Omit<QuotaWindow, 'stale'>>
@@ -24,6 +35,8 @@ export type QuotaObservation = {
 
 export interface QuotaProbes {
   probeAgy?: (profile: SpecialistProfile, signal: AbortSignal) => Promise<Map<string, QuotaObservation> | undefined>
+  probeCodexLocal?: (profile: SpecialistProfile, signal: AbortSignal) => QuotaObservation | undefined | Promise<QuotaObservation | undefined>
+  cachePath?: string
   isExternalExecDisabled?: () => boolean
   resolveBinary?: (profile: SpecialistProfile) => string | undefined
   log?: (message: string) => void
@@ -197,6 +210,37 @@ export function claudeBucketKeyForModel(model: string): 'opus' | 'sonnet' | 'def
   return 'default'
 }
 
+function readRolloutFileTail(path: string): QuotaObservation | undefined {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  try {
+    const st = fstatSync(fd)
+    if (!st.isFile() || st.nlink !== 1 || st.size <= 0) return undefined
+    const buf = Buffer.alloc(Math.min(st.size, ROLLOUT_TAIL_BYTES))
+    const n = readSync(fd, buf, 0, buf.length, st.size - buf.length)
+    return parseCodexRolloutTail(buf.toString('utf8', 0, n), st.mtime.toISOString())
+  } finally { closeSync(fd) }
+}
+
+function listSubdirsDesc(dir: string, pattern: RegExp): string[] {
+  try {
+    return readdirSync(dir, { withFileTypes: true })
+      .filter(d => d.isDirectory() && !d.isSymbolicLink() && pattern.test(d.name))
+      .map(d => d.name)
+      .sort((a, b) => b.localeCompare(a))
+  } catch {
+    return []
+  }
+}
+
+function observationTimeMs(obs: QuotaObservation): number {
+  let max = -Infinity
+  for (const w of obs.windows) {
+    const ms = Date.parse(w.observedAt)
+    if (Number.isFinite(ms) && ms > max) max = ms
+  }
+  return max
+}
+
 // Called before cleanup, only for the thread emitted by this isolated CLI invocation.
 export function readCodexRollout(home: string, thread: string): QuotaObservation | undefined {
   if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(thread)) return
@@ -207,15 +251,88 @@ export function readCodexRollout(home: string, thread: string): QuotaObservation
     if (files.length !== 1) return
     const path = join(root, files[0]!)
     if (realpathSync(path) !== path) return
-    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
-    try {
-      const st = fstatSync(fd)
-      if (!st.isFile() || st.nlink !== 1) return
-      const buf = Buffer.alloc(Math.min(st.size, ROLLOUT_TAIL_BYTES))
-      const n = readSync(fd, buf, 0, buf.length, st.size - buf.length)
-      return parseCodexRolloutTail(buf.toString('utf8', 0, n), st.mtime.toISOString())
-    } finally { closeSync(fd) }
+    return readRolloutFileTail(path)
   } catch { return undefined } // Absent or unreadable history provides no quota evidence.
+}
+
+/**
+ * Pure read-only scan of `${CODEX_HOME || ~/.codex}/sessions/YYYY/MM/DD/rollout-*.jsonl`
+ * returning the freshest valid `token_count.rate_limits` observation without subprocesses or network I/O.
+ */
+export function readLatestCodexRollout(
+  codexHome = process.env.CODEX_HOME?.trim() || join(homedir(), '.codex'),
+  maxFiles = MAX_LATEST_ROLLOUT_FILES,
+): QuotaObservation | undefined {
+  if (!codexHome) return undefined
+  const limit = Math.max(1, Math.floor(maxFiles))
+  const root = join(codexHome, 'sessions')
+  let realRoot: string
+  try {
+    if (!lstatSync(root).isDirectory()) return undefined
+    realRoot = realpathSync(root)
+  } catch {
+    return undefined
+  }
+  const rootPrefix = realRoot.endsWith(sep) ? realRoot : realRoot + sep
+
+  type Candidate = { full: string; rel: string; dateKey: string; name: string; mtimeMs: number }
+  const candidates: Candidate[] = []
+  let dirsScanned = 0
+  let nonEmptyDays = 0
+
+  outer: for (const yyyy of listSubdirsDesc(realRoot, /^\d{4}$/)) {
+    const yearDir = join(realRoot, yyyy)
+    for (const mm of listSubdirsDesc(yearDir, /^\d{2}$/)) {
+      const monthDir = join(yearDir, mm)
+      for (const dd of listSubdirsDesc(monthDir, /^\d{2}$/)) {
+        if (dirsScanned++ >= MAX_ROLLOUT_DATE_DIRS_SCANNED) break outer
+        const dayDir = join(monthDir, dd)
+        let entries
+        try { entries = readdirSync(dayDir, { withFileTypes: true }) } catch { continue }
+        const dateKey = `${yyyy}/${mm}/${dd}`
+        let foundInDay = 0
+        for (const entry of entries) {
+          if (entry.isSymbolicLink() || !entry.isFile()) continue
+          if (!entry.name.startsWith('rollout-') || !entry.name.endsWith('.jsonl')) continue
+          const full = join(dayDir, entry.name)
+          try {
+            const st = lstatSync(full)
+            if (!st.isFile() || st.nlink !== 1 || st.size <= 0) continue
+            candidates.push({ full, rel: join(yyyy, mm, dd, entry.name), dateKey, name: entry.name, mtimeMs: st.mtimeMs })
+            foundInDay++
+          } catch { /* skip unreadable entry */ }
+        }
+        if (foundInDay > 0) {
+          nonEmptyDays++
+          if (nonEmptyDays >= MAX_ROLLOUT_NONEMPTY_DAYS || (nonEmptyDays >= 3 && candidates.length >= limit * 4)) {
+            break outer
+          }
+        }
+      }
+    }
+  }
+
+  candidates.sort((a, b) =>
+    b.mtimeMs - a.mtimeMs
+    || b.dateKey.localeCompare(a.dateKey)
+    || b.name.localeCompare(a.name),
+  )
+
+  let best: { obs: QuotaObservation; obsMs: number } | undefined
+  for (const cand of candidates.slice(0, limit)) {
+    try {
+      const realFile = realpathSync(cand.full)
+      const expected = join(realRoot, cand.rel)
+      if (realFile !== expected || !realFile.startsWith(rootPrefix)) continue
+      const obs = readRolloutFileTail(realFile)
+      if (!obs?.windows.length) continue
+      const obsMs = observationTimeMs(obs)
+      if (!best || obsMs > best.obsMs) {
+        best = { obs, obsMs }
+      }
+    } catch { /* skip unreadable or raced file */ }
+  }
+  return best?.obs
 }
 
 interface StoredBucket {
@@ -271,27 +388,193 @@ function parseRetryAfterMs(stderr: string): number | undefined {
   return undefined
 }
 
+function sameWindow(a: Omit<QuotaWindow, 'stale'>, b: Omit<QuotaWindow, 'stale'>): boolean {
+  return a.window === b.window
+    && a.windowMinutes === b.windowMinutes
+    && a.remainingPercent === b.remainingPercent
+    && a.resetAt === b.resetAt
+    && a.observedAt === b.observedAt
+    && a.source === b.source
+}
+
+function sanitizeGroup(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  if (!trimmed || trimmed.length > 80 || /[/\\]/.test(trimmed)) return undefined
+  return trimmed
+}
+
+function sanitizeWindow(raw: unknown): Omit<QuotaWindow, 'stale'> | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const w = raw as Record<string, unknown>
+  if (typeof w.window !== 'string' || !VALID_WINDOWS.has(w.window as QuotaWindowKind)) return undefined
+  if (typeof w.source !== 'string' || !VALID_SOURCES.has(w.source as QuotaSource)) return undefined
+  const observedAt = toIso(w.observedAt)
+  if (!observedAt) return undefined
+  const resetAt = toIso(w.resetAt)
+  const remainingPercent = typeof w.remainingPercent === 'number' ? clampPercent(w.remainingPercent) : undefined
+  const windowMinutes = typeof w.windowMinutes === 'number' && Number.isFinite(w.windowMinutes) && w.windowMinutes > 0
+    ? Math.round(w.windowMinutes) : undefined
+  if (remainingPercent === undefined && !resetAt) return undefined
+  return {
+    window: w.window as QuotaWindowKind,
+    ...(windowMinutes !== undefined ? { windowMinutes } : {}),
+    ...(remainingPercent !== undefined ? { remainingPercent } : {}),
+    ...(resetAt ? { resetAt } : {}),
+    observedAt,
+    source: w.source as QuotaSource,
+  }
+}
+
+function loadQuotaCache(cachePath: string, currentMs: number): Map<string, StoredBucket> {
+  const out = new Map<string, StoredBucket>()
+  let rawText: string
+  try {
+    const fd = openSync(cachePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    try {
+      const st = fstatSync(fd)
+      if (!st.isFile() || st.nlink !== 1 || st.size <= 0 || st.size > MAX_QUOTA_CACHE_BYTES) return out
+      const buf = Buffer.alloc(st.size)
+      const n = readSync(fd, buf, 0, buf.length, 0)
+      rawText = buf.toString('utf8', 0, n)
+    } finally { closeSync(fd) }
+  } catch {
+    return out
+  }
+
+  let parsed: unknown
+  try { parsed = JSON.parse(rawText) } catch { return out }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return out
+  const doc = parsed as { version?: unknown; buckets?: unknown }
+  if (doc.version !== QUOTA_CACHE_VERSION || !doc.buckets || typeof doc.buckets !== 'object' || Array.isArray(doc.buckets)) {
+    return out
+  }
+
+  for (const [key, rawBucket] of Object.entries(doc.buckets as Record<string, unknown>)) {
+    if (!SAFE_BUCKET_KEY_RE.test(key) || !rawBucket || typeof rawBucket !== 'object' || Array.isArray(rawBucket)) continue
+    const rb = rawBucket as Record<string, unknown>
+    const windows = new Map<string, Omit<QuotaWindow, 'stale'>>()
+    let maxObsMs = 0
+    if (Array.isArray(rb.windows)) {
+      for (const item of rb.windows) {
+        const w = sanitizeWindow(item)
+        if (!w) continue
+        const resetMs = w.resetAt ? Date.parse(w.resetAt) : NaN
+        if (Number.isFinite(resetMs) && currentMs >= resetMs) continue
+        const obsMs = Date.parse(w.observedAt)
+        const k = windowKey(w)
+        const prev = windows.get(k)
+        if (prev && Date.parse(prev.observedAt) > obsMs) continue
+        windows.set(k, w)
+        if (Number.isFinite(obsMs) && obsMs > maxObsMs) maxObsMs = obsMs
+      }
+    }
+    const rawReason = typeof rb.limitReason === 'string' && VALID_LIMIT_REASONS.has(rb.limitReason as 'rate-limit' | 'quota-exhausted')
+      ? rb.limitReason as 'rate-limit' | 'quota-exhausted' : undefined
+    const rawUntil = toIso(rb.limitedUntil)
+    const untilMs = rawUntil ? Date.parse(rawUntil) : NaN
+    const activeLimit = !!rawReason && Number.isFinite(untilMs) && currentMs < untilMs
+    const group = sanitizeGroup(rb.group)
+    const warning = rb.warning === true ? true : undefined
+    const storedLastObs = typeof rb.lastObservedMs === 'number' && Number.isFinite(rb.lastObservedMs) && rb.lastObservedMs > 0
+      ? rb.lastObservedMs : undefined
+    const lastObservedMs = maxObsMs > 0 ? maxObsMs : (activeLimit ? storedLastObs : undefined)
+
+    if (windows.size === 0 && !activeLimit) continue
+    out.set(key, {
+      ...(group ? { group } : {}),
+      windows,
+      ...(warning && windows.size > 0 ? { warning } : {}),
+      ...(activeLimit ? { limitReason: rawReason, limitedUntil: rawUntil } : {}),
+      ...(lastObservedMs !== undefined ? { lastObservedMs } : {}),
+    })
+  }
+  return out
+}
+
+function saveQuotaCache(
+  cachePath: string,
+  buckets: ReadonlyMap<string, StoredBucket>,
+  currentMs: number,
+  log?: (message: string) => void,
+): void {
+  const serialized: Record<string, {
+    group?: string
+    windows: Array<Omit<QuotaWindow, 'stale'>>
+    warning?: boolean
+    limitedUntil?: string
+    limitReason?: 'rate-limit' | 'quota-exhausted'
+    lastObservedMs?: number
+  }> = {}
+
+  for (const [key, b] of buckets) {
+    if (!SAFE_BUCKET_KEY_RE.test(key)) continue
+    const windows: Array<Omit<QuotaWindow, 'stale'>> = []
+    for (const raw of b.windows.values()) {
+      const w = sanitizeWindow(raw)
+      if (!w) continue
+      const resetMs = w.resetAt ? Date.parse(w.resetAt) : NaN
+      if (Number.isFinite(resetMs) && currentMs >= resetMs) continue
+      windows.push(w)
+    }
+    const rawReason = b.limitReason && VALID_LIMIT_REASONS.has(b.limitReason) ? b.limitReason : undefined
+    const rawUntil = toIso(b.limitedUntil)
+    const untilMs = rawUntil ? Date.parse(rawUntil) : NaN
+    const activeLimit = !!rawReason && Number.isFinite(untilMs) && currentMs < untilMs
+    if (windows.length === 0 && !activeLimit) continue
+    const group = sanitizeGroup(b.group)
+    const lastObservedMs = typeof b.lastObservedMs === 'number' && Number.isFinite(b.lastObservedMs) && b.lastObservedMs > 0
+      ? Math.round(b.lastObservedMs) : undefined
+    serialized[key] = {
+      ...(group ? { group } : {}),
+      windows,
+      ...(b.warning === true && windows.length > 0 ? { warning: true } : {}),
+      ...(activeLimit ? { limitReason: rawReason, limitedUntil: rawUntil } : {}),
+      ...(lastObservedMs !== undefined ? { lastObservedMs } : {}),
+    }
+  }
+
+  const tmp = `${cachePath}.${process.pid}.${randomUUID()}.tmp`
+  try {
+    mkdirSync(dirname(cachePath), { recursive: true, mode: 0o700 })
+    writeFileSync(tmp, JSON.stringify({ version: QUOTA_CACHE_VERSION, buckets: serialized }, null, 2) + '\n', {
+      flag: 'wx',
+      mode: 0o600,
+      flush: true,
+    })
+    chmodSync(tmp, 0o600)
+    renameSync(tmp, cachePath)
+  } catch (error) {
+    try { unlinkSync(tmp) } catch {}
+    log?.(`swarm quota cache save: ${(error as Error).message}`)
+  }
+}
+
 export function createQuotaTracker(probes: QuotaProbes = {}): QuotaTracker {
   const now = () => probes.now?.() ?? Date.now()
-  const buckets = new Map<string, StoredBucket>()
+  const buckets = probes.cachePath ? loadQuotaCache(probes.cachePath, now()) : new Map<string, StoredBucket>()
   const meta = new Map<string, ProbeMeta>()
   const abortController = new AbortController()
   let disposed = false
+
+  const persistCache = () => {
+    if (disposed || !probes.cachePath) return
+    saveQuotaCache(probes.cachePath, buckets, now(), probes.log)
+  }
 
   const binKey = (p: SpecialistProfile) => probes.resolveBinary?.(p) ?? p.binaryPath ?? p.backend
   const sourceKey = (p: SpecialistProfile) => `${p.backend}::${binKey(p)}`
 
   const bucketKeysFor = (p: SpecialistProfile): string[] => {
-    const base = sourceKey(p)
     if (p.backend === 'agy-cli') {
       const group = agyGroupForModel(p.model)
-      return group ? [`${base}::${group}`] : []
+      return group ? [`${p.backend}::${group}`] : []
     }
     if (p.backend === 'claude-cli') {
       const bk = claudeBucketKeyForModel(p.model)
-      return bk === 'default' ? [`${base}::default`] : [`${base}::${bk}`, `${base}::default`]
+      return bk === 'default' ? [`${p.backend}::default`] : [`${p.backend}::${bk}`, `${p.backend}::default`]
     }
-    if (p.backend === 'codex-cli') return [`${base}::codex`]
+    if (p.backend === 'codex-cli') return [`${p.backend}::codex`]
     return []
   }
 
@@ -314,9 +597,14 @@ export function createQuotaTracker(probes: QuotaProbes = {}): QuotaTracker {
   }
 
   const mergeObservation = (key: string, obs: QuotaObservation) => {
-    const b = getOrCreateBucket(key)
-    if (obs.windows.length && obs.windows.every(w => Date.parse(w.observedAt) < (b.lastObservedMs ?? 0))) return
-    if (obs.group) b.group = obs.group
+    const existing = buckets.get(key)
+    if (existing && obs.windows.length && obs.windows.every(w => Date.parse(w.observedAt) < (existing.lastObservedMs ?? 0))) return
+    const b = existing ?? getOrCreateBucket(key)
+    let changed = !existing
+    if (obs.group && b.group !== obs.group) {
+      b.group = obs.group
+      changed = true
+    }
     let maxMs = b.lastObservedMs ?? 0
     for (const w of obs.windows) {
       const k = windowKey(w)
@@ -325,24 +613,51 @@ export function createQuotaTracker(probes: QuotaProbes = {}): QuotaTracker {
       const prevMs = prev ? Date.parse(prev.observedAt) : 0
       // Never let an older delayed probe overwrite a fresher execution observation.
       if (prev && Number.isFinite(prevMs) && Number.isFinite(nextMs) && nextMs < prevMs) continue
-      b.windows.set(k, { ...w })
+      if (!prev || !sameWindow(prev, w)) {
+        b.windows.set(k, { ...w })
+        changed = true
+      }
       if (Number.isFinite(nextMs) && nextMs > maxMs) maxMs = nextMs
     }
-    if (maxMs > 0) b.lastObservedMs = maxMs
+    if (maxMs > 0 && b.lastObservedMs !== maxMs) {
+      b.lastObservedMs = maxMs
+      changed = true
+    }
     if (obs.warning !== undefined) {
-      b.warning = obs.warning
-      if (!obs.windows.length) b.lastObservedMs = now()
+      if (b.warning !== obs.warning) {
+        b.warning = obs.warning
+        changed = true
+      }
+      if (!obs.windows.length) {
+        const ts = now()
+        if (b.lastObservedMs !== ts) {
+          b.lastObservedMs = ts
+          changed = true
+        }
+      }
     }
     if (obs.limitReason) {
-      if (!obs.windows.length) b.lastObservedMs = now()
-      b.limitReason = obs.limitReason
-      b.limitedUntil = obs.limitedUntil ?? new Date((b.lastObservedMs ?? now()) + MAX_STALE_AGE_MS).toISOString()
+      if (!obs.windows.length) {
+        const ts = now()
+        if (b.lastObservedMs !== ts) {
+          b.lastObservedMs = ts
+          changed = true
+        }
+      }
+      const nextUntil = obs.limitedUntil ?? new Date((b.lastObservedMs ?? now()) + MAX_STALE_AGE_MS).toISOString()
+      if (b.limitReason !== obs.limitReason || b.limitedUntil !== nextUntil) {
+        b.limitReason = obs.limitReason
+        b.limitedUntil = nextUntil
+        changed = true
+      }
     } else if (obs.windows.length && obs.windows.every(w => w.remainingPercent === undefined || w.remainingPercent > 0)) {
       if (b.limitReason === 'quota-exhausted') {
         delete b.limitReason
         delete b.limitedUntil
+        changed = true
       }
     }
+    if (changed) persistCache()
   }
 
   const evaluateBucket = (p: SpecialistProfile, b: StoredBucket | undefined, currentMs: number): SpecialistQuota => {
@@ -356,10 +671,11 @@ export function createQuotaTracker(probes: QuotaProbes = {}): QuotaTracker {
     const windows: QuotaWindow[] = []
     for (const w of b.windows.values()) {
       const obsMs = Date.parse(w.observedAt)
-      const resetMs = w.resetAt ? Date.parse(w.resetAt) : undefined
-      const pastReset = resetMs !== undefined && Number.isFinite(resetMs) && currentMs >= resetMs
-      const age = Number.isFinite(obsMs) ? currentMs - obsMs : Infinity
-      const stale = pastReset || age > MAX_STALE_AGE_MS
+      const resetMs = w.resetAt ? Date.parse(w.resetAt) : NaN
+      const hasValidReset = Number.isFinite(resetMs)
+      const stale = hasValidReset
+        ? currentMs >= resetMs
+        : (!Number.isFinite(obsMs) || currentMs - obsMs > MAX_STALE_AGE_MS)
       windows.push({ ...w, stale })
     }
     windows.sort((a, c) => (a.window === '5h' ? -1 : c.window === '5h' ? 1 : a.window.localeCompare(c.window)))
@@ -393,21 +709,25 @@ export function createQuotaTracker(probes: QuotaProbes = {}): QuotaTracker {
 
   const runProbeForSource = (p: SpecialistProfile, force: boolean, parentSignal?: AbortSignal): Promise<void> | undefined => {
     if (disposed || probes.isExternalExecDisabled?.()) return undefined
-    if (p.backend !== 'agy-cli' || !probes.probeAgy) return undefined
+    const isAgy = p.backend === 'agy-cli' && !!probes.probeAgy
+    const isCodexLocal = p.backend === 'codex-cli' && !!probes.probeCodexLocal
+    if (!isAgy && !isCodexLocal) return undefined
     const sKey = sourceKey(p)
     const m = getOrCreateMeta(sKey)
     if (m.inFlight) return m.inFlight
 
     const currentMs = now()
+    const probeTtl = isCodexLocal ? LOCAL_ROLLOUT_TTL_MS : ACTIVE_PROBE_TTL_MS
     if (force) {
       if (m.lastAttemptMs && currentMs - m.lastAttemptMs < MANUAL_DEBOUNCE_MS) return undefined
     } else {
-      if (m.lastSuccessMs && currentMs - m.lastSuccessMs < ACTIVE_PROBE_TTL_MS) return undefined
+      if (m.lastSuccessMs && currentMs - m.lastSuccessMs < probeTtl) return undefined
       if (m.nextRetryMs && currentMs < m.nextRetryMs) return undefined
     }
 
     m.lastAttemptMs = currentMs
     let task!: Promise<void>
+    let finished = false
     task = (async () => {
       const timeout = AbortSignal.timeout(PROBE_TIMEOUT_MS)
       const signal = parentSignal
@@ -415,10 +735,20 @@ export function createQuotaTracker(probes: QuotaProbes = {}): QuotaTracker {
         : AbortSignal.any([abortController.signal, timeout])
       let succeeded = false
       try {
-        const result = await probes.probeAgy?.(p, signal)
-        if (result && result.size > 0) {
-          for (const [group, obs] of result) mergeObservation(`${sKey}::${group}`, obs)
-          succeeded = true
+        if (isAgy) {
+          const result = await probes.probeAgy?.(p, signal)
+          if (!disposed && result && result.size > 0) {
+            for (const [group, obs] of result) mergeObservation(`${p.backend}::${group}`, obs)
+            succeeded = true
+          }
+        } else if (isCodexLocal) {
+          const maybe = probes.probeCodexLocal?.(p, signal)
+          const local = maybe && typeof (maybe as PromiseLike<QuotaObservation | undefined>).then === 'function'
+            ? await maybe : maybe as QuotaObservation | undefined
+          if (!disposed && local && local.windows.length > 0) {
+            mergeObservation(`${p.backend}::codex`, local)
+            succeeded = true
+          }
         }
       } catch (error) {
         probes.log?.(`swarm quota probe (${p.backend}): ${(error as Error).message}`)
@@ -433,10 +763,11 @@ export function createQuotaTracker(probes: QuotaProbes = {}): QuotaTracker {
           m.failures++
           m.nextRetryMs = doneMs + backoff
         }
+        finished = true
         if (m.inFlight === task) m.inFlight = undefined
       }
     })()
-    m.inFlight = task
+    if (!finished) m.inFlight = task
     return task
   }
 
@@ -487,29 +818,31 @@ export function createQuotaTracker(probes: QuotaProbes = {}): QuotaTracker {
       if (profile.backend === 'claude-cli') {
         const obs = parseClaudeRateLimitEvent(event, observedAt)
         if (!obs) return
-        const sKey = sourceKey(profile)
         const target = obs.group === 'claude-opus' ? 'opus' : obs.group === 'claude-sonnet' ? 'sonnet' : 'default'
-        mergeObservation(`${sKey}::${target}`, obs)
+        mergeObservation(`${profile.backend}::${target}`, obs)
       } else if (profile.backend === 'codex-cli') {
         const payload = event.payload as Record<string, unknown> | undefined
         const rl = payload?.rate_limits ?? event.rate_limits ?? event.rateLimits
         if (!rl) return
         const obs = parseCodexLimitObject(rl, observedAt, 'stream-passive')
-        if (obs) mergeObservation(`${sourceKey(profile)}::codex`, obs)
+        if (obs) mergeObservation(`${profile.backend}::codex`, obs)
       }
     },
     observeRollout(profile, observation) {
-      if (!disposed && profile.backend === 'codex-cli') mergeObservation(sourceKey(profile) + '::codex', observation)
+      if (!disposed && profile.backend === 'codex-cli') mergeObservation(`${profile.backend}::codex`, observation)
     },
     observeCompleted(profile) {
       if (disposed) return
+      let changed = false
       for (const k of bucketKeysFor(profile)) {
         const b = buckets.get(k)
         if (b && b.limitReason === 'rate-limit') {
           delete b.limitReason
           delete b.limitedUntil
+          changed = true
         }
       }
+      if (changed) persistCache()
     },
     markLimited(profile, evidence) {
       if (disposed) return
