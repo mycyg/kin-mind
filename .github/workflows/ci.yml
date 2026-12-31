@@ -8,8 +8,9 @@ permissions:
   contents: read
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    runs-on: macos-latest
     env:
+      TZ: Asia/Tokyo
       TIKTOKEN_CACHE_DIR: ${{ github.workspace }}/.dev/tiktoken
     steps:
       - uses: actions/checkout@v4
