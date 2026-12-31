@@ -346,10 +346,13 @@ def test_the_migration_reads_applies_in_batches_once_and_undoes_every_row_byte_f
     assert all(t["chars_after"] < t["chars"] for t in tables.values() if t["would_slim"])
     # The legacy node (no received_at), the blanked copy, the second copy and the gone source's.
     assert tables["mind_graph_nodes"]["originals_kept"] == 1 and tables["mind_appraisals"]["originals_kept"] >= 4
+    marks = {"graph", "appraisals", "plans", "habits", "records"}
+    assert set(dry["table_marks"]) == marks
     assert not any(dry["table_marks"].values())
 
     applied = evidence_refs.run(mind, apply=True)
     assert applied["tables_total"]["slimmed"] == dry["tables_total"]["would_slim"]
+    assert set(applied["table_marks"]) == marks
     assert all(applied["table_marks"].values()) and not full_left(mind)
     stored = json.loads(rows(mind, "mind_appraisals")[max(rows(mind, "mind_appraisals"))])
     assert all(ref.get("erased") for ref in stored["evaluated_sources"][5:]), "a tombstone is left as erasure wrote it"
@@ -361,6 +364,7 @@ def test_the_migration_reads_applies_in_batches_once_and_undoes_every_row_byte_f
     assert undone["tables_total"]["expanded"] == applied["tables_total"]["slimmed"]
     assert undone["tables_total"]["unexpandable"] == 0
     assert every_table(mind) == before, "every table row byte for byte"
+    assert set(undone["table_marks"]) == marks
     assert not any(undone["table_marks"].values())
     with mind.engine.db.connect() as conn:
         assert not conn.execute(f"SELECT COUNT(*) FROM {evidence_refs.TABLE}").fetchone()[0]

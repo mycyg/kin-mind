@@ -1,3 +1,5 @@
+import { KinWordmark } from '../lg/art/index.js'
+import { summarizeProgress } from '../lg/words/tools.js'
 import type { Checkpoint, CheckpointChanges } from '../../steward/checkpoints.js'
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import {
@@ -668,7 +670,7 @@ function LiveBanner({ item, workers, profiles, asksCount, warmth, now, resolve }
             <SpecialistLogo id={w.specialistId} backend={profile?.backend} model={profile?.model} size={17} />
             <b>{expertName(w.specialistId, profiles)}</b>
             <span className="ks-live-phase">{w.phaseLabel}</span>
-            <span className="ks-live-step">{step}</span>
+            <details className="ks-live-step"><summary>{summarizeProgress(step)}</summary>{step}</details>
             {runElapsed && <time className="ks-live-timer">{runElapsed}</time>}
           </span>
         })}
@@ -702,7 +704,9 @@ function LiveBanner({ item, workers, profiles, asksCount, warmth, now, resolve }
     <div className="ks-live-bar-head">
       {item.swarm ? <Orb size={18} warmth={warmth} busy={!waiting} /> : <span className="ks-live-dot" aria-hidden="true" />}
       <strong>{item.swarm ? 'Kin · 总指挥' : '帮手工作中'}</strong>
-      <span className="ks-live-step">{leadStep}</span>
+      {!waiting && item.progress?.startsWith('在用 ')
+        ? <details className="ks-live-step"><summary>{summarizeProgress(item.progress, leadStep)}</summary>{resolve(item.progress)}</details>
+        : <span className="ks-live-step">{leadStep}</span>}
       {totalElapsed && <time className="ks-live-timer">已进行 {totalElapsed}</time>}
     </div>
   </div>
@@ -767,7 +771,7 @@ function Room({ item, config, quotas, warmth, now, positions, session, error }: 
         <h2 title={resolve(item.labelRef ?? item.label)}>{resolve(item.labelRef ?? item.label)}</h2>
         {!concealed && <button className="ks-btn" onClick={() => setPreview('')}>产物 {files.length}</button>}
         <button className="ks-btn" aria-label="任务详情与刷新" onClick={() => setDetails(true)}>
-          {!concealed && !!item.seatStates?.length ? '席位与详情' : '详情'}
+          {!concealed && !!item.seatStates?.length ? '帮手与详情' : '详情'}
         </button>
         {running ? <button className="ks-btn ks-danger" onClick={stop} disabled={stopping === generation}>
           {stopping === generation ? '正在停止…' : '停下'}
@@ -808,7 +812,7 @@ function Room({ item, config, quotas, warmth, now, positions, session, error }: 
       )}
       {!concealed && <>
         <p>{folder === '临时工作区' ? folder : item.folder}</p>
-        {item.swarm ? <p>总指挥 · Kin（主脑统筹）</p> : (item.team || item.crew) && <p>原生团队任务，不能同时启用蜂群。</p>}
+        <p>{item.swarm ? '总指挥 · Kin（主脑统筹）' : item.team || item.crew ? '历史原生团队任务（已停止新建，仅保留记录与收尾）' : '单人后台任务'}</p>
         {item.tainted ? <p>隐私隔离模式</p> : item.swarm && <p>允许参与 · {allowed.map(p => expertName(p.id, allowed)).join('、') || '暂无'}</p>}
         <p>正在执行 · {workers.map(a => a.title + (a.stepText ? ' · ' + resolve(a.stepText) : '')).join('、') || '暂无'}</p>
         <p>已发言 · {item.spokenSpecialists?.map(nameOf).join('、') || '暂无'}</p>
@@ -839,7 +843,7 @@ function Room({ item, config, quotas, warmth, now, positions, session, error }: 
           <Orb size={32} warmth={warmth} />
           <div className="ks-body">
             <header>
-              <strong>Kin</strong>
+              <strong><KinWordmark /></strong>
               {item.swarm && <span className="ks-role-badge">总指挥</span>}
               {item.ended && <time>{clock(item.ended)}</time>}
             </header>
@@ -864,7 +868,7 @@ function Room({ item, config, quotas, warmth, now, positions, session, error }: 
             </div>
             <div className="ks-live-worker-meta">
               <span className="ks-live-phase">{run.phaseLabel}</span>
-              {run.stepText && <span className="ks-live-step">{resolve(run.stepText)}</span>}
+              {run.stepText && <details className="ks-live-step"><summary>{summarizeProgress(resolve(run.stepText))}</summary>{resolve(run.stepText)}</details>}
               {run.waitText && <span className="ks-live-wait">{resolve(run.waitText)}</span>}
               {run.mode && <small>{approvals[run.mode]}</small>}
               {runElapsed && <span className="ks-live-timer">已进行 {runElapsed}</span>}
@@ -942,12 +946,12 @@ function Seat({ item, seat, quota, session, refresh }: {
     try {
       const result = await api<SeatState>('api/kin/work/seat', attempt)
       if (result?.specialistId !== specialistId || result.mode !== mode || !Number.isSafeInteger(result.seatRev)
-        || result.seatRev !== attempt.expectedSeatRev + 1) throw Error('未收到匹配的席位回执，请重试。')
+        || result.seatRev !== attempt.expectedSeatRev + 1) throw Error('未收到匹配的权限变更回执，请重试。')
       update({ receipt: result })
     } catch (error) {
       const conflict = (error as { status?: number }).status === 409
       update({ mode, attempt: conflict ? undefined : attempt,
-        error: conflict ? '席位设置有变，已保留你的选择。请刷新核对后重新确认。' : failure(error) })
+        error: conflict ? '帮手设置有变，已保留你的选择。请刷新核对后重新确认。' : failure(error) })
     } finally { refresh(true) }
   }
   const inlineQuota = quotaInline(quota)
@@ -962,7 +966,7 @@ function Seat({ item, seat, quota, session, refresh }: {
             aria-pressed={mode === tier.value} disabled={draft.pending}
             onClick={() => update({ mode: tier.value })}>{tier.short}</button>)}
         </div>
-        <select className="ks-seat-select-sr" aria-label={nameOf(specialistId) + ' 席位权限'} value={mode} disabled={draft.pending}
+        <select className="ks-seat-select-sr" aria-label={nameOf(specialistId) + ' 帮手权限'} value={mode} disabled={draft.pending}
           onChange={e => update({ mode: e.target.value as ApprovalMode })}>
           {Object.entries(approvals).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
         </select>
@@ -1210,7 +1214,7 @@ function Feed({ id, profiles, messages, positions, resolve, warmth, mentions, op
                           {from === 'kin' ? <Orb size={20} warmth={warmth} />
                             : from === 'owner' ? <span className="ks-avatar ks-owner ks-owner-sm" aria-hidden="true">你</span>
                             : <SpecialistLogo className="ks-avatar" id={who} backend={profile?.backend} model={profile?.model} size={20} />}
-                          <strong>{nameOf(who)}</strong>
+                          <strong>{from === 'kin' ? <KinWordmark /> : nameOf(who)}</strong>
                           {outcome && <span className="ks-blind-outcome">{outcome}</span>}
                           {m.timestamp != null && <time>{clock(m.timestamp)}</time>}
                         </header>
@@ -1251,7 +1255,7 @@ function Feed({ id, profiles, messages, positions, resolve, warmth, mentions, op
                   : from === 'owner' ? <span className="ks-avatar ks-owner" aria-hidden="true">你</span>
                   : <SpecialistLogo className="ks-avatar" id={speaker} backend={profile?.backend} model={profile?.model} size={32} />)}
                 <div className="ks-body" title={`第 ${event.generation} 轮 · #${event.seq}`}>
-                  {!combined && <header><strong>{name}</strong>{from === 'kin' && <span className="ks-role-badge">总指挥</span>}{event.timestamp != null && <time>{clock(event.timestamp)}</time>}</header>}
+                  {!combined && <header><strong>{from === 'kin' ? <KinWordmark /> : name}</strong>{from === 'kin' && <span className="ks-role-badge">总指挥</span>}{event.timestamp != null && <time>{clock(event.timestamp)}</time>}</header>}
                   {event.kind === 'relay' && <>
                     <button className="ks-quote" disabled={!source} onClick={() => source && jump(source.seq)}>
                       {name}{event.target && ' → ' + nameOf(event.target)} · {source ? resolve(source.message) : '原消息不可用'}
@@ -1371,7 +1375,7 @@ function Approval({ item, asks, session, resolve, refresh, openSeats }: {
         <pre>{resolve(current.detail)}</pre>
       </details>}
       {seat && !item.blind && <p>{nameOf(seat.specialistId)} · {approvals[seat.mode]}
-        {current.proposedMode && <button className="ks-btn" onClick={openSeats}>建议改为{approvals[current.proposedMode]} · 查看席位</button>}
+        {current.proposedMode && <button className="ks-btn" onClick={openSeats}>建议改为{approvals[current.proposedMode]} · 查看帮手</button>}
       </p>}
       {draft.error && <p>{current.kind === 'question' ? '答复失败，可重试。' : '确认失败，可重试。'}{draft.error}</p>}
       {current.kind === 'question' ? <>

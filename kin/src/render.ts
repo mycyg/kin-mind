@@ -43,6 +43,7 @@ interface ContextItem {
   evidence?: Facts[]
   /** The sources and records a standing item was set from. */
   source_ids?: string[]
+  rests_on?: string[]
   record_ids?: string[]
 }
 
@@ -91,7 +92,11 @@ function itemsOf(answer: Answer): ContextItem[] {
   const items: ContextItem[] = []
   for (const line of (answer.rendered_text ?? answer.text ?? '').split('\n')) {
     if (!line.startsWith('{')) continue
-    try { items.push(JSON.parse(line)) } catch { /* Core's header and notes are prose */ }
+    try {
+      const item: ContextItem = JSON.parse(line)
+      if (Array.isArray(item.rests_on)) item.source_ids = [...new Set([...(item.source_ids ?? []), ...item.rests_on])]
+      items.push(item)
+    } catch { /* Core's header and notes are prose */ }
   }
   return items
 }

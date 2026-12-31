@@ -97,7 +97,7 @@ def test_correction_replaces_live_premises_and_reaches_next_contact(setup, monke
     queued = jobs.enqueue([correction], "synthetic-v1")
     result = jobs.run_one(provider, job_id=queued["id"])
     assert result["state"] == "complete", result
-    assert not result.get("rejected_sections"), result
+    assert not result["result"].get("rejected_sections"), result
     assert len(requests) == 1
     content = requests[0]["messages"][0]["content"]
     if isinstance(content, list):

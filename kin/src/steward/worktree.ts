@@ -621,7 +621,7 @@ export class WorktreeManager {
       const siblings = rows.filter(r => r.workId === workId && r.role === role)
       requireThat(!rows.some(r => r.runId === runId || r.wtDir === wtDir) && !stat(wtDir) && canonicalPath(wtDir) === wtDir)
       requireThat(role === 'staging' ? !siblings.some(r => r.generation === generation) :
-        siblings.length < this.config.maxWorktreesPerWork && !siblings.some(r => r.generation === generation && r.slotOrder === slotOrder), 'worktree-limit')
+        siblings.length < (this.config.maxWorktreesPerWork ?? 4) && !siblings.some(r => r.generation === generation && r.slotOrder === slotOrder), 'worktree-limit')
       const r: WorktreeRecord = record.parse({ workId, generation, role, runId, slotOrder, wtDir,
         canonicalRepoRoot: root, mainGitDir: gitDir, gitCommonDir: common, branch, baseHeadSha, state: 'creating',
         targetPreBaselines: snapshot(root, names) })

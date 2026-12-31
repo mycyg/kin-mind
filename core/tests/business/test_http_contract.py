@@ -73,7 +73,10 @@ def test_a_console_recall_changes_nothing_it_reads(tmp_path):
                            temperature_shadow=True, event_lifecycle=True)
     before = counts(engine)
     for _ in range(2):  # the owner retries after an error banner
-        client.post("/v1/recall", headers=HEADERS, json={**LAB, "scope": KIN.model_dump()})
+        recall = client.post("/v1/recall", headers=HEADERS, json={**LAB, "scope": KIN.model_dump()})
+        assert recall.status_code == 200, recall.text[:300]
+        assert recall.json()["items"]
     listed = client.get("/v1/memories", headers=HEADERS, params=KIN.model_dump()).json()["items"]
-    client.get(f"/v1/memories/{listed[0]['id']}", headers=HEADERS)
+    record = client.get(f"/v1/memories/{listed[0]['id']}", headers=HEADERS)
+    assert record.status_code == 200, record.text[:300]
     assert counts(engine) == before

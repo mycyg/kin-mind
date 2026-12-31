@@ -8,6 +8,7 @@ import json
 import os
 import signal
 import socket
+import sys
 import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -44,16 +45,24 @@ def test_a_replaced_credential_is_honoured_without_a_restart(tmp_path):
 
 def test_the_model_is_never_downloaded(tmp_path, monkeypatch):
     """With the pinned revision not complete in the cache, loading fails and says so."""
-    pytest.importorskip("sentence_transformers")
-    from huggingface_hub.errors import LocalEntryNotFoundError
+    class LocalEntryNotFoundError(Exception):
+        pass
 
-    def missing(*args, **kwargs):
+    calls = []
+
+    def missing(repo_id, *, revision, local_files_only):
+        calls.append((repo_id, revision, local_files_only, os.environ.get("HF_HUB_OFFLINE")))
         raise LocalEntryNotFoundError("not cached")
 
-    monkeypatch.setattr("huggingface_hub.snapshot_download", missing)
-    client = TestClient(local_embedding.create_app(tmp_path))
+    monkeypatch.setenv("HF_HUB_OFFLINE", "0")
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "sentence_transformers", SimpleNamespace(SentenceTransformer=Model))
+    monkeypatch.setitem(sys.modules, "huggingface_hub", SimpleNamespace(snapshot_download=missing))
+    monkeypatch.setitem(sys.modules, "huggingface_hub.errors", SimpleNamespace(LocalEntryNotFoundError=LocalEntryNotFoundError))
+    client = TestClient(local_embedding.create_app(tmp_path, device="cpu"))
     auth = {"Authorization": "Bearer " + (tmp_path / "embedding-token").read_text()}
     answer = client.post("/v1/embeddings", json={"model": local_embedding.MODEL, "input": "x"}, headers=auth)
+    assert calls == [(local_embedding.MODEL, local_embedding.MODEL_REVISION, True, "1")]
     assert answer.status_code == 503 and "RuntimeError" in answer.json()["detail"]
 
 
@@ -69,7 +78,8 @@ class Transport:
     """The client side of one local embedding call: a refusal first, as after a credential
     change, then an answer without usage, as the local service gives."""
 
-    def __init__(self):
+    def __init__(self, token_file):
+        self.token_file = token_file
         self.calls = []
 
     def __call__(self, *args, **kwargs):
@@ -85,6 +95,7 @@ class Transport:
             def post(self, url, headers=None, **kwargs):
                 transport.calls.append(headers["Authorization"])
                 if len(transport.calls) == 1:
+                    transport.token_file.write_text("rotated-synthetic-token")
                     return httpx.Response(401, json={"detail": "Authentication required"})
                 return httpx.Response(200, json={"data": [{"index": 0, "embedding": [0.5, 0.5]}]})
 
@@ -101,10 +112,10 @@ def test_the_client_reads_the_credential_again_once_and_records_no_unknown_usage
         raise AssertionError("no wake-up for a service that answers")
 
     monkeypatch.setattr(local_embedding, "ensure_started", never)
-    transport = Transport()
+    transport = Transport(engine.db.root / "embedding-token")
     monkeypatch.setattr(providers.httpx, "Client", transport)
     vectors, index = providers.Providers(engine).embed(["hello"])
-    assert vectors == [[0.5, 0.5]] and transport.calls == ["Bearer synthetic-token"] * 2
+    assert vectors == [[0.5, 0.5]] and transport.calls == ["Bearer synthetic-token", "Bearer rotated-synthetic-token"]
     with engine.db.connect() as conn:
         names = [row[0] for row in conn.execute("SELECT name FROM metrics")]
     assert "model_usage_unknown" not in names and "model_ms" in names
@@ -120,7 +131,6 @@ def test_a_service_woken_by_a_process_without_the_package_on_its_path_still_find
     """The memory service under launchd put the source root on its own `sys.path` only: the service it
     woke was started with no `PYTHONPATH`, in the host's directory, and ended at once with `No module
     named 'eventmem'` -- no vector was made from then on (OPS-01). A real start, from such a process."""
-    pytest.importorskip("uvicorn")
     monkeypatch.delenv("PYTHONPATH", raising=False)
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()

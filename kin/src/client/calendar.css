@@ -39,7 +39,7 @@
 .kin-cal-entry > .kin-cal-spark { width: 12px; margin: 5px -3px 0; }
 @media (prefers-reduced-motion: reduce) { .kin-cal-cell > .kin-cal-spark { animation: none; } }
 
-/* The month: a Didot numeral beside its name in script, and a lens of thicker glass on the day you picked. */
+/* The month: a tabular numeral beside its name in script, and a lens of thicker glass on the day you picked. */
 .kin-cal-month { padding: 16px 12px 12px; }
 .kin-cal-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 0 8px 12px; }
 .kin-cal-head > .kin-numeral {

@@ -8,7 +8,7 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { bootDsh, kinDir, repo, signIn, stopDsh } from './env.mjs'
+import { finishChecks, bootDsh, kinDir, repo, signIn, stopDsh } from './env.mjs'
 import { fakeFeishu } from './fake-platforms.mjs'
 
 const root = join(repo, '.dev', 'e2e-memory')
@@ -144,4 +144,5 @@ if (!Object.values(checks).every(Boolean)) {
   const log = existsSync(join(root, 'kin.log')) ? readFileSync(join(root, 'kin.log'), 'utf8') : ''
   console.log('\nKIN log tail:\n' + log.split('\n').slice(-30).join('\n'))
 }
+await finishChecks(import.meta.filename, checks)
 process.exit(Object.values(checks).every(Boolean) ? 0 : 1)

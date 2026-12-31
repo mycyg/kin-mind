@@ -553,6 +553,7 @@ export interface ClaudeWorkspaceFileCacheEntry {
 export interface SyncClaudeWorkspaceResult {
   dir: string
   snapshot: Map<string, string>
+  originalSnapshot: Map<string, string>
   shadowToOrig: Map<string, string>
   origToShadow: Map<string, string>
   syncedFiles: string[]
@@ -592,7 +593,7 @@ function hasClaudeBinaryExtension(name: string): boolean {
   return CLAUDE_BINARY_EXTENSIONS.has(fileExtensionLower(name))
 }
 
-function isClaudeBinaryMaterial(name: string, bytes: Buffer): boolean {
+export function isClaudeBinaryMaterial(name: string, bytes: Buffer): boolean {
   if (hasClaudeBinaryExtension(name)) return true
   return bytes.subarray(0, 8192).includes(0)
 }
@@ -1298,7 +1299,31 @@ function isWorkspaceSecretPath(
   return secretPath(fullPath, []) || inside(real, join(dataCanon, 'swarm-state'))
 }
 
+export function prepareClaudeShadow(dir: string, incoming: string[], resumePaths?: Record<string, string>) {
+  const snapshot = new Map<string, string>()
+  const keep = new Set(incoming.map(fold))
+  if (resumePaths) {
+    // Prune withdrawn inputs, but baseline the seat's own drafts so they aren't published as new edits.
+    const managed = new Set(Object.values(resumePaths).map(fold))
+    for (const name of readdirSync(dir, { recursive: true, encoding: 'utf8' })) {
+      const path = join(dir, name)
+      const stat = lstatSync(path)
+      if (stat.isDirectory()) continue
+      if (!stat.isFile() || stat.nlink !== 1) throw Error('invalid-claude-workspace-dir')
+      if (managed.has(fold(name)) || keep.has(fold(name))) continue
+      const file = readRegularFileSafe(path, dir, CLAUDE_WORKSPACE_MAX_COLLECT_FILE_BYTES)
+      if (file.status !== 'ok') throw Error('invalid-claude-workspace-file')
+      snapshot.set(name, sha256Hex(file.bytes))
+      keep.add(fold(name))
+    }
+  }
+  pruneStaleClaudeFiles(dir, dir, keep, false)
+
+  return snapshot
+}
+
 export async function syncClaudeWorkspaceDir(opts: {
+  resumePaths?: Record<string, string>
   sourceWorkspaceRoot: string
   workId: string
   slotId?: string
@@ -1427,7 +1452,7 @@ export async function syncClaudeWorkspaceDir(opts: {
       }
       let decoded: string
       try {
-        decoded = new TextDecoder('utf8', { fatal: true }).decode(read.bytes)
+        decoded = new TextDecoder('utf8', { fatal: true, ignoreBOM: true }).decode(read.bytes)
       } catch {
         if (!optsFile?.optional) skipped.push(origRelPath)
         return false
@@ -1793,9 +1818,8 @@ export async function syncClaudeWorkspaceDir(opts: {
 
   mkdirSync(rawShadowDir, { recursive: true, mode: 0o700 })
   const dir = canonicalPath(rawShadowDir)
-  pruneStaleClaudeFiles(dir, dir, new Set(pendingWrites.map(w => fold(w.shadowRelPath))), false)
-
-  const snapshot = new Map<string, string>()
+  const originalSnapshot = new Map<string, string>()
+  const snapshot = prepareClaudeShadow(dir, pendingWrites.map(w => w.shadowRelPath), opts.resumePaths)
   const shadowToOrig = new Map<string, string>()
   const origToShadow = new Map<string, string>()
   const syncedFiles: string[] = []
@@ -1812,6 +1836,7 @@ export async function syncClaudeWorkspaceDir(opts: {
     }
     writeAtomic(dir, destPath, outBytes, item.companionDocType ? 0o444 : 0o600)
     snapshot.set(item.shadowRelPath, writtenSha256)
+    originalSnapshot.set(item.shadowRelPath, item.origSha256)
     shadowToOrig.set(item.shadowRelPath, item.origRelPath)
     origToShadow.set(item.origRelPath, item.shadowRelPath)
     syncedFiles.push(item.origRelPath)
@@ -1829,6 +1854,7 @@ export async function syncClaudeWorkspaceDir(opts: {
   return {
     dir,
     snapshot,
+    originalSnapshot,
     shadowToOrig,
     origToShadow,
     syncedFiles,
@@ -1843,43 +1869,49 @@ export function collectClaudeWorkspaceChanges(opts: {
   beforeSnapshot: ReadonlyMap<string, string>
   shadowToOrig: ReadonlyMap<string, string>
   generatedCompanions?: ReadonlySet<string>
-}): { changed: ClaudeWorkspaceChangedFile[]; deleted: Array<{ shadowRelPath: string; origRelPath: string }> } {
-  const root = canonicalPath(opts.shadowDir)
+}) {
   const changed: ClaudeWorkspaceChangedFile[] = []
   const deleted: Array<{ shadowRelPath: string; origRelPath: string }> = []
+  const skipped: Array<{ shadowRelPath: string; origRelPath: string; reason: string }> = []
+  let incomplete = false
   const seen = new Set<string>()
   const ignoredCompanions = opts.generatedCompanions?.size
     ? new Set([...opts.generatedCompanions].map(fold))
     : undefined
+  function skip(shadowRelPath: string, reason: string, subtree = false) {
+    seen.add(fold(shadowRelPath))
+    skipped.push({ shadowRelPath, origRelPath: opts.shadowToOrig.get(shadowRelPath) ?? shadowRelPath, reason })
+    if (subtree) incomplete = true
+  }
 
-  const rootStat = lstatSync(root, { throwIfNoEntry: false })
-  if (rootStat?.isDirectory()) {
+  let root: string | undefined
+  try {
+    if (lstatSync(opts.shadowDir).isDirectory()) root = canonicalPath(opts.shadowDir)
+  } catch { /* Report a missing or inaccessible root below. */ }
+  if (!root) skip('.', 'unreadable', true)
+  else {
     const walk = (dir: string) => {
       let entries
-      try { entries = readdirSync(dir, { withFileTypes: true }) } catch { return }
+      try { entries = readdirSync(dir, { withFileTypes: true }) }
+      catch { return skip(relative(root, dir).split(sep).join('/') || '.', 'unreadable', true) }
       entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
       for (const entry of entries) {
-        if (entry.isSymbolicLink()) continue
         const lower = entry.name.toLowerCase()
-        if (lower === '.git') continue
         const full = join(dir, entry.name)
         const shadowRelPath = relative(root, full).split(sep).join('/')
-        if (lower === '.ds_store' && !opts.beforeSnapshot.has(shadowRelPath)) continue
+        seen.add(fold(shadowRelPath))
+        if (lower === '.git' || (lower === '.ds_store' && !opts.beforeSnapshot.has(shadowRelPath))) continue
         if (entry.isDirectory()) {
           let realDir: string
-          try { realDir = canonicalPath(full) } catch { continue }
-          if (realDir !== full || !inside(realDir, root)) continue
+          try { realDir = canonicalPath(full) } catch { skip(shadowRelPath, 'unreadable', true); continue }
+          if (realDir !== full || !inside(realDir, root)) { skip(shadowRelPath, 'unsafe', true); continue }
           walk(full)
           continue
         }
-        if (!entry.isFile()) continue
-        if (ignoredCompanions?.has(fold(shadowRelPath))) {
-          seen.add(shadowRelPath)
-          continue
-        }
+        if (!entry.isFile()) { skip(shadowRelPath, 'unsafe', entry.isSymbolicLink()); continue }
+        if (ignoredCompanions?.has(fold(shadowRelPath))) continue
         const read = readRegularFileSafe(full, root, CLAUDE_WORKSPACE_MAX_COLLECT_FILE_BYTES)
-        if (read.status !== 'ok') continue
-        seen.add(shadowRelPath)
+        if (read.status !== 'ok') { skip(shadowRelPath, read.status); continue }
         const hash = sha256Hex(read.bytes)
         const priorHash = opts.beforeSnapshot.get(shadowRelPath)
         if (priorHash !== undefined && priorHash === hash) continue
@@ -1889,7 +1921,7 @@ export function collectClaudeWorkspaceChanges(opts: {
         let text: string | undefined
         if (!isBinary) {
           try {
-            text = new TextDecoder('utf8', { fatal: true }).decode(read.bytes)
+            text = new TextDecoder('utf8', { fatal: true, ignoreBOM: true }).decode(read.bytes)
           } catch {
             isBinary = true
           }
@@ -1907,9 +1939,9 @@ export function collectClaudeWorkspaceChanges(opts: {
     walk(root)
   }
 
-  for (const shadowRelPath of opts.beforeSnapshot.keys()) {
+  if (!incomplete) for (const shadowRelPath of opts.beforeSnapshot.keys()) {
     if (ignoredCompanions?.has(fold(shadowRelPath))) continue
-    if (!seen.has(shadowRelPath)) {
+    if (!seen.has(fold(shadowRelPath))) {
       deleted.push({
         shadowRelPath,
         origRelPath: opts.shadowToOrig.get(shadowRelPath) ?? shadowRelPath,
@@ -1917,7 +1949,7 @@ export function collectClaudeWorkspaceChanges(opts: {
     }
   }
 
-  return { changed, deleted }
+  return { changed, deleted, skipped, incomplete }
 }
 
 export async function syncClaudeInputsDir(opts: {

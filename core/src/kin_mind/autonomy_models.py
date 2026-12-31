@@ -113,10 +113,11 @@ def _calendar_zone(zone=None) -> ZoneInfo:
 
 class CalendarChange(Model):
     kind: Literal["daily_plan", "mark", "reminder", "routine", "cycle"]
-    action: Literal["add", "complete", "remove", "log"]
+    action: Literal["add", "complete", "remove", "log", "unlog"]
+    purpose: Literal["period", "other"] | None = None
     id: str | None = Field(default=None, max_length=160, description="complete、log 或 remove 必填：现有日程或周期条目的 id。")
     text: str | None = Field(default=None, max_length=300, description="add 必填：今日打算、标记、提醒、固定日常或周期事项的内容。")
-    day: str | None = Field(default=None, max_length=32, description="daily_plan add 可选日期，或 cycle add/log 实际开始日期 YYYY-MM-DD。")
+    day: str | None = Field(default=None, max_length=32, description="daily_plan add 可选日期，或 cycle add/log/unlog 实际开始日期 YYYY-MM-DD。")
     from_day: str | None = Field(default=None, max_length=32, description="mark add 起始日期 YYYY-MM-DD。")
     to_day: str | None = Field(default=None, max_length=32, description="mark add 结束日期 YYYY-MM-DD，省略则同 from_day。")
     time: str | None = Field(default=None, max_length=16, description="HH:MM；routine add 必填，daily_plan/cycle add 可选。")
@@ -195,20 +196,20 @@ def validate_calendar_change(
     item = change if isinstance(change, CalendarChange) else CalendarChange.model_validate(change)
     if item.action == "complete" and item.kind != "daily_plan":
         raise ValueError("Only daily_plan supports complete")
-    if item.action == "log" and item.kind != "cycle":
-        raise ValueError("Only cycle supports log")
-    if item.action == "log":
+    if item.action in {"log", "unlog"}:
+        if item.kind != "cycle":
+            raise ValueError(f"Only cycle supports {item.action}")
         identifier = (item.id or item.text or "").strip()
         if not identifier:
-            raise ValueError("cycle log requires id or text")
+            raise ValueError(f"cycle {item.action} requires id or text")
         day_raw = item.day if (item.day and item.day.strip()) else item.from_day
         if not day_raw or not day_raw.strip():
-            raise ValueError("cycle log requires day")
+            raise ValueError(f"cycle {item.action} requires day")
         day = _parse_calendar_day(day_raw, "day")
         rec, _ = _resolve_calendar_recipient(item, allowed_recipients) if (item.recipient_person_id or item.target) else (None, None)
         return {
             "kind": "cycle",
-            "action": "log",
+            "action": item.action,
             "id": identifier,
             "day": day,
             **({"recipient_person_id": rec} if rec else {}),
@@ -280,6 +281,7 @@ def validate_calendar_change(
             "kind": "cycle",
             "action": "add",
             "text": text,
+            **({"purpose": item.purpose} if item.purpose else {}),
             **({"day": day} if day else {}),
             **({"prior_days": prior} if prior is not None else {}),
             **({"time": clock_time} if clock_time else {}),

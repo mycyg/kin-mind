@@ -1,3 +1,8 @@
+import { chmodSync, lstatSync, mkdirSync, readdirSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { z } from 'zod'
+import { internalId } from './orchestrator-config.js'
+import { canonicalPath, readState, saveState } from './workspace.js'
 import type { ClaudeLeakCategory } from './claude-neutral.js'
 
 export type ClaudeDomainRisk = 'none' | 'pharma-clinical' | 'regulatory' | 'currency'
@@ -38,7 +43,6 @@ export interface ClaudeCollisionCheckResult {
 }
 
 const MAX_SCOPES = 128
-const MAX_SANITIZED_OUTPUTS_PER_SCOPE = 64
 
 const CODE_OR_CONFIG_EXT_RE =
   /\.(?:ts|tsx|js|jsx|mjs|cjs|mts|cts|py|go|rs|java|kt|swift|c|cc|cpp|h|hpp|cs|rb|php|json|jsonc|yaml|yml|toml|ini|env|css|scss|sass|less|sh|bash|zsh|sql|xml|plist|tf|hcl|proto|graphql|gql)$/i
@@ -249,41 +253,121 @@ export function detectOutputLanguagePolicy(opts: {
   return 'match-original'
 }
 
-interface ScopeLedgerEntry {
-  mappings: ClaudeEntityReplacement[]
-  originalTaskLanguage?: 'zh' | 'en'
-  explicitEnglishOutput: boolean
-  sanitizedOutputs: Map<string, string>
-  restoredFiles: Set<string>
+const entrySchema = z.object({
+  version: z.literal(1),
+  workId: internalId,
+  revision: z.number().int().positive(),
+  mappings: z.array(z.object({
+    original: z.string().min(1), originalEn: z.string().optional(), alias: z.string().min(1),
+    reversible: z.boolean(), category: z.enum(['cn-platform', 'cn-enterprise', 'cn-location', 'ip-or-domain', 'host-path', 'custom-term']),
+    domainRisk: z.enum(['none', 'pharma-clinical', 'regulatory', 'currency']).optional(),
+  })),
+  originalTaskLanguage: z.enum(['en', 'zh']).nullable(),
+  explicitEnglishOutput: z.boolean(),
+  shadowPathMap: z.record(z.string(), z.record(z.string(), z.string())),
+  sourceRevisions: z.record(z.string(), z.number().int()),
+  sanitizedOutputRefs: z.array(internalId),
+  restoredFiles: z.array(z.string()),
+  sessions: z.array(z.object({
+    seat: internalId, nativeId: internalId, generation: z.number().int(), dir: z.string(), directoryId: z.string(), revision: z.number().int().positive(),
+  })),
+})
+type ScopeLedgerEntry = z.infer<typeof entrySchema>
+type Session = Omit<ScopeLedgerEntry['sessions'][number], 'directoryId'>
+
+function directoryId(path: string) {
+  const stat = lstatSync(path, { throwIfNoEntry: false })
+  if (!stat?.isDirectory() || canonicalPath(path) !== path) throw Error('claude-session-unavailable')
+  return stat.dev + ':' + stat.ino
 }
+const outputSchema = z.object({ workId: internalId, runId: internalId, text: z.string() })
 
 export class ClaudeAliasLedgerStore {
   private readonly scopes = new Map<string, ScopeLedgerEntry>()
+  private readonly volatileOutputs = new Map<string, Map<string, string>>()
+  private readonly root?: string
 
-  private touch(scopeId: string): ScopeLedgerEntry {
-    const existing = this.scopes.get(scopeId)
-    if (existing) {
-      this.scopes.delete(scopeId)
-      this.scopes.set(scopeId, existing)
-      return existing
-    }
-    const created: ScopeLedgerEntry = {
-      mappings: [],
-      explicitEnglishOutput: false,
-      sanitizedOutputs: new Map(),
-      restoredFiles: new Set(),
-    }
-    this.scopes.set(scopeId, created)
-    while (this.scopes.size > MAX_SCOPES) {
-      const oldest = this.scopes.keys().next().value
-      if (oldest === undefined) break
-      this.scopes.delete(oldest)
-    }
-    return created
+  constructor(dataDir?: string) {
+    if (dataDir) this.root = join(canonicalPath(dataDir), 'swarm-state')
+  }
+
+  private directory(name: string) {
+    const dir = join(this.root!, name)
+    if (canonicalPath(dir) !== dir) throw Error('invalid-claude-state-dir')
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    if (lstatSync(dir).mode & 0o077) chmodSync(dir, 0o700)
+    return dir
+  }
+
+  private path(id: string) {
+    return join(this.directory('claude-aliases'), internalId.parse(id) + '.json')
+  }
+
+  private cache(entry: ScopeLedgerEntry) {
+    this.scopes.delete(entry.workId)
+    this.scopes.set(entry.workId, entry)
+    if (this.scopes.size > MAX_SCOPES) this.scopes.delete(this.scopes.keys().next().value!)
+    return entry
+  }
+
+  private load(id: string, required = false): ScopeLedgerEntry | undefined {
+    const cached = this.scopes.get(id)
+    if (cached && (!required || !this.root)) return this.cache(cached)
+    let entry: ScopeLedgerEntry | undefined
+    try {
+      if (this.root) entry = readState(this.path(id), entrySchema, undefined)
+    } catch (cause) { throw Error('claude-ledger-unavailable', { cause }) }
+    if (entry && entry.workId === id && (!cached || entry.revision === cached.revision)) return this.cache(entry)
+    if (required || entry) throw Error('claude-ledger-unavailable')
+    return undefined
+  }
+
+  private touch(id: string): ScopeLedgerEntry {
+    return structuredClone(this.load(id) ?? {
+      version: 1, workId: id, revision: 0, mappings: [], originalTaskLanguage: null, explicitEnglishOutput: false,
+      shadowPathMap: {}, sourceRevisions: {}, sanitizedOutputRefs: [], restoredFiles: [], sessions: [],
+    })
+  }
+
+  private save(entry: ScopeLedgerEntry) {
+    entry.revision++
+    if (this.root) saveState(this.path(entry.workId), entrySchema.parse(entry))
+    this.cache(entry)
+  }
+
+  trackSources(workId: string, sources: readonly string[], sourceRevision: number) {
+    if (!sources.length) return
+    const entry = this.touch(workId)
+    for (const id of sources) entry.sourceRevisions[id] = sourceRevision
+    this.save(entry)
+  }
+
+  stage(workId: string, seat: string, paths: ReadonlyMap<string, string>, sources: readonly string[], sourceRevision: number) {
+    const entry = this.touch(workId)
+    entry.shadowPathMap[seat] = Object.fromEntries(paths)
+    for (const id of sources) entry.sourceRevisions[id] = sourceRevision
+    this.save(entry)
+  }
+
+  bindSession(workId: string, session: Omit<Session, 'revision'>) {
+    const entry = structuredClone(this.load(workId, true)!)
+    entry.sessions = entry.sessions.filter(s => s.seat !== session.seat)
+    entry.sessions.push({ ...session, directoryId: directoryId(session.dir), revision: entry.revision + 1 })
+    this.save(entry)
+    return entry.revision
+  }
+
+  requireSession(workId: string, session: Session, erased: (id: string) => boolean) {
+    const entry = this.load(workId, true)!
+    if (!Object.hasOwn(entry.shadowPathMap, session.seat) || entry.revision < session.revision || !entry.sessions.some(s =>
+      s.seat === session.seat && s.generation === session.generation && s.dir === session.dir &&
+      s.nativeId === session.nativeId && s.revision === session.revision && s.directoryId === directoryId(session.dir)) ||
+      Object.keys(entry.sourceRevisions).some(erased)) throw Error('claude-session-unavailable')
+    return { ...entry.shadowPathMap[session.seat] }
   }
 
   getExistingMappings(scopeId: string): ClaudeEntityReplacement[] {
-    const scope = this.scopes.get(scopeId)
+    const scope = this.load(scopeId)
     return scope ? scope.mappings.map(m => ({ ...m })) : []
   }
 
@@ -300,7 +384,7 @@ export class ClaudeAliasLedgerStore {
       }
     }
 
-    const scope = scopeId ? this.scopes.get(scopeId) : undefined
+    const scope = scopeId ? this.load(scopeId) : undefined
     if (scope) {
       for (const m of scope.mappings) add(m.alias)
     }
@@ -315,16 +399,23 @@ export class ClaudeAliasLedgerStore {
     rawText: string,
     candidates: readonly ClaudeEntityReplacement[],
   ): ClaudeCollisionCheckResult {
-    const scope = scopeId ? this.scopes.get(scopeId) : undefined
+    const scope = scopeId ? this.load(scopeId) : undefined
     const existing = scope?.mappings ?? []
     const conflicts: ClaudeAliasCollision[] = []
     const seenInBatch = new Map<string, string>()
+    const byOriginal = new Map(existing.filter(m => m.reversible).map(m => [normalizeKey(m.original), normalizeKey(m.alias)]))
 
     for (const candidate of candidates) {
       if (!candidate.reversible) continue
       const origKey = normalizeKey(candidate.original)
       const aliasKey = normalizeKey(candidate.alias)
       if (!origKey || !aliasKey || origKey === aliasKey) continue
+
+      if (byOriginal.has(origKey) && byOriginal.get(origKey) !== aliasKey) {
+        conflicts.push({ candidate, reason: 'scope-conflict', conflictingOriginal: candidate.original })
+        continue
+      }
+      byOriginal.set(origKey, aliasKey)
 
       // Reaffirming the exact same (original, alias) mapping already stored in this scope is valid reuse.
       const exactReuse = existing.some(
@@ -384,7 +475,7 @@ export class ClaudeAliasLedgerStore {
 
     if (entry.rawText && entry.rawText.trim()) {
       const lang = detectTaskLanguage(entry.rawText, entry.replacements)
-      if (scope.originalTaskLanguage === undefined) {
+      if (scope.originalTaskLanguage === null) {
         scope.originalTaskLanguage = lang
       } else if (scope.originalTaskLanguage === 'en' && lang === 'zh') {
         scope.originalTaskLanguage = 'zh'
@@ -426,16 +517,17 @@ export class ClaudeAliasLedgerStore {
         })
       }
     }
+    this.save(scope)
   }
 
   hasReversibleMappings(scopeId: string): boolean {
-    const scope = this.scopes.get(scopeId)
+    const scope = this.load(scopeId)
     if (!scope) return false
     return scope.mappings.some(m => m.reversible && m.alias.trim().length >= 2)
   }
 
   hasPharmaOrRegulatoryRisk(scopeId: string): boolean {
-    const scope = this.scopes.get(scopeId)
+    const scope = this.load(scopeId)
     if (!scope) return false
     return scope.mappings.some(
       m => m.domainRisk === 'pharma-clinical' || m.domainRisk === 'regulatory',
@@ -443,7 +535,7 @@ export class ClaudeAliasLedgerStore {
   }
 
   getRestoreContext(scopeId: string): ClaudeScopeRestoreContext {
-    const scope = this.scopes.get(scopeId)
+    const scope = this.load(scopeId)
     const replacements = scope
       ? scope.mappings
           .filter(m => m.reversible && m.alias.trim().length >= 2)
@@ -460,17 +552,28 @@ export class ClaudeAliasLedgerStore {
   recordSanitizedOutput(scopeId: string, runId: string, rawText: string): void {
     if (!scopeId || !runId) return
     const scope = this.touch(scopeId)
-    if (scope.sanitizedOutputs.has(runId)) scope.sanitizedOutputs.delete(runId)
-    scope.sanitizedOutputs.set(runId, rawText)
-    while (scope.sanitizedOutputs.size > MAX_SANITIZED_OUTPUTS_PER_SCOPE) {
-      const oldest = scope.sanitizedOutputs.keys().next().value
-      if (oldest === undefined) break
-      scope.sanitizedOutputs.delete(oldest)
+    if (this.root) {
+      this.directory('claude-sanitized')
+      const dir = this.directory(join('claude-sanitized', internalId.parse(scopeId)))
+      saveState(join(dir, internalId.parse(runId) + '.json'), { workId: scopeId, runId, text: rawText })
+    } else {
+      const outputs = this.volatileOutputs.get(scopeId) ?? new Map()
+      outputs.set(runId, rawText)
+      this.volatileOutputs.set(scopeId, outputs)
     }
+    if (!scope.sanitizedOutputRefs.includes(runId)) scope.sanitizedOutputRefs.push(runId)
+    this.save(scope)
   }
 
-  getSanitizedOutput(scopeId: string, runId: string): string | undefined {
-    return this.scopes.get(scopeId)?.sanitizedOutputs.get(runId)
+  getSanitizedOutput(scopeId: string, runId: string, erased?: (id: string) => boolean): string | undefined {
+    try {
+      const entry = this.load(scopeId, true)!
+      if (!entry.sanitizedOutputRefs.includes(runId) || (erased && Object.keys(entry.sourceRevisions).some(erased))) return
+      if (!this.root) return this.volatileOutputs.get(scopeId)?.get(runId)
+      const path = join(this.directory(join('claude-sanitized', scopeId)), internalId.parse(runId) + '.json')
+      const result = readState(path, outputSchema, undefined)
+      if (result?.workId === scopeId && result.runId === runId) return result.text
+    } catch { return undefined }
   }
 
   recordRestoredFiles(scopeId: string, relPaths: readonly string[]): void {
@@ -478,21 +581,50 @@ export class ClaudeAliasLedgerStore {
     const scope = this.touch(scopeId)
     for (const rel of relPaths) {
       const clean = rel.trim()
-      if (clean) scope.restoredFiles.add(clean)
+      if (clean && !scope.restoredFiles.includes(clean)) scope.restoredFiles.push(clean)
     }
+    this.save(scope)
   }
 
   getRestoredFiles(scopeId: string): string[] {
-    const scope = this.scopes.get(scopeId)
+    const scope = this.load(scopeId)
     return scope ? [...scope.restoredFiles] : []
+  }
+
+  purgeBySources(erased: (id: string) => boolean) {
+    const retained = new Set<string>()
+    const ids = new Set(this.scopes.keys())
+    if (this.root) {
+      for (const file of readdirSync(this.directory('claude-aliases'))) {
+        if (file.endsWith('.json') && internalId.safeParse(file.slice(0, -5)).success) ids.add(file.slice(0, -5))
+      }
+      for (const id of readdirSync(this.directory('claude-sanitized'))) if (internalId.safeParse(id).success) ids.add(id)
+    }
+    for (const id of ids) {
+      let sources: string[] = []
+      try { sources = Object.keys(this.load(id, true)!.sourceRevisions) }
+      catch { /* Missing or corrupt provenance cannot authorize retention. */ }
+      if (sources.length && !erased(id) && !sources.some(erased)) retained.add(id)
+      else this.clearScope(id)
+    }
+    return retained
   }
 
   clearScope(scopeId: string): void {
     this.scopes.delete(scopeId)
+    this.volatileOutputs.delete(scopeId)
+    if (this.root) {
+      rmSync(this.path(scopeId), { force: true })
+      rmSync(join(this.directory('claude-sanitized'), internalId.parse(scopeId)), { recursive: true, force: true })
+    }
   }
 
   clearAll(): void {
     this.scopes.clear()
+    this.volatileOutputs.clear()
+    if (this.root) for (const name of ['claude-aliases', 'claude-sanitized']) {
+      rmSync(this.directory(name), { recursive: true, force: true })
+    }
   }
 }
 

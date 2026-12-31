@@ -15,8 +15,9 @@ import pytest
 
 from eventmem.core.db import Conflict, digest, dumps
 from eventmem.core.models import SourceInput
-from kin_mind import desire_archive, manifest
-from kin_mind.appraisal import Appraisals, appraisal_context
+from test_derived_erasure import answered, paid
+from kin_mind import desire_archive
+from kin_mind.appraisal import Appraisal, Appraisals, Wish, appraisal_context
 from kin_mind.exploration import Explorations
 from kin_mind.host import dispatch
 from kin_mind.memory import MemoryContinuity
@@ -261,7 +262,21 @@ def test_what_a_bootstrap_made_still_blocks_when_finished_and_not_when_let_go(se
     with mind.engine.db.connect() as conn:
         made = desire_archive.contents(conn, mind.scope.key())
     assert "Share finding finished-one" in made and "Share finding unfinished-one" not in made
-    assert unfinished in rows(mind)
+    assert {finished, unfinished} <= set(rows(mind))
+
+    class Bootstrap:
+        def appraise(self, context):
+            paid(self)
+            wishes = [Wish(content="Share finding " + key, topic="finding", kind="contact", strength=50,
+                           ttl_hours=24, completion="Delivered") for key in ("finished-one", "unfinished-one")]
+            return answered(Appraisal(reason="Review earlier findings", wishes=wishes))
+
+    jobs = Appraisals(mind)
+    job = jobs.enqueue([source("bootstrap-review")], "synthetic-v1", stimulus="bootstrap")
+    result = jobs.run_one(Bootstrap(), job_id=job["id"])
+    assert result["state"] == "complete" and not result["result"].get("rejected_sections"), result
+    [wish] = state_of(mind)["desires"].values()
+    assert wish["content"] == "Share finding unfinished-one" and wish["id"] != unfinished
 
 
 def test_a_let_go_wish_is_refused_an_update_under_its_own_code_and_its_identity_stays_taken(setup):
@@ -284,15 +299,22 @@ def test_the_plan_sync_does_not_make_a_let_go_wish_again_from_the_same_decision(
     from test_autonomous_plans import create, decide
     mind, plans, source, clock, initial = env
     allow(mind)
-    decide(env, create(env, actor="contact", key="reach-out"))
+    plan = decide(env, create(env, actor="contact", key="reach-out"), next_review_at=(clock[0] + 12 * DAY).isoformat())
     created = plans.sync_wishes()
     assert len(created) == 1
     with mind.engine.db.connect(write=True) as conn:
-        conn.execute("UPDATE mind_plans SET status='completed' WHERE scope=?", (mind.scope.key(),))
+        conn.execute("UPDATE mind_plans SET status='paused' WHERE id=?", (plan["id"],))
     clock[0] += 10 * DAY
     assert desire_archive.archive(mind, apply=True)["let_go"] == created
+    with mind.engine.db.connect(write=True) as conn:
+        conn.execute("UPDATE mind_plans SET status='active' WHERE id=?", (plan["id"],))
+        current = plans.get(conn, plan["id"])
+        assert plans.waiting_reason(conn, current, current["steps"][0]) is None
     revision = mind.read()["revision"]
     assert plans.sync_wishes() == [] and mind.read()["revision"] == revision
+    decide(env, current)
+    [new] = plans.sync_wishes()
+    assert new not in created and new in state_of(mind)["desires"]
 
 
 
@@ -335,13 +357,25 @@ def test_the_projection_shows_the_newest_finished_wishes_and_still_counts_every_
 def test_the_manifest_counts_what_moved_so_an_assessment_across_a_move_commits(setup):
     mind, source, clock = setup
     allow(mind, desire_retention_keep=3)
-    series(mind, source, clock, 8, finish=1)
-    view = mind.read()
-    shown = appraisal_context({"state": view})["state"]
-    assert desire_archive.archive(mind, apply=True)["moved"]
-    classes, _values = manifest._mind_state(view, shown)
-    name, seen, current = next(row for row in manifest._written(classes, state_of(mind)) if row[0] == "desires")
-    assert seen["#total"] == current["#total"]
+    made = series(mind, source, clock, 8, finish=1)
+    shown, moved = [], []
+
+    class Reviewing:
+        def appraise(self, context):
+            shown.extend(context["state"]["desires"])
+            moved.extend(desire_archive.archive(mind, apply=True)["moved"])
+            paid(self)
+            return answered(Appraisal(reason="Reviewed earlier wishes", values={"curiosity": 64}))
+
+    jobs = Appraisals(mind)
+    job = jobs.enqueue([source("review-wishes")], "synthetic-v1")
+    result = jobs.run_one(Reviewing(), job_id=job["id"])
+    assert set(moved) == set(made[:5]) and set(moved) & {d["id"] for d in shown}
+    assert result["state"] == "complete" and not result["result"].get("rejected_sections"), result
+    assert mind.read()["dimensions"]["curiosity"]["value"] == 64
+    assert set(rows(mind)) == set(moved)
+    assert set(state_of(mind)["desires"]) == set(made[5:])
+    assert appraisal_context({"state": mind.read()})["state"]["desire_window"]["total"] == len(made)
 
 
 # --- it runs by itself ---------------------------------------------------------------------------

@@ -27,15 +27,24 @@ export async function apply(ctx: Context) {
   let lastSyncedAt = 0
   let refreshGen = 0
   let inflight: Promise<void> | undefined
+  // Registration enumerates all tools. Scope the catalog by bridge identity, also checking cached definitions at execution.
+  function owner(agent: unknown) {
+    const id = (agent as { session?: { id?: string } } | undefined)?.session?.id
+    return !!id && ctx.kin.ownerPrivate?.(id) === true
+  }
+  function visible(id: string, revision: number, agent: unknown) {
+    return bridges.isCurrent(id, revision) &&
+      (agent === undefined || published.get(id)?.bridge.scope !== 'owner-private' || owner(agent))
+  }
   const disposeInclude = ctx.tools.include({
-    get(name) {
+    get(name, agent) {
       const entry = catalog.get(name)
-      if (entry && bridges.isCurrent(entry.id, entry.revision)) return entry.definition
+      if (entry && visible(entry.id, entry.revision, agent)) return entry.definition
     },
-    getAll() {
+    getAll(agent) {
       const tools: ToolDefinition[] = []
       for (const { id, revision, definition } of catalog.values())
-        if (bridges.isCurrent(id, revision)) tools.push(definition)
+        if (visible(id, revision, agent)) tools.push(definition)
       return tools
     },
   })
@@ -84,6 +93,13 @@ export async function apply(ctx: Context) {
             return minifyMcpJsonResult(result)
           },
         }))
+      if (definition !== existing?.definition && published.get(id)?.bridge.scope === 'owner-private') {
+        const execute = definition.execute
+        definition.execute = (args, execution) => {
+          if (!owner(execution.agent)) throw new Error('此工具仅限主人私聊使用')
+          return execute(args, execution)
+        }
+      }
       next.set(name, { id, revision, rawName: tool.name, definition })
     }
     catalog = next

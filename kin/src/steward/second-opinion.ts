@@ -447,9 +447,9 @@ export function secondOpinion(host: Host, orch: Orchestrator) {
     }
     return promise
   }
-  async function invalidate(ids: readonly string[]) {
+  async function invalidate(ids: readonly string[], sessions?: readonly string[]) {
     const erased = new Set(ids)
-    const affected = [...records.values()].filter(r => r.sources.some(key => erased.has(key)) ||
+    const affected = [...records.values()].filter(r => sessions?.includes(r.selection.sessionId) || r.sources.some(key => erased.has(key)) ||
       r.inputs.some(key => erased.has(key)) || erased.has(r.selection.messageId))
     const results = await Promise.allSettled(affected.map(async r => {
       withdraw(r)
@@ -460,8 +460,10 @@ export function secondOpinion(host: Host, orch: Orchestrator) {
     if (failures.length) throw new AggregateError(failures, '复核结果清理失败')
   }
   const off = host.onForgot(invalidate)
+  const offDeleted = host.onSessionDeleted?.(ids => invalidate([], ids))
   ctx.effect(() => () => {
     off()
+    offDeleted?.()
     for (const controller of jobs.values()) controller.abort(Error('work-stopped'))
     for (const notify of wake.values()) notify()
   }, 'kin second opinions')

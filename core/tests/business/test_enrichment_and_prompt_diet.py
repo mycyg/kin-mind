@@ -399,9 +399,12 @@ def test_appraisal_user_blocks_peel_plans_host_gate_and_expression_intent():
 
 
 def test_idle_review_pacing_quiet_hours_play_cooldown_and_coalescing(tmp_path):
-    from kin_mind import actions, play
+    from kin_mind import play, recipient
+    from kin_mind.actions import ActionEvents
+    from kin_mind.appraisal import Appraisals
 
     engine, mind, memory, now = _setup(tmp_path)
+    now[0] = datetime(2026, 10, 31, 14, 0, tzinfo=timezone.utc)
     # Seed explicit owner source and configure quiet hours (02:00-08:00 Asia/Singapore) + open autonomy.
     s_pol = engine.receive(SourceInput(namespace="chat", key="pol1", scope=SCOPE, text="be autonomous, quiet after 2am", authority="explicit", occurred_at=mind.clock()))["id"]
     mind.configure_behavior({
@@ -414,16 +417,19 @@ def test_idle_review_pacing_quiet_hours_play_cooldown_and_coalescing(tmp_path):
         "expected_revision": mind.read()["revision"],
     })
 
+    act = ActionEvents(mind)
+    act.configure({"command_id": "wake-policy", "agent_version": "v1", "expected_revision": mind.read()["revision"],
+                   "evidence_ids": [s_pol], "reason": "Allow idle reviews"})
+
     # Daytime: 2026-11-01 14:00 Asia/Singapore = 2026-11-01T06:00:00+00:00
     now[0] = datetime(2026, 11, 1, 6, 0, tzinfo=timezone.utc)
-    memory.configure({"idle_min_minutes": 45, "idle_max_minutes": 240, "idle_quiet_minutes": 180})
-
-    from kin_mind import recipient as _recipient
+    play.configure(mind, {"boredom_threshold": 0})
+    memory.configure({"idle": True, "operational_lanes": True, "idle_min_minutes": 45, "idle_max_minutes": 240, "idle_quiet_minutes": 180})
 
     def _commit(event_id, mins):
         with engine.db.connect(write=True) as conn:
             memory.commit_action(conn, [], event_id, mins, {"provider": "test"}, idle_review=True)
-            row = _recipient.cursor(conn, SCOPE.key(), "mind_action_schedule")
+            row = recipient.cursor(conn, SCOPE.key(), "mind_action_schedule")
             data = json.loads(row["data"]) if isinstance(row["data"], str) else row["data"]
             return data["minutes"]
 
@@ -439,18 +445,18 @@ def test_idle_review_pacing_quiet_hours_play_cooldown_and_coalescing(tmp_path):
     # Boredom wake skips during quiet hours and skips right after a recent review in daytime.
     s_day = engine.receive(SourceInput(namespace="chat", key="p1", scope=SCOPE, text="chat earlier", authority="explicit", occurred_at="2026-10-31T14:00:00+00:00"))["id"]
     with engine.db.connect(write=True) as conn:
-        _recipient.save_cursor(
+        recipient.save_cursor(
             conn, SCOPE.key(), "mind_action_schedule",
             next_at="2026-11-01T08:00:00+00:00",
-            data={"last_success": "2026-11-01T05:55:00+00:00", "minutes": 120},
+            data={"last_success": "2026-10-31T14:00:00+00:00", "minutes": 120},
         )
-    from kin_mind.actions import ActionEvents
-    from kin_mind.appraisal import Appraisals
-    act = ActionEvents(mind)
-
-    # Quiet hours -> no boredom wake.
+    now[0] = datetime(2026, 10, 31, 15, 0, tzinfo=timezone.utc)
+    assert play.wake(mind, act, memory)
+    # Quiet hours, long after the previous review.
     now[0] = datetime(2026, 10, 31, 20, 0, tzinfo=timezone.utc)
     assert play.wake(mind, act, memory) is None
+    now[0] = datetime(2026, 11, 1, 5, 55, tzinfo=timezone.utc)
+    _commit("daytime-review", 120)
     # Daytime but only 5 min after last_success (< min(45, 30) cooldown) -> no boredom wake.
     now[0] = datetime(2026, 11, 1, 6, 0, tzinfo=timezone.utc)
     assert play.wake(mind, act, memory) is None

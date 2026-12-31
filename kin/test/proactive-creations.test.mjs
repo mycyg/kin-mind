@@ -15,6 +15,7 @@ const buildDir = mkdtempSync(join(kinRoot, '.test-proactive-creations-'))
 const outDir = join(buildDir, 'dist')
 
 let decide
+let DEFAULT_RULES
 let Reaching
 let Deliveries
 let serveMedia
@@ -25,6 +26,7 @@ before(async () => {
   await build({
     entryPoints: [
       join(kinRoot, 'src/contact/draft.ts'),
+      join(kinRoot, 'src/contact/rules.ts'),
       join(kinRoot, 'src/contact/proactive.ts'),
       join(kinRoot, 'src/contact/deliveries.ts'),
       join(kinRoot, 'src/contact/index.ts'),
@@ -37,6 +39,7 @@ before(async () => {
     bundle: true,
     packages: 'external',
   })
+  ;({ DEFAULT_RULES } = await import(pathToFileURL(join(outDir, 'contact/rules.js')).href))
   ;({ decide } = await import(pathToFileURL(join(outDir, 'contact/draft.js')).href))
   ;({ Reaching } = await import(pathToFileURL(join(outDir, 'contact/proactive.js')).href))
   ;({ Deliveries } = await import(pathToFileURL(join(outDir, 'contact/deliveries.js')).href))
@@ -217,7 +220,7 @@ describe('Proactive creation sharing and play self-revisit', () => {
       ],
       groups: [],
     }
-    const rules = { enabled: true, maxPerDay: 5, minGapMinutes: 0, quietStart: '23:59', quietEnd: '00:00', timezone: 'UTC' }
+    const rules = { ...DEFAULT_RULES, enabled: true, maxPerDay: 5, minGapMinutes: 0, quietStart: 0, quietEnd: 0, timeZone: 'UTC' }
     const activities = {
       'person:person_a': { via: 'app', heard: '2026-01-01T00:00:00.000Z' },
       'person:friend_1': { via: 'wechat:friend_1', heard: '2026-01-01T00:00:00.000Z' },

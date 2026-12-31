@@ -88,10 +88,20 @@ def test_processes_publish_one_base_and_replay_wal(tmp_path, monkeypatch):
     keys = derive_keys(KEY, salt)
     wal = Path(str(source) + "-wal")
     txns = []
-    for n in (2, 3):
-        txns.append(({n: pages[n]}, len(pages)))
+    expected = ROWS.copy()
+    for n in (1, 200):
+        expected[n] = (n, ROWS[n][1].replace("x", "y"))
+        with closing(sqlite3.connect(plain)) as db, db:
+            db.execute("UPDATE entries SET note=? WHERE id=?", (expected[n][1], n))
+        updated = _pages(plain)
+        changed = {i: page for i, page in updated.items() if page != pages[i]}
+        assert any(i > 1 for i in changed)
+        txns.append((changed, len(pages)))
+        pages = updated
         wal.write_bytes(build_encrypted_wal(txns, *keys, salt=salt))
-        assert store.sync_db(source, "data.db", KEY).wal_frames_applied == len(txns)
+        assert store.sync_db(source, "data.db", KEY).wal_frames_applied == len(set().union(*(t[0] for t in txns)))
+        _check(dest, expected)
+        _check(Path(str(dest) + ".base"), ROWS)
     assert source not in copied
     assert json.loads((root / "data.db.meta.json").read_text())["source"]["salt"] == salt.hex()
     wal.write_bytes(
@@ -99,7 +109,7 @@ def test_processes_publish_one_base_and_replay_wal(tmp_path, monkeypatch):
     )
     with pytest.raises(ValueError, match="Missing pages"):
         store.sync_db(source, "data.db", KEY)
-    _check(dest, ROWS)
+    _check(dest, expected)
 
 
 def test_checkpoint_during_wal_copy_and_static_shadow(tmp_path, monkeypatch):
@@ -598,7 +608,7 @@ def test_lance_repair_only_missing_or_outdated_and_prune_versions(tmp_path, monk
     ids = _seed_events(store, 3)
     index = WeChatVectorIndex(tmp_path)
     index.config = Mock()
-    embed = Mock(side_effect=lambda texts, _kind: [[1.0, 0.0] for _ in texts])
+    embed = Mock(side_effect=lambda texts, _kind: [[0., 1.] if "revised" in text else [1., 0.] for text in texts])
     monkeypatch.setattr(index, "_embed", embed)
     index.upsert(search_events(store, limit=2))
     update_event_manual(store, ids["议题3"], {"summary": "revised"})
@@ -608,6 +618,7 @@ def test_lance_repair_only_missing_or_outdated_and_prune_versions(tmp_path, monk
     assert repair_indexes(tmp_path, write=True, vector_index=index)["wx_events_vectors"] == 2
     assert len(embed.call_args.args[0]) == 2
     assert repair_indexes(tmp_path, vector_index=index) == {}
+    assert index.search("revised", 1) == [(ids["议题3"], 2)]
     index.purge([ids["议题1"]])
     assert ids["议题1"] not in index.revisions()
     table = index._connect().open_table("events")
@@ -885,7 +896,7 @@ def test_formal_index_repair_previews_and_rebuilds_lance_revisions(tmp_path, mon
                                              "local_embedding": True, "dimensions": 2}})
     store = _memory(tmp_path)
     events_by_title = _seed_events(store, 3)
-    embed = Mock(side_effect=lambda texts, _kind: [[1., 0.] for _ in texts])
+    embed = Mock(side_effect=lambda texts, _kind: [[0., 1.] if "changed" in text else [1., 0.] for text in texts])
     monkeypatch.setattr(WeChatVectorIndex, "_embed", embed)
     index = WeChatVectorIndex(tmp_path, engine)
 
@@ -903,6 +914,7 @@ def test_formal_index_repair_previews_and_rebuilds_lance_revisions(tmp_path, mon
     assert indexes(True)["done"]["wx_events_vectors"] == 2
     assert len(embed.call_args.args[0]) == 2
     assert index.revisions() == {e["event_id"]: e["revision"] for e in search_events(store)}
+    assert index.search("changed", 1) == [(events_by_title["议题3"], 2)]
     assert "wx_events_vectors" not in indexes()["plan"]
 
 

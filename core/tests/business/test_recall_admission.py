@@ -106,10 +106,9 @@ def recall_ids(packed, records):
 
 def observations(mind):
     with mind.engine.db.connect() as conn:
-        try:
-            return [json.loads(r[0]) for r in conn.execute("SELECT data FROM mind_recall_observations ORDER BY at")]
-        except Exception:  # noqa: BLE001 - no table yet: nothing was ever observed
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mind_recall_observations'").fetchone():
             return []
+        return [json.loads(r[0]) for r in conn.execute("SELECT data FROM mind_recall_observations ORDER BY at")]
 
 
 def admission(memory, mode, **more):
@@ -574,8 +573,12 @@ def test_light_mode_uses_vector_index_for_semantic_recall(tmp_path, monkeypatch)
     (engine.db.root / "embedding-token").write_text("synthetic-token")
     idx_id = vectors.VectorIndex.register(engine, local_embedding.MODEL, 4, f"qwen3-{local_embedding.REVISION_MARK}-test")
     idx = vectors.VectorIndex(engine, idx_id)
-    idx.upsert([{"id": sea_rid, "scope": SCOPE.key(), "revision": 1, "vector": [1.0, 0.0, 0.0, 0.0]}])
+    rows = [{"id": f"noise-{i}", "scope": SCOPE.key(), "revision": 1, "vector": [1.0, i / 32, 0.0, 0.0]}
+            for i in range(1, 256)]
+    idx.upsert([*rows, {"id": sea_rid, "scope": SCOPE.key(), "revision": 1, "vector": [1.0, 0.0, 0.0, 0.0]}])
     idx.build()
+    assert {"vector", "scope"} <= {index.columns[0] for index in idx.table().list_indices()}
+    assert idx.search([1.0, 0.0, 0.0, 0.0], scopes=[SCOPE.key()])[0]["id"] == sea_rid
 
     query_embeds = 0
 

@@ -306,9 +306,10 @@ async function tree(t, synthetic, config = {}, deps = {}) {
 
 test('one slot: a detached child question reaches the root while it waits for the tree', { timeout: 2000 }, async t => {
   const waiting = Promise.withResolvers(), exit = Promise.withResolvers()
+  let receivedAnswer
   const f = await tree(t, async req => {
     const run = f.api.liveRuns.find('work', 1, req.runId)
-    assert.deepEqual(await ask(run, 'from child'), { answer: 'yes' })
+    receivedAnswer = await ask(run, 'from child')
     return finish('child done')
   })
   f.ctx.subagents.waitForTreeWork = async () => { waiting.resolve(); await exit.promise; return false }
@@ -323,7 +324,10 @@ test('one slot: a detached child question reaches the root while it waits for th
   assert.equal(waits[0].requestId, 'from child')
   f.lead.emit('user/message', msg)
   run.answer(waits[0].waitId, 'yes', 'kin')
-  await run.completion
+  const result = await run.completion
+  assert.equal(result.health, 'completed')
+  assert.equal(result.response, 'child done')
+  assert.deepEqual(receivedAnswer, { answer: 'yes' })
   await tick()
   assert.equal(f.sent.length, 1)
   f.lead.emit('user/message', f.sent.shift())
@@ -401,7 +405,7 @@ test('DSH registers only local collaboration tools and disabling MCP resolves pa
       return { result: asked.then(text => ({ stopReason: 'completed', output: [{ type: 'text', text }] })),
         dispose: () => scope.dispose() }
     } } })
-  const parked = await tool('work_call_specialist', { specialistId: 'task', prompt: 'test' }).run()
+  const parked = await tool('work_call_specialist', { specialistId: 'task', prompt: 'test', ephemeral: true }).run()
   assert.deepEqual(names, ['ask_kin', 'peer_ask', 'read_output', 'report_step', 'work_search_files'])
   assert.equal(parked.kind, 'parked')
   const run = api.liveRuns.find('work', 1, parked.runId)
@@ -415,7 +419,9 @@ test('DSH registers only local collaboration tools and disabling MCP resolves pa
 test('work_each holds exclusivity during a private model review and exposes the full answer only after reveal', async t => {
   const { host, api, b, tool, agent } = runtime(t)
   const all = agent.ctx.tools.getAll(agent).map(t => t.name).filter(name => name.startsWith('work_'))
-  assert.equal(new Set(all).size, 18)
+  assert.equal(new Set(all.filter(name => name !== 'work_weave')).size, 20)
+  for (const name of ['work_call_specialists', 'work_await_any']) assert.equal(all.filter(n => n === name).length, 1)
+  assert.equal(all.filter(name => name === 'work_weave').length, 1)
   const release = Promise.withResolvers(), received = Promise.withResolvers()
   host.model.stream = async function* (options) {
     received.resolve(options)
@@ -438,6 +444,7 @@ test('work_each holds exclusivity during a private model review and exposes the 
   const { seats } = await finished
   assert.equal(api.exclusive(b), false)
   assert.equal(seats[0].summary, 'review')
+  assert.equal(seats[0].seatSeq, b.room.watch()[0].seq)
   assert.equal((await tool('work_read_run', { runId: seats[0].runId, offset: 0 }).run()).text, 'review')
   assert.equal(b.room.watch().length, 1)
 })

@@ -26,9 +26,12 @@ from kin_mind import evidence_refs
 from kin_mind.appraisal import APPRAISAL_MODEL, SYSTEM, DeepSeek, SharingReview, appraisal_context
 from kin_mind.exploration_decisions import SharingDecision
 from kin_mind.memory import MemoryContinuity
-from kin_mind.model_view import DROPPED, SOURCE_FACTS, for_model, index_only, is_source, leaks
+from kin_mind.model_view import SOURCE_FACTS, for_model, index_only, is_source, leaks
 
 pytest_plugins = ("test_kin_mind", "test_autonomous_plans")
+
+FORBIDDEN_REF_KEYS = {"metadata", "authority", "session", "received_at", "hash"}
+TRACE_KEYS = {"source_id", "record_id", "revision", "namespace", "source_key", "occurred_at"}
 
 SID = "src_" + "a" * 32
 RID = "mem_" + "b" * 32
@@ -59,7 +62,7 @@ def config_for(mind):
 
 def traced(ref):
     """A reference shown as its trace: its ids and versions, nothing it drops."""
-    return {"source_id", "record_id", "revision"} <= set(ref) and not set(ref) & set(DROPPED)
+    return {"source_id", "record_id", "revision"} <= set(ref) and not set(ref) & FORBIDDEN_REF_KEYS
 
 
 def clean(value):
@@ -73,7 +76,7 @@ def test_a_reference_is_shown_as_its_trace_full_or_slim_alike():
     full = full_ref(exploration_id="explore_x")
     slim = evidence_refs.trace(full)
     assert for_model(full) == for_model(slim) == slim
-    assert set(slim) == set(full) - set(DROPPED) and "exploration_id" in slim, "a field beside the trace stays"
+    assert set(slim) == set(full) - FORBIDDEN_REF_KEYS and "exploration_id" in slim, "a field beside the trace stays"
     assert for_model({"erased": True, **full})["erased"] is True
     assert full["metadata"], "the original is left as it is"
     nested = {"plans": [{"steps": [{"decision": {"evidence": [full]}}]}], "targets": (full,)}
@@ -140,8 +143,8 @@ def test_json_carried_as_text_is_shown_the_same_way_and_any_other_text_exactly_a
 
 def test_what_is_taken_out_is_what_a_read_is_not_taken_to_rest_on():
     ref, item = full_ref(), source_item()
-    assert all(index_only(ref, key) for key in DROPPED)
-    assert not any(index_only(ref, key) for key in evidence_refs.TRACE)
+    assert all(index_only(ref, key) for key in FORBIDDEN_REF_KEYS)
+    assert not any(index_only(ref, key) for key in TRACE_KEYS)
     assert index_only(item, "metadata") and not index_only(item, "id") and not index_only(item, "text")
     assert not index_only({"id": "node-1", "metadata": {"x": PAGE}}, "metadata"), "only a source's own"
     assert not index_only({"session": PAGE}, "session"), "only a reference's"
@@ -219,10 +222,13 @@ def test_every_core_tool_answers_as_a_model_may_be_shown_it(setup):
         assert clean(shown), (label, leaks(shown))
     graph = answer(call(server, "read_graph", scope=scope, focus="event-sea", hops=2))
     node = next(n for n in graph["nodes"] if n["id"] == "event-sea")
-    # Traceable still: every reference names its source, record, revision and hash.
+    # Every reference still names its source, record and revision.
     assert {ref["source_id"] for ref in node["evidence"]} == {said, result}
     assert all(traced(ref) for ref in node["evidence"])
-    assert graph["edges"] and all(traced(ref) for e in graph["edges"] for ref in e["evidence"])
+    assert graph["edges"]
+    for edge in graph["edges"]:
+        assert edge["evidence"]
+        assert all(traced(ref) for ref in edge["evidence"])
     plans = answer(call(server, "read_autonomous_plans", scope=scope, history=True))["plans"]
     assert plans[0]["evidence"] and plans[0]["history"] and not leaks(plans)
     # A root record read by id: its attributes without its copy of its source's metadata, but with
@@ -493,7 +499,7 @@ def test_a_graph_node_a_share_a_plan_and_an_exploration_lose_only_their_referenc
         out, other = taken(raw, for_model(raw))
         assert not other, (label, other)
         for path, key, container in out:
-            assert key in DROPPED and evidence_refs.is_ref(container) and type(container.get("revision")) is int, (label, path, key)
+            assert key in FORBIDDEN_REF_KEYS and evidence_refs.is_ref(container) and type(container.get("revision")) is int, (label, path, key)
             assert path[-2] in {"evidence", "configuration_evidence", "resolution_evidence"}, (label, path)
         removed += len(out)
     assert removed, "the rows read kept full references to take the metadata from"

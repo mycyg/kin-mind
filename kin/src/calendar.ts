@@ -12,8 +12,9 @@
  * DSH schedules into her own conversation made with kin_routine (calendar-tools.ts). She reads the same
  * gathering (`kinCalendar`, `agenda`, `reviewContext`), so she and the owner look at one calendar.
  */
-import type { ScheduleCatalogEntry, ScheduleCreateRequest } from '@deepseek-ai/dsh-schedule'
+import type { ScheduleCatalogEntry, ScheduleCreateRequest, SchedulePatch, ScheduleTiming } from '@deepseek-ai/dsh-schedule'
 import type { SessionId } from '@deepseek-ai/dsh-session'
+import { RRule } from '@deepseek-ai/dsh-util-time'
 import type { Delivery } from './contact/deliveries.js'
 import { DEFAULT_OWNER_NAME, ownersPhraseOf, type People } from './contact/people.js'
 import {
@@ -25,12 +26,17 @@ import {
   isValidCycleDay,
   normalizeHistory,
   normalizePriorDays,
-  type CycleTracker,
+  type CycleTracker as BaseCycleTracker,
 } from './cycle.js'
 import type { Host } from './index.js'
 
-export type { CycleTracker } from './cycle.js'
-// Her page reads this file's words and order too (client/Calendar.tsx): nothing here may need Node to load.
+export type CyclePurpose = 'period' | 'other'
+export type CycleNoteCode = 'cycle_predicted' | 'cycle_overdue' | 'cycle_advance' | 'cycle_followup'
+export type CycleTracker = BaseCycleTracker & {
+  purpose: CyclePurpose
+}
+import { KINDS, inOrder, timeOf, type Kind } from './calendar-display.js'
+export { KINDS, inOrder, timeOf, type Kind }
 import { stamp } from './render.js'
 import type { Work } from './steward/work.js'
 import type {} from './talk/index.js'
@@ -87,6 +93,7 @@ export interface KinCalendar {
   reminders(): CalendarReminder[]
   /** Creates a tracked one-shot reminder with optional pre-due lead time and per-recipient routing. */
   remind(input: {
+    until?: string
     at: string
     text: string
     target?: 'own' | 'owner'
@@ -101,6 +108,7 @@ export interface KinCalendar {
   /** Creates a recurring cycle tracker and arms its advance or confirmation follow-up reminder. */
   addCycle(input: {
     title: string
+    purpose?: CyclePurpose
     recipient?: string
     lastStart?: string
     history?: string[]
@@ -117,9 +125,18 @@ export interface KinCalendar {
     previousEstimatedDays: number
     previousNextPredicted?: string
   }>
+  /** Removes a previously logged start date, recalibrates cycle mean/std/window, and updates linked reminders. */
+  unlogCycle(idOrTitle: string, date: string, recipientHint?: string): Promise<{
+    reminderUpdated: boolean
+    warning?: string
+    cycle: CycleTracker
+    previousEstimatedDays: number
+    previousNextPredicted?: string
+  }>
   /** Updates cycle parameters or pauses/resumes tracking. */
   updateCycle(id: string, patch: {
     title?: string
+    purpose?: CyclePurpose
     recipient?: string
     priorDays?: number
     durationDays?: number | null
@@ -149,6 +166,9 @@ export interface KinCalendar {
 
 /** A stretch of days on her calendar, or with `from === to` a dated note for one whole day. */
 export interface Mark {
+  remindBeforeMinutes?: number
+  recipient?: string
+  scheduleId?: string
   id: string
   /** Its first and last day, YYYY-MM-DD. */
   from: string
@@ -179,6 +199,7 @@ export interface DailyPlan {
 
 /** A tracked one-shot calendar reminder with optional pre-due lead time and explicit recipient routing. */
 export interface CalendarReminder {
+  until?: string
   id: string
   /** Target event time, ISO-8601 UTC. */
   at: string
@@ -194,6 +215,9 @@ export interface CalendarReminder {
   /** Optional cycle tracker id that owns this auto-relayed reminder. */
   cycleId?: string
   cycleRole?: 'advance' | 'followup'
+  purpose?: CyclePurpose
+  predictedFor?: string
+  noteCode?: CycleNoteCode
   by: 'kin' | 'owner'
   createdAt: string
 }
@@ -201,9 +225,10 @@ export interface CalendarReminder {
 /** Structured change returned by Core background reviews (`answer.result.calendar_changes`). */
 export interface CalendarChange {
   kind: 'daily_plan' | 'mark' | 'reminder' | 'routine' | 'cycle'
-  action: 'add' | 'complete' | 'remove' | 'log'
+  action: 'add' | 'complete' | 'remove' | 'log' | 'unlog'
   id?: string
   text?: string
+  purpose?: CyclePurpose
   day?: string
   from_day?: string
   to_day?: string
@@ -226,13 +251,15 @@ export interface RoutineView {
   frozen: boolean
   recipient?: string
   recipientLabel?: string
+  skippedAt?: number
+  effectiveNextAt?: number
   nextAt?: number
 }
 
 interface CalendarBook {
   marks: Mark[]
   routines: string[]
-  routineMeta?: Record<string, { recipient?: string; rule?: string; pausedByFreeze?: boolean }>
+  routineMeta?: Record<string, { recipient?: string; rule?: string; pausedByFreeze?: boolean; skipOccurrenceAt?: string }>
   daily: DailyPlan[]
   reminders: CalendarReminder[]
   cycles: CycleTracker[]
@@ -240,14 +267,6 @@ interface CalendarBook {
   partialEvents?: Record<string, number[]>
   pendingBatches?: Record<string, { changes: CalendarChange[]; tries: number; lastError?: string }>
 }
-
-/** What a thing on her calendar is, in a word: her page's tags, and `agenda`. */
-export const KINDS = {
-  reminder: '提醒', routine: '自己的打算', daily: '今日打算', cycle: '周期事项', held: '晚点回', waiting: '待发', letter: '时光信', darkroom: '暗房日记', review: '再想想',
-  step: '计划的一步', plan: '计划', work: '帮手的活', wish: '心愿', promise: '约好的',
-  sent: '发出的话', diary: '日记', dream: '梦', outing: '出门', period: '记着的日子', anniversary: '纪念日',
-} as const
-export type Kind = keyof typeof KINDS
 
 /** One thing on her calendar. Its words name nobody as 你, so the owner and she read the same line. */
 export interface Item {
@@ -284,9 +303,12 @@ export interface Item {
   recipient?: string
   /** Resolved recipient display name for display in UI and agenda. */
   recipientName?: string
-  /** Linked cycle tracker id & state when `kind === 'cycle'`. */
+  /** Linked cycle tracker id, state, and structured privacy/projection fields. */
   cycleId?: string
   cycleState?: CycleTracker['state']
+  purpose?: CyclePurpose
+  predictedFor?: string
+  noteCode?: CycleNoteCode
 }
 
 const HOUR = 3_600_000
@@ -352,14 +374,11 @@ const dayWords = (day: string) => {
 /** The days of a mark in words. */
 export const daysOf = (mark: Pick<Mark, 'from' | 'to'>) => (mark.from === mark.to ? dayWords(mark.from) : `${dayWords(mark.from)} 到 ${dayWords(mark.to)}`)
 
-/** When an item is, in ms; a whole-day one at its local midnight. */
-export const timeOf = (item: Item) => Date.parse(item.at!.length === 10 ? item.at + 'T00:00:00' : item.at!)
-/** When a whole-day item is over: the midnight after its (last) day. */
-const over = (item: Item) => midnight(dayAfter(item.until ?? item.at!)).getTime()
-const last = (item: Item) => timeOf(item) + (item.kind === 'dream' ? DAY - 1 : 0)
-/** A day's order: what belongs to the whole day, then by the clock, and the night's dream last. */
-export const inOrder = (a: Item, b: Item) => last(a) - last(b)
-
+/** The last day of a date range is inclusive, as is the end instant of a timed reminder. */
+function over(item: Item) {
+  const end = item.until ?? item.at!
+  return end.length === 10 ? midnight(dayAfter(end)).getTime() : Date.parse(end) + 1
+}
 const say = (item: Item) => {
   const who = item.recipient && item.recipient !== 'own' ? `（给 ${item.recipientName ?? item.recipient}）` : ''
   const details = [
@@ -388,6 +407,27 @@ export function agenda(items: Item[]): string {
   return lines.join('\n') || '这段日子里，你的日程上没有记着的事。'
 }
 
+const PERIOD_TITLE_HINT = /生理期|经期|姨妈|大姨妈|例假|月经|\bperiod\b|menstrua/i
+
+/** Resolve structured cycle purpose (`"period" | "other"`), falling back to legacy title hint only when omitted. */
+export function inferCyclePurpose(rawPurpose?: unknown, title?: string): CyclePurpose {
+  if (rawPurpose === 'period' || rawPurpose === 'other') return rawPurpose
+  if (rawPurpose !== undefined && rawPurpose !== null && rawPurpose !== '') {
+    throw badRequest('周期类型只能是 period 或 other')
+  }
+  return PERIOD_TITLE_HINT.test(title ?? '') ? 'period' : 'other'
+}
+
+/** Strip legacy internal LLM tool directives (e.g. `kin_cycle(...)`) so they never appear in user-facing titles. */
+export function stripInternalDirectives(text: string): string {
+  const cleaned = text
+    .replace(/[；;，,。]?\s*(?:实际日期确认后|合适时顺嘴确认一下[，,]?\s*确认后)?\s*用\s*kin_cycle\([^)]*\)[^；;。]*/gi, '')
+    .replace(/\s*kin_cycle\([^)]*\)\s*/gi, '')
+    .replace(/[；;，,\s]+$/, '')
+    .trim()
+  return cleaned || text.trim()
+}
+
 const WEEK_MAP: Record<string, number> = {
   '1': 1, '2': 2, '3': 3, '4': 4, '5': 5, '6': 6, '7': 7,
   '一': 1, '二': 2, '三': 3, '四': 4, '五': 5, '六': 6, '日': 7, '天': 7,
@@ -395,31 +435,88 @@ const WEEK_MAP: Record<string, number> = {
   MON: 1, TUE: 2, WED: 3, THU: 4, FRI: 5, SAT: 6, SUN: 7,
 }
 
+export interface ParsedRoutineRule {
+  time: string
+  weekdays?: number[]
+  freq?: 'DAILY' | 'WEEKLY' | 'MONTHLY'
+  interval?: number
+  monthDays?: number[]
+  timeZone?: string
+  dtstart?: string
+  rule: string
+}
+
+function parseMonthDays(raw: string): number[] {
+  const tokens = raw.split(/[\s,，、/]+/).map((t) => t.trim()).filter(Boolean)
+  if (!tokens.length) throw badRequest('每月重复缺少日期（BYMONTHDAY）')
+  const days: number[] = []
+  for (const token of tokens) {
+    if (/^(?:月末|最后一天|last)$/i.test(token)) {
+      days.push(-1)
+      continue
+    }
+    const clean = token.replace(/[日号]$/, '')
+    if (!/^-?\d+$/.test(clean)) throw badRequest(`看不懂这个每月日期：「${token}」`)
+    const n = Number(clean)
+    if (!Number.isInteger(n) || n === 0 || n < -31 || n > 31) {
+      throw badRequest(`不支持的每月日期：「${token}」`)
+    }
+    days.push(n)
+  }
+  return [...new Set(days)].sort((a, b) => a - b)
+}
+
 /**
- * Parse a routine recurrence rule — supports both iCalendar RRULE strings
- * (`FREQ=DAILY;BYHOUR=9;BYMINUTE=0`, `FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=9;BYMINUTE=0`)
- * and human-friendly forms (`daily 09:00`, `weekly 1,3,5 21:30`, `weekdays 08:30`, `每天 09:00`, `每周一、三 20:00`).
+ * Parse a routine recurrence rule — supports iCalendar RRULE strings
+ * (`FREQ=DAILY`, `FREQ=WEEKLY`, `FREQ=MONTHLY`, `INTERVAL=N`, `BYDAY`, `BYMONTHDAY`, `BYHOUR`, `BYMINUTE`,
+ * with optional `DTSTART;TZID=...`) and human-friendly forms (`daily 09:00`, `weekly 1,3,5 21:30`,
+ * `every 2 days 09:00`, `every 2 weeks 1,5 09:00`, `monthly 15 09:00`, `每天 09:00`, `每周一、三 20:00`,
+ * `每2天 09:00`, `每月15日 09:00`).
  */
-export function parseRoutineRule(raw: string): { time: string; weekdays?: number[]; rule: string } {
+export function parseRoutineRule(raw: string): ParsedRoutineRule {
   const text = (raw ?? '').trim()
-  if (!text) throw badRequest('写上重复规则和时间（如 daily 09:00 或 weekly 1,3,5 21:00）')
+  if (!text) throw badRequest('写上重复规则和时间（如 daily 09:00、weekly 1,3,5 21:00 或 monthly 15 09:00）')
   if (/\bFREQ=/i.test(text)) {
-    const rruleLine = text.split(/\r?\n/).map((line) => line.trim()).find((line) => /\bFREQ=/i.test(line)) ?? text
+    const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
+    const dtstartLine = lines.find((l) => /^DTSTART(?:;TZID=[^:;]+)?:/i.test(l))
+    let timeZone: string | undefined
+    if (dtstartLine) {
+      if (!/:\d{8}T\d{6}Z?$/i.test(dtstartLine)) throw badRequest('DTSTART 需要完整日期和时间')
+      const tzMatch = /^DTSTART;TZID=([^:;]+):/i.exec(dtstartLine)
+      if (tzMatch) timeZone = tzMatch[1]!.trim()
+      else if (/Z$/i.test(dtstartLine)) timeZone = 'UTC'
+      if (timeZone) {
+        try { new Intl.DateTimeFormat('en', { timeZone }) }
+        catch { throw badRequest('无法识别时区：' + timeZone) }
+      }
+    }
+    const rruleLine = lines.find((l) => /\bFREQ=/i.test(l)) ?? text
     const parts: Record<string, string> = {}
     for (const segment of rruleLine.replace(/^RRULE:/i, '').split(';')) {
       const eq = segment.indexOf('=')
       if (!segment.trim()) continue
       const key = segment.slice(0, eq).trim().toUpperCase()
       const value = segment.slice(eq + 1).trim()
-      if (eq <= 0 || !['FREQ', 'BYHOUR', 'BYMINUTE', 'BYDAY', 'INTERVAL'].includes(key) ||
-          !value || key in parts || (key === 'INTERVAL' && Number(value) !== 1)) {
+      if (eq <= 0 || !['FREQ', 'BYHOUR', 'BYMINUTE', 'BYDAY', 'BYMONTHDAY', 'INTERVAL'].includes(key) ||
+          !value || key in parts) {
         throw badRequest('不支持的重复规则参数：' + segment)
       }
       parts[key] = value
     }
     if (parts.BYMINUTE && !parts.BYHOUR) throw badRequest('指定 BYMINUTE 时请同时指定 BYHOUR')
     const freq = (parts.FREQ ?? '').toUpperCase()
-    if (freq !== 'DAILY' && freq !== 'WEEKLY') throw badRequest(`不支持的重复频率：「${text}」`)
+    if (freq !== 'DAILY' && freq !== 'WEEKLY' && freq !== 'MONTHLY') {
+      throw badRequest(`不支持的重复频率：「${text}」`)
+    }
+    let interval = 1
+    if (parts.INTERVAL !== undefined) {
+      if (!/^\d+$/.test(parts.INTERVAL)) throw badRequest('不支持的重复规则参数：INTERVAL=' + parts.INTERVAL)
+      interval = Number(parts.INTERVAL)
+      const maxInterval = freq === 'DAILY' ? 365 : freq === 'WEEKLY' ? 52 : 12
+      if (!Number.isInteger(interval) || interval < 1 || interval > maxInterval) {
+        throw badRequest('不支持的重复规则参数：INTERVAL=' + parts.INTERVAL)
+      }
+    }
     let time: string
     if (parts.BYHOUR !== undefined) {
       if (!/^\d{1,2}$/.test(parts.BYHOUR)) throw badRequest('BYHOUR 需要是 0 到 23 的整数')
@@ -429,37 +526,162 @@ export function parseRoutineRule(raw: string): { time: string; weekdays?: number
       const minute = Number(minuteRaw)
       if (hour > 23 || minute > 59) throw badRequest('时间写成 0 到 23 点、0 到 59 分')
       time = `${pad(hour)}:${pad(minute)}`
+    } else if (dtstartLine) {
+      const dtTime = /T(\d{2})(\d{2})\d{2}Z?$/i.exec(dtstartLine)
+      if (!dtTime) throw badRequest('规则里缺少时间（如 BYHOUR=9;BYMINUTE=0 或 09:00）')
+      time = normalizeTime(`${dtTime[1]}:${dtTime[2]}`)
     } else {
       const fallback = /(\d{1,2}:\d{2}(?::\d{2})?)/.exec(text)
       if (!fallback) throw badRequest('规则里缺少时间（如 BYHOUR=9;BYMINUTE=0 或 09:00）')
       time = normalizeTime(fallback[1]!)
     }
-    if (freq === 'DAILY' && !parts.BYDAY) return { time, rule: `daily ${time}` }
+    const [hh, mm] = time.split(':').map(Number)
+    if (freq === 'MONTHLY') {
+      if (parts.BYDAY) throw badRequest('不支持的重复规则参数：BYDAY=' + parts.BYDAY)
+      let monthDays: number[]
+      if (parts.BYMONTHDAY) {
+        monthDays = parseMonthDays(parts.BYMONTHDAY)
+      } else if (dtstartLine) {
+        const dtDay = /:(\d{4})(\d{2})(\d{2})T/i.exec(dtstartLine)
+        if (!dtDay) throw badRequest('每月重复缺少日期（BYMONTHDAY）')
+        monthDays = [Number(dtDay[3])]
+      } else {
+        throw badRequest('每月重复缺少日期（BYMONTHDAY）')
+      }
+      const rruleParts = [
+        'FREQ=MONTHLY',
+        ...(interval > 1 ? [`INTERVAL=${interval}`] : []),
+        `BYMONTHDAY=${monthDays.join(',')}`,
+        `BYHOUR=${hh}`,
+        `BYMINUTE=${mm}`,
+      ]
+      return {
+        time, freq: 'MONTHLY', interval, monthDays,
+        ...(timeZone ? { timeZone } : {}),
+        ...(dtstartLine ? { dtstart: dtstartLine } : {}),
+        rule: rruleParts.join(';'),
+      }
+    }
+    if (parts.BYMONTHDAY) throw badRequest('不支持的重复规则参数：BYMONTHDAY=' + parts.BYMONTHDAY)
+    if (freq === 'DAILY' && !parts.BYDAY) {
+      if (interval === 1) {
+        return {
+          time, freq: 'DAILY', interval: 1,
+          ...(timeZone ? { timeZone } : {}),
+          ...(dtstartLine ? { dtstart: dtstartLine } : {}),
+          rule: `daily ${time}`,
+        }
+      }
+      return {
+        time, freq: 'DAILY', interval,
+        ...(timeZone ? { timeZone } : {}),
+        ...(dtstartLine ? { dtstart: dtstartLine } : {}),
+        rule: `FREQ=DAILY;INTERVAL=${interval};BYHOUR=${hh};BYMINUTE=${mm}`,
+      }
+    }
     const byday = (parts.BYDAY ?? '').split(/[\s,，、/]+/).map((t) => t.trim().toUpperCase()).filter(Boolean)
-    if (!byday.length) throw badRequest(`每周重复缺少星期（BYDAY）：「${text}」`)
+    if (!byday.length) {
+      if (freq === 'WEEKLY' && (interval > 1 || dtstartLine)) {
+        return {
+          time, freq: 'WEEKLY', interval,
+          ...(timeZone ? { timeZone } : {}),
+          ...(dtstartLine ? { dtstart: dtstartLine } : {}),
+          rule: `FREQ=WEEKLY;INTERVAL=${interval};BYHOUR=${hh};BYMINUTE=${mm}`,
+        }
+      }
+      throw badRequest(`每周重复缺少星期（BYDAY）：「${text}」`)
+    }
     const nums: number[] = []
     for (const token of byday) {
       if (token in WEEK_MAP) nums.push(WEEK_MAP[token]!)
       else throw badRequest(`看不懂这个重复星期：「${token}」`)
     }
     const weekdays = [...new Set(nums)].sort((a, b) => a - b)
-    if (weekdays.length === 7) return { time, rule: `daily ${time}` }
-    return { time, weekdays, rule: `weekly ${weekdays.join(',')} ${time}` }
+    if (interval > 1) {
+      const rruleDays = weekdays.map((d) => RRULE_DAYS[d - 1]).join(',')
+      return {
+        time, freq, interval, weekdays,
+        ...(timeZone ? { timeZone } : {}),
+        ...(dtstartLine ? { dtstart: dtstartLine } : {}),
+        rule: `FREQ=${freq};INTERVAL=${interval};BYDAY=${rruleDays};BYHOUR=${hh};BYMINUTE=${mm}`,
+      }
+    }
+    const start = { ...(timeZone ? { timeZone } : {}), ...(dtstartLine ? { dtstart: dtstartLine } : {}) }
+    if (weekdays.length === 7) return { time, freq: 'DAILY', interval: 1, ...start, rule: `daily ${time}` }
+    return { time, freq: 'WEEKLY', interval: 1, weekdays, ...start, rule: `weekly ${weekdays.join(',')} ${time}` }
   }
   const timeMatch = /(\d{1,2}:\d{2}(?::\d{2})?)/.exec(text)
   if (!timeMatch) throw badRequest('规则里缺少时间（如 09:00）')
   const time = normalizeTime(timeMatch[1]!)
+  const [hh, mm] = time.split(':').map(Number)
   const head = text.slice(0, timeMatch.index).trim()
   const tail = text.slice(timeMatch.index + timeMatch[0].length).trim()
   const spec = [head, tail].filter(Boolean).join(' ').trim()
   if (!spec || /^(?:daily|everyday|每天|每日)$/i.test(spec)) {
-    return { time, rule: `daily ${time}` }
+    return { time, freq: 'DAILY', interval: 1, rule: `daily ${time}` }
+  }
+  const everyDays = /^(?:every\s+(\d+)\s*days?|每\s*(\d+)\s*天)$/i.exec(spec)
+  if (everyDays) {
+    const interval = Number(everyDays[1] ?? everyDays[2])
+    if (!Number.isInteger(interval) || interval < 1 || interval > 365) {
+      throw badRequest(`不支持的间隔天数：「${text}」`)
+    }
+    if (interval === 1) return { time, freq: 'DAILY', interval: 1, rule: `daily ${time}` }
+    return { time, freq: 'DAILY', interval, rule: `FREQ=DAILY;INTERVAL=${interval};BYHOUR=${hh};BYMINUTE=${mm}` }
+  }
+  const everyWeeks = /^(?:every\s+(\d+)\s*weeks?|每\s*(\d+)\s*周)(?:\s+(.+))?$/i.exec(spec)
+  if (everyWeeks) {
+    const interval = Number(everyWeeks[1] ?? everyWeeks[2])
+    if (!Number.isInteger(interval) || interval < 1 || interval > 52) {
+      throw badRequest(`不支持的间隔周数：「${text}」`)
+    }
+    const restDays = (everyWeeks[3] ?? '').trim()
+    let weekdays: number[] | undefined
+    if (restDays) {
+      const cleaned = restDays.replace(/^(?:on|周)\s*/i, '').replace(/周/g, '')
+      const tokens = cleaned.split(/[\s,，、/]+/).map((t) => t.trim().toUpperCase()).filter(Boolean)
+      const nums: number[] = []
+      for (const token of tokens) {
+        if (token in WEEK_MAP) nums.push(WEEK_MAP[token]!)
+        else if (/^[一二三四五六日天]+$/.test(token)) {
+          for (const ch of token) nums.push(WEEK_MAP[ch]!)
+        } else {
+          throw badRequest(`看不懂这个重复星期：「${token}」`)
+        }
+      }
+      weekdays = [...new Set(nums)].sort((a, b) => a - b)
+    }
+    if (interval === 1 && weekdays?.length) {
+      if (weekdays.length === 7) return { time, freq: 'DAILY', interval: 1, rule: `daily ${time}` }
+      return { time, freq: 'WEEKLY', interval: 1, weekdays, rule: `weekly ${weekdays.join(',')} ${time}` }
+    }
+    const bydayPart = weekdays?.length ? `;BYDAY=${weekdays.map((d) => RRULE_DAYS[d - 1]).join(',')}` : ''
+    return {
+      time, freq: 'WEEKLY', interval, ...(weekdays?.length ? { weekdays } : {}),
+      rule: `FREQ=WEEKLY;INTERVAL=${interval}${bydayPart};BYHOUR=${hh};BYMINUTE=${mm}`,
+    }
+  }
+  const monthlySpec = /^(?:(?:every\s+(\d+)\s*months?|每\s*(\d+)\s*个?月)|(?:monthly|每月))\s*(.+)$/i.exec(spec)
+  if (monthlySpec) {
+    const interval = monthlySpec[1] || monthlySpec[2] ? Number(monthlySpec[1] ?? monthlySpec[2]) : 1
+    if (!Number.isInteger(interval) || interval < 1 || interval > 12) {
+      throw badRequest(`不支持的间隔月数：「${text}」`)
+    }
+    const monthDays = parseMonthDays(monthlySpec[3]!)
+    const rruleParts = [
+      'FREQ=MONTHLY',
+      ...(interval > 1 ? [`INTERVAL=${interval}`] : []),
+      `BYMONTHDAY=${monthDays.join(',')}`,
+      `BYHOUR=${hh}`,
+      `BYMINUTE=${mm}`,
+    ]
+    return { time, freq: 'MONTHLY', interval, monthDays, rule: rruleParts.join(';') }
   }
   if (/^(?:weekdays?|工作日|周一[到至-]周五)$/i.test(spec)) {
-    return { time, weekdays: [1, 2, 3, 4, 5], rule: `weekly 1,2,3,4,5 ${time}` }
+    return { time, freq: 'WEEKLY', interval: 1, weekdays: [1, 2, 3, 4, 5], rule: `weekly 1,2,3,4,5 ${time}` }
   }
   if (/^(?:weekends?|周末)$/i.test(spec)) {
-    return { time, weekdays: [6, 7], rule: `weekly 6,7 ${time}` }
+    return { time, freq: 'WEEKLY', interval: 1, weekdays: [6, 7], rule: `weekly 6,7 ${time}` }
   }
   const byday = /BYDAY=([A-Z,]+)/i.exec(spec)
   const daySource = byday
@@ -478,8 +700,79 @@ export function parseRoutineRule(raw: string): { time: string; weekdays?: number
   }
   const weekdays = [...new Set(nums)].sort((a, b) => a - b)
   if (!weekdays.length) throw badRequest(`看不懂这个重复规则：「${text}」`)
-  if (weekdays.length === 7) return { time, rule: `daily ${time}` }
-  return { time, weekdays, rule: `weekly ${weekdays.join(',')} ${time}` }
+  if (weekdays.length === 7) return { time, freq: 'DAILY', interval: 1, rule: `daily ${time}` }
+  return { time, freq: 'WEEKLY', interval: 1, weekdays, rule: `weekly ${weekdays.join(',')} ${time}` }
+}
+
+function calendarRule(weekdays?: number[]) {
+  return weekdays?.length ? 'FREQ=WEEKLY;BYDAY=' + weekdays.map(d => RRULE_DAYS[d - 1]).join(',') : 'FREQ=DAILY'
+}
+
+function buildRoutineTiming(parsed: ParsedRoutineRule, timeZone: string, now = new Date()): ScheduleTiming {
+  const tz = parsed.timeZone || timeZone
+  const clock = parsed.time + ':00'
+  const interval = parsed.interval ?? 1
+  const anchorDay = now.toLocaleDateString('sv-SE', { timeZone: tz }).replace(/-/g, '')
+  // Native daily/weekly schedules have no start date and would fire before a future DTSTART.
+  if (parsed.dtstart && /^(daily|weekly) /.test(parsed.rule) && parsed.dtstart.split(':').at(-1)!.slice(0, 8) > anchorDay) {
+    const [hour, minute] = parsed.time.split(':').map(Number)
+    return { kind: 'rrule', rrule: `${parsed.dtstart}\nRRULE:${calendarRule(parsed.weekdays)};BYHOUR=${hour};BYMINUTE=${minute}` }
+  }
+  if ((!parsed.freq || parsed.freq === 'DAILY') && interval === 1 && !parsed.weekdays?.length && !parsed.monthDays?.length) {
+    return { kind: 'daily', daily: { time: clock, time_zone: tz } }
+  }
+  if ((!parsed.freq || parsed.freq === 'WEEKLY') && interval === 1 && parsed.weekdays?.length && !parsed.monthDays?.length) {
+    return { kind: 'weekly', weekly: { time: clock, time_zone: tz, weekdays: parsed.weekdays } }
+  }
+  const [hh, mm] = parsed.time.split(':')
+  const dtstart = parsed.dtstart ?? (tz === 'UTC' ? `DTSTART:${anchorDay}T${hh}${mm}00Z` : `DTSTART;TZID=${tz}:${anchorDay}T${hh}${mm}00`)
+  const rruleLine = parsed.rule.startsWith('RRULE:') ? parsed.rule : `RRULE:${parsed.rule}`
+  return { kind: 'rrule', rrule: `${dtstart}\n${rruleLine}` }
+}
+
+function taskTimeZoneOf(task: ScheduleCatalogEntry, fallback: string): string {
+  if ((task.kind === 'daily' || task.kind === 'weekly' || task.kind === 'cron') && task.timeZone) {
+    return task.timeZone
+  }
+  if (task.kind === 'rrule') {
+    const m = /^DTSTART;TZID=([^:;]+):/im.exec(task.rrule)
+    if (m) return m[1]!.trim()
+    if (/^DTSTART:\d{8}T\d{6}Z$/im.test(task.rrule)) return 'UTC'
+  }
+  return fallback
+}
+
+function updateRRuleTime(rawRRule: string, newTime: string): string {
+  const [hhStr, mmStr] = newTime.split(':')
+  const hh = Number(hhStr), mm = Number(mmStr)
+  const lines = rawRRule.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
+  let updatedDtstart = false
+  let updatedRRule = false
+  const out = lines.map((l) => {
+    if (/^DTSTART/i.test(l)) {
+      updatedDtstart = true
+      return l.replace(/T\d{6}(Z?)$/i, `T${hhStr}${mmStr}00$1`)
+    }
+    if (/^(?:RRULE:)?.*FREQ=/i.test(l)) {
+      updatedRRule = true
+      const prefix = /^RRULE:/i.test(l) ? 'RRULE:' : ''
+      const segments = l.replace(/^RRULE:/i, '').split(';').filter(Boolean)
+      let hasHour = false, hasMinute = false
+      const mapped = segments.map((seg) => {
+        const eq = seg.indexOf('=')
+        if (eq <= 0) return seg
+        const key = seg.slice(0, eq).trim().toUpperCase()
+        if (key === 'BYHOUR') { hasHour = true; return `BYHOUR=${hh}` }
+        if (key === 'BYMINUTE') { hasMinute = true; return `BYMINUTE=${mm}` }
+        return seg
+      })
+      if (hasHour && !hasMinute) mapped.push(`BYMINUTE=${mm}`)
+      return prefix + mapped.join(';')
+    }
+    return l
+  })
+  if (!updatedDtstart && !updatedRRule) throw badRequest('无法在该规则上单独修改时间，请提交完整 rule')
+  return out.join('\n')
 }
 
 /** A line of a longer text. */
@@ -514,28 +807,48 @@ export function repeatOf(task: ScheduleCatalogEntry): Repeat | undefined {
         if (eq <= 0) continue
         parts[segment.slice(0, eq).trim().toUpperCase()] = segment.slice(eq + 1).trim()
       }
-      const { FREQ, INTERVAL = '1', BYDAY, ...more } = parts
+      const { FREQ, INTERVAL = '1', BYDAY, BYMONTHDAY, BYHOUR: _h, BYMINUTE: _m, BYSECOND: _s, ...more } = parts
       const n = Number(INTERVAL)
       if (more.COUNT === '1') return undefined
       if (!Number.isInteger(n) || n <= 0) return { words: '重复' }
       if (Object.keys(more).length) return { words: '重复' }
-      if (FREQ === 'DAILY') return { words: each(n, '天'), days: n }
-      if (FREQ === 'WEEKLY' && !BYDAY) return { words: each(n, '周'), days: 7 * n }
-      if (FREQ === 'WEEKLY' && n === 1) {
+      if (FREQ === 'DAILY' && !BYDAY && !BYMONTHDAY) return { words: each(n, '天'), days: n }
+      if (FREQ === 'WEEKLY' && !BYDAY && !BYMONTHDAY) return { words: each(n, '周'), days: 7 * n }
+      if (FREQ === 'WEEKLY' && BYDAY && !BYMONTHDAY) {
         const tokens = BYDAY.split(',').map((token) => token.trim().toUpperCase()).filter(Boolean)
         if (!tokens.length || tokens.some((token) => !RRULE_DAYS.includes(token))) return { words: '重复' }
         const weekdays = tokens.map((day) => RRULE_DAYS.indexOf(day) + 1)
-        return { words: weekly(weekdays), days: 1, weekdays }
+        if (n === 1) return { words: weekly(weekdays), days: 1, weekdays }
+        return { words: `${each(n, '周')}（${weekly(weekdays)}）` }
+      }
+      if (FREQ === 'MONTHLY' && BYMONTHDAY && !BYDAY) {
+        const days = BYMONTHDAY.split(',').map((t) => Number(t.trim())).filter((d) => Number.isInteger(d) && d !== 0 && d >= -31 && d <= 31)
+        if (!days.length) return { words: '重复' }
+        const labels = days.map((d) => (d === -1 ? '月末' : d > 0 ? `${d}日` : `倒数第${-d}天`)).join('、')
+        return { words: `${each(n, '月')} ${labels}` }
       }
       return { words: '重复' }
     }
   }
 }
 
-/** When a reminder comes before `to`: its next time, then on along a plain repeat, one mark a day at most. Days are this machine's, which are the owner's. */
+/** A schedule's weekday and wall clock belong to its own time zone, including across DST. */
 function times(task: ScheduleCatalogEntry, repeat: Repeat | undefined, to: number): string[] {
   const found: string[] = []
+  let parsed = task.kind === 'rrule' && repeat ? RRule.parse(task.rrule) : undefined
+  if ((task.kind === 'weekly' || task.kind === 'daily') && task.timeZone && task.time) {
+    const day = new Date(task.scheduledAt).toLocaleDateString('sv-SE', { timeZone: task.timeZone }).replace(/-/g, '')
+    const clock = task.time.replace(/:/g, '').padEnd(6, '0')
+    parsed = RRule.parse(`DTSTART;TZID=${task.timeZone}:${day}T${clock}\nRRULE:${calendarRule(repeat?.weekdays)}`)
+  }
   for (let at = new Date(task.scheduledAt); Number.isFinite(at.getTime()) && at.getTime() < to && found.length < 400;) {
+    if (parsed?.kind === 'accepted') {
+      found.push(at.toISOString())
+      const next = parsed.rule.next(at.getTime())
+      if (!next) break
+      at = new Date(next)
+      continue
+    }
     if (!repeat?.weekdays || repeat.weekdays.includes((at.getDay() + 6) % 7 + 1)) found.push(at.toISOString())
     const prev = at.getTime()
     if (repeat?.ms && repeat.ms > 0) {
@@ -603,17 +916,33 @@ export function calendar(host: Host) {
     routineMeta: rawBook.routineMeta && typeof rawBook.routineMeta === 'object' ? { ...rawBook.routineMeta } : {},
     daily: Array.isArray(rawBook.daily) ? rawBook.daily : [],
     reminders: Array.isArray(rawBook.reminders) ? rawBook.reminders : [],
-    cycles: Array.isArray(rawBook.cycles) ? rawBook.cycles : [],
+    cycles: Array.isArray(rawBook.cycles)
+      ? rawBook.cycles.map((entry) => ({
+          ...entry,
+          purpose: inferCyclePurpose((entry as Partial<CycleTracker>).purpose, entry.title),
+        }))
+      : [],
     appliedEvents: Array.isArray(rawBook.appliedEvents) ? rawBook.appliedEvents : [],
     ...(rawBook.partialEvents && typeof rawBook.partialEvents === 'object' ? { partialEvents: { ...rawBook.partialEvents } } : {}),
     ...(rawBook.pendingBatches && typeof rawBook.pendingBatches === 'object' ? { pendingBatches: { ...rawBook.pendingBatches } } : {}),
+  }
+  const cycleByIdInit = new Map(book.cycles.map((c) => [c.id, c]))
+  for (const rem of book.reminders) {
+    const linked = rem.cycleId
+      ? cycleByIdInit.get(rem.cycleId)
+      : book.cycles.find((c) => c.reminderId === rem.id)
+    if (!linked) continue
+    if (!rem.cycleId) rem.cycleId = linked.id
+    if (!rem.purpose) rem.purpose = linked.purpose
+    if (!rem.predictedFor && linked.reminderId === rem.id && linked.nextPredicted) rem.predictedFor = linked.nextPredicted
+    if (!rem.noteCode) rem.noteCode = rem.cycleRole === 'followup' ? 'cycle_followup' : 'cycle_advance'
   }
   const pruneHistory = () => {
     const cutoffMs = Date.now() - HISTORY_KEEP_DAYS * DAY
     const cutoffDay = dayKey(new Date(cutoffMs))
     book.daily = book.daily.filter((entry) => !entry.done || entry.day >= cutoffDay)
     book.reminders = book.reminders.filter((entry) => {
-      const atMs = Date.parse(entry.at)
+      const atMs = Date.parse(entry.until ?? entry.at)
       const fireMs = Date.parse(entry.fireAt)
       return !Number.isFinite(atMs) || atMs >= cutoffMs || (Number.isFinite(fireMs) && fireMs >= cutoffMs)
     })
@@ -674,6 +1003,19 @@ export function calendar(host: Host) {
     throw new Error(`找不到提醒对象「${raw}」`)
   }
 
+  const skips = new Map<string, NodeJS.Timeout>()
+  host.ctx.effect?.(() => () => { for (const timer of skips.values()) clearTimeout(timer) }, 'calendar skips')
+  function armSkip(id: string) {
+    clearTimeout(skips.get(id))
+    skips.delete(id)
+    const at = book.routineMeta?.[id]?.skipOccurrenceAt
+    if (!at) return
+    const wait = Date.parse(at) + 65_000 - Date.now()
+    skips.set(id, setTimeout(() => {
+      void align(() => [id]).catch(error => host.log('calendar: resume skipped routine: ' + String(error)))
+    }, Math.min(Math.max(wait, 1), 2_147_483_647)).unref())
+  }
+
   let resting: Promise<void> = Promise.resolve()
   /**
    * Kin-owned schedules brought in line with the owner's freeze, one change at a time. Each reads the freeze when
@@ -692,7 +1034,7 @@ export function calendar(host: Host) {
         host.log('calendar: past-due schedule not deleted on thaw: ' + (error as Error).message)
         return
       }
-      for (const entry of book.daily) {
+      for (const entry of [...book.daily, ...book.marks]) {
         if (entry.scheduleId === id) {
           entry.scheduleId = undefined
           changed = true
@@ -714,6 +1056,21 @@ export function calendar(host: Host) {
       }
       const routine = ours(id)
       if (routine) {
+        const meta = book.routineMeta?.[id]
+        if (meta?.skipOccurrenceAt) {
+          if (Date.parse(meta.skipOccurrenceAt) + 65_000 > Date.now()) {
+            armSkip(id)
+            if (existing?.status === 'active') {
+              const paused = await schedule.edit({ id: existing.id, action: 'update', patch: { active: false } })
+              if ('code' in paused) throw Error(paused.code)
+            }
+            continue
+          }
+          delete meta.skipOccurrenceAt
+          armSkip(id)
+          meta.pausedByFreeze = true
+          changed = true
+        }
         // Only thaw routines we actually paused. A pre-existing pause belongs to the user.
         if (frozen ? existing?.status !== 'active' : !book.routineMeta?.[id]?.pausedByFreeze) continue
       }
@@ -741,6 +1098,7 @@ export function calendar(host: Host) {
   }))
   const managedScheduleIds = () => [
     ...book.routines,
+    ...book.marks.flatMap(m => m.scheduleId ? [m.scheduleId] : []),
     ...book.daily.flatMap((entry) => (!entry.done && entry.scheduleId ? [entry.scheduleId] : [])),
     ...book.reminders.flatMap((entry) => {
       if (!entry.scheduleId) return []
@@ -803,12 +1161,19 @@ export function calendar(host: Host) {
    * it when the time comes.
    */
   async function remember(text: string) {
-    const { sessionId } = await host.conversation('app', { channel: 'app', title: '和 KIN 的聊天' })
-    const scope = host.ctx.get('kin')!.scopeOf(sessionId)
-    await mind.call('ingest', {
-      id: 'calendar:' + crypto.randomUUID(), text, at: new Date().toISOString(),
-      session: sessionId, speaker_person_id: scope.recipient_person_id, ...scope,
-    }).then(() => host.heartbeat.nudge(), (error: Error) => host.log('calendar: saved but not remembered: ' + error.message))
+    try {
+      const { sessionId } = await host.conversation('app', { channel: 'app', title: '和 KIN 的聊天' })
+      const scope = host.ctx.get('kin')!.scopeOf(sessionId)
+      await mind.call('ingest', {
+        id: 'calendar:' + crypto.randomUUID(), text, at: new Date().toISOString(),
+        session: sessionId, speaker_person_id: scope.recipient_person_id, ...scope,
+      })
+    } catch (error) {
+      host.log('calendar: saved but not remembered: ' + (error as Error).message)
+      return false
+    }
+    host.heartbeat.nudge()
+    return true
   }
 
   function mark({ from, to = from, text, by }: Pick<Mark, 'from' | 'text' | 'by'> & { to?: string }): Mark {
@@ -825,13 +1190,29 @@ export function calendar(host: Host) {
   function unmark(id: string) {
     const index = book.marks.findIndex((mark) => mark.id === id)
     if (index < 0) return false
-    book.marks.splice(index, 1)
+    const [removed] = book.marks.splice(index, 1)
+    if (removed.scheduleId) void deleteSchedule(removed.scheduleId).catch(error => host.log('calendar: unmark: ' + String(error)))
     keep()
     invalidateCalendar()
     return true
   }
 
-  async function armDailySchedule(entry: DailyPlan): Promise<void> {
+  async function armMark(entry: Mark, minutes?: number | null, recipient?: string) {
+    const lead = minutes === undefined ? entry.remindBeforeMinutes : normalizeLeadMinutes(minutes ?? undefined)
+    const who = recipient === undefined ? entry.recipient : resolveRecipient({ recipient }, OWNER_ID)
+    if (lead && Date.parse(entry.from + 'T09:00:00') > Date.now()) {
+      const plan: DailyPlan = { ...entry, day: entry.from, time: '09:00', recipient: who ?? OWNER_ID, remindBeforeMinutes: lead }
+      await armDailySchedule(plan, true)
+      entry.scheduleId = plan.scheduleId
+    } else if (entry.scheduleId) {
+      await deleteSchedule(entry.scheduleId)
+      delete entry.scheduleId
+    }
+    entry.remindBeforeMinutes = lead
+    entry.recipient = who
+  }
+
+  async function armDailySchedule(entry: DailyPlan, mark = false): Promise<void> {
     if (!entry.time || entry.done) return
     const schedule = host.ctx.get('schedule')
     if (!schedule && !entry.scheduleId) return
@@ -851,7 +1232,8 @@ export function calendar(host: Host) {
     const whoNote = recipient === 'own'
       ? '这是你自己的对话，不是谁发来的消息；在这里说的话不会发给任何人，想告诉谁用 kin_tell。'
       : `这件事的对象是「${labelOf(recipient, true)}」（${recipient}）。这是你自己的对话，在这里直接说话不会发给任何人；需要联系或提醒对方时，请核对对象后用 kin_tell（to 填 "${recipient}"），别发错人。`
-    const prompt = `你日程上的今日打算快到时间了${leadNote}：「${entry.text}」（编号 ${entry.id}）。${whoNote}做完后可以用 kin_daily_plan 把它勾选完成（action: "done", id: "${entry.id}"）。`
+    const prompt = mark ? `日程上记着的日子快到了${leadNote}：「${entry.text}」。${whoNote}`
+      : `你日程上的今日打算快到时间了${leadNote}：「${entry.text}」（编号 ${entry.id}）。${whoNote}做完后可以用 kin_daily_plan 把它勾选完成（action: "done", id: "${entry.id}"）。`
     const task = await saveTimedTask(entry.scheduleId, {
       title: entry.text.slice(0, 120),
       prompt,
@@ -934,16 +1316,30 @@ export function calendar(host: Host) {
   }
 
   async function remind(input: {
+    until?: string
     at: string
     text: string
+    modelInstruction?: string
     target?: 'own' | 'owner'
     recipient?: string
     remindBeforeMinutes?: number
+    cycleId?: string
+    cycleRole?: 'advance' | 'followup'
+    purpose?: CyclePurpose
+    predictedFor?: string
+    noteCode?: CycleNoteCode
     by: 'kin' | 'owner'
   }, replacing?: CalendarReminder): Promise<CalendarReminder> {
     const text = input.text?.trim() ?? ''
     if (!text) throw new Error('写一句要提醒什么，再选个时间')
     const eventDate = parseAt(input.at)
+    if (input.until !== undefined) {
+      const until = input.until
+      if (typeof until !== 'string' || !isValidCalendarDate(until.slice(0, 10)) ||
+          (until.length === 10 ? until < dayKey(eventDate)
+            : !/^\d{4}-\d{2}-\d{2}T\d\d:\d\d/.test(until) || parseAt(until) < eventDate))
+        throw badRequest('结束时间不能早于提醒时间')
+    }
     const now = Date.now()
     if (eventDate.getTime() <= now + 1_000) throw new Error('选一个还没到的时间')
     const lead = normalizeLeadMinutes(input.remindBeforeMinutes)
@@ -952,6 +1348,7 @@ export function calendar(host: Host) {
     const desiredFire = eventDate.getTime() - (lead ?? 0) * 60_000
     const fireMs = desiredFire > now + 1_000 ? desiredFire : Math.min(eventDate.getTime(), now + 5_000)
     const leadNote = lead ? `（提前 ${lead} 分钟提醒，原定 ${stamp(eventDate.toISOString())}）` : ''
+    const extraInstruction = input.modelInstruction?.trim() ? ` ${input.modelInstruction.trim()}` : ''
 
     let sessionId: string
     let prompt: string
@@ -959,18 +1356,18 @@ export function calendar(host: Host) {
       const app = await host.conversation('app', { channel: 'app', title: '和 KIN 的聊天' })
       sessionId = app.sessionId
       const ownerLabel = labelOf(OWNER_ID, true)
-      prompt = input.by === 'owner'
+      prompt = (input.by === 'owner'
         ? `${ownerLabel}在你的日程页上给这个时间留了一句提醒${leadNote}：「${text}」。时间到了，去告诉${ownerLabel}（如果对方最近在微信或飞书且没开桌面页，顺手用 kin_tell，to 填 "${OWNER_ID}" 发过去）。`
-        : `你给${ownerLabel}（${OWNER_ID}）定下的提醒到时候了${leadNote}：「${text}」。时间到了，去告诉${ownerLabel}（如果对方最近在微信或飞书且没开桌面页，顺手用 kin_tell，to 填 "${OWNER_ID}" 发过去）。`
+        : `你给${ownerLabel}（${OWNER_ID}）定下的提醒到时候了${leadNote}：「${text}」。时间到了，去告诉${ownerLabel}（如果对方最近在微信或飞书且没开桌面页，顺手用 kin_tell，to 填 "${OWNER_ID}" 发过去）。`) + extraInstruction
     } else if (recipient === 'own') {
       const own = await host.conversation('own', { channel: 'own', title: 'KIN 自己的事：出门和创作' })
       sessionId = own.sessionId
-      prompt = `你给自己定的提醒到时候了${leadNote}：「${text}」。这是你自己的对话，不是谁发来的消息；在这里说的话不会发给任何人，想告诉谁用 kin_tell。`
+      prompt = `你给自己定的提醒到时候了${leadNote}：「${text}」。这是你自己的对话，不是谁发来的消息；在这里说的话不会发给任何人，想告诉谁用 kin_tell。` + extraInstruction
     } else {
       const own = await host.conversation('own', { channel: 'own', title: 'KIN 自己的事：出门和创作' })
       sessionId = own.sessionId
       const who = labelOf(recipient, true)
-      prompt = `你定下的一条给「${who}」（${recipient}）的提醒到时候了${leadNote}：「${text}」。这是你自己的对话，在这里直接说话不会发给任何人；请核对对象是「${who}」（${recipient}），用 kin_tell（to 填 "${recipient}"）提醒对方，别发错人。`
+      prompt = `你定下的一条给「${who}」（${recipient}）的提醒到时候了${leadNote}：「${text}」。这是你自己的对话，在这里直接说话不会发给任何人；请核对对象是「${who}」（${recipient}），用 kin_tell（to 填 "${recipient}"）提醒对方，别发错人。` + extraInstruction
     }
 
     const shouldRest = (recipient !== OWNER_ID || input.by === 'kin') && host.heartbeat.frozen
@@ -983,12 +1380,18 @@ export function calendar(host: Host) {
     const entry: CalendarReminder = {
       id: crypto.randomUUID().slice(0, 8),
       at: eventDate.toISOString(),
+      until: input.until,
       fireAt: new Date(fireMs).toISOString(),
       text,
       target,
       recipient,
       ...(lead ? { remindBeforeMinutes: lead } : {}),
       scheduleId: task.id,
+      ...(input.cycleId ? { cycleId: input.cycleId } : {}),
+      ...(input.cycleRole ? { cycleRole: input.cycleRole } : {}),
+      ...(input.purpose ? { purpose: input.purpose } : {}),
+      ...(input.predictedFor ? { predictedFor: input.predictedFor } : {}),
+      ...(input.noteCode ? { noteCode: input.noteCode } : {}),
       by: input.by,
       createdAt: new Date().toISOString(),
     }
@@ -1070,12 +1473,22 @@ export function calendar(host: Host) {
       const fireDate = parseAt(fireAtRaw)
       const desiredIso = fireDate.toISOString()
 
-      // Keep existing advance reminder if it already targets this exact predicted cycle fire time.
-      if (existingRem && cycle.reminderKind === 'advance' && existingRem.at === desiredIso) {
+      // Keep existing advance reminder if it already targets this exact predicted cycle fire time,
+      // carries current structured cycle metadata, and has no leaked internal tool directive.
+      const existingClean = Boolean(
+        existingRem
+        && cycle.reminderKind === 'advance'
+        && existingRem.at === desiredIso
+        && existingRem.purpose === cycle.purpose
+        && existingRem.predictedFor === cycle.nextPredicted
+        && existingRem.noteCode === 'cycle_advance'
+        && !/kin_cycle\s*\(/i.test(existingRem.text),
+      )
+      if (existingClean) {
         return dirty
       }
-      // If a stale reminder from a prior state/date exists, cancel it cleanly before re-arming.
-      if (existingRem && (cycle.reminderKind !== 'advance' || existingRem.at !== desiredIso)) {
+      // If a stale or legacy reminder from a prior state/date exists, cancel it cleanly before re-arming.
+      if (existingRem) {
         await unremind(existingRem.id)
         delete cycle.reminderId
         delete cycle.reminderKind
@@ -1085,15 +1498,20 @@ export function calendar(host: Host) {
       if (scheduleAvailable && fireDate.getTime() > nowMs + 1_000) {
         const win = cycle.windowStart && cycle.windowEnd ? `（窗口 ${cycle.windowStart}~${cycle.windowEnd}，约 ${cycle.estimatedDays}±${cycle.stdDays} 天）` : ''
         const noteSuffix = cycle.note ? `。${cycle.note}` : ''
-        const text = `周期预告：${cycle.title}预计 ${cycle.nextPredicted} 前后${win}${noteSuffix}；实际日期确认后用 kin_cycle(action="log", id="${cycle.id}", date="YYYY-MM-DD") 校准下轮`
+        const text = `周期预告：${cycle.title}预计 ${cycle.nextPredicted} 前后${win}${noteSuffix}`
+        const modelInstruction = `实际日期确认后用 kin_cycle(action="log", id="${cycle.id}", date="YYYY-MM-DD") 校准下轮。`
         const created = await remind({
           at: fireAtRaw,
           text,
+          modelInstruction,
           recipient: cycle.recipient,
+          cycleId: cycle.id,
+          cycleRole: 'advance',
+          purpose: cycle.purpose,
+          predictedFor: cycle.nextPredicted,
+          noteCode: 'cycle_advance',
           by: cycle.by,
         })
-        created.cycleId = cycle.id
-        created.cycleRole = 'advance'
         cycle.reminderId = created.id
         cycle.reminderKind = 'advance'
         dirty = true
@@ -1104,7 +1522,14 @@ export function calendar(host: Host) {
     // state === 'due_unconfirmed': overdue past predicted + grace days with no newly confirmed log.
     // Arm ONE lightweight confirmation follow-up reminder so the cycle never silently drops off,
     // without spamming every day once the follow-up for this overdue cycle has already been scheduled.
-    if (cycle.reminderKind === 'followup' && cycle.reminderId) {
+    if (
+      cycle.reminderKind === 'followup'
+      && existingRem
+      && existingRem.purpose === cycle.purpose
+      && existingRem.predictedFor === cycle.nextPredicted
+      && existingRem.noteCode === 'cycle_followup'
+      && !/kin_cycle\s*\(/i.test(existingRem.text)
+    ) {
       return dirty
     }
     if (existingRem) {
@@ -1119,15 +1544,20 @@ export function calendar(host: Host) {
         ? `${today}T${cycle.remindTime}`
         : `${dayAfter(today)}T${cycle.remindTime}`
       const overdue = Math.max(0, daysBetween(cycle.nextPredicted, today))
-      const text = `周期待确认：${who}的「${cycle.title}」原推算 ${cycle.nextPredicted}（已过 ${overdue} 天）还没确认实际日期；合适时顺嘴确认一下，确认后用 kin_cycle(action="log", id="${cycle.id}", date="YYYY-MM-DD") 自动校准并排上下轮提醒`
+      const text = `周期待确认：${cycle.title}原预计 ${cycle.nextPredicted}（已过 ${overdue} 天）尚未确认`
+      const modelInstruction = `合适时顺嘴向${who}确认「${cycle.title}」的实际开始日期，确认后用 kin_cycle(action="log", id="${cycle.id}", date="YYYY-MM-DD") 自动校准并排上下轮提醒。`
       const created = await remind({
         at: followupAtRaw,
         text,
+        modelInstruction,
         recipient: 'own',
+        cycleId: cycle.id,
+        cycleRole: 'followup',
+        purpose: cycle.purpose,
+        predictedFor: cycle.nextPredicted,
+        noteCode: 'cycle_followup',
         by: 'kin',
       })
-      created.cycleId = cycle.id
-      created.cycleRole = 'followup'
       cycle.reminderId = created.id
       cycle.reminderKind = 'followup'
       dirty = true
@@ -1153,6 +1583,7 @@ export function calendar(host: Host) {
 
   async function addCycle(input: {
     title: string
+    purpose?: CyclePurpose
     recipient?: string
     lastStart?: string
     history?: string[]
@@ -1165,6 +1596,7 @@ export function calendar(host: Host) {
   }): Promise<CycleTracker> {
     const title = input.title?.trim() ?? ''
     if (!title) throw new Error('写一句周期事项名称，比如「生理期」「猫驱虫」')
+    const purpose = inferCyclePurpose(input.purpose, title)
     const recipient = resolveRecipient({ recipient: input.recipient }, 'own')
     const priorDays = normalizePriorDays(input.priorDays)
     const remindTime = input.remindTime?.trim() ? normalizeTime(input.remindTime) : '09:30'
@@ -1185,6 +1617,7 @@ export function calendar(host: Host) {
     const entry: CycleTracker = {
       id: crypto.randomUUID().slice(0, 8),
       title: title.slice(0, 80),
+      purpose,
       recipient,
       priorDays,
       ...(durationDays ? { durationDays } : {}),
@@ -1252,8 +1685,49 @@ export function calendar(host: Host) {
     return { cycle: entry, previousEstimatedDays, previousNextPredicted }
   }
 
+  async function unlogCycle(idOrTitle: string, date: string, recipientHint?: string): Promise<{
+    reminderUpdated: boolean
+    warning?: string
+    cycle: CycleTracker
+    previousEstimatedDays: number
+    previousNextPredicted?: string
+  }> {
+    const cleanDate = date?.trim() ?? ''
+    if (!isValidCycleDay(cleanDate)) throw badRequest('日期写成 2026-12-06 这样')
+    const entry = findCycle(idOrTitle, recipientHint)
+    if (!entry) throw badRequest(`找不到周期事项「${idOrTitle}」`)
+    if (!entry.history.includes(cleanDate)) {
+      throw badRequest(`周期「${entry.title}」里没有 ${cleanDate} 这条记录`)
+    }
+    const previousEstimatedDays = entry.estimatedDays
+    const previousNextPredicted = entry.nextPredicted
+    if (entry.reminderId) {
+      await unremind(entry.reminderId)
+      delete entry.reminderId
+      delete entry.reminderKind
+    }
+    entry.history = entry.history.filter((d) => d !== cleanDate)
+    if (entry.state === 'due_unconfirmed') entry.state = 'predicted'
+    const now = new Date()
+    entry.updatedAt = now.toISOString()
+    let warning: string | undefined
+    try {
+      await syncOneCycle(entry, now)
+      if (entry.nextPredicted && entry.state !== 'paused' && !host.ctx.get('schedule')) {
+        warning = '提醒服务不可用，周期记录已撤销。'
+      }
+    } catch (error) {
+      warning = '周期记录已撤销，提醒同步失败。'
+      host.log('calendar: cycle unlog reminder sync failed: ' + (error as Error).message)
+    }
+    keep()
+    invalidateCalendar()
+    return { cycle: entry, previousEstimatedDays, previousNextPredicted, reminderUpdated: !warning, warning }
+  }
+
   async function updateCycle(id: string, patch: {
     title?: string
+    purpose?: CyclePurpose
     recipient?: string
     priorDays?: number
     durationDays?: number | null
@@ -1268,6 +1742,9 @@ export function calendar(host: Host) {
       const next = patch.title.trim()
       if (!next) throw new Error('周期事项名称不能为空')
       entry.title = next.slice(0, 80)
+    }
+    if (patch.purpose !== undefined) {
+      entry.purpose = inferCyclePurpose(patch.purpose, entry.title)
     }
     if (patch.recipient !== undefined) {
       entry.recipient = resolveRecipient({ recipient: patch.recipient }, entry.recipient)
@@ -1331,6 +1808,10 @@ export function calendar(host: Host) {
       if (m) return m[1]!
     }
     const d = new Date(task.scheduledAt)
+    if (task.kind === 'rrule' && Number.isFinite(d.getTime())) {
+      return d.toLocaleTimeString('en-GB', { timeZone: taskTimeZoneOf(task, Intl.DateTimeFormat().resolvedOptions().timeZone),
+        hour: '2-digit', minute: '2-digit' })
+    }
     return Number.isFinite(d.getTime()) ? `${pad(d.getHours())}:${pad(d.getMinutes())}` : '09:00'
   }
 
@@ -1342,17 +1823,28 @@ export function calendar(host: Host) {
       task.kind === 'daily' ? `daily ${hhmm}`
         : task.kind === 'weekly' ? `weekly ${task.weekdays.join(',')} ${hhmm}`
           : task.kind === 'rrule' ? task.rrule
-            : `daily ${hhmm}`
+            : task.kind === 'cron' ? task.expression
+              : task.kind === 'every' ? `every ${task.everySeconds}s`
+                : `daily ${hhmm}`
     )
     const recipient = meta?.recipient ?? 'own'
     const nextMs = Date.parse(task.scheduledAt)
+    const skippedAt = meta?.skipOccurrenceAt ? Date.parse(meta.skipOccurrenceAt) : undefined
+    const ruleTiming = task.kind === 'rrule' && skippedAt !== undefined ? RRule.parse(task.rrule) : undefined
+    const effectiveNextAt = skippedAt === undefined ? nextMs
+      : ruleTiming?.kind === 'accepted' ? Date.parse(ruleTiming.rule.next(skippedAt) ?? '')
+      : Date.parse(times(task, repeat, skippedAt + 9 * DAY).find(at => Date.parse(at) > skippedAt) ?? '')
+    const label = task.kind === 'every'
+      ? (repeat?.words ?? `每 ${Math.round(task.everySeconds / 60)} 分钟`)
+      : `${repeat?.words ?? '重复'} ${hhmm}`
     return {
       id: task.id,
       title: task.title,
       rule,
-      label: `${repeat?.words ?? '重复'} ${hhmm}`,
+      label,
       active: task.status === 'active',
-      desiredActive: task.status === 'active' || !!meta?.pausedByFreeze,
+      desiredActive: task.status === 'active' || !!meta?.pausedByFreeze || !!skippedAt,
+      skippedAt, ...(Number.isFinite(effectiveNextAt) && { effectiveNextAt }),
       frozen: !!host.heartbeat.frozen,
       recipient,
       recipientLabel: labelOf(recipient, false, peopleDir),
@@ -1370,7 +1862,7 @@ export function calendar(host: Host) {
       .map((task) => formatRoutine(task, peopleDir))
   }
 
-  async function routine(what: string, time: string, weekdays?: number[], recipientInput?: string): Promise<ScheduleCatalogEntry> {
+  async function routine(what: string, time: string, weekdays?: number[], recipientInput?: string, timeZoneInput?: string): Promise<ScheduleCatalogEntry> {
     if (!what.trim()) throw new Error('写一句到时候想做什么')
     const normalized = normalizeTime(time)
     const cleanWeekdays = weekdays?.length
@@ -1381,7 +1873,7 @@ export function calendar(host: Host) {
     }
     const recipient = resolveRecipient({ recipient: recipientInput }, 'own')
     const clock = normalized + ':00'
-    const time_zone = Intl.DateTimeFormat().resolvedOptions().timeZone
+    const time_zone = timeZoneInput || Intl.DateTimeFormat().resolvedOptions().timeZone
     const own = await host.conversation('own', { channel: 'own', title: 'KIN 自己的事：出门和创作' })
     const when = (cleanWeekdays?.length ? weekly(cleanWeekdays) : '每天') + ' ' + normalized
     const task = await scheduler().create({
@@ -1409,6 +1901,7 @@ export function calendar(host: Host) {
     await deleteSchedule(id)
     book.routines = book.routines.filter((routineId) => routineId !== id)
     if (book.routineMeta) delete book.routineMeta[id]
+    armSkip(id)
     keep()
     invalidateCalendar()
     return true
@@ -1497,6 +1990,7 @@ export function calendar(host: Host) {
               const recipient = resolveRecipient({ recipient_person_id: change.recipient_person_id, target: change.target }, 'own')
               await addCycle({
                 title: change.text ?? '',
+                purpose: change.purpose,
                 recipient,
                 lastStart: change.day ?? change.from_day,
                 priorDays: change.prior_days,
@@ -1508,6 +2002,11 @@ export function calendar(host: Host) {
               const actualDay = change.day ?? change.from_day ?? ''
               if (!target || !actualDay) throw new Error('cycle log requires id/text and day')
               await logCycle(target, actualDay, change.recipient_person_id ?? undefined)
+            } else if (change.action === 'unlog') {
+              const target = change.id || change.text || ''
+              const actualDay = change.day ?? change.from_day ?? ''
+              if (!target || !actualDay) throw new Error('cycle unlog requires id/text and day')
+              await unlogCycle(target, actualDay, change.recipient_person_id ?? undefined)
             } else if (change.action === 'remove') {
               if (!change.id) throw new Error('cycle remove missing id')
               if (!(await removeCycle(change.id))) throw new Error(`cycle not found: ${change.id}`)
@@ -1616,19 +2115,27 @@ export function calendar(host: Host) {
       return found
     }
 
-    const dailyScheduleIds = new Set(book.daily.flatMap((entry) => (entry.scheduleId ? [entry.scheduleId] : [])))
+    const dailyScheduleIds = new Set([...book.daily, ...book.marks].flatMap((entry) => (entry.scheduleId ? [entry.scheduleId] : [])))
     const trackedBySchedule = new Map(book.reminders.flatMap((entry) => (entry.scheduleId ? [[entry.scheduleId, entry] as const] : [])))
+    const cycleById = new Map(book.cycles.map((c) => [c.id, c]))
     const peopleDir = directory()
 
     const reminderItem = (rem: CalendarReminder, status: 'active' | 'paused' | 'ended', preReminded = false): Item => {
       const recipient = rem.recipient ?? (rem.target === 'owner' ? OWNER_ID : 'own')
       const eventPast = Date.parse(rem.at) <= now
       const note = status === 'paused' ? '已暂停' : (preReminded && !eventPast ? '已提前提醒' : undefined)
+      const linkedCycle = rem.cycleId ? cycleById.get(rem.cycleId) : undefined
+      const cycleId = rem.cycleId ?? linkedCycle?.id
+      const purpose = rem.purpose ?? linkedCycle?.purpose
+      const predictedFor = rem.predictedFor ?? (linkedCycle?.reminderId === rem.id ? linkedCycle.nextPredicted : undefined)
+      const noteCode: CycleNoteCode | undefined = rem.noteCode
+        ?? (rem.cycleRole === 'followup' ? 'cycle_followup' : cycleId ? 'cycle_advance' : undefined)
+      const title = cycleId || /kin_cycle\s*\(/i.test(rem.text) ? stripInternalDirectives(rem.text) : rem.text
       return {
         id: 'reminder:' + rem.id,
         kind: 'reminder',
-        at: rem.at,
-        title: rem.text,
+        at: rem.at, until: rem.until,
+        title,
         note,
         done: (status === 'ended' && eventPast) ? true : undefined,
         schedule: status !== 'ended' ? rem.scheduleId : undefined,
@@ -1637,6 +2144,10 @@ export function calendar(host: Host) {
         target: rem.target,
         recipient,
         recipientName: labelOf(recipient, false, peopleDir),
+        ...(cycleId ? { cycleId } : {}),
+        ...(purpose ? { purpose } : {}),
+        ...(predictedFor ? { predictedFor } : {}),
+        ...(noteCode ? { noteCode } : {}),
         by: rem.by,
       }
     }
@@ -1665,6 +2176,7 @@ export function calendar(host: Host) {
           }
           const repeat = repeatOf(task)
           const isRoutine = ours(task.id)
+          const skipped = book.routineMeta?.[task.id]?.skipOccurrenceAt
           const ownerDirect = !isRoutine && byHand(task)
           const item: Omit<Item, 'id'> = {
             kind: isRoutine ? 'routine' : 'reminder',
@@ -1674,7 +2186,8 @@ export function calendar(host: Host) {
           }
           return [
             ...(task.lastDelivery ? [{ ...item, id: `${task.id}@${task.lastDelivery.scheduledAt}`, at: task.lastDelivery.scheduledAt, done: true as const }] : []),
-            ...(task.status === 'active' ? times(task, repeat, to).map((at) => ({ ...item, id: `${task.id}@${at}`, at, schedule: ownerDirect ? task.id : undefined })) : []),
+            ...(task.status === 'active' || skipped ? times(task, repeat, to).map((at) => ({ ...item,
+              ...(skipped && Date.parse(at) === Date.parse(skipped) && { note: '已跳过本次' }), id: `${task.id}@${at}`, at, schedule: ownerDirect ? task.id : undefined })) : []),
           ]
         })
         // Include tracked reminders missing from catalog: past ones as ended, future ones flagged clearly rather than dropped.
@@ -1726,6 +2239,7 @@ export function calendar(host: Host) {
       read('plans', async () => ((await mind.call('autonomous-plans', { status: 'active' })).plans as Plan[]).flatMap(planItems)),
       book.marks.map((mark): Item => ({
         id: 'mark:' + mark.id, kind: 'period', at: mark.from, until: mark.to, title: mark.text, mark: mark.id, by: mark.by,
+        remindBeforeMinutes: mark.remindBeforeMinutes, recipient: mark.recipient, schedule: mark.scheduleId,
         note: mark.to === mark.from ? undefined : `到 ${dayWords(mark.to)}`, done: mark.to < today || undefined,
       })),
       book.cycles.filter((cycle) => cycle.state !== 'paused' && cycle.nextPredicted).map((cycle): Item => {
@@ -1745,6 +2259,9 @@ export function calendar(host: Host) {
           recipientName: labelOf(cycle.recipient, false, peopleDir),
           cycleId: cycle.id,
           cycleState: currentState,
+          purpose: cycle.purpose,
+          predictedFor: cycle.nextPredicted!,
+          noteCode: currentState === 'due_unconfirmed' ? 'cycle_overdue' : 'cycle_predicted',
           by: cycle.by,
         }
       }),
@@ -1789,7 +2306,7 @@ export function calendar(host: Host) {
       ] : []),
     ])
     // What is open stays whatever the days asked: it is still to do. A whole day (a stretch of them) counts while any of it is in the days asked.
-    return { items: found.flat().filter((item) => item.open || (item.at && timeOf(item) < to && (item.at.length === 10 ? over(item) : timeOf(item) + 1) > from)), partial }
+    return { items: found.flat().filter((item) => item.open || (item.at && timeOf(item) < to && over(item) > from)), partial }
   }
 
   async function reviewContext(now = new Date()): Promise<string> {
@@ -1909,6 +2426,7 @@ export function calendar(host: Host) {
     cycles: () => [...book.cycles],
     addCycle,
     logCycle,
+    unlogCycle,
     updateCycle,
     removeCycle,
     syncCycles,
@@ -1929,8 +2447,9 @@ export function calendar(host: Host) {
   host.route('/api/kin/calendar', {
     GET: async (request) => {
       const query = new URL(request.url).searchParams
-      const from = Date.parse(query.get('from') ?? '')
-      const to = Date.parse(query.get('to') ?? '')
+      const today = !query.has('from') && !query.has('to') ? dayKey(new Date()) : undefined
+      const from = today ? +midnight(today) : Date.parse(query.get('from') ?? '')
+      const to = today ? +midnight(dayAfter(today)) : Date.parse(query.get('to') ?? '')
       if (!Number.isFinite(from) || !Number.isFinite(to) || to <= from || to - from > MAX_CALENDAR_RANGE_DAYS * DAY) {
         throw badRequest('日程查询的日期范围无效')
       }
@@ -1960,10 +2479,12 @@ export function calendar(host: Host) {
     POST: async (request) => {
       const payload = await host.body<{
         kind: 'routine' | 'edit' | 'cycle'
-        action: 'create' | 'update' | 'toggle' | 'delete' | 'log'
+        action: 'create' | 'update' | 'toggle' | 'delete' | 'log' | 'unlog' | 'skip-next' | 'unskip-next'
+        until: string | null
         id: string
         entryKind: 'daily' | 'reminder' | 'mark'
         title: string
+        purpose: CyclePurpose
         rule: string
         active: boolean
         date: string
@@ -1997,6 +2518,7 @@ export function calendar(host: Host) {
           if (action === 'create') {
             const added = await addCycle({
               title: payload.title ?? payload.text ?? '',
+              purpose: payload.purpose,
               recipient: payload.recipient,
               lastStart: payload.lastStart ?? payload.date ?? payload.day,
               history: Array.isArray(payload.history) ? payload.history : undefined,
@@ -2018,10 +2540,23 @@ export function calendar(host: Host) {
             await remember(`我在你的日程上记录了${who}「${res.cycle.title}」在 ${dayStr} 开始，系统已自动校准周期为约 ${res.cycle.estimatedDays} 天并排好下轮提醒。`)
             return { saved: true, ...res }
           }
+          if (action === 'unlog') {
+            const target = payload.id || payload.title || ''
+            const dayStr = payload.date || payload.day || ''
+            if (!target || !dayStr) throw badRequest('缺少周期编号和要撤销的日期（YYYY-MM-DD）')
+            const res = await unlogCycle(target, dayStr, payload.recipient)
+            const who = res.cycle.recipient !== 'own' ? `${labelOf(res.cycle.recipient, true)}的` : ''
+            const predNote = res.cycle.nextPredicted
+              ? `当前重新推算周期约 ${res.cycle.estimatedDays} 天，下次预计 ${res.cycle.nextPredicted}。`
+              : '目前没有剩余的历史记录日期。'
+            const memoryUpdated = await remember(`我在你的日程上撤销了${who}「${res.cycle.title}」在 ${dayStr} 的开始记录。${predNote}`)
+            return { saved: true, removedDate: dayStr, memoryUpdated, ...res }
+          }
           if (action === 'update') {
             if (!payload.id) throw badRequest('缺少周期编号')
             const updated = await updateCycle(payload.id, {
               title: payload.title,
+              purpose: payload.purpose,
               recipient: payload.recipient,
               priorDays: payload.priorDays,
               durationDays: payload.durationDays,
@@ -2046,7 +2581,34 @@ export function calendar(host: Host) {
             const title = typeof payload.title === 'string' ? payload.title.trim() : ''
             if (!title) throw badRequest('写一句例行要做什么')
             const parsed = parseRoutineRule(typeof payload.rule === 'string' ? payload.rule : '')
-            const task = await routine(title, parsed.time, parsed.weekdays, payload.recipient)
+            const localTz = Intl.DateTimeFormat().resolvedOptions().timeZone
+            const timing = buildRoutineTiming(parsed, localTz)
+            let task: ScheduleCatalogEntry
+            if (timing.kind === 'daily' || timing.kind === 'weekly') {
+              task = await routine(title, parsed.time, parsed.weekdays, payload.recipient, parsed.timeZone)
+            } else {
+              const recipient = resolveRecipient({ recipient: payload.recipient }, 'own')
+              const own = await host.conversation('own', { channel: 'own', title: 'KIN 自己的事：出门和创作' })
+              const whenWords = (parsed.freq === 'MONTHLY' && parsed.monthDays?.length
+                ? `${each(parsed.interval ?? 1, '月')} ${parsed.monthDays.map((d) => (d === -1 ? '月末' : `${d}日`)).join('、')}`
+                : parsed.freq === 'DAILY'
+                  ? each(parsed.interval ?? 1, '天')
+                  : parsed.weekdays?.length
+                    ? `${each(parsed.interval ?? 1, '周')}（${weekly(parsed.weekdays)}）`
+                    : each(parsed.interval ?? 1, '周')) + ' ' + parsed.time
+              task = await scheduler().create({
+                title: title.slice(0, 120),
+                prompt: routinePrompt(title, whenWords, recipient),
+                timing,
+                target: { kind: 'session', sessionId: own.sessionId as SessionId },
+              })
+              book.routines.push(task.id)
+              book.routineMeta ??= {}
+              book.routineMeta[task.id] = { recipient, rule: timing.kind === 'rrule' && parsed.dtstart ? timing.rrule : parsed.rule }
+              keep()
+              invalidateCalendar()
+              if (host.heartbeat.frozen) await align(() => [task.id])
+            }
             if (payload.active === false) {
               const updated = await scheduler().edit({ id: task.id, action: 'update', patch: { active: false } })
               if ('code' in updated) throw badRequest('暂停例行失败：' + updated.code)
@@ -2062,6 +2624,25 @@ export function calendar(host: Host) {
             if (!(await unroutine(payload.id))) throw badRequest('没有这个例行安排')
             return { removed: true }
           }
+          if (action === 'skip-next' || action === 'unskip-next') {
+            if (!payload.id || !ours(payload.id)) throw badRequest('没有这个例行安排')
+            await resting
+            const schedule = scheduler()
+            const current = await schedule.view({ id: payload.id as ScheduleCatalogEntry['id'] })
+            if ('code' in current) throw badRequest('没有这个例行安排')
+            const meta = (book.routineMeta ??= {})[current.id] ??= {}
+            const skip = action === 'skip-next'
+            if (skip && current.status !== 'active') throw badRequest('只能跳过正在生效的例行')
+            if (!skip && !meta.skipOccurrenceAt) return { saved: true, routine: formatRoutine(current, directory()) }
+            const updated = await schedule.edit({ id: current.id, action: 'update', patch: { active: !skip && !host.heartbeat.frozen } })
+            if ('code' in updated || 'deleted' in updated) throw badRequest('例行更新失败')
+            meta.skipOccurrenceAt = skip ? current.scheduledAt : undefined
+            meta.pausedByFreeze = !skip && host.heartbeat.frozen
+            keep()
+            invalidateCalendar()
+            armSkip(current.id)
+            return { saved: true, routine: formatRoutine(updated, directory()) }
+          }
           if (action === 'toggle') {
             if (!payload.id || !ours(payload.id)) throw badRequest('没有这个例行安排')
             const schedule = scheduler()
@@ -2073,8 +2654,11 @@ export function calendar(host: Host) {
             if ('code' in entry) throw badRequest('更新例行失败：' + entry.code)
             if ('deleted' in entry) throw badRequest('例行已被删除')
             const meta = (book.routineMeta ??= {})[current.id] ??= {}
+            delete meta.skipOccurrenceAt
+            armSkip(current.id)
             meta.pausedByFreeze = nextActive && host.heartbeat.frozen
             keep()
+            invalidateCalendar()
             return { saved: true, routine: formatRoutine(entry, directory()) }
           }
           if (action === 'update') {
@@ -2088,29 +2672,80 @@ export function calendar(host: Host) {
             const nextRecipient = payload.recipient !== undefined
               ? resolveRecipient({ recipient: payload.recipient }, 'own')
               : (existingMeta?.recipient ?? 'own')
-            const parsed = payload.rule !== undefined
-              ? parseRoutineRule(payload.rule)
-              : parseRoutineRule(formatRoutine(current, directory()).rule)
-            const clock = parsed.time + ':00'
-            const time_zone = Intl.DateTimeFormat().resolvedOptions().timeZone
-            const when = (parsed.weekdays?.length ? weekly(parsed.weekdays) : '每天') + ' ' + parsed.time
-            const patch = {
+            const peopleDir = directory()
+            const localTz = Intl.DateTimeFormat().resolvedOptions().timeZone
+            const currentTz = taskTimeZoneOf(current, localTz)
+            // Both calendar editors send the displayed rule even on a title-only save.
+            const rawRule = payload.rule?.trim() === formatRoutine(current, peopleDir).rule.trim() ? undefined : payload.rule
+            const rawTime = payload.time
+            const hasRule = rawRule !== undefined
+            const hasTime = !hasRule && rawTime !== undefined
+            const timingChanged = hasRule || hasTime
+            const keepSkip = Boolean(existingMeta?.skipOccurrenceAt && !timingChanged && payload.active === undefined)
+
+            let nextTiming: ScheduleTiming | undefined
+            let nextRule: string | undefined = existingMeta?.rule
+            let when: string
+            if (rawRule !== undefined) {
+              const parsed = parseRoutineRule(rawRule)
+              nextTiming = buildRoutineTiming(parsed, currentTz)
+              nextRule = nextTiming.kind === 'rrule' && parsed.dtstart ? nextTiming.rrule : parsed.rule
+              when = (parsed.freq === 'MONTHLY' && parsed.monthDays?.length
+                ? `${each(parsed.interval ?? 1, '月')} ${parsed.monthDays.map((d) => (d === -1 ? '月末' : `${d}日`)).join('、')}`
+                : parsed.freq === 'DAILY' && (parsed.interval ?? 1) > 1
+                  ? each(parsed.interval!, '天')
+                  : parsed.weekdays?.length
+                    ? ((parsed.interval ?? 1) > 1 ? `${each(parsed.interval!, '周')}（${weekly(parsed.weekdays)}）` : weekly(parsed.weekdays))
+                    : parsed.freq === 'WEEKLY' && (parsed.interval ?? 1) > 1
+                      ? each(parsed.interval!, '周')
+                      : '每天') + ' ' + parsed.time
+            } else if (rawTime !== undefined) {
+              const newTime = normalizeTime(rawTime)
+              const clock = newTime + ':00'
+              if (current.kind === 'daily') {
+                nextTiming = { kind: 'daily', daily: { time: clock, time_zone: currentTz } }
+                nextRule = `daily ${newTime}`
+                when = `每天 ${newTime}`
+              } else if (current.kind === 'weekly') {
+                nextTiming = { kind: 'weekly', weekly: { time: clock, time_zone: currentTz, weekdays: current.weekdays } }
+                nextRule = `weekly ${current.weekdays.join(',')} ${newTime}`
+                when = `${weekly(current.weekdays)} ${newTime}`
+              } else if (current.kind === 'rrule') {
+                const updatedRRule = updateRRuleTime(current.rrule, newTime)
+                nextTiming = { kind: 'rrule', rrule: updatedRRule }
+                nextRule = existingMeta?.rule ? updateRRuleTime(existingMeta.rule, newTime) : updatedRRule
+                when = `${repeatOf({ ...current, rrule: updatedRRule })?.words ?? '重复'} ${newTime}`
+              } else {
+                throw badRequest('当前调度类型不支持只改时间，请提交完整 rule')
+              }
+            } else {
+              // Metadata-only edit (title / recipient / active): preserve original timing, timezone,
+              // rule (including opaque complex rules), and skip/pause/freeze state completely untouched!
+              when = formatRoutine(current, peopleDir).label ?? `${repeatOf(current)?.words ?? '重复'} ${routineTimeOf(current)}`
+            }
+
+            const patch: SchedulePatch = {
               title: nextTitle.slice(0, 120),
               prompt: routinePrompt(nextTitle, when, nextRecipient),
-              timing: parsed.weekdays?.length
-                ? { kind: 'weekly' as const, weekly: { time: clock, time_zone, weekdays: parsed.weekdays } }
-                : { kind: 'daily' as const, daily: { time: clock, time_zone } },
-              ...(typeof payload.active === 'boolean' ? { active: payload.active && !host.heartbeat.frozen } : {}),
+              ...(nextTiming ? { timing: nextTiming } : {}),
+              ...(typeof payload.active === 'boolean' || (existingMeta?.skipOccurrenceAt && !keepSkip)
+                ? { active: payload.active !== false && !host.heartbeat.frozen } : {}),
             }
             const updated = await schedule.edit({ id: current.id, action: 'update', patch })
             if ('code' in updated) throw badRequest('更新例行失败：' + updated.code)
             if ('deleted' in updated) throw badRequest('例行已被删除')
             book.routineMeta ??= {}
             book.routineMeta[current.id] = {
-              recipient: nextRecipient, rule: parsed.rule,
-              pausedByFreeze: typeof payload.active === 'boolean' ? payload.active && host.heartbeat.frozen : existingMeta?.pausedByFreeze,
+              recipient: nextRecipient,
+              ...(nextRule !== undefined ? { rule: nextRule } : {}),
+              ...(keepSkip && existingMeta?.skipOccurrenceAt ? { skipOccurrenceAt: existingMeta.skipOccurrenceAt } : {}),
+              pausedByFreeze: typeof payload.active === 'boolean'
+                ? payload.active && host.heartbeat.frozen
+                : existingMeta?.pausedByFreeze,
             }
             keep()
+            invalidateCalendar()
+            armSkip(current.id)
             return { saved: true, routine: formatRoutine(updated, directory()) }
           }
           throw badRequest('不支持的例行操作')
@@ -2192,7 +2827,7 @@ export function calendar(host: Host) {
               ? normalizeLeadMinutes(payload.remindBeforeMinutes ?? undefined)
               : existing.remindBeforeMinutes
             await remind({
-              at: nextAtRaw,
+              at: nextAtRaw, until: payload.until === undefined ? existing.until : payload.until ?? undefined,
               text: nextText,
               target: nextRecipient === OWNER_ID ? 'owner' : 'own',
               recipient: nextRecipient,
@@ -2212,15 +2847,19 @@ export function calendar(host: Host) {
             if (payload.date !== undefined && payload.to === undefined && entry.from === entry.to) nextTo = nextFrom
             if (![nextFrom, nextTo].every((day) => isValidCalendarDate(day))) throw badRequest('日期写成 2026-01-31 这样')
             if (nextTo < nextFrom) throw badRequest('结束的那天要在开始那天之后')
-            entry.text = nextText
-            entry.from = nextFrom
-            entry.to = nextTo
+            const staged = { ...entry, text: nextText, from: nextFrom, to: nextTo }
+            await armMark(staged, payload.remindBeforeMinutes, payload.recipient)
+            Object.assign(entry, staged, { scheduleId: staged.scheduleId })
             keep()
             return { saved: true, mark: entry }
           }
           throw badRequest('不支持的编辑类型')
         }
-        if (payload.unmark) return { removed: unmark(payload.unmark) }
+        if (payload.unmark) {
+          const entry = book.marks.find(m => m.id === payload.unmark)
+          if (entry?.scheduleId) { await deleteSchedule(entry.scheduleId); delete entry.scheduleId }
+          return { removed: unmark(payload.unmark) }
+        }
         if (payload.removeDaily) return { removed: await removeDaily(payload.removeDaily) }
         if (payload.toggleDaily) {
           const updated = await toggleDaily(payload.toggleDaily, payload.done)
@@ -2246,6 +2885,10 @@ export function calendar(host: Host) {
         }
         if (payload.from) {
           const added = mark({ from: payload.from, to: payload.to, text: payload.text ?? '', by: 'owner' })
+          if (payload.remindBeforeMinutes != null || payload.recipient) {
+            try { await armMark(added, payload.remindBeforeMinutes, payload.recipient); keep() }
+            catch (error) { unmark(added.id); throw error }
+          }
           await remember(`我在你的日程页上记了一段日子：${daysOf(added)}「${added.text}」`)
           return { saved: true, mark: added }
         }
@@ -2260,7 +2903,7 @@ export function calendar(host: Host) {
         if (!payload.at || !payload.text?.trim()) throw badRequest('写一句要提醒什么，再选个时间')
         const recipient = resolveRecipient({ recipient: payload.recipient }, OWNER_ID)
         const added = await remind({
-          at: payload.at,
+          at: payload.at, until: payload.until ?? undefined,
           text: payload.text,
           target: recipient === OWNER_ID ? 'owner' : 'own',
           recipient,

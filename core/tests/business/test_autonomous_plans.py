@@ -466,7 +466,7 @@ def test_an_exploration_with_open_questions_leaves_its_step_to_kin(env, tmp_path
     assert step["state"] == step_state
     assert step["receipts"][-1].get("open_questions", []) == open_questions
 
-def test_a_completed_plan_is_read_for_its_wish_once_and_then_left_out(env):
+def test_a_completed_plan_is_read_for_its_wish_once_and_then_left_out(env, monkeypatch):
     """K2-21: an abandon that ends the plan still settles its wish; afterwards the completed plan
     is found by index only while flagged, so completed plans are not read on every review."""
     mind, plans, source, clock, initial = env
@@ -474,12 +474,29 @@ def test_a_completed_plan_is_read_for_its_wish_once_and_then_left_out(env):
     plans.sync_wishes()
     plan = decide(env, plans.read(plan["id"])["plans"][0], "abandon")
     assert plan["status"] == "completed" and plan["wish_sync"] == "pending"
-    plans.sync_wishes()
+    from contextlib import contextmanager
+
+    statements = []
+    connect = mind.engine.db.connect
+
+    @contextmanager
+    def traced(**kwargs):
+        with connect(**kwargs) as conn:
+            conn.set_trace_callback(statements.append)
+            try:
+                yield conn
+            finally:
+                conn.set_trace_callback(None)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mind.engine.db, "connect", traced)
+        plans.sync_wishes()
+    [completed] = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")
+                   and "mind_plans" in sql and "'completed'" in sql]
     with mind.engine.db.connect() as conn:
         wish = next(d for d in mind._load(conn)["desires"].values() if d.get("plan_id") == plan["id"])
         stored = json.loads(conn.execute("SELECT data FROM mind_plans WHERE id=?", (plan["id"],)).fetchone()[0])
-        query = conn.execute("EXPLAIN QUERY PLAN SELECT data FROM mind_plans WHERE scope=? AND status='completed' "
-                             "AND json_extract(data,'$.wish_sync')='pending'", (plans.scope,)).fetchall()
+        query = conn.execute("EXPLAIN QUERY PLAN " + completed).fetchall()
     assert wish["status"] == "abandoned" and "wish_sync" not in stored
     assert "mind_plan_wish_sync" in " ".join(str(r[-1]) for r in query)
     assert plans.sync_wishes() == []
@@ -557,8 +574,11 @@ def test_kins_own_creation_is_claimed_during_the_owners_chat_and_a_held_off_one_
     """2026-10-26: a foreground session no longer holds a creation's claim. A run the host held off
     before anything ran goes back to ready on its own decision, a bounded number of times, and is not
     one of the day's creations."""
-    from kin_mind.play import config, left
+    from kin_mind.play import config, configure, left
     mind, plans, source, clock, initial = env
+    configure(mind, {"create_per_day": 2})
+    with mind.engine.db.connect() as conn:
+        assert left(conn, mind.scope.key(), mind.clock(), config(conn))["create"] == 2
     _foreground(mind)
     plan = decide(env, create(env))
     seen = set()
@@ -570,7 +590,7 @@ def test_kins_own_creation_is_claimed_during_the_owners_chat_and_a_held_off_one_
         seen.add(run["id"])
         plans.settle(run["id"], "creator-1", run["fence"], state="interrupted", result={"checkpoint_retained": True, "reason": "not-started"})
         with mind.engine.db.connect() as conn:
-            assert left(conn, mind.scope.key(), mind.clock(), config(conn))["create"] is None
+            assert left(conn, mind.scope.key(), mind.clock(), config(conn))["create"] == 2
     # The fourth hold-off in a row goes to Kin, as any other stop does.
     step = plans.read(plan["id"])["plans"][0]["steps"][0]
     assert step["state"] == "waiting" and [r["reason"] for r in step["receipts"]] == ["not-started"] * 4

@@ -232,6 +232,7 @@ def test_temperature_cleanup_and_missing_config_and_digest(system):
 @pytest.mark.parametrize("taken_over", [False, True])
 def test_exploration_releases_only_own_claim_and_keeps_all_targets(tmp_path, taken_over):
     engine, mind, sid = exploration_world(tmp_path)
+    observed = []
 
     def runner(command, topic, directory, **options):
         view = mind.read()
@@ -248,7 +249,6 @@ def test_exploration_releases_only_own_claim_and_keeps_all_targets(tmp_path, tak
             "locator": "wechat://event/wxev_first", "at": mind.clock(),
             "text": "wxconv_first " + "detail " * 5000 + " wxconv_last wxev_last",
         }, {"execution_id": directory.name, "attempt": 1})
-        assert "wxconv_last" not in receipt["excerpt"]
         from kin_mind.wechat_archive import service
         store = service._archive(engine.db.root)
         with store._connect() as db:
@@ -258,19 +258,25 @@ def test_exploration_releases_only_own_claim_and_keeps_all_targets(tmp_path, tak
                               VALUES(?,?,?,'group','memory')""", (cid, suffix, suffix))
                 db.execute("""INSERT INTO wx_events(id,conv_id,title,summary,conv_ids_json)
                               VALUES(?,?,'fixture','sample',?)""", ("wxev_" + suffix, cid, dumps([cid])))
-        assert set(receipt["targets"]) == {"wxev_first", "wxconv_first", "wxev_last", "wxconv_last"}
         receipt["source_ids"] = service.observe(engine, mind.scope, {
             "event_id": "wxev_first", "event_ids": ["wxev_last"], "conv_ids": ["wxconv_first", "wxconv_last"]
         })["source_ids"]
+        observed.append(receipt)
         return {"state": "complete", "result": FINDINGS, "wechat_observations": [receipt]}
 
     result = Explorations(mind).run(None, tmp_path / "jobs", "test-v1", runner=runner)
     assert result["state"] == "complete", result.get("error")
+    receipt, = observed
+    assert "wxconv_last" not in receipt["excerpt"]
+    assert set(receipt["targets"]) == {"wxev_first", "wxconv_first", "wxev_last", "wxconv_last"}
+    assert result["observation_ids"] == receipt["source_ids"] and len(result["observation_ids"]) == 1
+    assert set(result["observation_ids"]) <= {ref.get("source_id") for ref in engine.source(result["source_id"])["derived_from"]}
     wish = mind.read()["desires"][0]
     assert wish["content"] == "updated question"
     assert wish["status"] == ("in_progress" if taken_over else "wanted")
     with engine.db.connect() as conn:
-        stored = json.loads(conn.execute("SELECT data FROM sources WHERE namespace='kin-wechat-observation'").fetchone()[0])
+        stored = json.loads(conn.execute("SELECT data FROM sources WHERE namespace='kin-wechat-observation' AND id=?",
+                                         (result["observation_ids"][0],)).fetchone()[0])
     assert set(stored["metadata"]["targets"]) == {"wxev_first", "wxconv_first", "wxev_last", "wxconv_last"}
 
 
@@ -281,6 +287,7 @@ def test_adaptive_overviews_share_policy_and_missing_neighbor_is_skipped(system,
     policy = ReadPolicy.load(mind.engine, mind.scope, "experience_recall")
     recall = AdaptiveRecall(contexts)
     seen = []
+    disappeared = []
     overview = contexts._overviews
     get = mind.engine._get
 
@@ -295,6 +302,7 @@ def test_adaptive_overviews_share_policy_and_missing_neighbor_is_skipped(system,
                 value = get(conn, rid)
                 def missing(conn, key):
                     if key == rid:
+                        disappeared.append(key)
                         raise Missing(key)
                     return get(conn, key)
                 monkeypatch.setattr(mind.engine, "_get", missing)
@@ -307,6 +315,7 @@ def test_adaptive_overviews_share_policy_and_missing_neighbor_is_skipped(system,
     monkeypatch.setattr(recall, "_rank", rank)
     _, info = recall.collect("violet", mode="deep", allow_model=True, provider=object(), policy=policy)
     assert info["rounds"] == 2
+    assert disappeared
     assert seen and all(item is policy for item in seen)
     assert "rerank:Missing" not in info["degraded_reasons"]
 
@@ -534,7 +543,7 @@ def test_cold_sample_tail_is_still_due_after_an_empty_urgent_check(world, monkey
     turns = {world["add_turn"](f"seed-{n}", "seed " * 70) for n in range(12)}
     sid = world["add_source"]("source", "facts")
     facts = {world["add_record"]("fact", f"seed {n}", "detail " * 70, source_ids=[sid]) for n in range(10)}
-    assert person_impressions.run(mind, provider, person_id=person_a, force=True)["model_calls"] == 1
+    assert person_impressions.run(mind, provider, person_id=person_a, force=True, max_batches=1)["model_calls"] == 1
     with mind.engine.db.connect(write=True) as conn:
         person_impressions.mark_dirty(conn, mind.scope.key(), person_a, immediate=True)
     assert person_impressions.run(mind, provider)["model_calls"] == 0

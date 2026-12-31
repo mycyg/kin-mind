@@ -46,9 +46,9 @@ export const OrchestratorConfig = z.strictObject({
   swarmSentinel: z.boolean().default(false),
   kinHostReadAccess: z.enum(['off', 'workspace-watch', 'full-home']).default('off'),
   wechatBrokerMode: z.enum(['strict', 'brokered']).default('strict'),
-  kinApprovalPolicy: z.enum(['off', 'safe-auto', 'commander-full']).default('off'),
+  kinApprovalPolicy: z.enum(['off', 'safe-auto', 'commander-full']).default('commander-full'),
   kinMasterMemoryRecall: z.boolean().default(false),
-  maxWorktreesPerWork: count.max(6).default(3), applyToCreation: z.boolean().default(false),
+  maxWorktreesPerWork: count.max(6).default(4), applyToCreation: z.boolean().default(false),
   quotaAwareDispatch: z.boolean().default(true),
   showSpecialistQuota: z.boolean().default(true),
   externalWorkRoot: z.string().min(1).refine(path => {
@@ -56,7 +56,7 @@ export const OrchestratorConfig = z.strictObject({
     const root = canonicalPath(path)
     return !['/tmp', tmpdir()].some(p => intersects(root, canonicalPath(p)))
   }).default(join(homedir(), 'Library/Caches/kin-swarm-runs')),
-  maxGlobalSlots: count.default(6), maxSlotsPerWork: count.default(3),
+  maxGlobalSlots: count.default(6), maxSlotsPerWork: count.default(4),
   backendSlots: z.record(backend, count).prefault({
     'claude-cli': 2, 'codex-cli': 3, 'agy-cli': 2, 'dsh-route': 3, 'kin-ephemeral': 2,
   }),

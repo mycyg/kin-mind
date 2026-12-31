@@ -8,10 +8,7 @@
  * something that happened (a `task-result` runtime event), and work a restart cut off is told to her
  * rather than lost.
  *
- * Work worth splitting she hands to a team: the worker is then the Lead of a DSH Agent Team in that folder
- * (her crew preset, cordis.patch.yml), calls teammates of its own and shares a task board with them. The
- * teammates are its children: DSH gives them its preset, its model route and its permission. A team's work
- * ends when the whole team has gone quiet, and a stop stops all of it.
+ * New work runs alone or under Kin Swarm. Legacy teams settle after all members go quiet.
  *
  * While work runs she is kept in the picture without asking: a worker that waits for the owner's approval in
  * DSH is told to her after a short while, and the owner may answer it to her instead of in DSH (`answer`); each
@@ -30,27 +27,29 @@ import type {} from '@deepseek-ai/dsh-session-projection'
 import type { SubagentActivation, SubagentActivationSpec } from '@deepseek-ai/dsh-subagent'
 import type {} from '@deepseek-ai/dsh-jobs'
 import type { UserMessage, MessageId } from '@deepseek-ai/dsh-llm'
+import { seatMode } from './swarm-contracts.js'
 import type { DeliveryMessage, PendingDelivery, OwnerQuestion, OwnerReply, SeatState } from './swarm-contracts.js'
 import { approvalMode, type ApprovalMode } from './orchestrator-config.js'
-import { modeRank, projectResult, specialistMention } from './orchestrator.js'
+import { isHighRiskApproval, modeRank, projectResult, specialistMention } from './orchestrator.js'
 import { removeManagedMaterial, recoverMaterialChange, type MaterialChange, type ManagedMaterial, type StageContext } from './host-staging.js'
 import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval'
 import { createHash, randomUUID } from 'node:crypto'
-import { closeSync, constants, fstatSync, openSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync, type Dirent } from 'node:fs'
+import type { FileUploadReceiptId } from '@deepseek-ai/dsh-client-file-upload'
+import { mkdtempSync, closeSync, constants, fstatSync, openSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync, type Dirent } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
-import { BadRequestError, type Host } from '../index.js'
+import { BadRequestError, ownerAppSession, type Host } from '../index.js'
 import { ownerOf, ownersLabelOf } from '../contact/people.js'
 import { PROVIDER } from '../models.js'
 import { attachmentPathsOf, lastTurn as conversationTurn, ownerSpoke, spoken } from '../turn.js'
-import { cleanLegacyWechatFiles, registerWechatQueryTool, wechatHint, WORKER_PRESET, textOf } from './helpers.js'
+import { cleanLegacyWechatFiles, registerWechatQueryTool, wechatHint, BACKGROUND_PRESET, textOf } from './helpers.js'
 import { creationRevision, extractKinRefIds, isKinRef, WITHDRAWN } from '../sensitive-refs.js'
 import { trackCandidates } from './backends.js'
 import type { HumanTarget, GateRunResult, Orchestrator, WorkMasterBinding } from './orchestrator.js'
 import { executionSnapshot, internalId, type MasterRouteSnapshot } from './orchestrator-config.js'
-import { canonicalPath, intersects, isSafeReadablePath, readState, saveState, type ExecutionBoundary } from './workspace.js'
+import { canonicalPath, inside, intersects, isSafeReadablePath, readState, saveState, type ExecutionBoundary } from './workspace.js'
 import type { Permit } from './permission.js'
 import { RECALL, renderContext } from '../render.js'
 import { ensureInputsDir, inputsDirFor, readInputsManifest, stageHostFile } from './host-staging.js'
@@ -82,6 +81,7 @@ declare module '@deepseek-ai/dsh-llm' {
 }
 
 interface Completion {
+  completionId?: string
   generation: number
   state: Work['state']
   ended: string
@@ -100,7 +100,19 @@ interface Completion {
 
 type Notice = { eventId: string; kind: 'approval' | 'question' | 'completion' | 'stalled' }
 type ReplyRecord = OwnerReply & { delivered?: boolean }
+export interface TaskAllowRule {
+  id: string
+  generation: number
+  toolName: string
+  patternKey: string
+  workspaceRoot: string
+  createdAt: string
+}
 export interface Work {
+  completionId?: string
+  unsealedBatches?: Record<string, string>
+  archivedAt?: string
+  allowRules?: TaskAllowRule[]
   goal?: GoalState
   sourceMessageId?: string
   recipeSignals?: SessionSignals
@@ -131,7 +143,14 @@ export interface Work {
   enableWorktrees?: boolean
   auditMode?: GateRunResult['auditMode']
   launchRequestId?: string
+  round?: 'apart' | 'together'
+  defaultSeatMode?: ApprovalMode
+  sealedBatch?: string
   launchSpec?: {
+    seatModes?: Record<string, ApprovalMode>
+    defaultSeatMode?: ApprovalMode
+    round?: 'apart' | 'together'
+    expectedConfigVersion?: number
     folder?: string
     sourceMessageId?: string
     scratch: boolean
@@ -140,6 +159,7 @@ export interface Work {
     hasWechatQuery: boolean
     wechatQuery?: string
     seedFiles?: string[]
+    seedReceipts?: string[]
     taskText?: string
     labelText?: string
     taskRef?: string
@@ -158,6 +178,7 @@ export interface Work {
   masterRouteSnapshot?: MasterRouteSnapshot
   pendingCompletions?: Completion[]
   gateVerdict?: GateRunResult['verdict']
+  mergeStatus?: 'merged'
   gateSkipped?: boolean
   gateReason?: string
   failureCode?: string
@@ -224,10 +245,7 @@ export interface CreationWorkResult {
 
 /** What the KIN preset's steward plugin (steward/preset.ts) uses. */
 export interface Steward {
-  /**
-   * Start a worker in `folder` on `task`, for the conversation `session`; with `team`, as the lead of a team
-   * (the returned work says whether this DSH could give it one). Throws what she should hear.
-   */
+  /** Start a worker in the requested folder. Legacy team flags are ignored. */
   delegate(request: { session: string; sourceMessageId?: string; label: string; task: string; folder: string; team?: boolean; swarm?: boolean; wechatQuery?: string; seedFiles?: string[] }): Promise<Work>
   /**
    * Run general non-folder work (research, fact-checking, web fetching, synthesis) asynchronously on the
@@ -238,7 +256,7 @@ export interface Steward {
   list(): Work[]
   /** A word to a worker: steers it while it works, sets it going again once it has stopped. */
   reply(session: string, askId: string, text: string): { askId: string; accepted: true }
-  tell(id: string, text: string, opts?: { expectedSeatRev?: number; expectedGeneration?: number; target?: string; structuredTarget?: boolean; approveHuman?: boolean; studioRequestId?: string; ownerEventId?: string }): Promise<void>
+  tell(id: string, text: string, opts?: { hardReset?: boolean; expectedSeatRev?: number; expectedGeneration?: number; target?: string; structuredTarget?: boolean; approveHuman?: boolean; studioRequestId?: string; ownerEventId?: string }): Promise<void>
   stop(id: string, opts?: { expectedGeneration?: number }): void
   /**
    * What changed in the work this conversation handed out since she was last told here, in a few lines for
@@ -258,8 +276,6 @@ export interface Steward {
 const KEPT = 40
 const ENDINGS: Record<string, Work['state']> = { completed: 'done', aborted: 'stopped', interrupted: 'interrupted' }
 const SAID: Record<Work['state'], string> = { running: '还在做', done: '做完了', stopped: '停下了', failed: '没做成', interrupted: '断在了半路' }
-/** Her crew's preset (cordis.patch.yml): the owner's coding tools and DSH's Agent Teams, for a team's lead and its teammates. */
-const TEAM_PRESET = 'kin-crew'
 /** An approval may wait this long before she is told: the owner may be sitting right in front of DSH. */
 const APPROVAL_GRACE_MS = 20_000
 /** A team's work has ended once the whole team has been quiet this long: a teammate's closing word wakes its lead again. */
@@ -267,7 +283,6 @@ const QUIET_MS = 5_000
 /** How often what an ending still owes is tried again, and for how long. */
 const OWED_RETRY_MS = 60_000
 const OWED_KEEP_MS = 24 * 3_600_000
-const LEAD = '（这件活由你带队：能拆开并行做的部分，用 subagent 或 subagent_fork 叫队友分头做、用任务板分工；等队友都做完、你检查过，再收尾。）\n'
 const MEMBER: Record<Crew['members'][number]['status'], string> = { running: '在做', inactive: '歇着', provisioning: '刚叫来', failed: '没叫来' }
 
 const sensitiveLabel = '微信相关任务'
@@ -337,6 +352,8 @@ export function workView(item: Work): Work & { replyTo?: string } {
     gateVerdict, gateReason, failureCode, failureReason, roomCount, labelRef, resultRef, files } = item
   return { id, session, folder, started, ended, state, scratch, creation, team, generation, swarm, tainted, gateVerdict, roomCount,
     ...replyTarget(item),
+    ...(!tainted && gateVerdict === 'passed' && item.mergeStatus && { mergeStatus: item.mergeStatus }),
+    ...(item.swarm && { round: item.round, ...(!tainted && { artifacts: item.artifacts?.slice() }) }),
     ...(!tainted && item.goal && { goal: { ...item.goal } }),
     ...(!tainted && item.recipeRevision !== undefined && { recipeRevision: item.recipeRevision }),
     seatStates: item.seatStates, allowedSpecialists: item.allowedSpecialists?.slice(), enableWorktrees: item.enableWorktrees, auditMode: item.auditMode,
@@ -352,6 +369,38 @@ export function workView(item: Work): Work & { replyTo?: string } {
 function checkGeneration(item: Work, expected?: number) {
   if (expected !== undefined && (item.generation ?? 1) !== expected)
     throw Object.assign(new BadRequestError('generation-conflict：任务已换轮，请刷新后重试。'), { status: 409 })
+}
+
+export async function stageReceipts(host: Host, session: string, receipts: string[], stage: StageContext) {
+  const { ctx } = host
+  const uploads = ctx.get('fileUploads'), store = ctx.get('attachments')
+  const agent = ctx.get('agents')?.get(session as SessionId)
+  if (!agent || !store || !uploads?.resolve || ownerAppSession(host.conversations().app) !== session)
+    throw new BadRequestError('请在当前会话重新上传附件')
+  const inputs = receipts.map(id => {
+    const part = uploads.resolve(agent, id as FileUploadReceiptId)
+    if (!part) throw new BadRequestError('附件回执已失效或不属于当前会话')
+    return part
+  })
+  const names = new Set(readInputsManifest(stage.inputsDir)?.entries.map(e => e.name.normalize().toLowerCase()))
+  // Feed only DSH-verified bytes through the same managed material writer as local seeds.
+  const dir = mkdtempSync(join(tmpdir(), 'kin-upload-'))
+  try {
+    for (const part of inputs) {
+      const chunks: Uint8Array[] = []
+      if (part.type === 'image') chunks.push((await store.readImage(part.attachment)).data)
+      else for await (const chunk of store.readFileStream(part.attachment)) chunks.push(chunk)
+      const bytes = Buffer.concat(chunks)
+      if (!bytes.length || bytes.length !== part.attachment.bytes) throw new BadRequestError('附件读取不完整')
+      const name = basename(part.attachment.name || (part.type === 'image' ? 'image.' + part.attachment.mediaType.split('/')[1] : '附件'))
+      let targetName = name
+      for (let n = 2; names.has(targetName.normalize().toLowerCase()); n++) targetName = n + '-' + name
+      names.add(targetName.normalize().toLowerCase())
+      const sourcePath = join(dir, randomUUID())
+      writeFileSync(sourcePath, bytes, { flag: 'wx', mode: 0o600 })
+      stageHostFile({ sourcePath, targetName }, { ...stage, dataDir: host.config.dataDir, mode: 'workspace-watch', watchRoots: [dir] })
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }) }
 }
 
 export function work(host: Host, permit: Permit, skillsDir?: string, orchestrator?: Orchestrator) {
@@ -424,9 +473,16 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
     if (dirname(target) !== resolve(tmpdir(), 'kin-bg')) scratchRoot(target)
     rmSync(target, { recursive: true, force: true })
   }
+  const streams = new Set<(item: Work, changed: string) => void>()
+  let streamRevision = 0
+  function changedWork(item: Work, changed: string) {
+    for (const stream of streams) stream(item, changed)
+  }
   const save = () => {
     const ended = Object.values(ledger).filter((item) => item.state !== 'running').sort((a, b) => (b.ended ?? '').localeCompare(a.ended ?? ''))
-    for (const old of ended.slice(KEPT)) {
+    const evicted = [...ended.filter(i => !i.archivedAt).slice(KEPT),
+      ...ended.filter(i => i.archivedAt).sort((a, b) => b.archivedAt!.localeCompare(a.archivedAt!)).slice(80)]
+    for (const old of evicted) {
       if (old.owed || old.pendingCompletions?.length || old.cleanupPending || draining.has(keyFor(old))) continue
       // Retain the original id without retaining the prompt, files or room in memory.
       if (old.launchRequestId && !Object.hasOwn(withdrawn, old.launchRequestId)) {
@@ -441,6 +497,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       try { reclaimScratch(old) } catch (error) { host.log('scratch cleanup: ' + String(error)) }
     }
     host.save('work.json', ledger)
+    if (streams.size) for (const item of Object.values(ledger)) changedWork(item, 'work')
   }
   const controller = () => ctx.get('sessionController')!
   const live = (id: string) => ctx.get('agents')?.get(id as SessionId)
@@ -643,7 +700,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
   const children = new Set<Child>()
   type JobId = Parameters<NonNullable<ReturnType<typeof jobsOf>>['kill']>[0]
   const jobsOf = (agent: Agent) => agent.ctx?.get?.('jobs')
-  const jobs = new Map<JobId, { item: Work; agent: Agent; sources: string[]; stopping?: boolean }>()
+  const jobs = new Map<JobId, { item: Work; agent: Agent; sources: string[]; detached?: boolean; fromRegistryOnly?: boolean; stopping?: boolean }>()
   const calls = new Map<Agent, Map<string, string[]>>()
   const hasChildren = (parent: Agent) => [...children].some(c => c.parent === parent)
   const nativeBusy = (item: Work) => [...children].some(c => c.item === item && !c.internal) ||
@@ -771,8 +828,28 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
     const originalIdle = agent.whenIdle, originalMaintenance = agent.runMaintenance, send = agent.send
     const child = agent.session.id !== item.id
     const registry = jobsOf(agent)
+    function detached(job: import('@deepseek-ai/dsh-jobs').JobView) {
+      if (job.owner !== agent.id || ['terminal', 'pty-send', 'schedule'].includes(job.kind) ||
+          (job.status !== 'running' && job.status !== 'stopping')) return
+      const previous = jobs.get(job.id)
+      const sources = previous?.sources ?? dependencies(item)
+      jobs.set(job.id, { item, agent, sources, ...previous, detached: true, fromRegistryOnly: previous?.fromRegistryOnly ?? !previous })
+      if (closed.has(agent) || sources.some(id => erased.has(id))) stopJob(job.id)
+      if (!orchestrator?.internalChild(agent.session.id)) activity(item)
+      changed(agent)
+    }
     const subscription = registry?.events.subscribe({ owner: agent.id }, e => {
-      if (e.type !== 'output' && jobs.has(e.job.id)) queueMicrotask(() => schedule(item))
+      if (e.type === 'detached') return detached(e.job)
+      if (e.type !== 'settled' && !(e.type === 'removed' && e.job.status !== 'running' && e.job.status !== 'stopping')) return
+      const entry = jobs.get(e.job.id)
+      if (!entry || entry.agent !== agent) return
+      queueMicrotask(() => {
+        if (entry.fromRegistryOnly && jobs.get(e.job.id) === entry) {
+          jobs.delete(e.job.id)
+          changed(agent)
+        }
+        schedule(item)
+      })
     })
     calls.set(agent, new Map())
     claims.set(agent, new Map())
@@ -813,9 +890,10 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       claims.delete(agent)
       closed.delete(agent)
     } })
-    // Only a root call from this generation can associate a registry row with Work.
+    // Prefer the original call provenance when restoring a live job.
     if (registry) {
-      const active = new Set(registry.list(agent.id).filter(j => j.owner === agent.id &&
+      const listed = registry.list(agent.id)
+      const active = new Set(listed.filter(j => j.owner === agent.id &&
         (j.status === 'running' || j.status === 'stopping')).map(j => j.id))
       const start = child ? item.memberStartSeq?.[agent.session.id] : item.genStartSeq
       for (let n = start ?? 0; active.size && n < Number(agent.session.seq); n++) {
@@ -828,6 +906,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
         const sources = e.data.toolCall && calls.get(agent)!.get(e.data.toolCall.rootCallId)
         if (sources) jobs.set(e.data.jobId, { item, agent, sources })
       }
+      for (const job of listed) if (!job.attached && !jobs.has(job.id)) detached(job)
     }
   }
   ctx.on('agent/created', ({ agent }) => {
@@ -916,7 +995,8 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
     }
     if (event.type === 'job/registered' || event.type === 'job/settled') {
       const { owner, jobId, toolCall, kind } = event.data
-      const sources = toolCall && calls.get(agent)?.get(toolCall.rootCallId)
+      const sources = (toolCall && calls.get(agent)?.get(toolCall.rootCallId)) ??
+        (event.type === 'job/settled' && jobs.get(jobId)?.agent === agent ? jobs.get(jobId)?.sources : undefined)
       if (owner !== agent.id || !sources || ['terminal', 'pty-send', 'schedule'].includes(kind)) return
       if (event.type === 'job/registered') {
         jobs.set(jobId, { item, agent, sources })
@@ -1018,7 +1098,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
   }
 
   const freezeCompletion = (item: Work): Completion => ({
-    generation: item.generation ?? 1, state: item.state, ended: item.ended!, result: item.result, resultRef: item.resultRef,
+    completionId: item.completionId, generation: item.generation ?? 1, state: item.state, ended: item.ended!, result: item.result, resultRef: item.resultRef,
     files: item.files?.slice(), artifacts: item.artifacts?.slice(), gateVerdict: item.gateVerdict, gateSkipped: item.gateSkipped,
     gateReason: item.gateReason, failureCode: item.failureCode, failureReason: item.failureReason,
     sourceIds: item.resultSources ?? dependencies(item), owed: item.owed,
@@ -1028,6 +1108,8 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
   const remember = async (item: Work, status: string, gen: number, completion: Completion) => {
     const scope = ctx.get('kin')?.scopeOf(item.session)
     const task_id = `${item.id}:g${gen}`
+    // A follow-up shares the task generation but has its own retry-stable event ids.
+    const deliveryId = completion.completionId ? task_id + ':' + completion.completionId : task_id
     const sources = completion.sourceIds ?? []
     const common = { ...scope, task_id, work_id: item.id, at: completion.ended, session: item.session,
       ...replyTarget(item), ...(item.sourceMessageId && { source_message_id: item.sourceMessageId }),
@@ -1038,8 +1120,8 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       // Core reopens paths. Retain frozen facts when a later generation replaced a file.
       const unchanged = isRegularFile(file.path) && fileMark(file.path) === file.sha256
       const result = await mind.call<{ state?: string }>('runtime-event', {
-        ...common, id: `work:${task_id}:artifact:${idx}`, kind: 'artifact-created', no_appraisal: true,
-        artifact: { artifact_id: 'art_' + task_id + '_' + idx, bytes: file.bytes, sha256: file.sha256,
+        ...common, id: `work:${deliveryId}:artifact:${idx}`, kind: 'artifact-created', no_appraisal: true,
+        artifact: { artifact_id: 'art_' + deliveryId + '_' + idx, bytes: file.bytes, sha256: file.sha256,
           ...(unchanged ? { path: file.path } : { name: basename(file.path) }), ...(sources.length ? { source_ids: sources } : {}) },
         text: item.tainted ? label : `帮手「${label}」产出的文件：${file.path}`,
       })
@@ -1057,7 +1139,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
     const verified = completion.state === 'done' && status === 'completed' &&
       (item.swarm ? (completion.gateVerdict === 'passed' || completion.gateSkipped === true) : Boolean(completion.result?.trim() || files.length))
     return mind.call('runtime-event', {
-      ...common, id: `work:${task_id}:result`, kind: 'task-result', operation_status: status, account_basis: 'model',
+      ...common, id: `work:${deliveryId}:result`, kind: 'task-result', operation_status: status, account_basis: 'model',
       verified, label, folder: item.folder,
       ...(completion.failureCode ? { failure_code: completion.failureCode } : {}),
       text: files.length && !item.tainted ? `${base}\n产出的文件路径：${files.join('；')}` : base,
@@ -1157,6 +1239,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
     const id = item.id
     cancelJudge(id)
     const full = !sources
+    if (full) { delete item.allowRules; delete item.sealedBatch }
     const hit = (ids: readonly string[]) => !sources || ids.some(s => sources.has(s))
     const key = keyFor(item)
     if (full && draining.has(key)) return draining.get(key)!
@@ -1377,6 +1460,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
     const item = ledger[workId]
     if (!item || generationOf(item) !== generation || item.state !== 'running') return
     lastActivity.set(item.id, Date.now())
+    changedWork(item, 'runs')
     if (failure) item.deliveryError = failure
     const stalled = item.notices?.filter(n => n.kind === 'stalled')
     if (stalled?.length) {
@@ -1425,7 +1509,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
   const active = (item: Work, gen: number) => item.state === 'running' && (item.generation ?? 1) === gen &&
     ledger[item.id] === item && !rotating.has(item.id) && !erased.has(item.id)
   const canCommitSettle = (item: Work, gen: number) => {
-    if (!settling || !active(item, gen) || draining.has(keyFor(item, gen))) return false
+    if (item.sealedBatch || !settling || !active(item, gen) || draining.has(keyFor(item, gen))) return false
     if (!stopping.has(item.id) && (item.pendingDelivery || item.questions?.length || nativeBusy(item) ||
         orchestrator?.ordinaryLive(scopeOf(item)) || (orchestrator?.exclusive(scopeOf(item)) && !finalizing.has(keyFor(item))) ||
         orchestrator?.liveRuns.hasPendingDelivery(item.id, gen) || orchestrator?.liveRuns.hasUndelivered(item.id, gen))) return false
@@ -1449,6 +1533,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
     } else if (item.gateVerdict && item.gateVerdict !== 'passed' && status === 'completed')
       status = item.gateVerdict === 'interrupted' ? 'interrupted' : 'failed'
     const nextState = ENDINGS[status] ?? 'failed'
+    if (nextState === 'stopped') delete item.allowRules
     const requestedStop = stopping.has(item.id)
     if (nextState === 'done' || nextState === 'stopped') {
       delete item.failureCode
@@ -1491,12 +1576,17 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
         }
       }
     }
+    if (item.swarm && !item.tainted) files = unique(files, item.files).filter(path => {
+      const stat = lstatSync(path, { throwIfNoEntry: false })
+      return stat?.isFile() && stat.nlink === 1 && canonicalPath(path) === path &&
+        (inside(path, canonicalPath(item.folder)) || files.includes(path))
+    })
     item.artifacts = files.map(path => {
       const bytes = readFileSync(path)
       return { path, bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') }
     })
     reset(item)
-    orchestrator?.runner.clearWork?.(item.id)
+    if (!item.swarm || item.tainted || item.creation) orchestrator?.runner.clearWork?.(item.id)
     if (nextState !== 'done' && item.goal) item.goal = pauseGoal(item.goal)
     item.state = nextState
     item.ended = new Date().toISOString()
@@ -1506,6 +1596,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
     if (!item.creation) item.owed = { memory: status, word: true }
     notice(item, 'completion', randomUUID(), requestedStop)
     save()
+    if (!item.creation && nextState === 'done') host.taskCompleted?.(item.id, !!item.tainted, item.label)
     if (!item.creation) drain(item)
     const wakeCreation = creationWaiters.get(item.id)
     if (wakeCreation) {
@@ -1997,19 +2088,42 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
     const prior = item.replies?.find(r => r.askId === askId || r.requestId === requestId)
     const receipt = { askId, accepted: true as const }
     if (prior) {
-      if (prior.askId === askId && prior.requestId === requestId && (host.sensitiveRefs?.get(prior.text)?.text ?? prior.text) === text) return receipt
+      if (prior.askId === askId && prior.requestId === requestId && isDeepStrictEqual(prior.seat, input.seat) && (host.sensitiveRefs?.get(prior.text)?.text ?? prior.text) === text) return receipt
       conflict('already-answered')
     }
     const binding = bindings.get(id)
     if (!binding?.isCurrent() || !item.questions?.some(q => q.askId === askId)) conflict('question-expired')
     binding.room.budget.checkTime()
+    const questions = item.questions
+    const update = input.seat
+    const seat = update && orchestrator.seatStates(item).find(s => s.specialistId === update.specialistId)
+    if (update?.expectedConfigVersion !== undefined && update.expectedConfigVersion !== orchestrator.configVersion())
+      conflict('config-version-conflict')
+    if (update && (!seat || questions.find(q => q.askId === askId)?.specialistId !== update.specialistId ||
+        (update.configVersion !== undefined && update.configVersion !== orchestrator.configVersion()) ||
+        (update.expectedSeatRev !== undefined && seat.seatRev !== update.expectedSeatRev))) conflict('seat-revision-conflict')
     const ids = unique(item.dependencies?.[askId], refSources(text), [messageId, askId])
     const entry = { ...input, text: protectedText(text, ids, 'owner-reply') }
-    const questions = item.questions
+    const previous = update && item.seatModes?.[update.specialistId]
+    const revision = update && item.seatRevs?.[update.specialistId]
+    if (update && seat?.mode !== update.mode) {
+      ;(item.seatModes ??= {})[update.specialistId] = update.mode
+      ;(item.seatRevs ??= {})[update.specialistId] = (revision ?? 0) + 1
+    }
     item.questions = questions.filter(q => q.askId !== askId)
     ;(item.replies ??= []).push(entry)
     try { record(item, askId, ids) }
-    catch (error) { item.questions = questions; item.replies.pop(); throw error }
+    catch (error) {
+      item.questions = questions
+      item.replies.pop()
+      if (update && seat?.mode !== update.mode) {
+        if (previous) item.seatModes![update.specialistId] = previous
+        else delete item.seatModes![update.specialistId]
+        item.seatRevs![update.specialistId] = revision ?? 0
+      }
+      throw error
+    }
+    if (update) orchestrator.refreshSeats()
     clearTimeout(asking.get(askId)?.timer)
     asking.delete(askId)
     removeNotice(item, askId)
@@ -2073,6 +2187,8 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
     asked: { toolName: string; callId?: string; reason?: string }
     askedAt: number
     scope?: string
+    specialistId?: string
+    validate?: () => void
     settle: (outcome: ApprovalOutcome) => void
   }>()
   function recordHumanDecision(binding: WorkMasterBinding, outcome: ApprovalOutcome, targets: readonly { id: string; role: string }[], action?: string) {
@@ -2098,9 +2214,9 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
     })
   }
   function waitForHuman(item: Work, session: Session | undefined, binding: WorkMasterBinding, targets: HumanTarget[],
-    exec?: { name: string; callId: string; signal: AbortSignal; arguments?: unknown },
+    exec?: { name: string; callId: string; signal: AbortSignal; arguments?: unknown; validate?: () => void },
     gate?: { candidatePaths: string[]; slotWorktreeRunIds: string[] }) {
-    const id = randomUUID()
+    const id = exec?.name === 'work_resume_permission' ? exec.callId : randomUUID()
     const signal = binding.room.budget.signal(exec ? AbortSignal.any([binding.signal, exec.signal]) : binding.signal)
     const reason = targets.length ? targets.map(t => t.id + '（' + t.role + '）').join('、') : (exec?.name ? '确认操作 ' + exec.name : '确认操作')
     return new Promise<ApprovalOutcome>(resolve => {
@@ -2124,17 +2240,62 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       const scope = gate ? [reason, '工作区：' + binding.boundary.workspaceRoot,
         ...gate.candidatePaths.map(path => '文件：' + path), ...gate.slotWorktreeRunIds.map(id => '合并工作树：' + id),
         '复核通过后写回工作区。'].join('\n') : JSON.stringify(exec?.arguments)
-      waiting.set(id, { item, session, asked, scope, askedAt: Date.now(), settle })
+      waiting.set(id, { item, session, asked, scope, askedAt: Date.now(), settle, validate: exec?.validate,
+        specialistId: targets.length === 1 ? targets[0].id : undefined })
+      changedWork(item, 'waiting')
       notifyApproval(item, session, { id, ...asked }, true)
       if (signal.aborted) cancel()
       else signal.addEventListener('abort', cancel, { once: true })
     })
+  }
+  function statusLine(item: Work, message: string) {
+    const generation = generationOf(item)
+    const room = orchestrator?.room(item.id) ?? orchestrator?.createRoom(item.id, generation)
+    room?.speak({ runId: 'run_' + randomUUID(), specialistId: 'owner', generation, purpose: 'ordinary' }, message, [], 'status')
+  }
+  // Match the actual tool arguments, never a model-written approval explanation.
+  function safePattern(item: Work, session: Session | undefined, asked: { callId?: string; toolName: string }) {
+    if (item.tainted || !session || !asked.callId || !item.folder || item.state !== 'running') return
+    const toolName = asked.toolName
+    const raw = wanted(session, asked.callId)
+    if (!raw) return
+    try {
+      const args = JSON.parse(raw)
+      const workspaceRoot = canonicalPath(item.folder)
+      if (item.canonicalFolder && workspaceRoot !== item.canonicalFolder) return
+      if (session.header.cwd && canonicalPath(session.header.cwd) !== workspaceRoot) return
+      const base = { toolName, workspaceRoot, generation: generationOf(item) }
+      if (['bash', 'shell', 'exec_command', 'work_exec_command'].includes(toolName)) {
+        const command = args.command?.trim()
+        if (typeof command !== 'string' || Object.keys(args).some(k => !['command', 'description', 'timeout'].includes(k))) return
+        if (isHighRiskApproval({ command, workspaceRoot, prompt: '' }, host.config.dataDir)) return
+        // Only simple local inspection and project checks. No compound commands or arbitrary executables.
+        if (!/^(?:(?:npm|pnpm|yarn) (?:run )?(?:test|lint|build|typecheck)|git (?:status|diff|log)|pwd|ls|node --test)$/.test(command)) return
+        return { ...base, patternKey: 'cmd:' + command }
+      }
+      if (!/^(?:read|edit|write)(?:_file)?$/.test(toolName)) return
+      const paths = [args.file_path, args.path, args.filePath].filter(v => v !== undefined)
+      if (paths.length !== 1 || typeof paths[0] !== 'string' || !paths[0].trim() || /[*?~]/.test(paths[0])) return
+      const filePath = canonicalPath(resolve(workspaceRoot, paths[0]))
+      if (!inside(filePath, workspaceRoot) || isHighRiskApproval({
+        action: toolName.split('_')[0], filePath, workspaceRoot, prompt: '',
+      }, host.config.dataDir)) return
+      return { ...base, patternKey: 'file:' + filePath }
+    } catch { return undefined } // Unresolved paths and malformed arguments require individual approval.
   }
   const relayed = new WeakSet<object>()
   ctx.on('approval/request', function (req, next) {
     const item = relayed.has(req) ? undefined : ownerWorkOf(req.agent.session, req.agent)
     const asked = item?.state === 'running' && askedFor(req.agent.session, req, waiting)
     if (!item || !asked) return next()
+    if (item.allowRules?.length && !stopping.has(item.id) && !req.signal?.aborted) {
+      const match = safePattern(item, req.agent.session, asked)
+      if (match && item.allowRules.some(rule => rule.generation === match.generation && rule.workspaceRoot === match.workspaceRoot
+          && rule.toolName === match.toolName && rule.patternKey === match.patternKey)) {
+        statusLine(item, '按本任务放行规则自动允许 ' + asked.toolName)
+        return Promise.resolve('allowed-once' as const)
+      }
+    }
     const binding = bindings.get(req.agent.session.id)
     const targets = req.callId && binding?.humanRequests?.get(req.callId)
     if (req.callId) binding?.humanRequests?.delete(req.callId)
@@ -2142,8 +2303,9 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
     const prompt = { ...req, signal: req.signal ? AbortSignal.any([req.signal, withdraw.signal]) : withdraw.signal }
     relayed.add(prompt)
     const here = new Promise<ApprovalOutcome>((settle) => waiting.set(asked.id, {
-      item, session: req.agent.session, asked, askedAt: Date.now(), settle,
+      item, session: req.agent.session, asked, askedAt: Date.now(), settle, specialistId: targets && targets.length === 1 ? targets[0].id : undefined,
     }))
+    changedWork(item, 'waiting')
     return Promise.race([ctx.waterfall(this, 'approval/request', prompt, async () => 'unavailable' as const), here]).then(outcome => {
       if (binding && asked.toolName === 'work_run_gate' && outcome === 'rejected' && !req.signal?.aborted)
         nativeRejections.set(asked.id, { binding, scope: req.callId ? wanted(req.agent.session, req.callId) : undefined })
@@ -2210,6 +2372,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
     delete item.goal
     delete item.recipeSignals
     delete item.recipeRevision
+    delete item.allowRules
     item.tainted = 'wechat-sensitive'
     item.label = sensitiveLabel
     delete item.verifiedFiles
@@ -2321,7 +2484,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
     const controller = new AbortController()
     controllers.set(item.id, controller)
     const binding: WorkMasterBinding = {
-      seatModes: item.seatModes ??= {}, seatRevs: item.seatRevs ??= {},
+      defaultSeatMode: item.defaultSeatMode, seatModes: item.seatModes ??= {}, seatRevs: item.seatRevs ??= {},
       board: () => workItemView(item),
       askOwner: q => askOwner(item, q),
       seatMode: (id, mode, rev) => changeSeat(item, id, mode, rev, true),
@@ -2347,6 +2510,10 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       workSources: () => item.sourceIds ?? [],
       dependencyIds: () => dependencies(item),
       sourcesFor: key => item.dependencies?.[key] ?? [],
+      replyDelivered(askId) {
+        const reply = item.replies?.find(r => r.askId === askId)
+        if (reply && !reply.delivered) { reply.delivered = true; save() }
+      },
       recordSources: (key, ids) => record(item, key, ids),
       stageContext: () => stageContext(item),
       waitForHuman: async (targets, exec) =>
@@ -2368,6 +2535,9 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
         if (gate || !item.gateFailed) delete item.adjustment
         delete item.gateSkipped
         item.gateVerdict = gate?.verdict
+        // A direct review also has a commit ID, but only a Git worktree has a base HEAD.
+        item.mergeStatus = gate?.verdict === 'passed' && gate.commitId && gate.receipt?.baseHeadSha &&
+          gate.receipt.changes.length ? 'merged' : undefined
         item.auditRunId = gate?.auditRunId
         item.auditMode = gate?.auditMode
         if (gate && gate.verdict !== 'passed') {
@@ -2524,7 +2694,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
         }
         const room = orchestrator?.room(item.id)
         const rows = room?.watch() ?? []
-        const removed = room?.retract(e => keys.has(e.runId) || hits(refSources(e.message))) ?? []
+        const removed = room?.retract(e => keys.has(e.runId) || hits(refSources(e.weave ?? e.message))) ?? []
         for (const seq of removed) keys.add(rows[seq - 1].runId)
         item.protectedIds = item.protectedIds?.filter(id => !sources.has(id))
         for (const key of keys) {
@@ -2588,6 +2758,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
         creationWaiters.delete(item.id)
         wakeCreation()
       }
+      delete item.allowRules
       item.tainted = 'wechat-sensitive'
       item.label = WITHDRAWN
       delete item.labelRef
@@ -2627,13 +2798,15 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
   const unsubscribe = host.onForgot?.(invalidate)
 
   const seedPaths = z.array(z.string().trim().min(1)).max(16)
-  type LaunchOptions = Pick<Work, 'allowedSpecialists' | 'enableWorktrees' | 'launchRequestId' | 'launchSpec'>
-  const launch = async ({ session, sourceMessageId, label, folder, canonicalFolder: validatedFolder, task, team, scratch, wechatQuery, seedFiles, swarm: requested, options, sensitiveText }: {
+  type LaunchOptions = Pick<Work, 'seatModes' | 'defaultSeatMode' | 'round' | 'allowedSpecialists' | 'enableWorktrees' | 'launchRequestId' | 'launchSpec'> & { expectedConfigVersion?: number }
+  const launch = async ({ session, sourceMessageId, label, folder, canonicalFolder: validatedFolder, task, scratch, wechatQuery, seedFiles, seedReceipts, swarm: requested, options, sensitiveText }: {
     sourceMessageId?: string; options?: LaunchOptions; sensitiveText?: string; canonicalFolder?: string
-    session: string; label: string; folder: string; task: string; team?: boolean; scratch?: boolean; wechatQuery?: string; seedFiles?: string[]; swarm?: boolean
+    session: string; label: string; folder: string; task: string; team?: boolean; scratch?: boolean; wechatQuery?: string; seedFiles?: string[]; seedReceipts?: string[]; swarm?: boolean
   }): Promise<Work> => {
+    const { expectedConfigVersion, ...workOptions } = options ?? {}
     const canonicalFolder = scratch ? undefined : (validatedFolder ?? projectFolder(folder))
     const verifyLaunchFolder = () => {
+      if (expectedConfigVersion !== undefined && expectedConfigVersion !== orchestrator?.configVersion()) conflict('config-version-conflict')
       if (scratch) return
       let currentRoot: string
       try { currentRoot = projectFolder(folder) }
@@ -2644,8 +2817,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
     if (orchestrator) await ensureReady()
     if (!recovered) void runStartupRecovery().catch(() => {})
     verifyLaunchFolder()
-    const swarm = !!orchestrator?.config().swarmEnabled && requested !== false && !team
-    if (requested && team) throw new BadRequestError('蜂群和原生带队不能同时启用')
+    const swarm = !!orchestrator?.config().swarmEnabled && requested !== false
     const args = [task, label, wechatQuery ?? '']
     const hasReferences = args.some(s => s.includes('@kin-ref:'))
     if (hasReferences && (!orchestrator || !host.sensitiveRefs || args.some(s => host.sensitiveRefs.resolveText(s).hadErased)))
@@ -2664,7 +2836,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       else item.launchSpec.taskRef = protectedText(sensitiveText, inputIds.length ? inputIds : [item.id], 'work-launch')
     }
     if (orchestrator && (hasRefs || (!brokered && wechatQuery?.trim()))) {
-      const item: Work = { ...options, ...(sourceMessageId && { sourceMessageId }), id: randomUUID(), session, label: sensitiveLabel, folder, canonicalFolder, scratch, swarm,
+      const item: Work = { ...workOptions, ...(sourceMessageId && { sourceMessageId }), id: randomUUID(), session, label: sensitiveLabel, folder, canonicalFolder, scratch, swarm,
         generation: 1, tainted: 'wechat-sensitive', state: 'running', started: new Date().toISOString(),
         masterRouteSnapshot, sourceIds: inputIds }
       route(item)
@@ -2677,17 +2849,14 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       return item
     }
     const presets = ctx.get('agentPresets')
-    if (swarm && presets) {
-      const preset = await presets.resolve('kin-swarm-master').catch(() => undefined)
-      if (preset?.id !== 'kin-swarm-master' || preset.broken) throw Error('unsupported')
+    const agentPreset = swarm && presets ? 'kin-swarm-master' : BACKGROUND_PRESET
+    if (presets) {
+      const preset = await presets.resolve(agentPreset).catch(() => undefined)
+      if (preset?.id !== agentPreset || preset.broken) throw Error('unsupported')
     }
-    // A lead needs DSH's team tools. With the owner's own Agent Teams on, every session has them; otherwise her
-    // crew preset carries them, when this DSH could load it.
-    const crew = !team ? undefined : ctx.get('agentTeams') ? WORKER_PRESET
-      : await ctx.get('agentPresets')?.resolve(TEAM_PRESET).then((preset) => (preset.id === TEAM_PRESET && !preset.broken ? TEAM_PRESET : undefined), () => undefined)
     verifyLaunchFolder()
-    const { sessionId } = await controller().create({ cwd: folder, agentPreset: swarm && presets ? 'kin-swarm-master' : crew ?? WORKER_PRESET })
-    const item: Work = { ...options, ...(sourceMessageId && { sourceMessageId }), id: sessionId, session, label, folder, canonicalFolder, ...(inputIds.length && { dependencies: { input: inputIds } }), generation: 1, swarm, masterRouteSnapshot, ...(scratch ? { scratch: true } : {}), state: 'running', started: new Date().toISOString() }
+    const { sessionId } = await controller().create({ cwd: folder, agentPreset })
+    const item: Work = { ...workOptions, ...(sourceMessageId && { sourceMessageId }), id: sessionId, session, label, folder, canonicalFolder, ...(inputIds.length && { dependencies: { input: inputIds } }), generation: 1, swarm, masterRouteSnapshot, ...(scratch ? { scratch: true } : {}), state: 'running', started: new Date().toISOString() }
     saveLaunchText(item)
     // In the ledger before its first request, so that request goes to her task lane.
     ledger[sessionId] = item
@@ -2718,11 +2887,9 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
           }
         }
       }
-      const teamService = crew ? teams(agent) : undefined
-      if (teamService) {
-        await teamService.setEnabled(agent, true)
-        item.team = true
-        save()
+      if (seedReceipts?.length) {
+        if (!inputsDir) throw new BadRequestError('当前工作无法接收材料')
+        await stageReceipts(host, session, seedReceipts, { inputsDir, workId: item.id, ...stageContext(item) })
       }
       const scratchRule = scratch
         ? `（如任务涉及读取${ownerOf(host)}桌面/文档原稿，请只读参考、绝不覆盖或删除原文件，所有改稿/报告/脚本和产物都写进当前工作区文件夹以便自动收集。）\n`
@@ -2750,12 +2917,26 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
         if (inputIds.length) record(item, ownerRun, inputIds)
         binding.room.speak({ runId: ownerRun, specialistId: 'owner', generation: 1, purpose: 'ordinary' }, task.trim())
       }
+      if (binding && item.round === 'apart') {
+        item.sealedBatch = 'pending'
+        save()
+        void orchestrator!.startBlind(binding, task).then(batchId => {
+          if (!binding.isCurrent()) return
+          item.sealedBatch = batchId
+          save()
+        }).catch(error => {
+          if (!binding.isCurrent()) return
+          delete item.sealedBatch
+          finish(item, 'failed', [], undefined, { code: 'blind-failed', reason: String(error) })
+        })
+        return item
+      }
       agent.followup(createUserMessage({
         content: [{ type: 'text', text: swarm ? orchestrator!.buildMasterPrompt(task, {
           seatModes: item.seatModes, allowedSpecialists: item.allowedSpecialists, enableWorktrees: item.enableWorktrees,
           inputsDir, stagedInputs: inputsDir ? readInputsManifest(inputsDir)?.entries : undefined,
           workId: item.id, folder, scratch, hasGitWorktree: !scratch && existsSync(join(folder, '.git')), wechatNote, skillHint,
-        }) : task + '\n\n' + (item.team ? LEAD : '') + scratchRule + skillHint + wechatNote + '（做完时用几句话说清楚做了什么、结果放在哪。）' }],
+        }) : task + '\n\n' + scratchRule + skillHint + wechatNote + '（做完时用几句话说清楚做了什么、结果放在哪。）' }],
         source: { kind: 'agent-message', form: 'relay', senderSessionId: session as SessionId },
       }))
       return item
@@ -2811,7 +2992,10 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       if (extractKinRefIds(text).length && (!orchestrator || host.sensitiveRefs.resolveText(text).hadErased)) throw new BadRequestError('任务引用不可用')
       const eligible = item.swarm ? orchestrator?.eligibleSpecialists(item) ?? [] : []
       const explicitTarget = opts?.target && (specialistMention(opts.target, eligible) ?? opts.target.replace(/^[@＠]/, ''))
-      const target = explicitTarget || (!opts?.structuredTarget && item.swarm
+      const broadcast = explicitTarget === 'all'
+      if (!opts?.hardReset && (item.sealedBatch || orchestrator?.blindStatus(scopeOf(item)))) conflict('blind-round-active')
+      if (broadcast && (!item.swarm || !eligible.length || item.tainted || hasRefs)) conflict('broadcast-unavailable')
+      const target = broadcast ? undefined : explicitTarget || (!opts?.structuredTarget && item.swarm
         ? specialistMention(text, eligible) ?? text.match(/^[@＠]([\w.-]+)\s/)?.[1] : undefined)
       const humanApproved = opts?.approveHuman === true
       const checkTarget = () => {
@@ -2826,6 +3010,17 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
         if (target && orchestrator?.seatStates(item).find(p => p.specialistId === target)?.seatRev !== (opts?.expectedSeatRev ?? 0))
           conflict('seat-revision-conflict')
         return profile
+      }
+      const renewBudget = (room: WorkMasterBinding['room']) => {
+        if (opts?.studioRequestId) room.budget.resetForStudio(opts.studioRequestId)
+        const owner = live(item.session)
+        if (opts?.ownerEventId && owner) {
+          room.budget.resetForOwner(opts.ownerEventId, boundEventId => {
+            const event = conversationTurn(owner).findLast(e => e.type === 'user/message' && spoken(e.data))
+            if (event?.type !== 'user/message') return
+            return { eventId: event.data.id, boundEventId, owner: ownerSpoke(owner) }
+          })
+        }
       }
       const profile = checkTarget()
       const approvedConfig = humanApproved && profile ? executionSnapshot(profile) : undefined
@@ -2864,6 +3059,74 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       }
       if (rotating.has(id) || stopping.has(id)) throw Object.assign(new BadRequestError('generation-conflict'), { status: 409 })
       recheck()
+      if (item.swarm && !item.tainted && !hasRefs && agent && orchestrator && !opts?.hardReset) {
+        const generation = generationOf(item)
+        const reopening = item.state !== 'running'
+        if (reopening) {
+          if (item.owed) (item.pendingCompletions ??= []).push(freezeCompletion(item))
+          delete item.owed
+          item.completionId = randomUUID()
+          // A previous verdict only covered the finished turn.
+          delete item.gateVerdict
+          delete item.gateReason
+          delete item.gateSkipped
+          delete item.auditRunId
+          delete item.auditMode
+          delete item.autoGateRevisionRounds
+          delete item.ended
+          delete item.gateFailed
+          delete item.failureCode
+          delete item.failureReason
+          delete item.deliveryError
+          item.state = 'running'
+          item.started = new Date().toISOString()
+          item.genStartSeq = Number(agent.session.seq)
+          bind(item, agent, text)
+          restoreHeld(item, agent, true)
+        }
+        const b = bindings.get(id)
+        if (!b?.isCurrent()) conflict('work-unavailable')
+        renewBudget(b.room)
+        const ownerRun = 'turn_' + randomUUID()
+        record(item, ownerRun, refSources(text))
+        b.room.speak({ runId: ownerRun, specialistId: 'owner', generation, purpose: 'ordinary' },
+          (broadcast ? '@all ' : target ? '@' + target + ' ' : '') + text.trim())
+        save()
+        if (broadcast) {
+          for (const specialistId of eligible.map(p => p.id))
+            orchestrator.liveRuns.start(b, { specialistId, prompt: text, humanApproved, approvedConfig, fromOwner: true })
+        } else if (target) {
+          if (humanApproved) recordHumanDecision(b, 'allowed-once', [{ id: target, role: '只读' }])
+          const liveRun = orchestrator.liveRuns.start(b, { specialistId: target, prompt: text, humanApproved, approvedConfig, fromOwner: true })
+          const reply = await liveRun.completion
+          if (!b.isCurrent()) conflict('generation-conflict')
+          if (reply.stderr === 'config-changed') conflict('config-changed')
+          if (reply.stderr === 'workspace-changed') conflict('workspace-changed')
+          verifyProjectFolder()
+          const projected = projectResult(reply, ref => host.sensitiveRefs.resolveText(ref).text)
+          const ids = b.sourcesFor?.(reply.runId) ?? []
+          const summary = projected.response && ids.length
+            ? protectedText(projected.response, [...ids, reply.runId], 'tell-result') : projected.response
+          const claudeBlocked = reply.health === 'unsupported' && reply.stderr?.includes('claude-cn-desensitization-required')
+            ? '发往 Claude 的内容包含敏感线索且未能自动脱敏，未发送给 Claude；请改用自然泛化表述或改派 DeepSeek / Codex / AGY。'
+            : undefined
+          if (claudeBlocked) {
+            try {
+              b.room.speak({ runId: 'status_' + randomUUID(), generation, specialistId: 'master', purpose: 'ordinary' }, claudeBlocked, [], 'status')
+            } catch (error) { host.log('work room claude-guard status: ' + String(error)) }
+          }
+          text = '@' + target + ' ' + text + '\n成员回复 ' + reply.runId + '\n' + (summary ?? claudeBlocked ?? reply.health)
+        }
+        const seats = reopening && !target && !broadcast ? orchestrator.resumeSeats(b) : []
+        const followup = message(seats.length ? '\n可用 work_call_specialist 的 resume 续接原席位，填对应 runId：' + JSON.stringify(seats) : '')
+        if (agent.status === 'running' && agent.send) {
+          const sent = agent.send(followup, 'next-step', true)
+          orchestrator.liveRuns.steer(id, generation)
+          return sent
+        }
+        agent.followup(followup)
+        return
+      }
       const pendingRefSources = refSources(text)
       const pendingKey = opts?.studioRequestId
       if (pendingRefSources.length && pendingKey) {
@@ -2880,6 +3143,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
         delete item.owed
         const exiting = drainWorkGeneration(item, 'generation-changed')
         item.generation = generation
+        delete item.completionId
         delete item.gateRejections
         delete item.gateFailed
         delete item.rejectedIds
@@ -2939,15 +3203,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
         if (item.swarm || item.tainted || hasRefs) {
           if (!orchestrator) throw Error('unsupported')
           const room = orchestrator.createRoom(item.id, generation)
-          if (opts?.studioRequestId) room.budget.resetForStudio(opts.studioRequestId)
-          const owner = live(item.session)
-          if (opts?.ownerEventId && owner) {
-            room.budget.resetForOwner(opts.ownerEventId, boundEventId => {
-              const event = conversationTurn(owner).findLast(e => e.type === 'user/message' && spoken(e.data))
-              if (event?.type !== 'user/message') return
-              return { eventId: event.data.id, boundEventId, owner: ownerSpoke(owner) }
-            })
-          }
+          renewBudget(room)
         }
         if (item.tainted || hasRefs) {
           markSensitive(item)
@@ -3062,7 +3318,10 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       const others = (left: typeof open) => (left.length ? `还在等批准的：${left.map(([id, { asked, session: worker }]) => `${handle(id)}（${use(worker, asked)}）`).join('；')}。` : '')
       const found = uniqueMatch(open, approval.trim(), ([id]) => id)
       if (!found) return `没有答复：批准编号 ${approval} 已经不在等了（在 DSH 里处理过了，或者帮手停了）。` + (others(open) || '这段对话交出去的活里，眼下没有在等批准的。')
-      const [id, { item, session: worker, asked, settle }] = found
+      const [id, { item, session: worker, asked, settle, validate }] = found
+      if (allow && validate) {
+        try { validate() } catch { settle('cancelled'); return '这次授权已过期，请查看最新请求。' }
+      }
       waiting.delete(id)
       settle(allow ? 'allowed-once' : 'rejected')
       return (allow ? `同意了：「${item.label}」的帮手这一次可以${use(worker, asked)}。` : `拒绝了：「${item.label}」的帮手不能${use(worker, asked)}。`)
@@ -3131,7 +3390,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
             }
             if (item.pendingDelivery && session && root) await account(item, root, item.pendingDelivery, true)
             if (item.pendingDelivery) failPending(item, '重启前未确认送达')
-            await drainWorkGeneration(item, 'generation-changed')
+            await drainWorkGeneration(item, 'work-stopped')
             if (canCommitSettle(item, item.generation ?? 1)) {
               let files: string[] = []
               try { files = harvestFiles(item, session) }
@@ -3229,7 +3488,11 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       const { session, asked, askedAt, scope } = entry
       const args = session && asked.callId ? wanted(session, asked.callId) : ''
       const summary = use(session, asked, args)
-      cards.push({ id, tool: asked.toolName, summary, detail: args || scope || asked.reason || summary })
+      const permission = asked.toolName === 'work_resume_permission'
+      cards.push({ id, specialistId: entry.specialistId, tool: asked.toolName, summary,
+        plain: permission ? entry.specialistId + ' 需要继续编辑当前工作副本' : summary,
+        means: permission ? '批准后在原会话继续，输入材料保持只读。' : asked.reason || summary,
+        canAlwaysAllow: !!safePattern(entry.item, session, asked), detail: args || scope || asked.reason || summary })
       pendingApproval ??= { id, question: summary, askedAt, detail: asked.reason ?? '', fullDetail: [asked.reason, args, scope].filter(Boolean).join('\n') }
     }
     return { waiting: cards, pendingApproval }
@@ -3254,6 +3517,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
     for (const pending of waiting.values()) if (pending.item.id === item.id) count++
     return count
   }
+  if (orchestrator) orchestrator.taskView = id => ledger[id] && !erased.has(id) ? workItemView(ledger[id]) : null
   function workItemView(item: Work) {
     const events = orchestrator?.room(item.id)?.watch() ?? []
     const spokenSpecialists = [...new Set(events.filter(e => e.generation === (item.generation ?? 1) && e.kind === 'speech' &&
@@ -3265,7 +3529,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
     const runs = orchestrator?.liveRuns.of(item.id, generationOf(item)).filter(r => r.state() !== 'ended') ?? []
     const approvals = approvalViews(item.id)
     const asks = [...approvals.waiting.map(a => ({ ...a, kind: 'approval' })), ...item.questions?.map(q =>
-      ({ ...q, kind: 'question', question: host.sensitiveRefs.get(q.question)?.text ?? WITHDRAWN })) ?? []]
+      ({ ...q, choices: q.choices ?? [], kind: 'question', question: host.sensitiveRefs.get(q.question)?.text ?? WITHDRAWN })) ?? []]
     const recent = events.findLast(e => e.generation === generationOf(item) && !e.retracted)
     const activeRuns = orchestrator?.activeRunsOf(item.id) ?? []
     const lastActivityMs = Math.max(
@@ -3274,19 +3538,35 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       ...activeRuns.map(r => r.lastActivityAt ? Date.parse(r.lastActivityAt) : 0).filter(Number.isFinite),
     )
     const leadActive = live(item.id)?.status === 'running'
+    const batches = new Map<string, { batchId: string; generation: number; seatTotal: number; okCount: number; sealed: boolean; unsealedAt?: string }>()
+    for (const { batchId, generation, seatTotal, seatOutcome, sealed, retracted } of events) {
+      if (!batchId || !seatTotal || retracted) continue
+      const unsealedAt = item.unsealedBatches?.[batchId]
+      const summary = batches.get(batchId) ?? { batchId, generation, seatTotal, okCount: 0, sealed: !!sealed, unsealedAt }
+      if (seatOutcome === 'ok') summary.okCount++
+      batches.set(batchId, summary)
+    }
     return { ...currentView(item, events),
+      ...(blind?.total ? { progressPct: Math.floor(blind.completed * 100 / blind.total) }
+        : item.sealedBatch && batches.has(item.sealedBatch) ? { progressPct: 100 } : {}),
+      blindBatches: [...batches.values()], archivedAt: item.archivedAt,
+      ...(!item.tainted && item.allowRules?.length && { allowRules: item.allowRules }),
       ...(item.swarm && { configVersion: orchestrator?.configVersion(), gateRejections: item.gateRejections,
         awaitingAdjustment: !!item.adjustment, auditRunId: item.auditRunId, deliveryError: item.deliveryError, cleanupPending: item.cleanupPending,
         ...(asks.length && { asks }), ...(blind && { blind }),
         ...(runs.length && { doing: runs.map(r => ({
-          ...r.identity(),
+          ...r.identity(), waitingReason: r.waitingReason(),
           state: r.displayState(),
           role: r.role,
           ...(r.auditMode ? { auditMode: r.auditMode } : {}),
           startedAt: r.startedAt,
           lastActivityAt: new Date(r.lastActivityAt).toISOString(),
           progress: r.progress,
-          waits: r.openWaits(),
+          waits: r.openWaits().map(w => {
+            if (w.kind !== 'permission') return w
+            const { nativeSessionId, actionFingerprint, ...card } = w
+            return card
+          }),
         })) }),
         ...(recent && { recent: { seq: recent.seq, runId: recent.runId, message: recent.message } }),
         ...(item.state === 'running' && { still: {
@@ -3303,16 +3583,49 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
   const launchInput = z.object({
     sourceMessageId: internalId.optional(), task: z.string().trim().min(1), label: z.string().trim().optional(), folder: z.string().min(1).optional(),
     scratch: z.literal(true).optional(), requestId: internalId.refine(id => id !== '__proto__').optional(), wechatQuery: z.string().trim().optional(),
-    seedFiles: seedPaths.optional(), allowedSpecialists: z.array(internalId).min(1).optional(), enableWorktrees: z.boolean().optional(),
+    seatModes: z.record(internalId, approvalMode).optional(), defaultSeatMode: approvalMode.optional(),
+    round: z.enum(['apart', 'together']).optional(), expectedConfigVersion: z.number().int().positive().optional(),
+    seedFiles: seedPaths.optional(), seedReceipts: z.array(z.string().trim().min(1)).optional(), allowedSpecialists: z.array(internalId).min(1).optional(), enableWorktrees: z.boolean().optional(),
   })
   function conflict(reason = '该请求编号已用于其他任务参数'): never {
     throw Object.assign(new BadRequestError(reason), { status: 409 })
   }
   // Her page: the work she has going, output files, inline approvals, tell, stop, and hardened file serving.
+  host.route('/api/kin/work/events', { GET: async request => {
+    const params = new URL(request.url, 'http://localhost').searchParams
+    const id = params.get('id') ?? params.get('workId')
+    if (id !== null && (!internalId.safeParse(id).success || (params.has('workId') && params.get('workId') !== id)))
+      throw new BadRequestError('任务编号无效')
+    const encoder = new TextEncoder()
+    let close: () => void
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const previous = new Map<string, string>()
+        const emit = (item: Work, changed: string) => {
+          if (id !== null && id !== item.id) return
+          const snapshot = JSON.stringify(item)
+          if (changed === 'work' && previous.get(item.id) === snapshot) return
+          previous.set(item.id, snapshot)
+          const latestSeq = orchestrator?.room(item.id)?.watch().at(-1)?.seq ?? 0
+          const payload = { ...scopeOf(item), latestSeq, revision: ++streamRevision, changed: [changed] }
+          controller.enqueue(encoder.encode('data: ' + JSON.stringify(payload) + '\n\n'))
+        }
+        streams.add(emit)
+        close = () => { streams.delete(emit); request.signal.removeEventListener('abort', abort) }
+        const abort = () => { close(); controller.close() }
+        if (request.signal.aborted) return abort()
+        request.signal.addEventListener('abort', abort, { once: true })
+        for (const item of Object.values(ledger)) emit(item, 'initial')
+      },
+      cancel() { close() },
+    })
+    return new Response(stream, { headers: { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache' } })
+  } })
   host.route('/api/kin/work', {
     GET: async request => {
       const params = new URL(request?.url || '/', 'http://localhost').searchParams
-      const items = orderedWork()
+      const archived = params.get('state') === 'archived'
+      const items = orderedWork().filter(i => archived ? !!i.archivedAt : !i.archivedAt || params.get('includeArchived') === '1')
       const sentinel = orchestrator?.config().swarmSentinel
       if (sentinel) for (const item of items) if (item.swarm && item.state === 'running') stalledWaits(item)
       const notices = sentinel ? items.flatMap(item => (item.notices ?? [])
@@ -3325,7 +3638,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       if (params.has('id')) return { ...top, work: items.filter(i => i.id === params.get('id')).map(workItemView) }
       if (!params.size) return { ...top, work: items.slice(0, 12).map(workItemView) }
       const scope = params.get('scope') ?? 'all'
-      const state = params.get('state') ?? 'all'
+      const state = archived ? 'all' : params.get('state') ?? 'all'
       const limit = Number(params.get('limit') ?? 30)
       const offset = Number(params.get('offset') ?? 0)
       if (!['all', 'swarm'].includes(scope) || !['all', 'running', 'waiting', 'issue', 'attention', 'done'].includes(state) ||
@@ -3387,7 +3700,8 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
     const tree = params.get('tree')
     if (!tree) return { checkpoints }
     if (!checkpoints.some(c => c.tree === tree)) throw new BadRequestError('快照不存在')
-    return { checkpoints, diff: await orchestrator.diffCheckpoint(root, tree) }
+    const diff = await orchestrator.diffCheckpoint(root, tree)
+    return { checkpoints, diff: diff && { ...diff, previewable: !!diff.patch, truncated: diff.patch?.endsWith('\n…') ?? false } }
   } })
   host.route('/api/kin/steward/checkpoints/restore', { POST: async request => {
     const { workId, tree } = parseWorkInput(z.strictObject({ workId: internalId, tree: z.string() }), await host.body(request))
@@ -3398,7 +3712,8 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
     if (Object.values(ledger).some(w => w.state === 'running' && (w.canonicalFolder ?? w.folder) === root))
       conflict('工作区仍有任务在运行，结束后可恢复快照。')
     if (checkpointRoot(workById(workId)) !== root) conflict('workspace-changed')
-    return orchestrator.restoreCheckpoint(root, tree)
+    const restored = await orchestrator.restoreCheckpoint(root, tree)
+    return { ...restored, remaining: await orchestrator.diffCheckpoint(root, tree) }
   } })
   host.route('/api/kin/steward/goal', {
     GET: async request => {
@@ -3474,7 +3789,17 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       return { name }
     },
   })
-  host.route('/api/kin/work/seat', { POST: async request => {
+  function generationRoute(fn: (request: Request) => Promise<unknown>) {
+    return async (request: Request) => {
+      try { return await fn(request) }
+      catch (error) {
+        if (error instanceof Error && error.message.startsWith('generation-conflict'))
+          return Response.json({ code: 'generation_conflict', error: error.message }, { status: 409 })
+        throw error
+      }
+    }
+  }
+  host.route('/api/kin/work/seat', { POST: generationRoute(async request => {
     const input = parseWorkInput(z.strictObject({ ...identity, specialistId: internalId, mode: approvalMode,
       configVersion: z.number().int().positive(), expectedSeatRev: z.number().int().nonnegative(), requestId: internalId }), await host.body(request))
     const item = currentItem(input)
@@ -3488,10 +3813,14 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
     ;(item.seatReceipts ??= {})[input.requestId] = { args: input, result }
     save()
     return result
-  } })
-  host.route('/api/kin/work/reply', { POST: async request => reply(parseWorkInput(z.strictObject({ ...identity, askId: internalId,
-    requestId: internalId, text: z.string().trim().min(1) }), await host.body(request))) })
-  host.route('/api/kin/work/output', { POST: async request => {
+  }) })
+  host.route('/api/kin/work/reply', { POST: generationRoute(async request => reply(parseWorkInput(z.strictObject({ ...identity, askId: internalId,
+    requestId: internalId, text: z.string().trim().min(1), seat: z.strictObject({
+      specialistId: internalId, mode: z.union([approvalMode, z.enum(['kin', 'ask']).transform(mode => seatMode[mode])]),
+      expectedConfigVersion: z.number().int().positive().optional(),
+      configVersion: z.number().int().positive().optional(), expectedSeatRev: z.number().int().nonnegative().optional(),
+    }).optional() }), await host.body(request)))) })
+  host.route('/api/kin/work/output', { POST: generationRoute(async request => {
     const input = parseWorkInput(z.strictObject({ ...identity, runId: internalId, offset: z.number().int().nonnegative().optional() }), await host.body(request))
     const item = currentItem(input)
     if (!orchestrator) throw new BadRequestError('全文不可用')
@@ -3499,8 +3828,8 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       const { offset, ...page } = orchestrator.readRun(scopeOf(item), input.runId, input.offset)
       return page
     } catch (error) { throw new BadRequestError((error as Error).message) }
-  } })
-  host.route('/api/kin/work/notice', { POST: async request => {
+  }) })
+  host.route('/api/kin/work/notice', { POST: generationRoute(async request => {
     const input = parseWorkInput(z.strictObject({ ...identity, eventId: internalId, windowId: internalId, action: z.enum(['claim', 'ack', 'release']),
       claimId: internalId.optional() }), await host.body(request))
     const item = currentItem(input)
@@ -3522,13 +3851,14 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       removeNotice(item, eventId)
     }
     return { ok: true }
-  } })
+  }) })
   host.route('/api/kin/work/launch', {
     POST: async request => {
       if (!orchestrator?.config().swarmEnabled) throw new BadRequestError('当前未启用蜂群模式')
       const parsed = launchInput.safeParse(await host.body(request))
       if (!parsed.success) throw new BadRequestError('请检查任务描述、工作目录和专家选项')
-      const { task, requestId, sourceMessageId, allowedSpecialists, enableWorktrees, seedFiles } = parsed.data
+      const { task, requestId, sourceMessageId, allowedSpecialists, enableWorktrees, seedFiles, seedReceipts } = parsed.data
+      const { seatModes, defaultSeatMode, round, expectedConfigVersion } = parsed.data
       const scratch = parsed.data.scratch === true
       if (scratch === (parsed.data.folder !== undefined)) throw new BadRequestError('请选择项目文件夹或临时工作区其中一项')
       if (requestId && Object.hasOwn(withdrawn, requestId)) conflict('任务来源已撤回')
@@ -3538,12 +3868,13 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       const sensitive = (!!wechatQuery && orchestrator.config().wechatBrokerMode === 'strict') ||
         [task, label, wechatQuery].some(value => value?.includes('@kin-ref:'))
       const text = launchText(task, label, wechatQuery)
-      const spec = { folder, scratch, sourceMessageId, allowedSpecialists, enableWorktrees, seedFiles, hasWechatQuery: !!wechatQuery,
+      const spec = { folder, scratch, seatModes, defaultSeatMode, round, expectedConfigVersion, sourceMessageId, allowedSpecialists, enableWorktrees, seedFiles, seedReceipts, hasWechatQuery: !!wechatQuery,
         ...(!sensitive && { taskText: task, labelText: label, wechatQuery }) }
       function matches(saved: NonNullable<Work['launchSpec']>) {
-        return saved.folder === spec.folder && saved.scratch === spec.scratch && saved.sourceMessageId === sourceMessageId &&
+        return saved.round === round && saved.defaultSeatMode === defaultSeatMode && saved.expectedConfigVersion === expectedConfigVersion &&
+          isDeepStrictEqual(saved.seatModes, seatModes) && saved.folder === spec.folder && saved.scratch === spec.scratch && saved.sourceMessageId === sourceMessageId &&
           isDeepStrictEqual(saved.allowedSpecialists, allowedSpecialists) && saved.enableWorktrees === enableWorktrees &&
-          isDeepStrictEqual(saved.seedFiles, seedFiles) && saved.hasWechatQuery === spec.hasWechatQuery
+          isDeepStrictEqual(saved.seedReceipts, seedReceipts) && isDeepStrictEqual(saved.seedFiles, seedFiles) && saved.hasWechatQuery === spec.hasWechatQuery
       }
       const response = (item: Work) => {
         if (withdrawnWork(item)) conflict('任务来源已撤回')
@@ -3569,12 +3900,20 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       }
       if (requestId && launchIndex[requestId])
         return { ok: true, pruned: true, work: { id: launchIndex[requestId].workId } }
+      if (expectedConfigVersion !== undefined && expectedConfigVersion !== orchestrator.configVersion()) conflict('config-version-conflict')
       if (allowedSpecialists && (new Set(allowedSpecialists).size !== allowedSpecialists.length ||
           orchestrator.eligibleSpecialists(spec).length !== allowedSpecialists.length)) throw new BadRequestError('专家重复或不可用')
       const start = async () => {
         const { sessionId } = await host.conversation('app', { channel: 'app', title: '和 KIN 的聊天' })
-        const options = { allowedSpecialists, enableWorktrees, launchRequestId: requestId, launchSpec: requestId ? spec : undefined }
-        const args = { session: sessionId, sourceMessageId, task, label, wechatQuery, seedFiles, swarm: true, options,
+        const profiles = orchestrator!.eligibleSpecialists(spec)
+        if (Object.keys(seatModes ?? {}).some(id => !profiles.some(p => p.id === id))) throw new BadRequestError('席位未授权')
+        if (round === 'apart' && (!profiles.length || sensitive)) throw new BadRequestError('独立评阅需要可用席位和可共享的原始材料')
+        const modes = Object.fromEntries(profiles.flatMap(p => {
+          const mode = seatModes?.[p.id] ?? defaultSeatMode
+          return mode ? [[p.id, mode]] : []
+        }))
+        const options = { expectedConfigVersion, allowedSpecialists, enableWorktrees, seatModes: modes, defaultSeatMode, round, launchRequestId: requestId, launchSpec: requestId ? spec : undefined }
+        const args = { session: sessionId, sourceMessageId, task, label, wechatQuery, seedFiles, seedReceipts, swarm: true, options,
           sensitiveText: sensitive && requestId ? text : undefined }
         return folder ? launch({ ...args, folder, canonicalFolder: folder }) : background(args)
       }
@@ -3585,16 +3924,24 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
     },
   })
   host.route('/api/kin/work/stop', {
-    POST: async (request) => {
+    POST: generationRoute(async (request) => {
       const { id, expectedGeneration } = await host.body<{ id: string; expectedGeneration?: number }>(request)
       ctx.kinSteward.stop(id ?? '', { expectedGeneration })
       return { stopping: true }
-    },
+    }),
   })
+  host.route('/api/kin/work/resume', { POST: generationRoute(async request => {
+    const input = parseWorkInput(z.strictObject({ ...identity, requestId: internalId.optional(), text: z.string().trim().min(1).optional() }), await host.body(request))
+    const item = currentItem(input)
+    if (!item.swarm || item.tainted || !['stopped', 'interrupted'].includes(item.state)) conflict('work-not-resumable')
+    await ctx.kinSteward.tell(item.id, input.text ?? '请从中断处继续，保留已有成果。', {
+      expectedGeneration: input.expectedGeneration, studioRequestId: input.requestId ?? randomUUID(), structuredTarget: true })
+    return { ok: true, work: workItemView(item) }
+  }) })
   host.route('/api/kin/work/tell', {
-    POST: async (request) => {
-      const { id, text, message = text, expectedGeneration, expectedSeatRev, target, requestId, structuredTarget, approveHuman } = await host.body<{
-        id: string; text?: string; message?: string; expectedGeneration?: number; expectedSeatRev?: number; target?: string; requestId?: string; structuredTarget?: boolean; approveHuman?: boolean
+    POST: generationRoute(async (request) => {
+      const { id, text, message = text, hardReset, expectedGeneration, expectedSeatRev, target, requestId, structuredTarget, approveHuman } = await host.body<{
+        id: string; text?: string; message?: string; hardReset?: boolean; expectedGeneration?: number; expectedSeatRev?: number; target?: string; requestId?: string; structuredTarget?: boolean; approveHuman?: boolean
       }>(request)
       if (typeof id !== 'string' || !id.trim()) throw new BadRequestError('缺少帮手编号')
       if (text !== undefined && text !== message) throw new BadRequestError('任务内容不一致')
@@ -3607,17 +3954,19 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       if (target !== undefined && typeof target !== 'string') throw new BadRequestError('成员编号应为文字')
       if (structuredTarget !== undefined && typeof structuredTarget !== 'boolean') throw new BadRequestError('收件人选项无效')
       if (approveHuman !== undefined && typeof approveHuman !== 'boolean') throw new BadRequestError('授权选项无效')
-      if (expectedGeneration !== undefined && (!Number.isSafeInteger(expectedGeneration) || expectedGeneration < 1))
+      if (hardReset !== undefined && typeof hardReset !== 'boolean') throw new BadRequestError('重做选项无效')
+      if ((ledger[id.trim()].swarm && expectedGeneration === undefined) ||
+          (expectedGeneration !== undefined && (!Number.isSafeInteger(expectedGeneration) || expectedGeneration < 1)))
         throw new BadRequestError('任务轮次无效')
       if (expectedSeatRev !== undefined && (!Number.isSafeInteger(expectedSeatRev) || expectedSeatRev < 0))
         throw new BadRequestError('席位版本无效')
       const send = () => ctx.kinSteward.tell(id.trim(), message.trim(), {
-        expectedGeneration, expectedSeatRev, target, structuredTarget, approveHuman, studioRequestId: requestId ?? randomUUID(),
+        hardReset, expectedGeneration, expectedSeatRev, target, structuredTarget, approveHuman, studioRequestId: requestId ?? randomUUID(),
       })
       if (requestId === undefined) await send()
       else {
         if (typeof requestId !== 'string' || !requestId.trim()) throw new BadRequestError('请求编号无效')
-        const signature = JSON.stringify([message.trim(), target ?? null, expectedGeneration ?? null,
+        const signature = JSON.stringify([hardReset, message.trim(), target ?? null, expectedGeneration ?? null,
           approveHuman === true, structuredTarget === true, expectedSeatRev ?? 0])
         const requests = tellRequests.get(id.trim()) ?? new Map<string, TellRequest>()
         const prior = requests.get(requestId)
@@ -3631,22 +3980,102 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
         }
       }
       return { ok: true, sent: true }
-    },
+    }),
   })
+  host.route('/api/kin/work/unseal', { POST: generationRoute(async request => {
+    const input = parseWorkInput(z.strictObject({ ...identity, batchId: internalId }), await host.body(request))
+    const item = currentItem(input)
+    const { batchId } = input
+    if (!orchestrator?.room(item.id)?.watch().some(e => e.batchId === batchId && e.generation === generationOf(item) && !e.retracted))
+      throw new BadRequestError('本轮没有这批盲审')
+    if (item.sealedBatch === 'pending') conflict('blind-running')
+    const batches = item.unsealedBatches ??= {}
+    if (!batches[batchId]) {
+      const lead = item.sealedBatch === batchId ? await agentOf(item.id) : undefined
+      currentItem(input)
+      if (batches[batchId]) return { ok: true, batchId, unsealedAt: batches[batchId] }
+      if (lead && (item.sealedBatch !== batchId || !bindings.get(item.id)?.isCurrent())) conflict('work-unavailable')
+      const room = orchestrator!.room(item.id)!
+      room.unseal(batchId)
+      batches[batchId] = new Date().toISOString()
+      if (lead && item.sealedBatch === batchId) {
+        delete item.sealedBatch
+        const owner = room.watch().find(e => e.specialistId === 'owner' && !e.retracted)
+        lead.followup(createUserMessage({ content: [{ type: 'text', text: orchestrator!.buildMasterPrompt(
+          (owner?.message ?? item.label) + '\n独立评阅已揭晓，请读取房间中批次 ' + batchId + '，用 work_weave 汇总共识与分歧。',
+          { workId: item.id, folder: item.folder, scratch: item.scratch, allowedSpecialists: item.allowedSpecialists, seatModes: item.seatModes }) }],
+          source: { kind: 'agent-message', form: 'relay', senderSessionId: item.session as SessionId } }))
+      }
+      save()
+    }
+    return { ok: true, batchId, unsealedAt: batches[batchId] }
+  }) })
+  host.route('/api/kin/work/archive', { POST: generationRoute(async request => {
+    const input = parseWorkInput(z.strictObject({ ...identity, archived: z.boolean() }), await host.body(request))
+    const item = currentItem(input)
+    if (item.state === 'running') conflict('任务还在进行中，请先停止再归档')
+    item.archivedAt = input.archived ? new Date().toISOString() : undefined
+    save()
+    return { ok: true, work: workItemView(item) }
+  }) })
+  host.route('/api/kin/work/rename', { POST: generationRoute(async request => {
+    const input = parseWorkInput(z.strictObject({ ...identity, label: z.string().trim().min(1).max(80) }), await host.body(request))
+    const item = currentItem(input)
+    if (input.label.includes('@kin-ref:')) throw new BadRequestError('标题不能包含内部引用')
+    if (item.tainted) {
+      item.labelRef = host.sensitiveRefs.put(input.label, item.sourceIds ?? [], 'work-label')
+      item.label = sensitiveLabel
+    } else item.label = input.label
+    save()
+    if (!item.tainted) {
+      try { await controller()?.rename({ sessionId: item.id as SessionId, title: item.label }) }
+      catch { host.log('任务标题已保存，会话标题同步失败') }
+    }
+    return { ok: true, work: workItemView(item) }
+  }) })
+  host.route('/api/kin/work/cancel-run', { POST: generationRoute(async request => {
+    const input = parseWorkInput(z.strictObject({ ...identity, runId: internalId }), await host.body(request))
+    const item = currentItem(input)
+    const run = orchestrator?.liveRuns.find(item.id, generationOf(item), input.runId)
+    if (!run || run.state() === 'ended' || item.state !== 'running') conflict('该席位已经结束')
+    const { specialistId } = run.identity()
+    run.cancel(Error('owner-cancelled-run'))
+    if (!item.tainted) statusLine(item, '已取消 ' + specialistId + ' 的本次运行（' + input.runId + '）')
+    return { ok: true, cancelled: true, runId: input.runId, specialistId }
+  }) })
+  const answerIdentity = { id: internalId, expectedGeneration: identity.expectedGeneration.optional() }
+  host.route('/api/kin/work/allow-rules/clear', { POST: generationRoute(async request => {
+    const input = parseWorkInput(z.strictObject(answerIdentity), await host.body(request))
+    const item = ledger[input.id]
+    if (!item) throw new BadRequestError('没有这个帮手')
+    checkGeneration(item, input.expectedGeneration)
+    delete item.allowRules
+    save()
+    return { ok: true }
+  }) })
+  const WorkAnswerSchema = z.object({ ...answerIdentity, approvalId: z.string().trim().min(1),
+    allow: z.boolean(), scope: z.enum(['once', 'task']).default('once') })
   host.route('/api/kin/work/answer', {
-    POST: async (request) => {
-      const { id, approvalId, allow, expectedGeneration } = await host.body<{ id: string; approvalId: string; allow: boolean; expectedGeneration?: number }>(request)
-      if (typeof id !== 'string' || !id.trim()) throw new BadRequestError('缺少帮手编号')
-      if (typeof approvalId !== 'string' || !approvalId.trim()) throw new BadRequestError('缺少批准编号')
-      if (typeof allow !== 'boolean') throw new BadRequestError('allow 需要是布尔值')
-      const item = ledger[id.trim()]
+    POST: generationRoute(async (request) => {
+      const { id, approvalId, allow, expectedGeneration, scope } = parseWorkInput(WorkAnswerSchema, await host.body(request))
+      const item = ledger[id]
       if (!item) throw new BadRequestError('没有这个帮手')
       checkGeneration(item, expectedGeneration)
+      if (scope === 'task' && item.tainted) throw new BadRequestError('涉及微信敏感上下文的任务不支持任务级自动放行，请逐次确认。')
       const wantedId = approvalId.trim()
       const found = uniqueMatch([...waiting].filter(([, entry]) => entry.item.id === item.id &&
         entry.item.state === 'running'), wantedId, ([waitId]) => waitId)
-      if (!found) throw new BadRequestError('这个批准已经不在等了')
+      if (!found) conflict('这个批准已经不在等了')
       const [waitId, entry] = found
+      if (allow && entry.validate) {
+        try { entry.validate() } catch { entry.settle('cancelled'); conflict('approval-expired') }
+      }
+      if (scope === 'task') {
+        const match = safePattern(item, entry.session, entry.asked)
+        if (!allow || !match) throw new BadRequestError('高风险或门禁操作只能单次批准。')
+        ;(item.allowRules ??= []).push({ id: randomUUID(), ...match, createdAt: new Date().toISOString() })
+        save()
+      }
       waiting.delete(waitId)
       const pendingTimer = asking.get(waitId)
       if (pendingTimer) {
@@ -3654,6 +4083,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
         asking.delete(waitId)
       }
       entry.settle(allow ? 'allowed-once' : 'rejected')
+      changedWork(item, 'waiting')
       return {
         ok: true,
         answered: true,
@@ -3662,7 +4092,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
           ? `已同意「${item.label}」${use(entry.session, entry.asked)}`
           : `已拒绝「${item.label}」${use(entry.session, entry.asked)}`,
       }
-    },
+    }),
   })
   host.route('/api/kin/work/file', {
     GET: async (request) => {
@@ -3725,6 +4155,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
         agent = priorAgent
         const nextGen = (item.generation ?? 1) + 1
         reset(item)
+        delete item.allowRules
         item.generation = nextGen
         item.label = req.label
         item.masterRouteSnapshot = masterRouteSnapshot
@@ -3760,7 +4191,7 @@ export function work(host: Host, permit: Permit, skillsDir?: string, orchestrato
       }
     }
     if (!reused) {
-      const created = await controller().create({ cwd: folder, agentPreset: presets ? 'kin-swarm-master' : WORKER_PRESET })
+      const created = await controller().create({ cwd: folder, agentPreset: presets ? 'kin-swarm-master' : BACKGROUND_PRESET })
       sessionId = created.sessionId
       item = {
         id: sessionId, session: own.sessionId, label: req.label, folder, canonicalFolder: folder,

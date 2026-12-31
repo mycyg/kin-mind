@@ -872,6 +872,13 @@ def test_independent_lancedb_hybrid_search_and_delete(tmp_path, monkeypatch):
         assert db.execute("SELECT count(*) FROM vector_indexes").fetchone()[0] == 0
     table = lancedb.connect(str(tmp_path / "wechat-vectors")).open_table("events")
     assert table.count_rows() == 1
+    # A second, lexical-only result must survive alongside the semantic-only match.
+    _seed_events(store, 0, private=1)
+    [by_title] = search_events(store, query="议题100")
+    lexical = by_title["event_id"]
+    assert by_title["title"] == "议题100" and lexical != hit["event_id"]
+    hybrid = search_events(store, query="议题100", vector_index=vectors)
+    assert {e["event_id"] for e in hybrid} == {lexical, hit["event_id"]}
     service.purge(tmp_path, event_id=hit["event_id"])
     assert lancedb.connect(str(tmp_path / "wechat-vectors")).open_table("events").count_rows() == 0
     service.purge(tmp_path, all_data=True)
@@ -1451,22 +1458,25 @@ def test_consolidation_upgrade_provider_warning_and_retry(tmp_path, monkeypatch)
 
 
 def test_lancedb_indices_follow_manual_and_proposed_merges(tmp_path, monkeypatch):
+    from eventmem.core.local_embedding import MODEL
+
     lancedb = pytest.importorskip("lancedb")
     store = _memory(tmp_path)
     ids = _seed_events(store, 5)
     a, b, c, d, e = [ids[f"议题{i}"] for i in range(1, 6)]
-    vectors = WeChatVectorIndex(tmp_path)
-    vectors.config = Mock()
+    engine = Engine(tmp_path / "db")
+    engine.settings("models", {"embedding": {"endpoint": "http://127.0.0.1:8321/v1", "model": MODEL,
+                                             "local_embedding": True, "dimensions": 2}})
+    vectors = WeChatVectorIndex(tmp_path, engine)
     documents = []
 
-    def embed(texts, kind):
+    def embed(self, texts, kind):
         _clean(texts)
         if kind == "document":
             documents.extend(texts)
         return [[1.0, 0.0] for _ in texts]
 
-    monkeypatch.setattr(vectors, "_embed", embed)
-    monkeypatch.setattr(service, "_vectors", lambda *_: vectors)
+    monkeypatch.setattr(WeChatVectorIndex, "_embed", embed)
 
     def indexed():
         table = lancedb.connect(str(vectors.path)).open_table("events")
@@ -1474,10 +1484,10 @@ def test_lancedb_indices_follow_manual_and_proposed_merges(tmp_path, monkeypatch
 
     vectors.upsert(search_events(store))
     assert indexed() == dict.fromkeys(ids.values(), 1)
-    service.update_event(tmp_path, b, {"title": "fragmentonly", "add_progress": {"note": "priorstep"}})
+    service.update_event(tmp_path, b, {"title": "fragmentonly", "add_progress": {"note": "priorstep"}}, engine=engine)
     assert indexed()[b] == 2 and "priorstep" in documents[-1]
     assert search_events(store, query="fragmentonly")[0]["event_id"] == b
-    service.merge_events(tmp_path, a, [b], patch={"progress_note": "accepted"})
+    service.merge_events(tmp_path, a, [b], patch={"progress_note": "accepted"}, engine=engine)
     assert indexed() == {a: 2, c: 1, d: 1, e: 1}
     assert "priorstep" in documents[-1] and "accepted" in documents[-1]
     assert not search_events(store, query="fragmentonly")

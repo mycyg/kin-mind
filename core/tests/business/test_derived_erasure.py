@@ -909,39 +909,54 @@ def test_a_light_question_names_what_its_model_read_beside_its_reasons(setup):
     """A stored proposal is put to a light question in the fork, whose tool reads a note, and the
     answer is refused. The reasons it gave stay on the queue row until the next attempt, named with
     what its model read: deleting the note takes them (CL6D-MM-01)."""
-    from kin_mind import revalidation
-    from kin_mind.erasure import drop_deleted
+    from test_kin_mind import wish
+    from kin_mind.appraisal import WishUpdate
+    from kin_mind.state import DesireChange
 
     mind, source, clock = setup
     note_source, note = read_note(mind, clock, "light-read", f"轻量复核时读到 {MARKER}")
+    did = wish(mind, source, "light-wish")["desire_id"]
     jobs = Appraisals(mind)
-    job = jobs.enqueue([source("light", "今天早上下雨")], "synthetic-v1")
-    data = {"attempt_token": "token-1", "proposed_result": {"reason": "原来的提案"}}
-    with mind.engine.db.connect(write=True) as conn:
-        conn.execute("UPDATE mind_appraisals SET state='running',data=? WHERE id=?", (json.dumps(data), job["id"]))
+    sid = source("light", "Synthetic update")
+    job = jobs.enqueue([sid], "synthetic-v1")
+    calls = []
 
     class Light:
         timeout = 60
 
+        def appraise(self, context):
+            paid(self)
+            mind.manage_desire(DesireChange(command_id="concurrent", agent_version="synthetic-v1",
+                expected_revision=mind.read()["revision"], evidence_ids=[sid], action="abandon", desire_id=did,
+                reason="Plans changed"))
+            return answered(Appraisal(reason="Original proposal", wish_updates=[
+                WishUpdate(desire_id=did, action="complete", reason="Delivered")]))
+
         def structured(self, name, schema, system, request, **kwargs):
-            answer = revalidation.Revalidation(items=[revalidation.RevalidationItem(
-                conflict_id="c1", verdict="replan", reason=f"读到 {MARKER} 之后，要重新想")])
+            calls.append(name)
+            answer = schema.model_validate({"items": [
+                {"conflict_id": item["conflict_id"], "verdict": "replan", "reason": f"Reconsider {MARKER}"}
+                for item in request["conflicts"]]})
             return answer, {"model": "synthetic", **tool_read(note)["native_receipt"]}
 
-    stored = revalidation.Stored("reuse", {"reason": "原来的提案"}, {}, [], [], None, {}, 1, None, False)
-    entries = [{"public": {"conflict_id": "c1", "kind": "evidence", "object": "x"}, "paths": []}]
-    try:
-        revalidation._revalidate(jobs, Light(), {"id": job["id"]}, data, stored, entries, {})
-        raise AssertionError("a replan is refused")
-    except RuntimeError:
-        pass
+    provider = Light()
+    jobs.run_one(provider, job_id=job["id"])
+    state, _, first = queue_row(mind, job["id"])
+    assert state == "pending" and first.get("reuse"), first.get("error_detail")
+    with mind.engine.db.connect(write=True) as conn:
+        conn.execute("UPDATE mind_appraisals SET available=0 WHERE id=?", (job["id"],))
+    jobs.run_one(provider, job_id=job["id"])
+    state, _, data = queue_row(mind, job["id"])
+    assert state == "pending" and calls == ["revalidate_appraisal"], data.get("error_detail")
     assert data["revalidation"]["evaluated_ids"] == [note] and data["revalidation"]["refused"] == "replan"
+    assert MARKER in json.dumps(data["revalidation"])
+    original = data["proposed_result"]
+    assert original["reason"] == "Original proposal"
     mind.engine.delete(note_source)
     settle(mind.engine)
-    with mind.engine.db.connect() as conn:
-        kept = drop_deleted(conn, data)
+    _, _, kept = queue_row(mind, job["id"])
     assert MARKER not in json.dumps(kept, ensure_ascii=False)
-    assert kept["proposed_result"] == {"reason": "原来的提案"}, "only the light call's own words go"
+    assert kept["proposed_result"] == original, "only the light call's own words go"
 
 
 def test_a_daily_review_keeps_no_reason_once_a_record_its_model_read_with_its_tools_is_deleted(setup):

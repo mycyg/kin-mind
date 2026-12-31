@@ -1,4 +1,5 @@
 // Real DSH request/recovery/compaction loop on synthetic detached sessions, no network or contacts.
+import { finishSuite } from './env.mjs'
 import assert from 'node:assert/strict'
 import { Context } from '@deepseek-ai/cordis'
 import LlmRuntime, { LlmAdapter, createUserMessage, createAssistantMessage, assistantStreamChunks } from '@deepseek-ai/dsh-llm'
@@ -16,6 +17,7 @@ import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import { build } from 'esbuild'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
+let passed = 0
 const out = mkdtempSync(join(import.meta.dirname, '../.budget-'))
 await build({ entryPoints: [process.env.KIN_MODEL_SOURCE || join(import.meta.dirname, '../src/models.ts')], outfile: join(out, 'models.mjs'), bundle: true, packages: 'external', format: 'esm', platform: 'node' })
 const { KinModel } = await import(join(out, 'models.mjs'))
@@ -59,12 +61,13 @@ try {
     seed.append('step/end', { turn, step: 1 }); seed.append('turn/end', { turn, reason: { kind: 'completed' } })
   }
   const { agent } = await ctx.agents.create({ sessionId: SessionId('synthetic-budget'), seed: seed.snapshotEvents(), agentOptions: { provider: 'kin', model: 'task' } })
+  const runtimeText = 'Synthetic runtime context appended after the user.'
   let contextAdded = false
   ctx.on('agent/pre-step', async (_, next) => {
     const decision = await next()
     if (!contextAdded && decision.kind === 'enter') {
       contextAdded = true
-      return { ...decision, messages: [...decision.messages, createUserMessage({ source: { kind: 'synthetic-context' }, content: [{ type: 'text', text: 'Synthetic runtime context appended after the user.' }] })] }
+      return { ...decision, messages: [...decision.messages, createUserMessage({ source: { kind: 'synthetic-context' }, content: [{ type: 'text', text: runtimeText }] })] }
     }
     return decision
   })
@@ -82,8 +85,12 @@ try {
   const attempt = events.findIndex(e => e.type === 'assistant/attempt' && assistantStreamChunks(e.data.stream, 'finish').some(c => c.reason.kind === 'error' && c.reason.failure.code === 'CONTEXT_WINDOW_EXCEEDED'))
   assert.ok(attempt >= 0 && attempt < events.findIndex(e => e.type === 'compaction/start'), 'preflight overflow must precede compaction')
   assert.ok(answers[0].messages.some(m => m.role === 'user' && m.source?.kind === 'user' && m.content.some(b => b.type === 'text' && b.text === 'Latest synthetic request.')), 'current user remains a separate exact user message')
+  assert.equal(contextAdded, true, 'pre-step must inject runtime context before recovery')
+  const contexts = answers[0].messages.filter(m => m.role === 'user' && m.source?.kind === 'synthetic-context')
+  assert.equal(contexts.length, 1, 'the recovered provider request must retain the injected context exactly once')
+  assert.ok(contexts[0].content.some(b => b.type === 'text' && b.text === runtimeText))
   assert.equal(seed.snapshotEvents().length, 24)
-  console.log('✓ 90% complete-request preflight triggers real compaction then exactly one smaller successful provider request')
+  passed++; console.log('✓ 90% complete-request preflight triggers real compaction then exactly one smaller successful provider request')
   requests = []; partial = true
   const before = agent.session.snapshotEvents().length
   agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Synthetic late failure.' }] }))
@@ -93,5 +100,6 @@ try {
   assert.equal(tail.filter(e => e.type === 'compaction/start').length, 0)
   assert.equal(tail.at(-1).data.reason.kind, 'error')
   assert.equal(tail.at(-1).data.reason.error.code, 'CONTEXT_WINDOW_EXCEEDED')
-  console.log('✓ actual agent error boundary retains the original partial-output error and never compacts or retries')
+  passed++; console.log('✓ actual agent error boundary retains the original partial-output error and never compacts or retries')
 } finally { await ctx.fiber.dispose(); rmSync(out, { recursive: true, force: true }) }
+await finishSuite(import.meta.filename, passed)

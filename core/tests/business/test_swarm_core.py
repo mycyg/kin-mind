@@ -467,8 +467,9 @@ def test_targeted_purge_follows_each_artifact_through_renders_versions_and_wishe
     assert plan["evidence"][0]["source_id"] == a
     assert len(plan["steps"][1]["delivery_artifacts"]) == len(before)
     forced = scrub(plan, (), erase=True)
-    assert all(art["inspection"]["excerpt"] == ERASED
-               for art in forced["steps"][0]["receipts"][-1]["artifacts"][:4])
+    artifacts = forced["steps"][0]["receipts"][-1]["artifacts"][:4]
+    assert len(artifacts) == 4
+    assert all(art["inspection"]["excerpt"] == ERASED for art in artifacts)
 
     cid, sid = archive[deleted]
     lost = {f"art_{deleted}", f"art_{deleted}_render_0", f"art_{deleted}_render_1", "art_2"}

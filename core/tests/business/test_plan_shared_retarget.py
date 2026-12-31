@@ -30,7 +30,8 @@ def test_one_appraisal_two_contact_plans_sync_and_claim_without_crossing_owner(s
         action_decisions=[ActionDecision(plan_id="shared-key", recipient_person_id=person,
             step_id="say", expected_revision=1, action="execute", reason="Requested now", strength=90,
             evidence_ids=[sid]) for person in targets])), job_id=job["id"])
-    assert result["state"] == "complete" and not result.get("rejected_sections"), result
+    assert result["state"] == "complete", result
+    assert not result["result"].get("rejected_sections"), result
     ids = {}
     for person in targets:
         with recipient.target_scope(mind, person):

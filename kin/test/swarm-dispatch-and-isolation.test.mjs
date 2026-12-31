@@ -37,7 +37,7 @@ function fixture(synthetic) {
   }
   const config = { swarmEnabled: true, specialistMcp: true, specialistPeerAsk: 'via-kin' }
   const host = { ctx, config: { dataDir }, sensitiveRefs: new SensitiveRefStore(dataDir),
-    load: (key, fallback) => key === 'orchestrator.json' ? config : fallback, log() {} }
+    load: (key, fallback) => key === 'orchestrator.json' ? config : fallback, log() {}, save() {} }
   // Exercise the CLI's own workspace lock, replacing only the process launch.
   const runner = new HostProcessRunner(dataDir, {})
   const [launch] = Object.getOwnPropertySymbols(HostProcessRunner.prototype)
@@ -51,6 +51,34 @@ function fixture(synthetic) {
     isCurrent: () => true, signal: abort.signal, sourceIds: () => [] }
   return { api, b, ctx, hooks, runner, launches, abort }
 }
+
+test('four scratch writers reach the CLI launch boundary before any releases its lock', async () => {
+  const { api, b, runner } = fixture()
+  const config = api.config()
+  config.specialists.push({ ...config.specialists.find(p => p.id === 'astra'), id: 'other', model: 'other' })
+  api.saveConfig(config)
+  const root = join(b.boundary.dataDir, 'works', b.workId)
+  mkdirSync(root, { recursive: true })
+  b.scratch = true
+  Object.assign(b.boundary, { workspaceRoot: root, readableRoots: [root], writableRoots: [root],
+    exemptDirs: [root], blockedDirs: [b.boundary.dataDir] })
+  const [launch] = Object.getOwnPropertySymbols(HostProcessRunner.prototype)
+  const gate = Promise.withResolvers(), roots = []
+  runner[launch] = async req => {
+    roots.push(req.boundary.workspaceRoot)
+    await gate.promise
+    return failure
+  }
+  const seats = ['task', 'neon', 'astra', 'other']
+  const pending = seats.map(specialistId => api.runSpecialistTool(b, { ...args, specialistId, write: true }))
+  await new Promise(resolve => setImmediate(resolve))
+  const concurrent = roots.slice()
+  gate.resolve()
+  try {
+    const results = await Promise.all(pending)
+    assert.deepEqual(concurrent.sort(), seats.map(id => join(root, 'slots', id)).sort(), JSON.stringify(results))
+  } finally { runner.clearWork(b.workId) }
+})
 
 for (const specialistId of ['task', 'neon']) {
   test('parked workspace rejects ' + specialistId + ' before any announcement', async () => {
@@ -170,7 +198,7 @@ for (const timing of ['before', 'after']) {
       } }
     } }
     const name = 'work_call_specialist'
-    const input = { ...args, write: true }
+    const input = { ...args, write: true, ephemeral: true }
     const result = JSON.parse(await master.ctx.tools.get(name, master).execute(input,
       { agent: master, name, arguments: input, signal: b.signal, callId: 'dispatch' }))
     assert.equal(result.health, 'completed', result.reason)
@@ -182,3 +210,101 @@ for (const timing of ['before', 'after']) {
     assert.ok(master.ctx.tools.get('other_tool', master))
   })
 }
+
+test('AGY cleanup uses a dedicated writable directory and skips a retained conversation', async () => {
+  const { api, b, runner } = fixture()
+  const calls = []
+  const [launch] = Object.getOwnPropertySymbols(HostProcessRunner.prototype)
+  runner[launch] = async req => {
+    calls.push(req)
+    return { health: 'completed', code: 0, stderr: '', stdout: req.purpose === 'clean' ? '' :
+      JSON.stringify({ event: 'result', result: { conversation_id: 'session-1', status: 'SUCCESS', response: 'answer' } }) }
+  }
+  const run = ephemeral => api.runSpecialistTool(b, { ...args, specialistId: 'neon', ephemeral })
+  const first = await run(true)
+  assert.equal(first.health, 'completed', first.stderr)
+  const clean = calls[1]
+  assert.equal(clean.purpose, 'clean')
+  assert.deepEqual(clean.argv.slice(1), ['conversations', 'clean', '--yes', 'session-1'])
+  assert.equal(clean.write, true)
+  assert.notEqual(clean.boundary.workspaceRoot, b.boundary.workspaceRoot)
+  assert.deepEqual(clean.boundary.writableRoots, [clean.boundary.workspaceRoot])
+  assert.equal(clean.boundary.allowShell, true)
+  assert.equal((await run(false)).health, 'completed')
+  assert.equal((await run(true)).health, 'completed')
+  assert.equal(calls.filter(c => c.purpose === 'clean').length, 1)
+})
+
+for (const [seat, code] of [['task', 'permission_denied'], ['task', 'APPROVAL_UNAVAILABLE'], ['neon'], ['astra'], ['astra', 'Read-only file system']]) {
+  test([seat, code].filter(Boolean).join(' ') + ' CLI denial with no prose keeps the native id through owner approval', async () => {
+    const { api, b, runner } = fixture()
+    const [launch] = Object.getOwnPropertySymbols(HostProcessRunner.prototype)
+    const calls = []
+    const id = seat === 'astra' ? crypto.randomUUID() : 'session-1'
+    let approvals = 0
+    b.waitForHuman = async ([target], request) => {
+      approvals++
+      const reason = code ?? (seat === 'astra' ? 'Operation not permitted' : 'permission denied')
+      assert.ok(target.role.includes(reason), target.role)
+      assert.ok(request.arguments.plain.includes(reason), request.arguments.plain)
+      return true
+    }
+    runner[launch] = async req => {
+      calls.push(req)
+      const resume = calls.length === 2
+      const events = seat === 'task' ? [
+        { type: 'session', sessionId: id },
+        ...resume ? [] : [{ type: 'tool_result', status: 'error', error: { name: 'ApprovalError', code } }],
+        { type: 'final', sessionId: id, reason: { kind: 'completed' }, text: resume ? 'done' : '' },
+      ] : seat === 'astra' ? [
+        { type: 'thread.started', thread_id: id },
+        { type: 'item.completed', item: resume ? { type: 'agent_message', text: 'done' }
+          : { type: 'command_execution', status: 'failed', exit_code: 1, aggregated_output: code ?? 'Operation not permitted' } },
+        { type: 'turn.completed' },
+      ] : [
+        { event: 'init', init: { conversation_id: id } },
+        { event: 'result', result: resume ? { status: 'SUCCESS', response: 'done' }
+          : { status: 'FAILED', error: 'permission denied' } },
+      ]
+      return { health: 'completed', code: 0, stderr: '', stdout: events.map(e => JSON.stringify(e)).join('\n') }
+    }
+    try {
+      const result = await api.runSpecialistTool(b, { ...args, specialistId: seat })
+      assert.equal(result.health, 'completed', result.stderr)
+      assert.equal(result.response, 'done')
+      assert.equal(approvals, 1)
+      assert.equal(calls.length, 2)
+      assert.equal(calls[0].runId, calls[1].runId)
+      assert.equal(calls[0].write, false)
+      assert.equal(calls[1].write, true)
+      if (seat === 'task') {
+        assert.deepEqual(calls[1].argv.slice(1), ['headless', '--json', '--session-id', id, '--permission-mode', 'workspace-write', '-'])
+        assert.ok(calls[0].runtimeWritableDir)
+        assert.equal(calls[0].runtimeWritableDir, calls[1].runtimeWritableDir)
+      } else if (seat === 'astra') {
+        assert.equal(calls[1].argv[calls[1].argv.indexOf('resume') + 1], id)
+        assert.deepEqual(calls[0].codexHome, calls[1].codexHome)
+      } else {
+        assert.equal(calls[1].argv[calls[1].argv.indexOf('--resume') + 1], id)
+        assert.equal(calls[1].argv[calls[1].argv.indexOf('--mode') + 1], 'auto')
+      }
+    } finally { runner.clearWork(b.workId) }
+  })
+}
+
+test('a conflicting final session id cannot authorize a headless resume', async () => {
+  const { api, b, runner } = fixture()
+  const [launch] = Object.getOwnPropertySymbols(HostProcessRunner.prototype)
+  let approvals = 0
+  b.waitForHuman = async () => { approvals++; return true }
+  runner[launch] = async () => ({ health: 'completed', code: 0, stderr: '', stdout: [
+    { type: 'session', sessionId: 'original' },
+    { type: 'tool_result', status: 'error', error: { code: 'APPROVAL_UNAVAILABLE' } },
+    { type: 'final', sessionId: 'changed', reason: { kind: 'completed' } },
+  ].map(e => JSON.stringify(e)).join('\n') })
+  try {
+    const result = await api.runSpecialistTool(b, args)
+    assert.equal(result.stderr, 'native-session-mismatch')
+    assert.equal(approvals, 0)
+  } finally { runner.clearWork(b.workId) }
+})

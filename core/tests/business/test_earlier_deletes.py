@@ -406,17 +406,25 @@ def test_a_daily_review_counts_a_source_only_the_state_named_deleted_while_it_an
     mind, source, clock = setup
     MemoryContinuity(mind).configure({"behavior_chain": False, "trait_ledger": False})
     claim, assessment = prospective_check(mind, source, clock)
-    said = state_wish(mind, source)
+    from test_derived_erasure import MARKER as wish_marker
+
+    said = state_wish(mind, lambda key, text: source(key, text, authority="model"))
+    record = mind.engine.source(said)["record_ids"][0]
+    shown = []
     baseline = mind.read()["dimensions"]["curiosity"]["baseline"]
 
     class Daily:
         def appraise(self, context):
-            assert said in json.dumps(context["state"]) and MARKER not in json.dumps(context["new_evidence"], ensure_ascii=False)
+            shown.append((json.dumps(context["state"], ensure_ascii=False),
+                          json.dumps(context["new_evidence"], ensure_ascii=False)))
             mind.engine.delete(said)
             return answered(Appraisal(reason="想陪她出去看看", evolution=Evolution(
                 claim_id=claim["id"], assessment_id=assessment["id"], baseline_changes={"curiosity": baseline + 2})))
 
     reviewed = DailyReview(mind).run(Daily(), "synthetic-v1")
+    [(state, direct)] = shown
+    for value in (said, record, wish_marker):
+        assert value in state and value not in direct
     settle(mind.engine)
     assert reviewed["state"] == "needs-review" and reviewed["error"] == "Conflict"
     assert reviewed["reason_withheld"] == "sources-changed" and said in reviewed["evaluated_ids"]

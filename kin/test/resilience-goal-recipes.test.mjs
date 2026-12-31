@@ -1131,9 +1131,13 @@ describe('recipes', () => {
   });
 
   it('fills no slot for an empty session', () => {
-    for (const match of evaluateRecipes(signals())) {
+    const matches = evaluateRecipes(signals());
+    assert.deepEqual(matches.map((match) => match.id), Object.keys(needs));
+    for (const match of matches) {
       assert.equal(match.filledCount, 0, match.id);
       assert.equal(match.totalSlots, match.slots.length);
+      assert.equal(match.totalSlots, Object.keys(needs[match.id]).length);
+      for (const slot of match.slots) assert.equal(slot.filled, false, slot.key);
       assert.equal(match.ready, false);
     }
     assert.deepEqual(readyRecipes(signals()), []);
@@ -1197,7 +1201,15 @@ describe('recipes', () => {
       { role: 'assistant', toolCalls: [{ name: 'Edit', ok: true, writtenFiles: ['周报.md'] }] },
     ]);
     assert.deepEqual(readyRecipes(session).map((match) => match.id), ['repeatable-doc-task']);
-    assert.deepEqual(evaluateRecipes(session), evaluateRecipes(session));
+    const matches = evaluateRecipes(session);
+    assert.deepEqual(matches.map(({ id, ready, filledCount, totalSlots, slots }) => ({
+      id, ready, filledCount, totalSlots, filled: slots.filter((slot) => slot.filled).map((slot) => slot.key),
+    })), [
+      { id: 'repeatable-doc-task', ready: true, filledCount: 3, totalSlots: 3, filled: ['source', 'document', 'feedback'] },
+      { id: 'tool-pipeline', ready: false, filledCount: 1, totalSlots: 3, filled: ['output'] },
+      { id: 'code-review-workflow', ready: false, filledCount: 1, totalSlots: 4, filled: ['rounds'] },
+      { id: 'knowledge-synthesis', ready: false, filledCount: 2, totalSlots: 3, filled: ['material', 'summary'] },
+    ]);
   });
 });
 

@@ -81,7 +81,7 @@ def index_node(conn, value):
         conn.execute("DELETE FROM mind_graph_search WHERE rowid=?", (rowid,))
     else:
         conn.execute("DELETE FROM mind_graph_search WHERE id=?", (value["id"],))
-    if value.get("state") != "deleted":
+    if value.get("state") not in {"deleted", "archived"}:
         conn.execute("INSERT INTO mind_graph_search(rowid,id,tokens) VALUES(?,?,?)" if _aligned(conn)
                      else "INSERT INTO mind_graph_search(id,tokens) VALUES(?,?)",
                      ((rowid,) if _aligned(conn) else ()) + (value["id"], search_tokens(value)))
@@ -90,7 +90,7 @@ def index_node(conn, value):
 def align_search(conn):
     """Rebuild the node index with the nodes' own rowids, once. Returns the rows indexed."""
     conn.execute("DELETE FROM mind_graph_search")
-    rows = conn.execute("SELECT rowid,id,data FROM mind_graph_nodes WHERE state!='deleted'").fetchall()
+    rows = conn.execute("SELECT rowid,id,data FROM mind_graph_nodes WHERE state NOT IN ('deleted','archived')").fetchall()
     conn.executemany("INSERT INTO mind_graph_search(rowid,id,tokens) VALUES(?,?,?)",
                      [(row[0], row[1], search_tokens(json.loads(row[2]))) for row in rows])
     conn.execute("INSERT OR IGNORE INTO meta VALUES(?,1)", (SEARCH_ALIGNED,))
@@ -368,7 +368,7 @@ class EventGraph:
                 # These are exactly the fields Mind._fresh reads. Metadata and display
                 # fields do not affect whether this evidence reference is current.
                 key = tuple(ref.get(field) for field in (
-                    "source_id", "record_id", "namespace", "source_key"))
+                    "source_id", "record_id", "revision", "namespace", "source_key"))
                 if key not in evidence_cache:
                     evidence_cache[key] = self.mind._fresh(conn, [ref])
                 if not evidence_cache[key]:
@@ -381,6 +381,13 @@ class EventGraph:
             if node["id"].startswith("mem_"):
                 record = self.engine._get(conn,node["id"])
                 if record["revision"] != node.get("reference_revision") or record["status"] != "active":
+                    return remember(False)
+            if node.get("kind") in {"share", "work", "artifact", "topic"}:
+                mem_row = conn.execute(
+                    "SELECT json_extract(data,'$.state') FROM mind_memory_nodes WHERE scope=? AND id=?",
+                    (self.scope.key(), node["id"]),
+                ).fetchone()
+                if mem_row and mem_row[0] in {"deleted", "archived"}:
                     return remember(False)
             if node.get("kind") == "edge":
                 def endpoint_fresh(endpoint):
@@ -431,14 +438,18 @@ class EventGraph:
             # a node whose evidence is configuration keeps its basis and is hidden at read time.
             return emit(conn, {"id": identifier, "kind": record["kind"], "title": record["title"],
                 "text": "", "record_ids": [identifier], "source_ids": record["source_ids"], "evidence": refs,
-                "basis": self.policy(conn, "audit").basis(record), "occurred_at": record["valid_from"], "reference_revision": record["revision"], "reference_status": record["status"]})
+                "basis": self.policy(conn, "audit").basis(record), "occurred_at": record["valid_from"],
+                "reference_revision": record["revision"], "reference_status": record["status"],
+                **({"state": "archived"} if record["status"] == "archived" else {})})
         row = conn.execute("SELECT data FROM mind_memory_nodes WHERE scope=? AND id=?", (self.scope.key(), identifier)).fetchone()
         if row:
             value = json.loads(row[0])
             refs = self.proof(conn, value.get("source_ids", []), persist=persist)
+            node_state = "archived" if value.get("state") == "archived" else "active"
             return emit(conn, {"id": identifier, "kind": value["kind"], "title": value.get("title") or value.get("name") or value.get("topic") or value["kind"],
                 "text": value.get("summary", ""), "record_ids": value.get("record_ids", []), "source_ids": value["source_ids"], "evidence": refs,
                 "reference_revision": value["revision"], "created_by": value.get("created_by"), "basis": "observed",
+                "state": node_state, **({"reference_status": "archived"} if node_state == "archived" else {}),
                 "occurred_at": value.get("first_at") or value.get("last_at") or value["updated_at"]})
         row = conn.execute("SELECT data FROM mind_explorations WHERE scope=? AND id=?", (self.scope.key(), identifier)).fetchone() if conn.execute("SELECT 1 FROM sqlite_master WHERE name='mind_explorations'").fetchone() else None
         if row:
@@ -466,10 +477,12 @@ class EventGraph:
             old = self.get(conn, value["id"])
         except Missing:
             old = {}
+        projected_state = "deleted" if value.get("state") == "deleted" else "archived" if value.get("state") == "archived" else "active"
         return self._put(conn, {**old, "id": value["id"], "kind": value["kind"],
             "title": value.get("title") or value.get("name") or value.get("topic") or value["kind"],
             "text": value.get("summary", ""), "source_ids": value["source_ids"], "record_ids": value.get("record_ids", []),
             "evidence": refs, "basis": "observed", "reference_revision": value["revision"], "created_by": value.get("created_by"),
+            "state": projected_state,
             "occurred_at": value.get("first_at") or value.get("last_at") or value["updated_at"]})
 
     def link(self, conn, subject, predicate, object_id, refs, *, basis="observed", reason="", role=None, confidence=1, valid_from=None, valid_until=None, event_id=None):
@@ -689,7 +702,8 @@ class EventGraph:
             if focus:
                 anchor = self._resolve(conn, focus, persist=False)
                 known, ids = {anchor["id"]: anchor}, set()
-                frontier = {n["id"] for n in self.visible(conn, [anchor], policy)}
+                frontier = {n["id"] for n in self.visible(conn, [anchor], policy)
+                            if n.get("state") not in {"deleted", "archived"}}
                 ids.update(frontier)
                 for _ in range(hops):
                     next_ids = set()
@@ -697,7 +711,8 @@ class EventGraph:
                         for row in self.neighbors(conn, identifier, layer, 300):
                             next_ids.update(row)
                     batch = self._get_many(conn, sorted(next_ids - ids - known.keys()))
-                    reached = [known.setdefault(i, batch[i]) for i in sorted(next_ids - ids - known.keys())]
+                    reached = [known.setdefault(i, batch[i]) for i in sorted(next_ids - ids - known.keys())
+                               if batch[i].get("state") not in {"deleted", "archived"}]
                     frontier = {n["id"] for n in self.visible(conn, reached, policy)}
                     ids.update(frontier)
                     if len(ids) >= 1200:
@@ -714,8 +729,8 @@ class EventGraph:
                             additions.update(row)
                     wanted = sorted(additions - seen)[:40]
                     batch = self._get_many(conn, wanted)
-                    reached = [batch[i] for i in wanted]
-                    seen.update(n["id"] for n in reached)
+                    reached = [batch[i] for i in wanted if batch[i].get("state") not in {"deleted", "archived"}]
+                    seen.update(wanted)
                     frontier = {n["id"] for n in self.visible(conn, reached, policy)}
                     known.update(frontier)
                     values.extend(n for n in reached if n["id"] in frontier)

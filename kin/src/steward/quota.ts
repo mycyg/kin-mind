@@ -1,21 +1,7 @@
-/**
- * Subscription quota tracking for Swarm specialists (`agy-cli`, `codex-cli`, `claude-cli`).
- *
- * Design principles:
- * - Strictly non-blocking: `snapshot()` is pure in-memory lookup; never awaits network or child processes.
- * - Conservative refresh cadence: active probes use a 30-minute TTL with single-flight dedup & exponential backoff.
- * - Zero credential leakage: OAuth tokens are read in-memory only for Claude active probes and never logged or returned.
- * - Passive-first enrichment: every specialist execution can feed live `rate_limit_event` / 429 evidence straight in.
- */
-import { execFile, spawn } from 'node:child_process'
-import { open, readdir, stat } from 'node:fs/promises'
-import { homedir } from 'node:os'
+import { constants, globSync, openSync, readSync, closeSync, fstatSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
-import { promisify } from 'node:util'
-import type { Backend, SpecialistProfile } from './orchestrator-config.js'
+import type { SpecialistProfile } from './orchestrator-config.js'
 import type { QuotaSource, QuotaWindow, QuotaWindowKind, SpecialistQuota, SpecialistQuotaState } from './swarm-contracts.js'
-
-const execFileAsync = promisify(execFile)
 
 export const LOW_QUOTA_THRESHOLD = 20
 export const ACTIVE_PROBE_TTL_MS = 30 * 60_000
@@ -26,8 +12,6 @@ export const MANUAL_DEBOUNCE_MS = 2_000
 export const DEFAULT_RATE_LIMIT_COOLDOWN_MS = 2 * 60_000
 const BACKOFF_MS = [60_000, 120_000, 5 * 60_000, 15 * 60_000]
 const PROBE_TIMEOUT_MS = 30_000
-const CODEX_RPC_TIMEOUT_MS = 10_000
-const CLAUDE_HTTP_TIMEOUT_MS = 10_000
 const ROLLOUT_TAIL_BYTES = 64 * 1024
 
 export type QuotaObservation = {
@@ -40,9 +24,6 @@ export type QuotaObservation = {
 
 export interface QuotaProbes {
   probeAgy?: (profile: SpecialistProfile, signal: AbortSignal) => Promise<Map<string, QuotaObservation> | undefined>
-  probeCodex?: (profile: SpecialistProfile, signal: AbortSignal) => Promise<QuotaObservation | undefined>
-  probeCodexLocal?: (profile: SpecialistProfile, signal: AbortSignal) => Promise<QuotaObservation | undefined>
-  probeClaude?: (profile: SpecialistProfile, signal: AbortSignal) => Promise<Map<string, QuotaObservation> | undefined>
   isExternalExecDisabled?: () => boolean
   resolveBinary?: (profile: SpecialistProfile) => string | undefined
   log?: (message: string) => void
@@ -161,15 +142,6 @@ function parseCodexLimitObject(obj: unknown, observedAt: string, source: QuotaSo
   }
 }
 
-/** Parse `codex app-server` `account/rateLimits/read` JSON-RPC result. */
-export function parseCodexRateLimitsResult(result: unknown, observedAt: string): QuotaObservation | undefined {
-  if (!result || typeof result !== 'object') return undefined
-  const res = result as Record<string, unknown>
-  const byId = res.rateLimitsByLimitId as Record<string, unknown> | undefined
-  const chosen = (byId && typeof byId === 'object' ? byId.codex : undefined) ?? res.rateLimits
-  return parseCodexLimitObject(chosen, observedAt, 'live-probe')
-}
-
 /** Parse a Codex rollout JSONL chunk (tail) for the newest `token_count` `rate_limits` record. */
 export function parseCodexRolloutTail(chunk: string, fallbackObservedAt: string): QuotaObservation | undefined {
   const lines = chunk.split(/\r?\n/)
@@ -185,48 +157,6 @@ export function parseCodexRolloutTail(chunk: string, fallbackObservedAt: string)
     } catch { /* ignore partial first line from tail slice */ }
   }
   return undefined
-}
-
-/**
- * Parse Anthropic OAuth `/api/oauth/usage` JSON body.
- * Note: Anthropic's `/api/oauth/usage` returns `utilization` on a 0..100 percentage-used scale.
- */
-export function parseClaudeOAuthUsage(body: unknown, observedAt: string): Map<string, QuotaObservation> {
-  const out = new Map<string, QuotaObservation>()
-  if (!body || typeof body !== 'object') return out
-  const data = body as Record<string, unknown>
-
-  const extractBucket = (raw: unknown, window: QuotaWindowKind, windowMinutes: number): Omit<QuotaWindow, 'stale'> | undefined => {
-    if (!raw || typeof raw !== 'object') return undefined
-    const b = raw as Record<string, unknown>
-    const util = typeof b.utilization_precise === 'number' ? b.utilization_precise
-      : typeof b.utilization === 'number' ? b.utilization : undefined
-    if (util === undefined || !Number.isFinite(util)) return undefined
-    const remainingPercent = clampPercent(100 - util)
-    if (remainingPercent === undefined) return undefined
-    return { window, windowMinutes, remainingPercent, resetAt: toIso(b.resets_at), observedAt, source: 'live-probe' }
-  }
-
-  const fiveHour = extractBucket(data.five_hour, '5h', 300)
-  const sevenDay = extractBucket(data.seven_day, 'weekly', 10080)
-  const sevenDayOpus = extractBucket(data.seven_day_opus, 'weekly', 10080)
-  const sevenDaySonnet = extractBucket(data.seven_day_sonnet, 'weekly', 10080)
-
-  const makeObs = (group: string, weekly?: Omit<QuotaWindow, 'stale'>): QuotaObservation | undefined => {
-    const windows = [fiveHour, weekly].filter((w): w is Omit<QuotaWindow, 'stale'> => !!w)
-    if (!windows.length) return undefined
-    const exhausted = windows.some(w => w.remainingPercent === 0)
-    const earliestReset = windows.filter(w => w.remainingPercent === 0 && w.resetAt).map(w => w.resetAt!).sort()[0]
-    return { group, windows, ...(exhausted ? { limitedUntil: earliestReset, limitReason: 'quota-exhausted' as const } : {}) }
-  }
-
-  const def = makeObs('claude', sevenDay)
-  if (def) out.set('default', def)
-  const opus = makeObs('claude-opus', sevenDayOpus ?? sevenDay)
-  if (opus) out.set('opus', opus)
-  const sonnet = makeObs('claude-sonnet', sevenDaySonnet ?? sevenDay)
-  if (sonnet) out.set('sonnet', sonnet)
-  return out
 }
 
 /**
@@ -267,164 +197,25 @@ export function claudeBucketKeyForModel(model: string): 'opus' | 'sonnet' | 'def
   return 'default'
 }
 
-/** Probe `codex app-server` via short-lived JSON-RPC over stdio. */
-export async function probeCodexAppServer(binaryPath: string, signal: AbortSignal): Promise<QuotaObservation | undefined> {
-  return new Promise<QuotaObservation | undefined>((resolve) => {
-    let settled = false
-    let buffer = ''
-    const child = spawn(binaryPath, ['app-server'], { stdio: ['pipe', 'pipe', 'ignore'] })
-    const done = (value?: QuotaObservation) => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      signal.removeEventListener('abort', onAbort)
-      try { child.kill('SIGTERM') } catch {}
-      setTimeout(() => { try { if (child.exitCode === null) child.kill('SIGKILL') } catch {} }, 800).unref()
-      resolve(value)
-    }
-    const onAbort = () => done(undefined)
-    const timer = setTimeout(() => done(undefined), CODEX_RPC_TIMEOUT_MS)
-    timer.unref?.()
-    if (signal.aborted) { done(undefined); return }
-    signal.addEventListener('abort', onAbort, { once: true })
-    child.once('error', () => done(undefined))
-    child.once('exit', () => done(undefined))
-    child.stdin.on('error', () => {})
-    child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
-      buffer += chunk
-      const lines = buffer.split(/\r?\n/)
-      buffer = lines.pop() ?? ''
-      for (const line of lines) {
-        const trimmed = line.trim()
-        if (!trimmed.startsWith('{')) continue
-        try {
-          const msg = JSON.parse(trimmed) as { id?: number; result?: unknown }
-          if (msg.id === 2) {
-            done(parseCodexRateLimitsResult(msg.result, new Date().toISOString()))
-            return
-          }
-        } catch {}
-      }
-    })
-    try {
-      child.stdin.write(
-        JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { clientInfo: { name: 'kin-quota', version: '0.1.0' } } }) + '\n' +
-        JSON.stringify({ jsonrpc: '2.0', method: 'initialized', params: {} }) + '\n' +
-        JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'account/rateLimits/read', params: {} }) + '\n',
-      )
-    } catch {
-      done(undefined)
-    }
-  })
-}
-
-/** Read tail of recent `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` files for fallback `rate_limits`. */
-export async function probeCodexLocalSessions(codexHome = join(homedir(), '.codex'), nowMs = Date.now()): Promise<QuotaObservation | undefined> {
-  const root = join(codexHome, 'sessions')
-  const candidates: Array<{ path: string; mtimeMs: number }> = []
-  const cutoff = nowMs - 24 * 60 * 60_000
-
-  // Check today and yesterday's YYYY/MM/DD folders first (fast O(1) directory hops).
-  for (const offsetDays of [0, 1]) {
-    const d = new Date(nowMs - offsetDays * 86_400_000)
-    for (const tzUtc of [false, true]) {
-      const yyyy = String(tzUtc ? d.getUTCFullYear() : d.getFullYear())
-      const mm = String((tzUtc ? d.getUTCMonth() : d.getMonth()) + 1).padStart(2, '0')
-      const dd = String(tzUtc ? d.getUTCDate() : d.getDate()).padStart(2, '0')
-      const dir = join(root, yyyy, mm, dd)
-      let entries: string[]
-      try { entries = await readdir(dir) } catch { continue }
-      for (const name of entries) {
-        if (!name.startsWith('rollout-') || !name.endsWith('.jsonl')) continue
-        const full = join(dir, name)
-        if (candidates.some(c => c.path === full)) continue
-        try {
-          const st = await stat(full)
-          if (st.isFile() && st.mtimeMs >= cutoff) candidates.push({ path: full, mtimeMs: st.mtimeMs })
-        } catch {}
-      }
-    }
-  }
-  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs)
-  for (const cand of candidates.slice(0, 3)) {
-    let fh: Awaited<ReturnType<typeof open>> | undefined
-    try {
-      fh = await open(cand.path, 'r')
-      const st = await fh.stat()
-      const size = Math.min(st.size, ROLLOUT_TAIL_BYTES)
-      if (size <= 0) continue
-      const buf = Buffer.alloc(size)
-      await fh.read(buf, 0, size, st.size - size)
-      const parsed = parseCodexRolloutTail(buf.toString('utf8'), new Date(st.mtimeMs).toISOString())
-      if (parsed) return parsed
-    } catch { /* skip unreadable file */ }
-    finally { await fh?.close().catch(() => {}) }
-  }
-  return undefined
-}
-
-async function readClaudeOAuthToken(): Promise<string | undefined> {
-  const extract = (raw: string): string | undefined => {
-    try {
-      const data = JSON.parse(raw) as { claudeAiOauth?: { accessToken?: unknown }; accessToken?: unknown }
-      const tok = data?.claudeAiOauth?.accessToken ?? data?.accessToken
-      return typeof tok === 'string' && tok.trim() ? tok.trim() : undefined
-    } catch { return undefined }
-  }
-  if (process.platform === 'darwin') {
-    try {
-      const { stdout } = await execFileAsync('security', ['find-generic-password', '-s', 'Claude Code-credentials', '-w'], { timeout: 3000 })
-      const tok = extract(stdout.trim())
-      if (tok) return tok
-    } catch { /* fall through to credentials file */ }
-  }
+// Called before cleanup, only for the thread emitted by this isolated CLI invocation.
+export function readCodexRollout(home: string, thread: string): QuotaObservation | undefined {
+  if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(thread)) return
+  const root = join(home, 'sessions')
   try {
-    const file = join(homedir(), '.claude', '.credentials.json')
-    const fh = await open(file, 'r')
+    if (realpathSync(root) !== root) return
+    const files = globSync('????/??/??/rollout-*-' + thread + '.jsonl', { cwd: root })
+    if (files.length !== 1) return
+    const path = join(root, files[0]!)
+    if (realpathSync(path) !== path) return
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
     try {
-      const raw = await fh.readFile('utf8')
-      return extract(raw)
-    } finally { await fh.close() }
-  } catch { return undefined }
-}
-
-const PROXY_ENV_KEYS = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy'] as const
-
-function hasProxyEnv(env: NodeJS.ProcessEnv): boolean {
-  return PROXY_ENV_KEYS.some(key => Boolean(env[key]?.trim()))
-}
-
-/** Active OAuth usage probe for Claude Code (`GET /api/oauth/usage`). Token stays strictly in memory. */
-export async function probeClaudeOAuthUsage(
-  signal: AbortSignal,
-  env: NodeJS.ProcessEnv = process.env,
-): Promise<Map<string, QuotaObservation> | undefined> {
-  // Node global fetch() ignores proxy env vars unless configured with a proxy dispatcher.
-  // Skip the direct probe when a proxy is configured so we never leak an unproxied egress IP;
-  // passive stream `rate_limit_event` frames from proxied claude-cli runs still populate quota.
-  if (hasProxyEnv(env)) return undefined
-  const token = await readClaudeOAuthToken()
-  if (!token) return undefined
-  const timeout = AbortSignal.timeout(CLAUDE_HTTP_TIMEOUT_MS)
-  const combined = AbortSignal.any([signal, timeout])
-  try {
-    const res = await fetch('https://api.anthropic.com/api/oauth/usage', {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'anthropic-beta': 'oauth-2025-04-20',
-        Accept: 'application/json',
-        'User-Agent': 'claude-code/2.0',
-      },
-      signal: combined,
-    })
-    if (!res.ok) return undefined
-    const body = await res.json()
-    const parsed = parseClaudeOAuthUsage(body, new Date().toISOString())
-    return parsed.size ? parsed : undefined
-  } catch {
-    return undefined
-  }
+      const st = fstatSync(fd)
+      if (!st.isFile() || st.nlink !== 1) return
+      const buf = Buffer.alloc(Math.min(st.size, ROLLOUT_TAIL_BYTES))
+      const n = readSync(fd, buf, 0, buf.length, st.size - buf.length)
+      return parseCodexRolloutTail(buf.toString('utf8', 0, n), st.mtime.toISOString())
+    } finally { closeSync(fd) }
+  } catch { return undefined } // Absent or unreadable history provides no quota evidence.
 }
 
 interface StoredBucket {
@@ -449,6 +240,7 @@ export interface QuotaTracker {
   refresh(profiles: readonly SpecialistProfile[], opts?: { force?: boolean; specialistId?: string; signal?: AbortSignal }): Promise<boolean>
   isRefreshing(): boolean
   observe(profile: SpecialistProfile, event: Record<string, unknown>): void
+  observeRollout(profile: SpecialistProfile, observation: QuotaObservation): void
   observeCompleted(profile: SpecialistProfile): void
   markLimited(profile: SpecialistProfile, evidence: { stderr?: string; retryAfterMs?: number; limitedUntil?: string; reason?: 'rate-limit' | 'quota-exhausted' }): void
   invalidate(): void
@@ -523,6 +315,7 @@ export function createQuotaTracker(probes: QuotaProbes = {}): QuotaTracker {
 
   const mergeObservation = (key: string, obs: QuotaObservation) => {
     const b = getOrCreateBucket(key)
+    if (obs.windows.length && obs.windows.every(w => Date.parse(w.observedAt) < (b.lastObservedMs ?? 0))) return
     if (obs.group) b.group = obs.group
     let maxMs = b.lastObservedMs ?? 0
     for (const w of obs.windows) {
@@ -536,10 +329,14 @@ export function createQuotaTracker(probes: QuotaProbes = {}): QuotaTracker {
       if (Number.isFinite(nextMs) && nextMs > maxMs) maxMs = nextMs
     }
     if (maxMs > 0) b.lastObservedMs = maxMs
-    if (obs.warning !== undefined) b.warning = obs.warning
+    if (obs.warning !== undefined) {
+      b.warning = obs.warning
+      if (!obs.windows.length) b.lastObservedMs = now()
+    }
     if (obs.limitReason) {
+      if (!obs.windows.length) b.lastObservedMs = now()
       b.limitReason = obs.limitReason
-      b.limitedUntil = obs.limitedUntil ?? b.limitedUntil
+      b.limitedUntil = obs.limitedUntil ?? new Date((b.lastObservedMs ?? now()) + MAX_STALE_AGE_MS).toISOString()
     } else if (obs.windows.length && obs.windows.every(w => w.remainingPercent === undefined || w.remainingPercent > 0)) {
       if (b.limitReason === 'quota-exhausted') {
         delete b.limitReason
@@ -596,7 +393,7 @@ export function createQuotaTracker(probes: QuotaProbes = {}): QuotaTracker {
 
   const runProbeForSource = (p: SpecialistProfile, force: boolean, parentSignal?: AbortSignal): Promise<void> | undefined => {
     if (disposed || probes.isExternalExecDisabled?.()) return undefined
-    if (p.backend !== 'agy-cli' && p.backend !== 'codex-cli' && p.backend !== 'claude-cli') return undefined
+    if (p.backend !== 'agy-cli' || !probes.probeAgy) return undefined
     const sKey = sourceKey(p)
     const m = getOrCreateMeta(sKey)
     if (m.inFlight) return m.inFlight
@@ -618,36 +415,10 @@ export function createQuotaTracker(probes: QuotaProbes = {}): QuotaTracker {
         : AbortSignal.any([abortController.signal, timeout])
       let succeeded = false
       try {
-        if (p.backend === 'agy-cli') {
-          const result = await probes.probeAgy?.(p, signal)
-          if (result && result.size > 0) {
-            for (const [group, obs] of result) mergeObservation(`${sKey}::${group}`, obs)
-            succeeded = true
-          }
-        } else if (p.backend === 'codex-cli') {
-          const live = probes.probeCodex
-            ? await probes.probeCodex(p, signal)
-            : await probeCodexAppServer(probes.resolveBinary?.(p) ?? p.binaryPath ?? 'codex', signal)
-          if (live && live.windows.length) {
-            mergeObservation(`${sKey}::codex`, live)
-            succeeded = true
-          } else {
-            const local = probes.probeCodexLocal
-              ? await probes.probeCodexLocal(p, signal)
-              : await probeCodexLocalSessions(undefined, now())
-            if (local && local.windows.length) {
-              mergeObservation(`${sKey}::codex`, local)
-              succeeded = true
-            }
-          }
-        } else if (p.backend === 'claude-cli') {
-          const result = probes.probeClaude
-            ? await probes.probeClaude(p, signal)
-            : await probeClaudeOAuthUsage(signal)
-          if (result && result.size > 0) {
-            for (const [bucket, obs] of result) mergeObservation(`${sKey}::${bucket}`, obs)
-            succeeded = true
-          }
+        const result = await probes.probeAgy?.(p, signal)
+        if (result && result.size > 0) {
+          for (const [group, obs] of result) mergeObservation(`${sKey}::${group}`, obs)
+          succeeded = true
         }
       } catch (error) {
         probes.log?.(`swarm quota probe (${p.backend}): ${(error as Error).message}`)
@@ -677,8 +448,17 @@ export function createQuotaTracker(probes: QuotaProbes = {}): QuotaTracker {
           return { specialistId: p.id, backend: p.backend, state: 'not-applicable', windows: [], stale: false }
         }
         const keys = bucketKeysFor(p)
-        const bucket = keys.map(k => buckets.get(k)).find(b => b && (b.windows.size > 0 || b.limitReason || b.warning))
-        return evaluateBucket(p, bucket, currentMs)
+        const [model, shared] = keys.map(k => buckets.get(k))
+        if (!model || !shared) return evaluateBucket(p, model ?? shared, currentMs)
+        // A model-specific weekly allowance and the shared account limit both apply.
+        const limit = [model, shared].filter(b => b.limitReason)
+          .sort((a, b) => Date.parse(b.limitedUntil!) - Date.parse(a.limitedUntil!))[0]
+        return evaluateBucket(p, {
+          group: model.group ?? shared.group,
+          windows: new Map([...model.windows, ...Array.from(shared.windows, ([k, v]) => ['shared-' + k, v] as const)]),
+          lastObservedMs: Math.max(model.lastObservedMs ?? 0, shared.lastObservedMs ?? 0),
+          warning: model.warning || shared.warning, limitReason: limit?.limitReason, limitedUntil: limit?.limitedUntil,
+        }, currentMs)
       })
     },
     async refresh(profiles, opts = {}) {
@@ -710,7 +490,6 @@ export function createQuotaTracker(probes: QuotaProbes = {}): QuotaTracker {
         const sKey = sourceKey(profile)
         const target = obs.group === 'claude-opus' ? 'opus' : obs.group === 'claude-sonnet' ? 'sonnet' : 'default'
         mergeObservation(`${sKey}::${target}`, obs)
-        if (target !== 'default') mergeObservation(`${sKey}::default`, obs)
       } else if (profile.backend === 'codex-cli') {
         const payload = event.payload as Record<string, unknown> | undefined
         const rl = payload?.rate_limits ?? event.rate_limits ?? event.rateLimits
@@ -718,6 +497,9 @@ export function createQuotaTracker(probes: QuotaProbes = {}): QuotaTracker {
         const obs = parseCodexLimitObject(rl, observedAt, 'stream-passive')
         if (obs) mergeObservation(`${sourceKey(profile)}::codex`, obs)
       }
+    },
+    observeRollout(profile, observation) {
+      if (!disposed && profile.backend === 'codex-cli') mergeObservation(sourceKey(profile) + '::codex', observation)
     },
     observeCompleted(profile) {
       if (disposed) return

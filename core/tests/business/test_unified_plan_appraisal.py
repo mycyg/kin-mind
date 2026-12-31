@@ -33,7 +33,7 @@ def test_same_key_two_recipients_create_and_decide_in_one_appraisal(setup):
     reviewer=Reviewer(Appraisal(reason='分别记下两人的请求',plan_changes=[plan(sid,p) for p in (Y,G)],action_decisions=[decision(sid,p) for p in (Y,G)]))
     result=jobs.run_one(reviewer)
     assert result['state']=='complete',result
-    assert not result.get('rejected_sections'),result
+    assert not result["result"].get("rejected_sections"), result
     made=[]
     for person in (Y,G):
         with recipient.target_scope(mind,person):
@@ -51,7 +51,7 @@ def test_existing_other_plan_by_id_keeps_owner_and_fresh_execution_view(setup):
     Appraisals(mind).enqueue([sid],'synthetic-v1')
     reviewer=Reviewer(Appraisal(reason='复评用户乙的原请求',action_decisions=[decision(sid,None,key=original['id'])]))
     result=Appraisals(mind).run_one(reviewer);assert result['state']=='complete',result
-    assert not result.get('rejected_sections'),result
+    assert not result["result"].get("rejected_sections"), result
     shown=reviewer.context['recipient_targets'][Y]['plans'][0]
     assert shown['recipient_person_id']==Y and shown['steps'][0]['state']=='pending'
     assert shown['steps'][0]['execution']['plan_run'] is None

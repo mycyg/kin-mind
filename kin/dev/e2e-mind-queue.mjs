@@ -1,4 +1,5 @@
 // Resident Core IPC and heartbeat recovery regressions. Synthetic serial worker; no models or contacts.
+import { finishSuite } from './env.mjs'
 import assert from 'node:assert/strict'
 import { build } from 'esbuild'
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
@@ -13,9 +14,10 @@ const { Mind } = await import(join(temp, 'mind.js'))
 const { Heartbeat } = await import(join(temp, 'heartbeat.js'))
 const { Reaching } = await import(join(temp, 'contact/proactive.js'))
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms))
+let passed = 0
 let failures = 0
 async function check(name, run) {
-  try { await run(); console.log('✓ ' + name) } catch (error) { failures++; console.error('✗ ' + name + '\n' + error.stack) }
+  try { await run(); passed++; console.log('✓ ' + name) } catch (error) { failures++; console.error('✗ ' + name + '\n' + error.stack) }
 }
 // Keep the real Mind spawn/stdin/line parser/deadline/exit path. Only Core's work is delayed.
 const worker = join(temp, 'worker.sh')
@@ -116,3 +118,4 @@ try {
   })
 } finally {rmSync(temp,{recursive:true,force:true})}
 process.exitCode=failures?1:0
+await finishSuite(import.meta.filename, passed, failures)

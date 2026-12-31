@@ -145,7 +145,9 @@ class VectorIndex:
         if exact:
             query = query.bypass_vector_index()
         else:
-            query = query.nprobes(nprobes).ef(ef).refine_factor(4)
+            # HNSW must search at least as many candidates as refinement requests.
+            refine = 4
+            query = query.nprobes(nprobes).ef(max(ef, limit * refine)).refine_factor(refine)
         return query.select(["id", "revision", "scope", "_distance"]).to_list()
 
     def fetch(self, id_revisions: dict[str, int], *, scope: str | None = None) -> dict[str, list[float]]:

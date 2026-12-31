@@ -430,14 +430,15 @@ def test_p0_1_schema_guard_all_model_free_text_fields_scrubbed():
 
     uncovered = []
     probe_payload = {}
+    scanned = set()
+    model_count = 0
     for modinfo in pkgutil.walk_packages(kin_mind.__path__, "kin_mind."):
-        try:
-            mod = importlib.import_module(modinfo.name)
-        except Exception:
-            continue
+        mod = importlib.import_module(modinfo.name)
+        scanned.add(modinfo.name)
         for _, cls in inspect.getmembers(mod, inspect.isclass):
             if not (issubclass(cls, BaseModel) and cls.__module__ == modinfo.name):
                 continue
+            model_count += 1
             for fname, finfo in cls.model_fields.items():
                 if fname in NON_PROSE_FIELDS:
                     continue
@@ -450,6 +451,8 @@ def test_p0_1_schema_guard_all_model_free_text_fields_scrubbed():
                 if MARKER in json.dumps(scrubbed, ensure_ascii=False):
                     uncovered.append((f"{modinfo.name}.{cls.__name__}.{fname}", shape))
 
+    assert {"kin_mind.appraisal", "kin_mind.state", "kin_mind.person_impressions", "kin_mind.plans"} <= scanned
+    assert model_count > 0 and len(probe_payload) > 0
     assert uncovered == [], f"Free-text model fields not scrubbed by erasure.scrub: {uncovered}"
     # Also verify stored non-model payload keys from mind_* tables.
     extra_stored = {
@@ -465,6 +468,9 @@ def test_p0_1_schema_guard_all_model_free_text_fields_scrubbed():
         "recall_hint": f"rh {MARKER}",
         "topic_key": f"tk {MARKER}",
         "rendered": f"rd {MARKER}",
+        "suggested_text": f"suggestion {MARKER}",
+        "suggested_recall_hint": f"hint {MARKER}",
+        "previous_text": f"previous {MARKER}",
         "bubbles": [f"b1 {MARKER}", f"b2 {MARKER}"],
     }
     full = {**probe_payload, **extra_stored}

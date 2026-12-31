@@ -40,6 +40,7 @@ interface Pending {
 
 /** How long an action that may call a model has, as the old host allowed (legacy/host/mind-host.mjs). */
 export function timeoutOf(action: string): number {
+  if (action === 'person-impressions-refresh') return 300_000
   if (action === 'explore') return 1_500_000
   if (action === 'prepare-memory') return 390_000
   if (action === 'wechat-archive-sync' || action === 'wechat-archive-backfill' || action === 'wechat-archive-eventize') return 360_000
@@ -152,7 +153,28 @@ const FOREGROUND_ACTIONS = new Set([
   'wechat-archive-query', 'wechat-archive-status', 'wechat-archive-purge',
 ])
 
+type ImpressionProgress = (personId: string, batches: number, remaining: number) => void
+
 export class Mind {
+  private sleepPreview?: { expires: number; value: Promise<unknown> }
+
+  invalidateSleepPreview() {
+    this.sleepPreview = undefined
+  }
+
+  previewSleep(): Promise<unknown> {
+    if (this.sleepPreview && this.sleepPreview.expires > Date.now()) return this.sleepPreview.value
+    const value: Promise<unknown> = this.run('memory-sleep-preview', {}).then(result => {
+      // Do not hand a snapshot taken before erasure to a waiting reader.
+      return this.sleepPreview?.value === value ? result : this.previewSleep()
+    }, error => {
+      if (this.sleepPreview?.value === value) this.invalidateSleepPreview()
+      throw error
+    })
+    this.sleepPreview = { expires: Date.now() + 60_000, value }
+    return value
+  }
+
   private readonly pipe: ResidentPipe
   private readonly workers = new Set<ChildProcess>()
   private readonly configFile: string
@@ -192,7 +214,13 @@ export class Mind {
     const priority: 0 | 1 = FOREGROUND_ACTIONS.has(action)
       && !(action === 'memory-context' && (args as { mode?: string }).mode === 'deep')
       ? 0 : 1
-    return this.pipe.call(action, args, timeoutMs, priority)
+    const result = await this.pipe.call<T>(action, args, timeoutMs, priority)
+    const tool = action === 'chat-tool' ? (args as { name?: string }).name : undefined
+    if (['ingest', 'companion-ingest', 'erase-memory', 'memory-sleep-restore', 'person-impressions-edit', 'graph-revise'].includes(action)
+      || (tool && ['correct_memory', 'set_memory_quiet', 'mark_memorable'].includes(tool))) {
+      this.invalidateSleepPreview()
+    }
+    return result
   }
 
   /** Explicit high-priority call helper (keeps backward compatibility for callers using `mind.fast(...)`). */
@@ -202,7 +230,8 @@ export class Mind {
   }
 
   /** An action that may call a model, in a process of its own; it ends when the action does or its time is up. */
-  run<T = any>(action: string, args: object = {}, timeoutMs = timeoutOf(action), signal?: AbortSignal): Promise<T> {
+  run<T = any>(action: string, args: object = {}, timeoutMs = timeoutOf(action), signal?: AbortSignal,
+    onProgress?: ImpressionProgress): Promise<T> {
     if (signal?.aborted) return Promise.reject(signal.reason)
     const child = spawn(this.options.python, ['-m', 'kin_mind.host', '--config', this.configFile, action], {
       env: this.env(), stdio: ['pipe', 'pipe', 'pipe'],
@@ -210,7 +239,7 @@ export class Mind {
     this.workers.add(child)
     let out = ''
     child.stdout!.setEncoding('utf8').on('data', (text: string) => { out += text })
-    this.relay(child, action)
+    this.relay(child, action, onProgress)
     child.stdin!.on('error', () => {}).end(JSON.stringify(args))
     return new Promise<T>((resolve, reject) => {
       let late = false
@@ -329,8 +358,14 @@ export class Mind {
     }
   }
 
-  private relay(child: ChildProcess, label: string) {
+  private relay(child: ChildProcess, label: string, onProgress?: ImpressionProgress) {
     createInterface({ input: child.stderr! }).on('line', (line) => {
+      const progress = onProgress && /^impressions-progress (\S+) (\d+) (\d+)$/.exec(line)
+      if (progress && onProgress) {
+        try { onProgress(progress[1], Number(progress[2]), Number(progress[3])) }
+        catch (error) { this.options.log('保存印象整理进度失败 ' + error) }
+        return
+      }
       // jieba prints SyntaxWarnings on import; everything else is worth seeing.
       if (!/SyntaxWarning|re\.compile|^\s*$/.test(line)) this.options.log(`mind ${label}: ${line}`)
     })

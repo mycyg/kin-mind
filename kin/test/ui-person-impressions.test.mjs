@@ -14,6 +14,22 @@ let currentNode = null
 let hookIndex = 0
 let onScheduleRender = null
 
+export class Component { constructor(props) { this.props = props } }
+export const createPortal = children => children
+export const memo = component => component
+export const forwardRef = render => props => render(props, props.ref)
+export const useImperativeHandle = (ref, init, deps) => useLayoutEffect(() => {
+  if (ref) ref.current = init()
+}, deps)
+export const createContext = value => {
+  const context = { value }
+  context.Provider = props => props.children
+  context.Provider.context = context
+  return context
+}
+export const useContext = context => context.value
+let serial = 0
+export const useId = () => useMemo(() => 'id-' + ++serial, [])
 export const Fragment = Symbol('Fragment')
 export function flushSync(fn) { return fn() }
 
@@ -127,6 +143,7 @@ function reconcile(vnode, prev, pendingEffects) {
     if (prev && prev.kind !== 'text') unmountTree(prev)
     return { kind: 'text', text: String(vnode) }
   }
+  if (Array.isArray(vnode)) vnode = createElement(Fragment, { children: vnode })
   if (vnode.type === Fragment) {
     const raw = flatten(vnode.props?.children)
     const prevChildren = prev?.kind === 'fragment' ? prev.children : []
@@ -145,13 +162,17 @@ function reconcile(vnode, prev, pendingEffects) {
     hookIndex = 0
     let rendered
     try {
-      rendered = vnode.type(vnode.props)
+      rendered = vnode.type.prototype instanceof Component ? new vnode.type(vnode.props).render() : vnode.type(vnode.props)
     } finally {
       currentNode = savedNode
       hookIndex = savedIdx
     }
     inst.props = vnode.props
+    const context = vnode.type.context
+    const old = context?.value
+    if (context) context.value = vnode.props.value
     inst.child = reconcile(rendered, inst.child, pendingEffects)
+    if (context) context.value = old
     for (const hook of inst.hooks) {
       if (hook?.kind === 'effect' && hook.pending) {
         hook.pending = false
@@ -162,7 +183,7 @@ function reconcile(vnode, prev, pendingEffects) {
   }
   const reuse = prev && prev.kind === 'host' && prev.type === vnode.type && prev.key === vnode.key
   if (prev && !reuse) unmountTree(prev)
-  const inst = reuse ? prev : { kind: 'host', type: vnode.type, key: vnode.key, props: {}, children: [], hostObj: { focus() {}, value: '', getBoundingClientRect() { return { top: 0, left: 0, width: 100, height: 30 } }, animate() {} } }
+  const inst = reuse ? prev : { kind: 'host', type: vnode.type, key: vnode.key, props: {}, children: [], hostObj: { closest() { return null }, querySelectorAll() { return [] }, querySelector() { return null }, addEventListener() {}, removeEventListener() {}, focus() {}, value: '', getBoundingClientRect() { return { top: 0, left: 0, width: 100, height: 30 } }, animate() {} } }
   inst.props = vnode.props ?? {}
   if (inst.props.ref) {
     if (typeof inst.props.ref === 'function') inst.props.ref(inst.hostObj)
@@ -228,6 +249,7 @@ export default {
 let fakeReact
 let apiMod
 let impressionsMod
+let glassPeopleMod
 let peopleMod
 let worldMod
 let settingsMod
@@ -240,6 +262,7 @@ before(async () => {
       'fake-react': reactPath,
       api: join(kinRoot, 'src/client/api.ts'),
       PersonImpressions: join(kinRoot, 'src/client/PersonImpressions.tsx'),
+      PeopleTab: join(kinRoot, 'src/client/lg/views/almanac/PeopleTab.tsx'),
       People: join(kinRoot, 'src/client/People.tsx'),
       World: join(kinRoot, 'src/client/World.tsx'),
       Settings: join(kinRoot, 'src/client/Settings.tsx'),
@@ -259,6 +282,7 @@ before(async () => {
   fakeReact = await import(pathToFileURL(join(outDir, 'fake-react.js')).href)
   apiMod = await import(pathToFileURL(join(outDir, 'api.js')).href)
   impressionsMod = await import(pathToFileURL(join(outDir, 'PersonImpressions.js')).href)
+  glassPeopleMod = await import(pathToFileURL(join(outDir, 'PeopleTab.js')).href)
   peopleMod = await import(pathToFileURL(join(outDir, 'People.js')).href)
   worldMod = await import(pathToFileURL(join(outDir, 'World.js')).href)
   settingsMod = await import(pathToFileURL(join(outDir, 'Settings.js')).href)
@@ -308,6 +332,7 @@ function findButton(tree, label) {
 
 function installEnv() {
   const saved = {
+    requestAnimationFrame: globalThis.requestAnimationFrame,
     window: globalThis.window,
     document: globalThis.document,
     fetch: globalThis.fetch,
@@ -322,6 +347,7 @@ function installEnv() {
 
   const fakeSetInterval = (fn, ms) => { const id = nextId++; intervals.set(id, { fn, ms }); return id }
   const fakeClearInterval = (id) => { intervals.delete(id) }
+  globalThis.requestAnimationFrame = fn => queueMicrotask(fn)
   globalThis.setInterval = fakeSetInterval
   globalThis.clearInterval = fakeClearInterval
   globalThis.window = {
@@ -449,6 +475,12 @@ function sampleImpressions() {
       },
     ],
   }
+}
+
+function expectedRefresh(post, fields = {}) {
+  const { requestId } = post.body
+  assert.match(requestId, /^[a-f0-9-]{36}$/)
+  return { url: 'api/kin/impressions/refresh', body: { ...fields, async: true, requestId } }
 }
 
 describe('Person Impressions UI: People drawer, World tile & view, Settings switch, and CSS', () => {
@@ -667,10 +699,7 @@ describe('Person Impressions UI: People drawer, World tile & view, Settings swit
     // 4. Single-person refresh button.
     findButton(app.tree, '立刻整理').props.onClick()
     await app.flush()
-    assert.deepEqual(posts[3], {
-      url: 'api/kin/impressions/refresh',
-      body: { personId: 'person:person_a' },
-    })
+    assert.deepEqual(posts[3], expectedRefresh(posts[3], { personId: 'person:person_a' }))
     assert.ok(textOf(app.tree).includes('已重新整理'))
 
     app.unmount()
@@ -745,10 +774,145 @@ describe('Person Impressions UI: People drawer, World tile & view, Settings swit
     assert.ok(textOf(view.tree).includes('小美'))
     findButton(view.tree, '全部整理').props.onClick()
     await view.flush()
-    assert.deepEqual(posts[0], { url: 'api/kin/impressions/refresh', body: {} })
+    assert.deepEqual(posts[0], expectedRefresh(posts[0]))
     assert.ok(textOf(view.tree).includes('已整理 1 位，1 位已是最新'))
     view.unmount()
   })
+
+  function impressionGet(url, sample) {
+    if (url === 'api/kin/impressions') return Response.json(sample)
+    if (url === 'api/kin/people') return Response.json({
+      people: sample.people.map(p => ({ id: p.personId, name: p.name, accounts: {} })), groups: [], strangers: [],
+    })
+    if (url === 'api/kin/contact') return Response.json(null)
+    throw new Error('Unexpected request ' + url)
+  }
+
+  function refreshAll(tree) {
+    if (!tree) return false
+    if (tree.props?.menu && tree.props?.thinking) {
+      tree.props.menu().find(item => item?.label === '整理所有人的印象').run()
+      return true
+    }
+    return refreshAll(tree.child) || !!tree.children?.some(refreshAll)
+  }
+  for (const glass of [false, true]) {
+    const ui = glass ? 'Living Glass' : 'Classic'
+    for (const all of [false, true]) {
+      it(`${ui} reports ${all ? 'partial' : 'single'} failure and continues the same refresh scope`, async () => {
+        const sample = sampleImpressions()
+        const [first, second] = sample.people
+        first.items[1].pendingSuggestion = { action: 'retire', suggestedText: '' }
+        const posts = []
+        const continuation = Promise.withResolvers()
+        const results = [
+          { ok: false, refreshed: all ? [second.personId] : [], failed: [first.personId],
+            details: [{ personId: first.personId, error: '模型暂时繁忙' }], hasMore: all, batchesRun: 2 },
+          { ok: true, refreshed: [first.personId], failed: [], hasMore: true, batchesRun: 3 },
+          { ok: true, refreshed: [first.personId], failed: [], hasMore: false, batchesRun: 1 },
+        ]
+        globalThis.fetch = async (url, init) => {
+          if (init?.method !== 'POST') return impressionGet(url, sample)
+          posts.push({ url, body: JSON.parse(init.body) })
+          if (posts.length === 3) await continuation.promise
+          return Response.json(results.shift())
+        }
+        const app = fakeReact.mount(() => fakeReact.jsx(glass ? glassPeopleMod.PeopleTab : impressionsMod.ImpressionsView, {}))
+        await app.flush()
+        const label = glass ? '重新整理印象' : (all ? '全部整理' : '立刻整理')
+        if (glass && all) refreshAll(app.tree)
+        else findButton(app.tree, label).props.onClick()
+        await app.flush()
+        assert.match(textOf(app.tree), /模型暂时繁忙/)
+        assert.doesNotMatch(textOf(app.tree), /整理完成/)
+        if (all) {
+          assert.ok(textOf(app.tree).includes('已整理 ' + second.name))
+          assert.match(textOf(app.tree), /已连续整理 2 批/)
+        }
+        findButton(app.tree, all ? '继续整理' : label).props.onClick()
+        await app.flush()
+        assert.doesNotMatch(textOf(app.tree), /模型暂时繁忙|整理完成/)
+        assert.match(textOf(app.tree), /已连续整理 3 批，仍有剩余记忆待继续整理/)
+        findButton(app.tree, '继续整理').props.onClick()
+        await app.flush()
+        assert.doesNotMatch(textOf(app.tree), /继续整理|已连续整理/)
+        assert.equal(findButton(app.tree, glass ? '采纳' : '采用更新').props.disabled, true)
+        assert.equal(findButton(app.tree, glass ? '忽略' : '保留原样').props.disabled, true)
+        continuation.resolve()
+        await app.flush()
+        assert.equal(findButton(app.tree, '继续整理'), undefined)
+        assert.equal(posts.length, 3)
+        assert.equal(new Set(posts.map(post => post.body.requestId)).size, 3)
+        assert.deepEqual(posts, posts.map(post => expectedRefresh(post, all ? {} : { personId: first.personId })))
+        app.unmount()
+      })
+    }
+
+    it(`${ui} does not claim a completed batch on a zero-batch failure`, async () => {
+      const sample = sampleImpressions()
+      globalThis.fetch = async (url, init) => init?.method === 'POST'
+        ? Response.json({ ok: false, failed: [], hasMore: true, batchesRun: 0 })
+        : impressionGet(url, sample)
+      const app = fakeReact.mount(() => fakeReact.jsx(glass ? glassPeopleMod.PeopleTab : impressionsMod.ImpressionsView, {}))
+      await app.flush()
+      if (glass) refreshAll(app.tree)
+      else findButton(app.tree, '全部整理').props.onClick()
+      await app.flush()
+      assert.match(textOf(app.tree), /整理失败/)
+      assert.match(textOf(app.tree), /仍有剩余记忆/)
+      assert.doesNotMatch(textOf(app.tree), /整理完成|已连续整理/)
+      app.unmount()
+    })
+
+    it(`${ui} shows update and retirement suggestions, handles edit errors and submits both decisions`, async () => {
+      const sample = sampleImpressions()
+      const card = sample.people[0]
+      const { personId } = card
+      const item = card.items[1]
+      card.items = [
+        { ...item, pendingSuggestion: { action: 'update', suggestedText: '这周改喝茶', suggestedBucket: 'recent', reason: '刚提过新口味' } },
+        { ...item, id: 'older', text: '过往习惯', pendingSuggestion: { action: 'retire', suggestedText: '', reason: '已不再适用' } },
+      ]
+      const posts = []
+      const pending = Promise.withResolvers()
+      globalThis.fetch = async (url, init) => {
+        if (init?.method !== 'POST') return impressionGet(url, sample)
+        const body = JSON.parse(init.body)
+        posts.push({ url, body })
+        if (posts.length === 1) return pending.promise
+        const items = sample.people[0].items.map(i => i.id !== body.id ? i : {
+          ...i, pendingSuggestion: null, text: body.action === 'accept_suggestion' ? i.pendingSuggestion.suggestedText : i.text,
+        })
+        sample.people[0] = { ...card, items }
+        return Response.json({ ok: true, person: sample.people[0] })
+      }
+      const app = fakeReact.mount(() => glass ? fakeReact.jsx(glassPeopleMod.PeopleTab, {})
+        : fakeReact.jsx(impressionsMod.PersonImpressionDrawer, { card, personId, name: card.name, defaultOpen: true }))
+      await app.flush()
+      assert.match(textOf(app.tree), glass ? /建议修改为「这周改喝茶」，放到「近期动态」里/ : /建议更新为：这周改喝茶（分类改为(近期状态|近况)）/)
+      assert.match(textOf(app.tree), /刚提过新口味/)
+      assert.match(textOf(app.tree), glass ? /建议移除此条/ : /建议移除这条印象/)
+      findButton(app.tree, glass ? '采纳' : '采用更新').props.onClick()
+      await app.flush()
+      assert.equal(findButton(app.tree, glass ? '采纳' : '采用更新').props.disabled, true)
+      assert.equal(findButton(app.tree, glass ? '忽略' : '保留原样').props.disabled, true)
+      pending.resolve(Response.json({ error: '暂时无法保存建议' }, { status: 503 }))
+      await app.flush()
+      assert.match(textOf(app.tree), /暂时无法保存建议/)
+      findButton(app.tree, glass ? '采纳' : '采用更新').props.onClick()
+      await app.flush()
+      assert.match(textOf(app.tree), /这周改喝茶/)
+      assert.doesNotMatch(textOf(app.tree), /刚提过新口味|暂时无法保存建议/)
+      findButton(app.tree, glass ? '忽略' : '保留原样').props.onClick()
+      await app.flush()
+      assert.match(textOf(app.tree), /过往习惯/)
+      assert.doesNotMatch(textOf(app.tree), glass ? /建议移除此条|她想改这一句|忽略/ : /建议移除|采用更新|保留原样/)
+      const url = 'api/kin/impressions/edit'
+      const accept = { url, body: { action: 'accept_suggestion', personId, id: item.id } }
+      assert.deepEqual(posts, [accept, accept, { url, body: { action: 'dismiss_suggestion', personId, id: 'older' } }])
+      app.unmount()
+    })
+  }
 
   it('ImpressionsView keeps open edit forms intact and renders StaleBanner on transient poll errors', async () => {
     let failPoll = false

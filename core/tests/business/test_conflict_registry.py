@@ -25,8 +25,10 @@ def literal_raises(module):
 
 
 def test_every_commit_path_message_is_registered():
-    unregistered = [(module, line, text) for module in COMMIT_PATH_MODULES
-                    for line, text in literal_raises(module) if text not in REGISTRY]
+    assert {"kin_mind.appraisal", "kin_mind.state", "kin_mind.graph", "kin_mind.memory"} <= set(COMMIT_PATH_MODULES)
+    scanned = [(module, line, text) for module in COMMIT_PATH_MODULES for line, text in literal_raises(module)]
+    assert scanned
+    unregistered = [entry for entry in scanned if entry[2] not in REGISTRY]
     assert unregistered == []
 
 

@@ -68,7 +68,15 @@ def test_a_deleted_message_takes_the_habit_it_set_out_of_every_table_every_read_
     record = mind.engine.source(directions)["record_ids"][0]
     assert all(words_in(rows(mind, table)) for table in TABLES), "set: all three tables hold her words"
 
+    def keys():
+        with mind.engine.db.connect() as conn:
+            return {table: {tuple(row) for row in conn.execute(f"SELECT {columns} FROM {table}")}
+                    for table, columns in zip(TABLES, ("scope", "scope,revision", "scope,id"), strict=True)}
+
+    before = keys()
+    assert all(before.values())
     mind.engine.delete(directions)
+    assert keys() == before
     for table in TABLES:
         for row in rows(mind, table):
             assert not words_in(row), table

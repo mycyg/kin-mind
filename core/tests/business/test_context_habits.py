@@ -319,6 +319,7 @@ def test_what_a_release_before_rendered_from_the_habits_goes_with_the_message_th
         assert [value["text"] for value in rows_in(engine, table)] == [ERASED, ERASED]
     else:
         [window] = rows_in(engine, table)
+        assert set(window["receipts"]) == {"turn-1", "turn-2"}
         assert all(receipt["erased_at"] and receipt["rendered_text"] == ERASED for receipt in window["receipts"].values())
 
 
@@ -537,13 +538,20 @@ def test_current_defaults_are_visible_without_computing_a_content_revision(syste
         return contexts.build("", purpose="chat", session="thread-1", event_id=turn)
 
     assert HABITS_ITEM in read("turn-1")["covered_ids"] and HABITS_ITEM not in read("turn-2")["covered_ids"]
-    seen, revision = contexts.window("thread-1")["seen"][HABITS_ITEM], memory.habits.read()["revision"]
+    revision = memory.habits.read()["revision"]
     monkeypatch.setattr(habit_rules, "DEFAULTS", {**habit_rules.DEFAULTS, "exploration_min_interval_minutes": 45})
     assert memory.habits.read()["revision"] == revision
-    sid = said(memory, clock, "defaults-updated", "Synthetic preference: every 45 minutes")
-    memory.habits.update({"command_id":"defaults-updated","expected_revision":revision,"evidence_ids":[sid],"reason":"Synthetic preference update","preferences":{"exploration_min_interval_minutes":45}})
+    assert memory.habits.read()["preferences"]["exploration_min_interval_minutes"] == 45
+
+    def interval(context):
+        lines = [json.loads(line) for line in context["text"].splitlines() if line.startswith("{")]
+        return json.loads(next(line for line in lines if line["id"] == HABITS_ITEM)["text"])["exploration_min_interval_minutes"]
+
+    assert interval(contexts.build("", purpose="chat", session="fresh", event_id="defaults")) == 45
+    sid = said(memory, clock, "defaults-updated", "Synthetic preference: every 60 minutes")
+    memory.habits.update({"command_id": "defaults-updated", "expected_revision": revision, "evidence_ids": [sid],
+                          "reason": "Synthetic preference update", "preferences": {"exploration_min_interval_minutes": 60}})
     again = read("turn-3")
     assert HABITS_ITEM in again["covered_ids"], "sent again, as they are now"
-    lines = [json.loads(line) for line in again["text"].splitlines() if line.startswith("{")]
-    assert json.loads(next(line for line in lines if line["id"] == HABITS_ITEM)["text"])["exploration_min_interval_minutes"] == 45
+    assert interval(again) == 60
     assert contexts.window("thread-1")["seen"][HABITS_ITEM] == Contexts.habits_item(memory.habits.read())["revision"]

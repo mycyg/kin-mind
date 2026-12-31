@@ -51,7 +51,7 @@ export async function synthesizeDeepSeekWav(
     method: 'POST',
     headers: { authorization: `Bearer ${options.apiKey}`, 'content-type': 'application/json' },
     body: JSON.stringify({ text: clean.slice(0, 9500), voice_id: options.voiceId || 'stella', format: 'wav', filter_markdown: true }),
-    signal: options.signal ?? AbortSignal.timeout(45_000),
+    signal: options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(45_000)]) : AbortSignal.timeout(45_000),
   })
   if (!response.ok) {
     const detail = await response.text().catch(() => '')
@@ -149,7 +149,7 @@ finally:
 export async function decodeSilkToWav(
   inFile: string,
   outWav: string,
-  options: { python?: string | string[]; ffmpeg?: string } = {},
+  options: { python?: string | string[]; ffmpeg?: string; signal?: AbortSignal } = {},
 ): Promise<void> {
   const execAsync = promisify(execFile)
   const pythons = options.python === undefined
@@ -160,9 +160,10 @@ export async function decodeSilkToWav(
   let pilkError: string | undefined
   for (const python of pythons) {
     try {
-      await execAsync(python, ['-c', SILK_DECODE_PY, inFile, outWav], { timeout: 60_000 })
+      await execAsync(python, ['-c', SILK_DECODE_PY, inFile, outWav], { signal: options.signal, timeout: 60_000 })
       if (existsSync(outWav) && statSync(outWav).size > 44) return
     } catch (error) {
+      options.signal?.throwIfAborted()
       pilkError = (error as Error).message
       rmSync(outWav, { force: true })
     }
@@ -171,10 +172,11 @@ export async function decodeSilkToWav(
   if (ffmpeg) {
     try {
       await execAsync(ffmpeg, ['-nostdin', '-y', '-loglevel', 'error', '-i', inFile, '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', '-f', 'wav', outWav], {
-        timeout: 60_000,
+        signal: options.signal, timeout: 60_000,
       })
       if (existsSync(outWav) && statSync(outWav).size > 44) return
     } catch {
+      options.signal?.throwIfAborted()
       rmSync(outWav, { force: true })
     }
   }
@@ -211,7 +213,7 @@ export async function transcodeVoiceToM4a(
 /** Transcribe audio (path or raw bytes) via DeepSeek ASR (`POST /v1/tools/asr`), decoding SILK v3 or converting containers when needed. */
 export async function hearDeepSeek(
   fileOrBytes: string | Buffer,
-  options: { apiKey: string; ffmpeg?: string; python?: string | string[]; baseUrl?: string; workDir?: string },
+  options: { apiKey: string; ffmpeg?: string; python?: string | string[]; baseUrl?: string; workDir?: string; signal?: AbortSignal },
 ): Promise<string | undefined> {
   const raw = typeof fileOrBytes === 'string' ? readFileSync(fileOrBytes) : fileOrBytes
   if (!raw.length) return undefined
@@ -235,11 +237,11 @@ export async function hearDeepSeek(
       const outWav = `${base}.wav`
       scratch.push(outWav)
       if (isSilkV3(raw)) {
-        await decodeSilkToWav(inFile, outWav, { python: options.python, ffmpeg: options.ffmpeg })
+        await decodeSilkToWav(inFile, outWav, { signal: options.signal, python: options.python, ffmpeg: options.ffmpeg })
       } else {
         const ffmpeg = resolveFfmpeg(options.ffmpeg)
         await promisify(execFile)(ffmpeg, ['-nostdin', '-y', '-loglevel', 'error', '-i', inFile, '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', '-f', 'wav', outWav], {
-          timeout: 60_000,
+          signal: options.signal, timeout: 60_000,
         })
       }
       uploadBytes = readFileSync(outWav)
@@ -253,7 +255,7 @@ export async function hearDeepSeek(
       method: 'POST',
       headers: { authorization: `Bearer ${options.apiKey}` },
       body: form,
-      signal: AbortSignal.timeout(60_000),
+      signal: options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(60_000)]) : AbortSignal.timeout(60_000),
     })
     if (!response.ok) {
       const detail = await response.text().catch(() => '')
@@ -273,13 +275,19 @@ export class Voice {
 
   constructor(private readonly config: VoiceConfig, private readonly dir: string, private readonly script: string) {}
 
-  speak(text: string, id: string, style = '') {
+  speak(text: string, id: string, style = '', signal?: AbortSignal) {
     const run = async () => {
+      signal?.throwIfAborted()
       mkdirSync(this.dir, { recursive: true, mode: 0o700 })
       const file = join(this.dir, hash(id).slice(0, 32) + '.ogg')
       if (existsSync(file)) return file
       const answer = await new Promise<{ ok: boolean; stage?: string }>((resolve, reject) => {
-        const timer = setTimeout(() => {
+        const cleanup = () => {
+          clearTimeout(timer)
+          signal?.removeEventListener('abort', interrupt)
+        }
+        const interrupt = () => {
+          cleanup()
           // Let go of the stuck worker before it is gone: the next request starts one of its own, and nothing
           // the old one still says is taken for that request's answer.
           const stuck = this.worker
@@ -293,16 +301,18 @@ export class Voice {
               }
             }, 5_000).unref()
           }
-          reject(new Error('她的声音三分钟没合成出来'))
-        }, 180_000)
-        this.waiting = (value) => { clearTimeout(timer); resolve(value) }
+          reject(signal?.reason ?? new Error('她的声音三分钟没合成出来'))
+        }
+        const timer = setTimeout(interrupt, 180_000)
+        signal?.addEventListener('abort', interrupt, { once: true })
+        this.waiting = (value) => { cleanup(); resolve(value) }
         try {
           this.start().stdin.write(JSON.stringify({
             text, style, voice: this.config.voice ?? 'serena', referenceAudio: this.config.referenceAudio,
             referenceText: this.config.referenceText, generation: {}, file,
           }) + '\n')
         } catch (error) {
-          clearTimeout(timer)
+          cleanup()
           this.waiting = undefined
           reject(error)
         }

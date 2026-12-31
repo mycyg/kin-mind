@@ -119,6 +119,24 @@ export class WeChat implements Transport {
     }
   }
 
+  private lastPoll = 0
+  async probe() {
+    const { token, userId } = this.account
+    if (!token) {
+      const reachable = await this.get('ilink/bot/get_bot_qrcode?bot_type=3', 5000).then(() => true, () => false)
+      return { ok: false, state: 'login-required', reachable, error: reachable ? '地址可达，请先扫码登录微信' : '微信地址暂时不可达' }
+    }
+    if (this.current.state === 'connected' && Date.now() - this.lastPoll < 90_000)
+      return { ok: true, state: 'connected', userId }
+    try {
+      const result = await this.post('ilink/bot/getconfig', { ilink_user_id: userId }, 5000)
+      if (result.ret === SESSION_EXPIRED || result.errcode === SESSION_EXPIRED)
+        return { ok: false, state: 'login-required', error: '登录已过期，请重新扫码' }
+      if (result.ret || result.errcode) throw Error('getconfig')
+      return { ok: true, state: 'reachable', userId }
+    } catch { return { ok: false, state: 'failed', error: '无法验证微信连接' } }
+  }
+
   status() {
     return this.current
   }
@@ -291,6 +309,7 @@ export class WeChat implements Transport {
         }
         if (answer.ret || answer.errcode) throw new Error(`微信拉消息失败：${answer.ret ?? answer.errcode} ${answer.errmsg ?? ''}`.trim())
         failures = 0
+        this.lastPoll = Date.now()
         const wasConnected = this.current.state === 'connected'
         this.current = { state: 'connected' }
         if (!wasConnected) this.onConnected?.()

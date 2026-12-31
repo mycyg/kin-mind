@@ -282,12 +282,16 @@ def test_usage_reinforcement_works_without_temperature_shadow(tmp_path):
         assert settings["usage_reinforcement"] is True and settings["temperature_shadow"] is False
     # Call prepare_temperature directly via EventLifecycle; it must observe usage without inserting temperature rows.
     lc = lifecycle.EventLifecycle(mind)
-    memory.access("sess-1", rid, 1, "used")
+    memory.access("sess-1", rid, 1, "used", origin="user_query")
     apply_fn = lc.prepare_temperature()
     with engine.db.connect(write=True) as conn:
         apply_fn(conn)
         assert conn.execute("SELECT COUNT(*) FROM mind_memory_temperature").fetchone()[0] == 0
         obs_count = conn.execute("SELECT COUNT(*) FROM mind_strength_observations WHERE scope=?", (mind.scope.key(),)).fetchone()[0]
+        assert conn.execute("SELECT origin FROM mind_reinforcement WHERE scope=? AND identifier=?",
+                            (mind.scope.key(), rid)).fetchone()[0] == "user_query"
+        assert conn.execute("SELECT json_extract(data,'$.nonzero_count') FROM mind_strength_observations WHERE scope=?",
+                            (mind.scope.key(),)).fetchone()[0] == 1
     assert obs_count >= 1
 
 
@@ -901,17 +905,18 @@ def test_drives_dynamic_energy_tier_and_deduct_before_engaged(tmp_path):
     energy.configure(mind, {"enabled": True, "initial": 85, "night_penalty": 0, "costs": {"reply": 40}})
     drives.configure(mind, {"enabled": True, "boredom_per_hour": 10.0, "boredom_high_energy_factor": 2.0})
     with engine.db.connect(write=True) as conn:
-        # Deducting 40 drops energy from 85 (high) to 45 (medium); engaged() must see post-deduction tier!
+        # Deducting 40 drops energy from high to normal before engaged() reads it.
+        assert energy.view(conn, mind.scope.key(), mind.clock())["tier"] == "high"
         energy.record(conn, mind, "reply", "act-1")
         row = json.loads(conn.execute("SELECT data FROM mind_drive_state WHERE scope=?", (mind.scope.key(),)).fetchone()[0])
-    assert row["energy_tier"] != "high"
+    assert row["energy_tier"] == "normal"
     # Even if energy drops/rises later without a drives write, drives.view() reads energy tier dynamically.
-    energy.configure(mind, {"enabled": True, "initial": 90, "night_penalty": 0})
+    energy.configure(mind, {"recovery_per_hour": 45})
     clock[0] += timedelta(hours=1)
     with engine.db.connect() as conn:
         v = drives.view(conn, mind.scope.key(), mind.clock())
-    # High energy factor (2.0) => +20 boredom/hour instead of +10.
-    assert v["boredom"]["value"] >= 19.5
+        assert energy.view(conn, mind.scope.key(), mind.clock())["tier"] == "high"
+    assert v["boredom"]["value"] == pytest.approx(row["boredom"]["value"] + 20, abs=0.01)
 
 
 def test_play_energy_floor_obsolete_and_retire_host_waits_digest_unique(tmp_path):
@@ -966,6 +971,9 @@ def test_behavior_chain_cross_offset_timestamp_comparison(tmp_path):
     ), compat=cur_compat)
     with engine.db.connect(write=True) as conn:
         state = mind._load(conn)
+        # SourceInput normalizes timestamps. Restore offset-bearing rows for the comparison.
+        conn.executemany("UPDATE sources SET occurred_at=? WHERE id=?", [
+            ("2027-01-15T11:55:00+08:00", earlier_plus8), ("2027-01-15T12:05:00+08:00", later_plus8)])
         early_ref = mind._evidence(conn, [earlier_plus8])
         late_ref = mind._evidence(conn, [later_plus8])
         commit_early = SimpleNamespace(
@@ -974,8 +982,10 @@ def test_behavior_chain_cross_offset_timestamp_comparison(tmp_path):
                                    result_ids=[], evidence_ids=[earlier_plus8], reason="too early")],
             sources=early_ref,
         )
-        with pytest.raises(Conflict, match="later than the prediction"):
+        assert early_ref[0]["occurred_at"].endswith("+08:00") and late_ref[0]["occurred_at"].endswith("+08:00")
+        with pytest.raises(Conflict, match="later than the prediction") as exc:
             behavior_chain.commit_outcomes(commit_early)
+        assert exc.value.code == "outcome-not-later"
         commit_late = SimpleNamespace(
             mind=mind, conn=conn, state=state, event_id="ev-late",
             value=[SimpleNamespace(prediction_id=pred["id"], outcome="confirmed",
@@ -983,6 +993,14 @@ def test_behavior_chain_cross_offset_timestamp_comparison(tmp_path):
             sources=late_ref,
         )
         behavior_chain.commit_outcomes(commit_late)
+    with engine.db.connect() as conn:
+        row, = conn.execute("""SELECT data FROM records WHERE deleted=0
+            AND json_extract(data,'$.attributes.self_knowledge.entry')='assessment'
+            AND json_extract(data,'$.attributes.self_knowledge.prediction_id')=?""", (pred["id"],))
+    assessment = json.loads(row[0])
+    assert assessment["attributes"]["self_knowledge"]["outcome"] is True
+    assert assessment["source_ids"] == [later_plus8]
+    assert assessment["content"] == "genuinely later"
 
 
 def test_configured_timezone_helper_respected(tmp_path, monkeypatch):

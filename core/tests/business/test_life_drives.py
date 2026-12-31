@@ -204,20 +204,67 @@ def test_without_the_memory_context_the_fallback_still_carries_the_moment_block(
     assert result["moment"].startswith(moment.HEADER) and "精力" in result["moment"]
 
 
-def test_family_state_reads_drop_the_intimacy_dimension_and_its_style(env, monkeypatch):
-    from kin_mind import host
+def test_family_state_reads_drop_the_intimacy_dimension_and_its_style(env):
+    from kin_mind import affect_layers
     from kin_mind.companion_host import dispatch_companion
-    mind, _, _, _ = env
-    state = {"dimensions": {"flirtation": {"value": 90}, "mood": {"value": 60}}, "interaction_style": {"band": "direct"},
-             "affect_layers": {"undertone": {"leaning": {"flirtation": 80, "joy": 70}}, "lingering": {"dimension": "flirtation", "text": "x"}}}
-    monkeypatch.setattr(host, "_dispatch", lambda *args: state)
-    read = lambda person: dispatch_companion(mind.engine, {"scope": mind.scope.model_dump()}, "companion-host-call",
-                                             {"person_id": person, "conversation_key": "chat:" + person, "action": "read", "request": {}})
-    assert "flirtation" in read(OWNER)["dimensions"] and "interaction_style" in read(OWNER)
-    for person in (OTHER, GROUP):
-        shown = read(person)
-        assert set(shown["dimensions"]) == {"mood"} and "interaction_style" not in shown
-        assert shown["affect_layers"] == {"undertone": {"leaning": {"joy": 70}}, "lingering": None}
+    from kin_mind.state import AffectiveEvent
+
+    mind, _, clock, source = env
+    clock[0] = datetime.now(timezone.utc) - timedelta(seconds=5)
+    mind.configure_behavior({
+        "command_id": "style", "agent_version": "life-test", "expected_revision": mind.read()["revision"],
+        "style": "affectionate-direct", "evidence_ids": [source("style")], "reason": "synthetic preference",
+    })
+    drives.configure(mind, {"enabled": True, "intimacy_initial": 80})
+    mind.record(AffectiveEvent(command_id="recent", agent_version="life-test", subjective=True,
+                               expected_revision=mind.read()["revision"], values={"flirtation": 90, "joy": 95}))
+    with mind.engine.db.connect(write=True) as conn:
+        state = mind._load(conn)
+        state[affect_layers.KEY] = affect_layers.fresh(state, mind.clock())
+        affect_layers.note_echo(state, {"flirtation": 60}, mind.clock())
+        mind._save(conn, state)
+
+    config = {"scope": mind.scope.model_dump(), "root": str(mind.engine.db.root), "agent_version": "life-test"}
+    for action in ("read", "state-overview"):
+        def read(person):
+            return dispatch_companion(mind.engine, config, "companion-host-call", {
+                "person_id": person, "conversation_key": "chat:" + person, "action": action,
+                "request": {"history": 2} if action == "read" else {},
+            })
+
+        own = read(OWNER)
+        if action == "read":
+            full = own["state"]
+            assert "intimacy" in own["drives"] and "interaction_style" in full
+            echo = full["affect_layers"]["lingering"]
+            assert echo["dimension"] == "flirtation"
+            assert "flirtation" in full["history"][0]["snapshot"]["dimensions"]
+            assert full["history"][0]["request"]["values"] == {"flirtation": 90, "joy": 95}
+            assert "flirtation" in full["affect_layers"]["feeling"]["dimensions"]
+        else:
+            full = own
+            assert "state" not in full and "drives" not in full
+            assert full["affect_layers"]["lingering"] == echo["text"]
+        assert "flirtation" in full["dimensions"]
+        leaning = full["affect_layers"]["undertone"]["leaning"]
+        assert {"joy", "flirtation"} <= leaning.keys()
+        for person in (OTHER, GROUP):
+            result = read(person)
+            if action == "read":
+                assert "intimacy" not in result["drives"] and "boredom" in result["drives"]
+                shown = result["state"]
+                assert shown["history"][0]["request"]["values"] == {"joy": 95}
+                assert shown["dimension_groups"]
+                assert all("flirtation" not in group["members"] for group in shown["dimension_groups"])
+            else:
+                shown = result
+                assert "state" not in shown and "drives" not in shown
+            assert set(shown["dimensions"]) == set(full["dimensions"]) - {"flirtation"}
+            assert "interaction_style" not in shown and "intimacy_context" not in shown
+            assert shown["affect_layers"]["undertone"]["leaning"] == {k: v for k, v in leaning.items() if k != "flirtation"}
+            assert shown["affect_layers"]["lingering"] is None
+            assert "flirtation" not in json.dumps(shown)
+            assert "甜甜的" not in json.dumps(shown["affect_layers"], ensure_ascii=False)
 
 
 def test_high_energy_halves_the_pause_before_an_exploration_retry(env, tmp_path):

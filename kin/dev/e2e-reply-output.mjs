@@ -1,4 +1,5 @@
 // Explicit synthetic envelopes through the real KIN output boundary. No API credentials or business tools.
+import { finishSuite } from './env.mjs'
 import assert from 'node:assert/strict'
 import { build } from 'esbuild'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -7,8 +8,9 @@ import { BlockAssembler } from '@deepseek-ai/dsh-llm'
 const dir = mkdtempSync(resolve('.reply-regression-'))
 await build({ stdin: { contents: "export * from './reply-output.ts'; export * from './models.ts'", resolveDir: resolve('src') }, outfile: join(dir, 'bundle.mjs'), bundle: true, packages: 'external', format: 'esm', platform: 'node' })
 const { parseReply, describeReplyShape, replyOutput, KinModel } = await import(join(dir, 'bundle.mjs'))
+let passed = 0
 let failed = 0
-const check = async (name, test) => { try { await test(); console.log('✓ ' + name) } catch (e) { failed++; console.error('✗ ' + name + '\n' + e.stack) } }
+const check = async (name, test) => { try { await test(); passed++; console.log('✓ ' + name) } catch (e) { failed++; console.error('✗ ' + name + '\n' + e.stack) } }
 const envelope = (note = '我有点想笑，先把这份开心留着。', texts = ['来啦。', '一起看看。']) => JSON.stringify({ private_note: note, action: texts.length ? 'send' : 'silent', bubbles: texts.map(text => ({ text })) })
 const text = value => [{ type: 'text-delta', index: 0, text: value }, { type: 'block-end', index: 0, block: { type: 'text', text: value } }]
 const tool = (id = 'call_test', index = 1) => [{ type: 'block-end', index, block: { type: 'tool-call', id, name: 'lookup', arguments: '{"query":"synthetic"}' } }]
@@ -227,3 +229,4 @@ try {
   })
 } finally { rmSync(dir, { recursive: true, force: true }) }
 if (failed) process.exitCode = 1
+await finishSuite(import.meta.filename, passed, failed)

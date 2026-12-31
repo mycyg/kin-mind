@@ -10,10 +10,10 @@ const client = resolve(import.meta.dirname, '../src/client')
 const read = name => readFileSync(join(client, name), 'utf8')
 
 // Share Wave 4's reconciler without loading its tests. Supply the DOM methods used by refs.
-const source = ts.createSourceFile('wave.mjs', read('../../test/ui-wave4.test.mjs'), ts.ScriptTarget.Latest)
+const source = ts.createSourceFile('wave.mjs', read('../../test/ui-person-impressions.test.mjs'), ts.ScriptTarget.Latest)
 const runtime = source.statements.filter(ts.isVariableStatement).flatMap(s => [...s.declarationList.declarations])
   .find(d => d.name.text === 'FAKE_REACT_SOURCE').initializer.text
-  .replace('hostObj: { focus() {},', 'hostObj: { ...hostMethods(vnode.type),')
+  .replace('hostObj: { closest() { return null }, querySelectorAll() { return [] }, querySelector() { return null }, addEventListener() {}, removeEventListener() {}, focus() {},', 'hostObj: { ...hostMethods(vnode.type),')
   .replace('if (inst.refObj)', 'if (inst.hostObj) inst.hostObj.isConnected = false; if (inst.refObj)')
   .replace('animate() {}', 'animate(frames, options) { document.animations.push({ target: this, frames, options }) }')
 const bundle = await build({
@@ -93,7 +93,7 @@ function fixture(t, routes = {}) {
     body: Object.freeze({ hasAttribute: () => false, dataset: Object.freeze({}), style: Object.freeze({}) }),
   })
   const env = {
-    window, document, navigator: { clipboard: { async writeText(value) { document.copied = value } } },
+    location: new URL('https://example.invalid/?shell=classic'), window, document, navigator: { clipboard: { async writeText(value) { document.copied = value } } },
     setInterval: window.setInterval, clearInterval: window.clearInterval,
     CSS: { supports: () => true }, ResizeObserver: class { observe() {} disconnect() {} },
     requestAnimationFrame(fn) { queueMicrotask(fn); return 1 }, cancelAnimationFrame() {},
@@ -484,7 +484,13 @@ const directory = { models: {
 const fail = (status = 503) => Response.json({ error: 'fixture-offline' }, { status })
 test('OrchestratorSettings saves all four commander permissions and reads back the new version', async t => {
   let saved = { ...swarm, configVersion: 1 }
-  const f = fixture(t, { [config]: ({ body }) => body ? (saved = { ...body, configVersion: 2 }) : saved, [models]: directory })
+  const f = fixture(t, { [config]: ({ method, body }) => {
+    if (method === 'GET') return saved
+    const receipt = { ...body, configVersion: saved.configVersion + 1 }
+    // Only the post-save GET sees a newer version than the receipt.
+    saved = { ...receipt, configVersion: receipt.configVersion + 1 }
+    return receipt
+  }, [models]: directory })
   await f.mount(ui.OrchestratorSettings)
   assert.match(text(f.tree), /总指挥 Kin 专属权限/)
   const fields = [
@@ -501,8 +507,11 @@ test('OrchestratorSettings saves all four commander permissions and reads back t
   const recall = () => label(f.tree, '总指挥主记忆回想')
   assert.equal(recall().props['aria-checked'], false)
   await f.click(recall())
+  const reads = f.requests(config, 'GET').length
   await f.fire(tag(f.tree, 'form'), 'onSubmit')
   const payload = f.post(config)
+  assert.equal(f.requests(config, 'GET').length, reads + 1)
+  assert.deepEqual(f.requests(config).slice(-2).map(c => c.method), ['POST', 'GET'])
   assert.equal(payload.expectedConfigVersion, 1)
   assert.equal(payload.kinMasterMemoryRecall, true)
   assert.match(text(f.tree), /蜂群配置已保存/)
@@ -511,6 +520,9 @@ test('OrchestratorSettings saves all four commander permissions and reads back t
     assert.equal(payload[key], next)
     assert.equal(label(f.tree, name).props.value, next)
   }
+  await f.click(recall())
+  await f.fire(tag(f.tree, 'form'), 'onSubmit')
+  assert.deepEqual(f.requests(config, 'POST').map(c => c.body.expectedConfigVersion), [1, 3])
 })
 
 test('a save receipt missing an enabled commander permission retains the draft', async t => {
@@ -1278,12 +1290,22 @@ test('old all poll and late tell completion cannot populate attention with ordin
   const issue = { ...second, state: 'failed' }
   const f = await studio(t)
   const slow = Promise.withResolvers(), sending = Promise.withResolvers()
-  f.routes[work] = ({ params }) => params.get('state') === 'attention'
-    ? page([issue]) : params.has('offset') ? slow.promise : page([task, issue])
+  const isAll = c => c.params.get('state') === 'all' && c.params.has('offset')
+  const allPolls = () => f.requests(work, 'GET').filter(isAll)
+  let pendingAll
+  f.routes[work] = async call => {
+    if (call.params.get('state') === 'attention') return page([issue])
+    if (!isAll(call)) return page([task, issue])
+    pendingAll = slow.promise
+    return await pendingAll
+  }
   f.routes[tell] = () => sending.promise
   await f.change(input(f), '待发送')
   const sent = f.click('开始下一轮')
+  const beforePoll = allPolls().length
   await f.poll()
+  assert.equal(allPolls().length, beforePoll + 1)
+  assert.equal(pendingAll, slow.promise)
   await f.click('待处理')
   const onlyIssue = () => assert.deepEqual(classes(f.tree, 'ks-task').map(n => text(tag(n, 'strong'))), [issue.label])
   onlyIssue()
@@ -1414,6 +1436,7 @@ test('AGY variants strip stale effort before the first catalog refresh, while pl
   const f = fixture(t, { [config]: c => c.body ?? { ...swarm, specialists }, [models]: () => fail() })
   await f.mount(ui.OrchestratorSettings)
   const cards = classes(f.tree, 'kin-specialist')
+  assert.equal(cards.length, 10)
   for (const card of cards.slice(0, -1)) {
     assert.match(text(card), /由模型变体决定/)
     assert.equal(hosts(card, n => n.props['aria-label']?.includes('推理强度')).length, 0)
@@ -1646,8 +1669,21 @@ test('hidden voice submission and refusal leave pasted attachments and typed tex
 
 test('100px from bottom shows unread and reduced motion jumps instantly; resizing back to bottom clears the jump', async t => {
   const ctx = chatContext(), f = fixture(t, homeRoutes)
-  let resize
-  globalThis.ResizeObserver = class { constructor(fn) { resize = fn } observe() {} disconnect() {} }
+  let resize, observed
+  globalThis.ResizeObserver = class {
+    targets = new Set()
+    constructor(fn) {
+      observed = this.targets
+      resize = () => {
+        assert.ok(this.targets.size > 0, 'ResizeObserver has no targets')
+        for (const target of this.targets) assert.ok(target.isConnected, 'Disconnected resize target')
+        fn([...this.targets].map(target => ({ target })), this)
+      }
+    }
+    observe(target) { this.targets.add(target) }
+    unobserve(target) { this.targets.delete(target) }
+    disconnect() { this.targets.clear() }
+  }
   await f.mount(ui.createChat(ctx), { visible: true, sessionId: 'session', mode: 'full' })
   const publish = async count => {
     ctx.binding.eventSource.publish({ entries: Array.from({ length: count }, (_, i) => ({ type: 'persistent',
@@ -1664,6 +1700,8 @@ test('100px from bottom shows unread and reduced motion jumps instantly; resizin
   assert.match(text(cls(f.tree, 'kin-to-bottom')), /1 条新消息/)
   assert.equal(list.hostObj.scrollTop, 300)
   list.hostObj.scrollHeight = 700
+  assert.ok(observed.has(list.hostObj))
+  assert.ok(observed.has(cls(f.tree, 'kin-chat-stream').hostObj))
   resize()
   await f.flush()
   assert.equal(classes(f.tree, 'kin-to-bottom').length, 0)
@@ -2118,20 +2156,20 @@ const cliProfiles = [
 
 test('specialists use CLI display names, model brands and distinct SVG marks', async t => {
   const f = fixture(t)
-  const profiles = [...cliProfiles, { id: 'route', model: 'deepseek' }, { id: 'custom' }]
-  const brands = ['claude', 'openai', 'gemini', 'deepseek', 'generic']
-  assert.deepEqual(profiles.map(p => ui.specialistLabel(p.id, p.backend)), ['Claude Code', 'Codex', 'Antigravity', 'route', 'custom'])
+  const profiles = [...cliProfiles, { id: 'gemini' }, { id: 'route', model: 'deepseek' }, { id: 'custom' }]
+  const brands = ['claude', 'openai', 'antigravity', 'gemini', 'deepseek', 'generic']
+  assert.deepEqual(profiles.map(p => ui.specialistLabel(p.id, p.backend)), ['Claude Code', 'Codex', 'Antigravity', 'gemini', 'route', 'custom'])
   assert.deepEqual(profiles.map(ui.detectBrand), brands)
   for (const [brand, ids] of Object.entries({
     claude: ['Opus', 'sonnet', 'haiku', 'fable'], openai: ['gpt', 'astra', 'o1', 'o3-mini', 'o4'],
-    gemini: ['neon', 'hydrogen', 'Antigravity'], deepseek: ['DeepSeek'], generic: ['foo134'],
+    gemini: ['neon', 'hydrogen'], antigravity: ['Antigravity'], deepseek: ['DeepSeek'], generic: ['foo134'],
   })) for (const id of ids) assert.equal(ui.detectBrand(id), brand)
   for (const [i, { backend }] of cliProfiles.entries()) assert.equal(ui.detectBrand({ backend }), brands[i])
   await f.mount(() => ui.jsx('div', { children: profiles.map(p => ui.jsx(ui.SpecialistLogo, p)) }))
   const logos = tags(f.tree, 'svg')
   assert.deepEqual(logos.map(n => n.props['data-brand']), brands)
-  assert.equal(new Set(logos.map(n => tag(n, 'path').props.d)).size, 5)
-  assert.deepEqual(tags(logos[2], 'stop').map(n => n.props.stopColor), ['#4285F4', '#8E6CEF'])
+  assert.equal(new Set(logos.map(n => tag(n, 'path').props.d)).size, 6)
+  assert.deepEqual(tags(logos[3], 'stop').map(n => n.props.stopColor), ['#4285F4', '#8E6CEF'])
 })
 
 test('rhythm labels have independent full-width fields, clear of account label sizing', async t => {
@@ -2253,6 +2291,30 @@ const switches = [
   ['零 Token 桌面哨兵通知', 'swarmSentinel', false, true],
 ]
 const submitConfig = f => f.fire(tag(f.tree, 'form'), 'onSubmit')
+test('Claude isolation defaults on, keeps the edit after a malformed receipt and saves an explicit off', async t => {
+  let saved = { ...swarm, configVersion: 1 }
+  let malformed = true
+  const f = fixture(t, { [models]: directory, [config]: ({ body }) => {
+    if (!body) return saved
+    if (malformed) return { ...swarm, configVersion: 2, claudeCnDesensitize: 'false' }
+    saved = { ...swarm, configVersion: 2, claudeCnDesensitize: false }
+    return saved
+  } })
+  await f.mount(ui.OrchestratorSettings)
+  const toggle = () => label(f.tree, 'Claude 脱敏改写与影子隔离')
+  assert.equal(toggle().props['aria-checked'], true)
+  await f.click(toggle())
+  await submitConfig(f)
+  assert.equal(f.post(config).claudeCnDesensitize, false)
+  assert.match(text(cls(f.tree, 'kin-error')), /保存回执/)
+  assert.equal(toggle().props['aria-checked'], false)
+  malformed = false
+  await submitConfig(f)
+  assert.deepEqual(f.requests(config, 'POST').map(c => c.body.claudeCnDesensitize), [false, false])
+  assert.match(text(f.tree), /蜂群配置已保存/)
+  assert.equal(toggle().props['aria-checked'], false)
+})
+
 test('Hive switches survive an in-flight edit and the next save uses the acknowledged version', async t => {
   let saved = { ...swarm, configVersion: 7 }
   const first = Promise.withResolvers()
@@ -2371,7 +2433,7 @@ test('seat changes keep the selected mode across 409, refresh both revisions and
   const f = await studio(t, item)
   const route = work + '/seat'
   const select = () => tag(cls(f.tree, 'ks-seat'), 'select')
-  await f.click('席位与详情')
+  await f.click('帮手与详情')
   const modes = ['yolo', 'auto', 'kin-approve', 'human-approve']
   assert.deepEqual(tags(select(), 'option').map(n => n.props.value), modes)
   assert.deepEqual(tags(select(), 'option').map(text), ['全权执行', '工作区自动编辑', 'Kin 审批', '人工审批'])
@@ -2410,14 +2472,35 @@ const fullPage = '材'.repeat(3999) + '🪐'
 test('zero-token details collapse repeated steps and read the timeline in code points', async t => {
   const steps = [1, 2, 3].map(seq => ({ ...speech(seq, task.started), kind: 'status', message: '校对材料' }))
   const f = await studio(t, progressing, [...steps, progressing.recent])
-  await f.click('席位与详情')
+  await f.click('帮手与详情')
   assert.match(text(cls(f.tree, 'ks-progress')), /校对材料 ×3/)
   const timeline = () => cls(f.tree, 'ks-timeline')
   assert.equal(timeline().type, 'details')
-  assert.equal(text(tag(timeline(), 'summary')), '时间线 · 4 条')
-  await f.click(tag(timeline(), 'summary'))
+  // The fake renderer retains the children of closed details in the tree.
+  function visible(node, target) {
+    if (!node) return false
+    if (node.kind === 'host') {
+      const { hidden, style } = node.props
+      if (!node.hostObj.isConnected || hidden || style?.display === 'none' || style?.visibility === 'hidden') return false
+      if (node === target) return true
+      if (node.type === 'details' && !(node.hostObj.open ?? node.props.open)) {
+        return visible(node.children.find(child => child?.type === 'summary'), target)
+      }
+    }
+    return visible(node.child, target) || node.children?.some(child => visible(child, target)) || false
+  }
+  const rows = ['校对材料 ×3', '已核对目录']
+  const visibleRows = () => tags(timeline(), 'p').filter(p => visible(f.tree, p)).map(text)
+  const summary = tag(timeline(), 'summary')
+  assert.ok(!timeline().props.hidden)
+  assert.ok(visible(f.tree, summary))
+  assert.equal(text(summary), '时间线 · 4 条')
+  assert.deepEqual(tags(timeline(), 'p').map(text), rows)
+  assert.deepEqual(visibleRows(), [])
+  await f.click(summary)
   assert.equal(timeline().hostObj.open, true)
-  assert.deepEqual(tags(timeline(), 'p').map(text), ['校对材料 ×3', '已核对目录'])
+  assert.deepEqual(tags(timeline(), 'p').map(text), rows)
+  assert.deepEqual(visibleRows(), rows)
   assert.deepEqual(f.calls.filter(c => c.method === 'POST'), [])
   const route = work + '/output'
   f.routes[route] = { runId: 'demo', text: fullPage, nextOffset: 4000, codePoints: 4002 }
@@ -2703,7 +2786,11 @@ for (const legacy of [false, true]) test((legacy ? 'Work' : 'Studio') + ' keeps 
     } })
   await f.mount(legacy ? ui.Work : ui.SwarmStudio, { initialWorkId: item.id })
   const draft = () => legacy ? tag(f.tree, 'input') : input(f)
-  const send = () => f.click(legacy ? '发送' : '开始下一轮')
+  const send = async () => {
+    const before = f.requests(tell, 'POST').length
+    await f.click(legacy ? '发送' : '开始下一轮')
+    assert.equal(f.requests(tell, 'POST').length, before + 1)
+  }
   const latest = () => f.requests(tell, 'POST').at(-1).body
   if (legacy) await f.click('捎句话')
   else await address(f, 0)
@@ -2768,7 +2855,7 @@ test('Studio groups revealed blind batch speeches into a toggleable side-by-side
   assert.equal(cls(f.tree, 'ks-blind-group').props['data-stacked'], '')
   await f.click('切为并排对比')
   assert.equal(cls(f.tree, 'ks-blind-group').props['data-stacked'], undefined)
-  await f.click('席位与详情')
+  await f.click('帮手与详情')
   const tiers = cls(f.tree, 'ks-seat-tiers')
   await f.click(btn(tiers, '全权'))
   assert.equal(tag(cls(f.tree, 'ks-seat'), 'select').props.value, 'yolo')
@@ -2870,6 +2957,22 @@ test('Swarm Studio renders Kin note bubbles, clickable local file pills, @mentio
   const fileBtns = classes(kinBubble, 'kin-rt-file')
   assert.equal(fileBtns.length, 2)
   assert.deepEqual(fileBtns.map(b => [b.type, text(b)]), [['button', 'swarm_check.md'], ['button', 'pass_check.md']])
+  const contents = { 'swarm_check.md': '蜂群核对结果', 'pass_check.md': '复核通过记录' }
+  const route = work + '/file'
+  f.routes[route] = ({ params }) => new Response(contents[params.get('file')])
+  for (const [i, file] of workWithFile.files.entries()) {
+    await f.click(fileBtns[i])
+    const reads = f.requests(route, 'GET')
+    assert.equal(reads.length, i + 1)
+    assert.equal(reads[i].params.get('id'), workWithFile.id)
+    assert.equal(reads[i].params.get('file'), file.path)
+    const preview = cls(f.tree, 'ks-preview')
+    assert.equal(preview.hostObj.open, true)
+    assert.equal(text(tag(preview, 'h3')), file.path)
+    assert.equal(text(cls(preview, 'kin-rt')), contents[file.path])
+    await f.click(label(preview, '关闭'))
+    assert.equal(classes(f.tree, 'ks-preview').length, 0)
+  }
   // Compact blind card CSS enforces bounded side-by-side height without stretching short cards
   assert.match(css, /\.ks-blind-cards\s*\{[^}]*align-items:\s*start/)
   assert.match(css, /\.ks-blind-group:not\(\[data-stacked\]\)\s+\.ks-blind-card\s+\.ks-body\s*\{[^}]*max-height:/)
@@ -3181,9 +3284,11 @@ test('useApi preserves stale-response protection on explicit manual reload and i
   assert.equal(text(cls(f.tree, 'probe-val')), 'manual-fresh')
 
   // 2. Switching route in place while a request for route A is pending drops route A's late response.
+  staleA = null
   routeACalls = 1 // next call creates a new staleA
   for (const fn of [...f.intervals]) fn()
   await f.flush()
+  assert.notEqual(staleA, null)
   const slowBeforeSwitch = staleA
   currentRoute = 'api/test/b'
   await f.render()

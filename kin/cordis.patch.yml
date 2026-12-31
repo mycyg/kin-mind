@@ -1,8 +1,8 @@
 # dsh-kin bundle layer.
 #  - `kin`: the resident host plugin (mind process, persona, home page routes, browser half).
-#  - `preset-kin`: the slim KIN front-desk chat preset. Heavy coding/CUA/workflow/terminal work
+#  - `preset-kin`: the slim KIN front-desk chat preset. Heavy coding/CUA/terminal work
 #    belongs in background tasks (`kin_background`, `kin_delegate`, `preset-kin-crew`, `preset-kin-swarm-master`).
-#  - `preset-kin-crew`: the preset of work she hands to a team (kin_delegate with `team`).
+#  - `preset-kin-crew`: Kin 的单人后台工作预设，沿用历史会话 ID。
 - insert:
     - id: kin
       name: dsh-kin
@@ -55,8 +55,10 @@
                   headroomTokens: 32768
                   maxTokens: 16384
                   summarizationProvider: kin
-                  summarizationModel: task
+                  summarizationModel: summary
+                  retainTail: true
                   retainTokens: 20000
+                  maxSummaryOmissions: 0
               - id: command-compact
                 name: '@deepseek-ai/dsh-command-compact'
               - id: tool-result-pruner
@@ -89,14 +91,16 @@
       name: '@deepseek-ai/dsh-agent-preset'
       config:
         id: kin-crew
-        name: KIN 的帮手队
-        description: KIN 交出去的大活：一个队长带几个队友，在同一个文件夹里分头做
+        name: Kin 后台工作
+        description: Kin 独立处理的后台任务
         order: 9
         plugins:
           - id: persona
             name: '@deepseek-ai/dsh-persona'
             config:
               prefix: You are a coding agent powered by the {{model}} model.
+          - id: progress-updates
+            name: '@deepseek-ai/dsh-progress-updates'
           - id: agent-instructions
             name: '@deepseek-ai/dsh-agent-instructions'
             config:
@@ -177,8 +181,10 @@
                   headroomTokens: 32768
                   maxTokens: 16384
                   summarizationProvider: kin
-                  summarizationModel: task
+                  summarizationModel: summary
+                  retainTail: true
                   retainTokens: 20000
+                  maxSummaryOmissions: 0
               - id: command-compact
                 name: '@deepseek-ai/dsh-command-compact'
               - id: tool-result-pruner
@@ -190,8 +196,6 @@
           - id: delegation
             name: cordis:group
             group: true
-            isolate:
-              workflowEngine: true
             config:
               - id: tool-subagent-control
                 name: '@deepseek-ai/dsh-tool-subagent-control'
@@ -209,12 +213,6 @@
                 config:
                   provider: fork
                   toolName: subagent_fork
-              - id: workflow-ptc
-                name: '@deepseek-ai/dsh-workflow-ptc'
-                config:
-                  provider: spawn
-              - id: tool-workflow
-                name: '@deepseek-ai/dsh-tool-workflow'
           - id: team
             name: cordis:group
             group: true
@@ -254,6 +252,8 @@
             name: '@deepseek-ai/dsh-persona'
             config:
               prefix: 你是 Kin 蜂群总指挥（主协调者），基于 {{model}} 模型，负责拆解任务、调度专家、独立验收并交付干净产物。
+          - id: progress-updates
+            name: '@deepseek-ai/dsh-progress-updates'
           - id: agent-instructions
             name: '@deepseek-ai/dsh-agent-instructions'
             config:
@@ -310,7 +310,9 @@
                   maxTokens: 16384
                   summarizationProvider: ''
                   summarizationModel: ''
+                  retainTail: true
                   retainTokens: 20000
+                  maxSummaryOmissions: 0
               - id: tool-result-pruner
                 name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
                 config:
@@ -390,10 +392,33 @@
                   maxTokens: 16384
                   summarizationProvider: ''
                   summarizationModel: ''
+                  retainTail: true
                   retainTokens: 20000
+                  maxSummaryOmissions: 0
               - id: tool-result-pruner
                 name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
                 config:
                   thresholdChars: 8192
                   headChars: 4096
                   tailChars: 1024
+
+- id: session-search-sqlite
+  disabled: true
+
+- id: session-environment
+  disabled: true
+
+- id: session-query-sqlite
+  config:
+    path: ':memory:'
+    openAt: never
+
+# The stock provider appends raw prompt text before the model sees it.
+- id: session-title-llm
+  disabled: true
+
+- id: auxiliary-model-session-title
+  config:
+    model:
+      provider: kin
+      model: summary

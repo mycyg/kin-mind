@@ -6,7 +6,7 @@ import hashlib
 import json
 import sqlite3
 import tarfile
-import threading
+from concurrent.futures import ThreadPoolExecutor
 
 from eventmem.core import Engine
 from eventmem.core.models import Scope, SourceInput
@@ -83,16 +83,22 @@ def test_a_backup_carries_the_store_files_and_a_restore_embeds_again(tmp_path):
 
 
 class Copying:
-    """The backup's source connection: before it copies, another writer takes the write lock."""
+    """The backup's source connection: a writer commits between two pages of the copy."""
 
     def __init__(self, conn, write):
         self.conn, self.write = conn, write
 
     def backup(self, target, *args, **kwargs):
-        writer = threading.Thread(target=self.write)
-        writer.start()
-        writer.join(20)
-        return self.conn.backup(target, *args, **kwargs)
+        started = False
+
+        def progress(status, remaining, total):
+            nonlocal started
+            if not started and 0 < remaining < total:
+                started = True
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    pool.submit(self.write).result(timeout=20)
+
+        return self.conn.backup(target, *args, pages=1, progress=progress, **kwargs)
 
     def close(self):
         self.conn.close()

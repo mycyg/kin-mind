@@ -129,6 +129,7 @@ export async function* replyOutput(source: AsyncIterable<StreamChunk>, options: 
   if (options.signal?.aborted) throw new LlmError('回复已取消，未公开输出', 'ABORTED')
   if (!terminal) return invalid('缺少结束确认')
   if (terminal.reason.kind === 'error' || terminal.reason.kind === 'aborted') { yield terminal; return }
+  if (terminal.reason.kind === 'max-tokens' && terminal.reason.maxTokens !== undefined) { yield terminal; return }
   if (!['stop', 'tool-calls'].includes(terminal.reason.kind)) return invalid('响应未完整完成')
   const blocks = assembled.blocks()
   if (blocks.some(b => !['text', 'reasoning', 'tool-call'].includes(b.type))) return invalid('不支持的输出块')

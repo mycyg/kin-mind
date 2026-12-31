@@ -1,3 +1,4 @@
+import { homedir } from 'node:os'
 import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
@@ -36,7 +37,9 @@ function fixture(t, synthetic = async () => ok) {
     sessionController: { create: async () => ({ sessionId: 'worker' }), rename: async () => {},
       resolveAgent: async id => ({ agent: id === 'worker' ? agent : { followup() {}, session: {} } }) },
   }
-  store['orchestrator.json'] = { swarmEnabled: true, swarmSentinel: true, externalWorkRoot: join(root, 'external') }
+  const externalWorkRoot = join(homedir(), 'Library', 'Caches', 'kin-swarm-test-' + crypto.randomUUID())
+  t.after(() => rmSync(externalWorkRoot, { recursive: true, force: true }))
+  store['orchestrator.json'] = { swarmEnabled: true, swarmSentinel: true, externalWorkRoot }
   const host = { ctx, config: { dataDir: data }, file: p => join(data, p), sensitiveRefs: new SensitiveRefStore(data),
     load: (file, fallback) => store[file] ?? fallback, save: (file, value) => { store[file] = structuredClone(value) },
     body: async r => r.body, route: (k, h) => { routes[k] = h }, ms: n => n, log: () => {}, ready: Promise.resolve(),

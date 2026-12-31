@@ -1,5 +1,10 @@
+import { sanitizeDistillText } from './recipes.js'
+import { ClaudeAliasLedgerStore } from './claude-alias-ledger.js'
+import { SpecialistSessions } from './specialist-sessions.js'
+import { CliObserver, nativeSession } from './cli-observer.js'
+import { readCodexRollout, type QuotaObservation } from './quota.js'
 import { spawn, spawnSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { accessSync, chmodSync, constants, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, readlinkSync, rmSync, symlinkSync, unlinkSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
@@ -88,8 +93,12 @@ export interface Sandbox {
   confine(argv: readonly string[], policy: SandboxPolicy, signal?: AbortSignal): Promise<ConfinedArgv>
   describe(signal?: AbortSignal): Promise<SandboxBackendDescription | undefined>
 }
+function claudeProject(root: string) {
+  return join(canonicalPath(homedir()), '.claude', 'projects', root.replace(/[^a-zA-Z0-9]/g, '-'))
+}
+
 export async function confine(sandbox: Sandbox, argv: string[], boundary: ExecutionBoundary, write: boolean, signal?: AbortSignal,
-  runtimeWritableDir?: string, backend?: Backend) {
+  runtimeWritableDir?: string, backend?: Backend, ownedSession?: string) {
   assertOnline()
   if (boundary.strictIsolation || boundary.tainted || boundary.requireErasableStorage ||
       !boundary.network || !boundary.allowExternalEffects || (write && preExecuteWorkCommand(boundary))) throw Error('unsupported')
@@ -151,8 +160,7 @@ export async function confine(sandbox: Sandbox, argv: string[], boundary: Execut
   }
 
   const runtime = backend === 'codex-cli' ? ['.codex']
-    : backend === 'claude-cli' ? ['.claude', '.claude.json', 'Library/Keychains', 'Library/Caches/claude',
-      '.local/bin', '.local/share/claude']
+    : backend === 'claude-cli' ? ['.claude', '.claude.json', 'Library/Keychains/login.keychain-db', '.local/share/claude']
     : backend === 'agy-cli' ? ['.gemini/antigravity', '.gemini/antigravity-cli', '.gemini/config', '.agents',
       'Library/Application Support/antigravity', 'Library/Application Support/Antigravity', 'Library/Keychains', '.local/bin', '.config'] : []
   const allowed = new Set([workspaceRoot, ...boundary.readableRoots.map(canonicalPath),
@@ -185,11 +193,6 @@ export async function confine(sandbox: Sandbox, argv: string[], boundary: Execut
       )
     }
     if (claudeAuthWrites.length) scratchRule += ' (allow file-write* ' + claudeAuthWrites.join(' ') + ')'
-    if (typeof process.getuid === 'function') {
-      const claudeTmp = join(canonicalPath('/tmp'), 'claude-' + process.getuid())
-      allowed.add(claudeTmp)
-      scratchRule += ' (allow file-write* (subpath ' + JSON.stringify(claudeTmp) + '))'
-    }
   }
   const addNodePrefix = (binPath: string) => {
     const real = realpathSync(binPath)
@@ -197,6 +200,29 @@ export async function confine(sandbox: Sandbox, argv: string[], boundary: Execut
     const dir = dirname(real)
     const prefix = basename(dir) === 'bin' ? dirname(dir) : dir
     if (inside(prefix, home) && prefix !== home) allowed.add(prefix)
+  }
+  if (backend === 'agy-cli') {
+    const clean = argv[1] === 'conversations' && argv[2] === 'clean'
+    const resume = argv.indexOf('--resume')
+    const id = clean ? argv.at(-1) : resume >= 0 ? argv[resume + 1] : undefined
+    for (const name of ['antigravity-cli', 'antigravity']) {
+      const root = join(home, '.gemini', name)
+      if (!existsSync(root) || canonicalPath(root) !== root || intersects(root, data)) continue
+      const databases = join(root, 'conversations')
+      if (canonicalPath(databases) !== databases) continue
+      if (id && internalId.safeParse(id).success) {
+        for (const suffix of ['', '-wal', '-shm', '-journal']) {
+          const file = join(databases, id + '.db' + suffix)
+          scratchRule += ' (allow file-write* (literal ' + JSON.stringify(file) + '))'
+        }
+      }
+      for (const suffix of ['', '-wal', '-shm', '-journal'])
+        scratchRule += ' (allow file-write* (literal ' + JSON.stringify(join(root, 'conversation_summaries.db' + suffix)) + '))'
+    }
+  }
+  if (backend === 'dsh-route') {
+    addNodePrefix(process.execPath)
+    allowed.add(dshModules())
   }
   if (backend && argv.some(arg => arg.includes('kin-swarm-mcp.mjs'))) {
     const script = join(dirname(fileURLToPath(import.meta.resolve('dsh-kin/package.json'))), 'scripts/kin-swarm-mcp.mjs')
@@ -207,7 +233,10 @@ export async function confine(sandbox: Sandbox, argv: string[], boundary: Execut
   if (executable) {
     const parent = dirname(executable)
     // A temporary script or a shell executable does not authorize its siblings.
-    if (runtime.length && inside(parent, home) && parent !== home) {
+    if (backend === 'claude-cli') {
+      allowed.add(executable)
+      addNodePrefix(process.execPath)
+    } else if (runtime.length && inside(parent, home) && parent !== home) {
       allowed.add(parent)
       if (basename(parent) === 'bin') {
         const pkg = dirname(parent)
@@ -228,16 +257,43 @@ export async function confine(sandbox: Sandbox, argv: string[], boundary: Execut
     reads += allowRead(root)
   }
 
+  if (backend === 'claude-cli') {
+    const config = join(home, '.claude')
+    reads += denyRead(config)
+    reads += ' (allow file-read-metadata (literal ' + JSON.stringify(config) + '))'
+    for (const file of ['.credentials.json', 'settings.json']) {
+      reads += ' (allow file-read* (literal ' + JSON.stringify(join(config, file)) + '))'
+      reads += ' (allow file-read-data (literal ' + JSON.stringify(join(config, file)) + '))'
+    }
+  }
+
   // Explicit exclusions take precedence even inside a granted runtime or workspace.
   const blocked = [
     ...['swarm-state', 'db', 'memory', 'wechat-archive', 'appearance', 'KIN/skills'].map(name => join(data, name)),
     ...boundary.blockedDirs ?? [], ...boundary.protectedRoots ?? [],
     ...(backend === 'claude-cli' ? [
-      'history.jsonl', 'plans', 'sessions', ...(argv.includes('--resume') ? [] : ['projects']),
+      'history.jsonl', 'plans', 'sessions', 'projects',
     ].map(name => join(home, '.claude', name)) : []),
   ]
   for (const root of new Set(blocked.map(canonicalPath))) {
     if (root !== data && !inside(workspaceRoot, root)) reads += denyRead(root)
+  }
+  if (backend === 'claude-cli') {
+    const flag = argv.includes('--resume') ? '--resume' : '--session-id'
+    if (argv.includes(flag)) {
+      const id = z.uuid().parse(argv[argv.indexOf(flag) + 1])
+      if (ownedSession !== id) throw Error('claude-session-unavailable')
+      const projects = join(home, '.claude', 'projects')
+      const project = claudeProject(workspaceRoot)
+      const file = join(project, id + '.jsonl')
+      const stat = lstatSync(file, { throwIfNoEntry: false })
+      if (canonicalPath(file) !== file || intersects(projects, data) ||
+          (flag === '--resume' ? !stat?.isFile() || stat.nlink !== 1 : !!stat)) throw Error('claude-session-unavailable')
+      for (const dir of [projects, project]) {
+        reads += ' (allow file-read-metadata file-write-create (literal ' + JSON.stringify(dir) + '))'
+      }
+      reads += ' (allow file-read* file-read-data file-write* (literal ' + JSON.stringify(file) + '))'
+    }
   }
   const credentialDirs = ['.ssh', '.aws', '.gnupg', '.kube', '.netrc', '.npmrc',
     ...(backend === 'agy-cli' || backend === 'claude-cli' ? [] : ['Library/Keychains'])]
@@ -316,12 +372,13 @@ export function childEnvironment(env: NodeJS.ProcessEnv, backend?: Backend) {
   const base = /^(?:PATH|HOME|USER|LOGNAME|SHELL|TMPDIR|LANG|TERM|COLORTERM|CI|TZ|KIN_SWARM_DISABLE_EXTERNAL_EXEC|(?:HTTP|HTTPS|ALL|NO)_PROXY|(?:http|https|all|no)_proxy)$|^(?:LC|SSL|NODE|XDG)_/
   const extra = backend === 'codex-cli' ? /^(?:CODEX|OPENAI)_/
     : backend === 'claude-cli' ? /^(?:CLAUDE|ANTHROPIC)_/
+    : backend === 'dsh-route' ? /^DEEPSEEK_API_KEY$/
     : backend === 'agy-cli' ? /^(?:AGY|ANTIGRAVITY|GEMINI|GOOGLE|CLOUD)_/ : undefined
   const result = Object.fromEntries(Object.entries(env).filter((pair): pair is [string, string] =>
     pair[1] !== undefined && (base.test(pair[0]) || !!extra?.test(pair[0]))))
   if (backend === 'claude-cli') {
     for (const key of Object.keys(result)) {
-      if (key === 'LANG' || key === 'TZ' || key.startsWith('LC_')) delete result[key]
+      if (key === 'CLAUDE_CONFIG_DIR' || key === 'LANG' || key === 'TZ' || key.startsWith('LC_')) delete result[key]
     }
     result.LANG = 'en_US.UTF-8'
     result.LC_ALL = 'en_US.UTF-8'
@@ -334,6 +391,7 @@ interface LaunchChanges { argv?: string[]; env?: Record<string, string>; revoke:
 export interface CliRequest extends LockOptions {
   generation?: number
   approvedMode?: ApprovalMode
+  claudeSeat?: string
   purpose?: 'specialist' | 'audit' | 'polish' | 'diagnostic' | 'clean' | 'command' | 'blind' | 'opinion' | 'gate-audit' | 'ordinary'
   onParkControl?: (control: ParkControl) => void
   prepareLaunch?: (ctx: { argv: string[]; env: Record<string, string>; cwd: string; boundary: ExecutionBoundary;
@@ -349,14 +407,17 @@ export interface CliRequest extends LockOptions {
   silenceMs: number
   stallMs: number
   beforeStart?: () => void
+  onRollout?: (observation: QuotaObservation) => void
   onCliEvent?: (event: Record<string, unknown>) => void
   onHealth?: (state: Health) => void
   candidatePaths?: string[]
+  candidateDirectories?: string[]
+  onQuiet?: (state: "quiet" | "running" | "stalled") => void
   agy?: { candidates: string[]; polish: boolean }
-  codexHome?: { workId: string; ephemeral: boolean }
+  codexHome?: { workId: string; seat?: string; ephemeral: boolean }
   runtimeWritableDir?: string
 }
-export interface ProcessResult { code: number | null; stdout: string; stderr: string; health: Health; nativeId?: string; response?: string; changedPaths?: string[] }
+export interface ProcessResult { deniedDetail?: string; code: number | null; stdout: string; stderr: string; health: Health; nativeId?: string; response?: string; changedPaths?: string[] }
 const launch = Symbol('confined-launch')
 
 export function executablePath(path: string) {
@@ -512,20 +573,64 @@ function untrackCodexHome(dir: string) {
 }
 
 export class HostProcessRunner {
-  private codexHomes = new Map<string, string>()
-  constructor(readonly dataDir: string, readonly sandbox: Sandbox, readonly locks: WorkspaceCoordinator = workspaceCoordinator) {}
-  clearWork(workId: string) {
-    const dir = this.codexHomes.get(workId)
-    if (!dir) return
-    this.codexHomes.delete(workId)
-    untrackCodexHome(dir)
+  private claudeSessions = new Map<string, { workId: string; generation?: number; seat: string; root: string }>()
+  private dshHomes = new Map<string, string>()
+  dshHome(key: string) {
+    let dir = this.dshHomes.get(key)
+    if (!dir) {
+      dir = createIsolatedCommandTmp()
+      this.dshHomes.set(key, dir)
+    }
+    return dir
   }
-  prepareCodexHome({ workId, ephemeral }: { workId: string; ephemeral: boolean }) {
-    let dir = ephemeral ? undefined : this.codexHomes.get(workId)
+  private codexHomes = new Map<string, string>()
+  runtimeHome(workId: string, seat: string, backend: Backend) {
+    return backend === 'codex-cli' ? this.codexHomes.get(workId + ':' + seat)
+      : backend === 'dsh-route' ? this.dshHomes.get(workId + ':' + seat) : undefined
+  }
+  restoreRuntime(workId: string, seat: string, backend: Backend, path: string) {
+    const prefix = backend === 'codex-cli' ? 'kin-codex-home-' : 'kin-cmd-tmp-'
+    const stat = lstatSync(path, { throwIfNoEntry: false })
+    if (!stat?.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) ||
+        !basename(path).startsWith(prefix) || canonicalPath(path) !== path || dirname(path) !== canonicalPath(tmpdir()))
+      throw Error('native-session-unavailable')
+    if (backend === 'codex-cli') this.codexHomes.set(workId + ':' + seat, path)
+    if (backend === 'dsh-route') this.dshHomes.set(workId + ':' + seat, path)
+  }
+  constructor(readonly dataDir: string, readonly sandbox: Sandbox, readonly locks: WorkspaceCoordinator = workspaceCoordinator) {}
+  restoreClaudeSession(id: string, workId: string, generation: number, seat: string, root: string, erased: (source: string) => boolean) {
+    z.uuid().parse(id)
+    const record = new SpecialistSessions(this.dataDir).find(workId, generation, seat)
+    if (!record?.claude || record.backend !== 'claude-cli' || record.nativeSessionId !== id ||
+        !['ready', 'waiting-input', 'waiting-permission'].includes(record.state)) throw Error('claude-session-unavailable')
+    new ClaudeAliasLedgerStore(this.dataDir).requireSession(workId, { generation, seat, nativeId: id,
+      revision: record.claude.ledgerRevision, dir: root }, erased)
+    const current = this.claudeSessions.get(id)
+    if (current && (current.workId !== workId || current.generation !== generation || current.seat !== seat || current.root !== root))
+      throw Error('claude-session-unavailable')
+    this.claudeSessions.set(id, { workId, generation, seat, root })
+  }
+  clearClaudeSessions(workId: string) {
+    for (const [id, session] of this.claudeSessions) if (session.workId === workId) this.claudeSessions.delete(id)
+  }
+  clearWork(workId: string) {
+    this.clearClaudeSessions(workId)
+    for (const [key, dir] of this.dshHomes) if (key.startsWith(workId + ':')) {
+      this.dshHomes.delete(key)
+      rmSync(dir, { recursive: true, force: true })
+    }
+    for (const [key, dir] of this.codexHomes) if (key.startsWith(workId + ':')) {
+      this.codexHomes.delete(key)
+      untrackCodexHome(dir)
+    }
+  }
+  prepareCodexHome({ workId, seat = '', ephemeral }: { workId: string; seat?: string; ephemeral: boolean }) {
+    const key = workId + ':' + seat
+    let dir = ephemeral ? undefined : this.codexHomes.get(key)
     if (!dir || !existsSync(dir)) {
       dir = createIsolatedCodexHome()
-      trackCodexHome(dir)
-      if (!ephemeral) this.codexHomes.set(workId, dir)
+      if (ephemeral) trackCodexHome(dir)
+      if (!ephemeral) this.codexHomes.set(key, dir)
     }
     try { syncCodexLogin(dir) }
     catch (error) {
@@ -551,24 +656,39 @@ export class HostProcessRunner {
     if (readActiveProcsStrict(this.dataDir).some(p => intersects(p.workspaceRoot, canonicalPath(root)))) throw Error('writer-active')
   }
   async recover() {
-    const failures: unknown[] = []
     for (const p of readActiveProcsStrict(this.dataDir)) {
+      // The launch gate cannot release a backend before the running record is durable.
+      if (p.state === 'starting' && !p.pid && !p.pgid && !p.startTime) {
+        this.record(p, true)
+        continue
+      }
       try { await terminate(p, false); this.record(p, true) }
       catch (error) {
         this.locks.quarantine(p.workspaceRoot)
         this.record({ ...p, state: 'recovery-conflict' })
-        failures.push(error)
+        console.warn('recovery-conflict', p.runId, (error as NodeJS.ErrnoException).code ?? 'unverified-process')
       }
     }
-    if (failures.length) throw new AggregateError(failures, 'recovery-conflict')
   }
   async [launch](req: CliRequest, env: Record<string, string>, revoke: () => void): Promise<ProcessResult> {
     const { signal, boundary, runId, workId, onHealth } = req
     const workspaceRoot = canonicalPath(boundary.workspaceRoot)
     if (canonicalPath(boundary.dataDir) !== canonicalPath(this.dataDir)) throw Error('invalid-data-root')
     const resolvedArgv = [resolveCliExecutable(req.argv[0]), ...req.argv.slice(1)]
+    let ownedSession: string | undefined
+    if (req.backend === 'claude-cli' && req.claudeSeat) {
+      if (resolvedArgv.includes('--resume')) {
+        ownedSession = resolvedArgv[resolvedArgv.indexOf('--resume') + 1]!
+        const owner = this.claudeSessions.get(ownedSession)
+        if (!owner || owner.workId !== workId || owner.generation !== req.generation ||
+            owner.seat !== req.claudeSeat || owner.root !== workspaceRoot) throw Error('claude-session-unavailable')
+      } else if (!resolvedArgv.includes('--no-session-persistence')) {
+        ownedSession = randomUUID()
+        resolvedArgv.push('--session-id', ownedSession)
+      }
+    }
     const argv = fullAccess(req) ? resolvedArgv : await confine(this.sandbox, resolvedArgv, boundary, req.write, signal,
-      req.codexHome ? env.CODEX_HOME : req.runtimeWritableDir, req.backend)
+      req.codexHome ? env.CODEX_HOME : req.runtimeWritableDir, req.backend, ownedSession)
     revalidate(req)
     if (readActiveProcsStrict(this.dataDir).some(p => p.runId === runId)) throw Error('duplicate-run')
     const p: ActiveProc = { workspaceRoot, runId, workId, generation: req.generation,
@@ -586,8 +706,13 @@ export class HostProcessRunner {
     }
     const gate = child.stdio[3] as Writable
     let parked = false
-    let stdout = '', stderr = '', diagnostic = '', last = Date.now(), progress = last
-    let pendingOutput = '', pendingDiagnostic = ''
+    const observer = new CliObserver(req.onCliEvent)
+    // Only consult the owned history for liveness. It cannot certify a resume or supply model output.
+    const transcript = ownedSession && join(claudeProject(workspaceRoot), ownedSession + '.jsonl')
+    const history = new CliObserver()
+    let watching = !!transcript
+    let stdout = '', stderr = '', diagnostic = ''
+    let pendingDiagnostic = ''
     let stopped: Health | undefined
     let fault: unknown
     let finish!: () => void
@@ -601,41 +726,38 @@ export class HostProcessRunner {
     child.stderr.on('error', failed)
     child.stdout.setEncoding('utf8').on('data', (text: string) => {
       stdout += text
-      last = Date.now()
-      const lines = (pendingOutput + text).split(/\r?\n/)
-      pendingOutput = lines.pop()!
-      if (pendingOutput && (!pendingOutput.trimStart().startsWith('{') || pendingOutput.trimEnd().endsWith('}'))) {
-        lines.push(pendingOutput)
-        pendingOutput = ''
-      }
-      for (const line of lines) {
-        if (!line.trim()) continue
-        const parsed = line.trimStart().startsWith('{') ? parseCliEvents(line)[0] : undefined
-        if (parsed) req.onCliEvent?.(parsed)
-        const event = parsed?.event
-        if (event !== 'heartbeat' && event !== 'ping') progress = last
-      }
+      try { observer.push(text) } catch (error) { failed(error as Error) }
     })
     child.stderr.setEncoding('utf8').on('data', (text: string) => {
       stderr += text
-      last = Date.now()
+      observer.last = Date.now()
       const lines = (pendingDiagnostic + text).split(/\r?\n/)
       pendingDiagnostic = lines.pop()!
       for (const line of lines) {
-        if (line.trim() && line !== diagnostic) { diagnostic = line; progress = last }
+        if (line.trim() && line !== diagnostic) { diagnostic = line; observer.progress = observer.last }
       }
       if (/\[y\/N\]\s*$/i.test(stderr)) { stopped = 'interactive'; finish() }
     })
     const timer = setInterval(() => {
       if (parked) return
-      if (Date.now() - last >= req.silenceMs) stopped = 'silent'
-      else if (Date.now() - progress >= req.stallMs) stopped = 'stalled'
+      if (watching && transcript && existsSync(transcript)) {
+        try {
+          if (canonicalPath(transcript) !== transcript) throw Error('invalid-transcript')
+          history.read(transcript, resolvedArgv.includes('--resume'))
+          observer.last = Math.max(observer.last, history.last)
+          observer.progress = Math.max(observer.progress, history.progress)
+        } catch { watching = false; diagnostic = 'transcript-unavailable' }
+      }
+      const state = observer.state(req.silenceMs, req.stallMs)
+      req.onQuiet?.(state)
+      if (state === 'stalled') stopped = state
+      else if (state === 'quiet' && !dispatch(req)) stopped = 'silent'
       if (stopped) finish()
     }, Math.max(1, Math.min(1000, req.silenceMs, req.stallMs)))
     signal.addEventListener('abort', finish, { once: true })
     try {
       req.onParkControl?.({ setParked(value) {
-        if (parked && !value) last = progress = Date.now()
+        if (parked && !value) observer.last = observer.progress = Date.now()
         parked = value
       } })
       if (child.pid) {
@@ -670,16 +792,21 @@ export class HostProcessRunner {
     if (fault) throw fault
     const code = child.exitCode
     const health = stopped ?? classifyProcessHealth(code, stdout, stderr, req.backend)
+    if (ownedSession && req.claudeSeat) {
+      const session = parseCliEvents(stdout).find(e => typeof e.session_id === 'string')?.session_id
+      if (session && session !== ownedSession) throw Error('claude-session-unavailable')
+      if (session) this.claudeSessions.set(ownedSession, { workId, generation: req.generation, seat: req.claudeSeat, root: workspaceRoot })
+    }
     return { code, stdout, stderr, health }
   }
 }
 
 function dispatch(req: CliRequest) {
-  return !!req.backend?.endsWith('-cli') && !!req.purpose &&
+  return (!!req.backend?.endsWith('-cli') || req.backend === 'dsh-route') && !!req.purpose &&
     ['ordinary', 'specialist', 'audit', 'gate-audit', 'polish', 'blind', 'opinion'].includes(req.purpose)
 }
 function fullAccess(req: CliRequest) {
-  return dispatch(req) && req.approvedMode === 'yolo'
+  return req.backend !== 'claude-cli' && dispatch(req) && req.approvedMode === 'yolo'
 }
 function revalidate(req: CliRequest) {
   req.signal.throwIfAborted()
@@ -698,12 +825,13 @@ export async function execExternalCli(host: HostProcessRunner, req: CliRequest) 
     req.onHealth?.('starting')
     const paths = req.agy?.candidates ?? req.candidatePaths
     const boundary = fullAccess(req) ? { ...req.boundary, writableRoots: [req.boundary.workspaceRoot] } : req.boundary
-    const changes = writer && paths?.length ? trackCandidates(boundary, paths) : undefined
+    const changes = writer && (paths?.length || req.candidateDirectories?.length) ? trackCandidates(boundary, paths, req.candidateDirectories) : undefined
     const env = childEnvironment(process.env, req.backend)
     const codex = req.codexHome ? host.prepareCodexHome(req.codexHome) : undefined
+    if (req.backend === 'dsh-route' && req.runtimeWritableDir) env.DSH_HOME = req.runtimeWritableDir
     if (codex) env.CODEX_HOME = codex.dir
-    const cmdTmp = req.purpose === 'command' && !codex && !req.runtimeWritableDir ? createIsolatedCommandTmp() : undefined
-    if (cmdTmp) env.TMPDIR = cmdTmp
+    const cmdTmp = (req.purpose === 'command' || req.backend === 'claude-cli') && !codex && !req.runtimeWritableDir ? createIsolatedCommandTmp() : undefined
+    if (cmdTmp && req.purpose === 'command') env.TMPDIR = cmdTmp
     let prepared: LaunchChanges | undefined
     let revokeFailure: unknown
     const revoke = () => {
@@ -719,8 +847,14 @@ export async function execExternalCli(host: HostProcessRunner, req: CliRequest) 
         req.signal.addEventListener('abort', revoke, { once: true })
         revalidate(req)
       }
+      const claudeTmpEnv = cmdTmp && req.backend === 'claude-cli' ? { TMPDIR: cmdTmp, CLAUDE_CODE_TMPDIR: cmdTmp } : undefined
       const launchReq = { ...(prepared?.argv ? { ...req, argv: prepared.argv } : req), ...(cmdTmp ? { runtimeWritableDir: cmdTmp } : {}) }
-      const raw = await host[launch](launchReq, { ...env, ...prepared?.env }, revoke)
+      const raw = await host[launch](launchReq, { ...env, ...claudeTmpEnv, ...prepared?.env }, revoke)
+      if (codex && req.onRollout) {
+        const thread = parseCliEvents(raw.stdout).find(e => e.type === 'thread.started')?.thread_id
+        const obs = typeof thread === 'string' && readCodexRollout(codex.dir, thread)
+        if (obs) req.onRollout(obs)
+      }
       const changedPaths = changes?.()
       const result = req.agy ? assessAgy(raw, !!changedPaths?.length, req.agy.polish ? 'polish' : req.purpose ?? 'ordinary') : raw
       if (changedPaths) result.changedPaths = changedPaths
@@ -754,6 +888,9 @@ export interface SpecialistRequest extends Omit<CliRequest, 'argv' | 'input'> {
   ephemeral?: boolean
   needsApproval?: boolean
 }
+function dshModules() {
+  return resolve(dirname(fileURLToPath(import.meta.resolve('@deepseek-ai/dsh/package.json'))), '../..')
+}
 export function cliArguments(req: SpecialistRequest) {
   const { profile: p, resume, write, ephemeral } = req
   const bypass = (req.approvedMode ?? p.approvalMode) === 'yolo'
@@ -763,6 +900,9 @@ export function cliArguments(req: SpecialistRequest) {
   if (resume) internalId.parse(resume)
   const model = p.model.trim()
   switch (p.backend) {
+    case 'dsh-route':
+      return [p.binaryPath ?? join(dshModules(), '.bin/dsh'),
+        'headless', '--json', ...(resume ? ['--session-id', resume] : []), '--permission-mode', write ? 'workspace-write' : 'read-only', '-']
     case 'codex-cli':
       if (resume) z.uuid().parse(resume)
       // Non-yolo calls use the outer Seatbelt policy.
@@ -809,17 +949,39 @@ export function parseCliEvents(stdout: string) {
     catch (error) { if (error instanceof SyntaxError) return []; throw error }
   })
 }
-export function trackCandidates(boundary: ExecutionBoundary, paths: readonly string[] = []) {
-  const before = new Map<string, string | undefined>()
-  for (const path of paths) {
-    const file = guardedPath(boundary, path, true)
-    before.set(file, fingerprint(file))
+export function trackCandidates(boundary: ExecutionBoundary, paths: readonly string[] = [], directories: readonly string[] = []) {
+  const dirs = [...directories, ...paths.filter(p => p.endsWith('/'))]
+  const check = (path: string) => {
+    const raw = resolve(boundary.workspaceRoot, path)
+    const file = guardedPath(boundary, raw, true)
+    if (file !== raw) throw Error('invalid-candidate')
+    return file
   }
-  return () => [...before].flatMap(([path, mark]) => {
-    if (guardedPath(boundary, path, true) !== path) throw Error('invalid-candidate')
-    const after = fingerprint(path)
-    return after !== mark ? [path] : []
-  })
+  const snapshot = () => {
+    const files = new Map<string, string | undefined>()
+    const walk = (path: string) => {
+      const dir = check(path)
+      const stat = lstatSync(dir, { throwIfNoEntry: false })
+      if (!stat) return
+      if (!stat.isDirectory()) throw Error('invalid-candidate')
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const file = check(join(dir, entry.name))
+        if (entry.isDirectory()) walk(file)
+        else files.set(file, fingerprint(file))
+      }
+    }
+    for (const path of paths) if (!path.endsWith('/')) {
+      const file = check(path)
+      files.set(file, fingerprint(file))
+    }
+    for (const dir of dirs) walk(dir)
+    return files
+  }
+  const before = snapshot()
+  return () => {
+    const after = snapshot()
+    return [...new Set([...before.keys(), ...after.keys()])].filter(file => before.get(file) !== after.get(file))
+  }
 }
 function fingerprint(file: string) {
   const stat = lstatSync(file, { throwIfNoEntry: false })
@@ -832,7 +994,7 @@ const AGY_STATE_LOG_RE = /(?:antigravity-cli|\.gemini\/antigravity(?:\/|$)|Appli
 const STRONG_AUTH_RE = /(?:failed to authenticate|oauth(?: access)? token (?:has )?expired|oauth token revoked|re-authenticate|authentication[_ ]failed|authentication[_ ]error|authentication required|could not refresh your login|login required|api error:\s*401\b)/i
 const AUTH_RE = /(?:unauthorized|login required|failed to authenticate|oauth(?: access)? token (?:has )?expired|oauth token revoked|re-authenticate|authentication[_ ]failed|authentication[_ ]error|authentication required|could not refresh your login|\b401\b)/i
 const RATE_LIMIT_RE = /rate[._ -]?limit|\b429\b/i
-const PERMISSION_DENIED_RE = /permission denied|not permitted/i
+const PERMISSION_DENIED_RE = /permission[_. -]denied|not permitted|\b(?:EACCES|EPERM|EROFS)\b|read-only file system/i
 
 function collectDiagnosticStrings(value: unknown, out: string[], depth = 0) {
   if (value == null || depth > 3) return
@@ -873,7 +1035,7 @@ function extractStdoutDiagnostics(stdout: string) {
     const e = parsed as Record<string, unknown>
     const agyResult = e.event === 'result' && e.result && typeof e.result === 'object' && !Array.isArray(e.result)
       ? e.result as Record<string, unknown> : undefined
-    if ((e.type === 'result' && e.is_error === true) || e.type === 'turn.failed' || e.type === 'error' || e.event === 'error' ||
+    if ((e.type === 'final' && (e.reason as { kind?: string })?.kind === 'error') || (e.type === 'result' && e.is_error === true) || e.type === 'turn.failed' || e.type === 'error' || e.event === 'error' ||
         (agyResult && (agyResult.error || (typeof agyResult.status === 'string' && agyResult.status !== 'SUCCESS')))) {
       terminal.push(e)
     } else if ((e.type === 'assistant' && (e.is_api_error_message === true || e.error)) ||
@@ -897,7 +1059,7 @@ export function classifyProcessHealth(code: number | null, stdout: string, stder
       (backend?.endsWith('-cli') && AUTH_RE.test(cliStdout))) return 'auth-required'
   if (RATE_LIMIT_RE.test(effectiveStderr) ||
       (backend?.endsWith('-cli') && RATE_LIMIT_RE.test(structured || plain))) return 'rate-limited'
-  if (PERMISSION_DENIED_RE.test(effectiveStderr)) return 'permission-denied'
+  if (PERMISSION_DENIED_RE.test(effectiveStderr) || PERMISSION_DENIED_RE.test(structured)) return 'permission-denied'
   return 'failed'
 }
 
@@ -907,7 +1069,7 @@ export function assessAgy(result: ProcessResult, changed: boolean, purpose: bool
   const events = parseCliEvents(result.stdout)
   const final = events.findLast(e => e.event === 'result')
   const payload = final?.result as { status?: string; error?: unknown; conversation_id?: string; response?: string; denied_actions?: unknown[] } | undefined
-  const denied = /denied|not permitted|refus(?:e|al)|permission required|not allowed|blocked|拒绝|未授权|无权/i
+  const denied = /denied|not permitted|permission required|not allowed|refused|未授权|无权/i
   const diagnostics = result.stderr.split(/\r?\n/).filter(line => !AGY_STATE_LOG_RE.test(line)).join('\n')
   let globalDenial = denied.test(diagnostics) || result.health === 'permission-denied'
   let failed = /\b(?:error|fatal|failed)\b/i.test(diagnostics) || result.code !== 0 || result.health !== 'completed' ||
@@ -947,10 +1109,11 @@ export function assessAgy(result: ProcessResult, changed: boolean, purpose: bool
   const refused = globalDenial || (actions.size > 0 && (!ordinary || failed))
   const health = refused ? 'permission-denied' : result.health !== 'completed' ? result.health : failed ? 'failed' : 'completed'
   const init = events.find(e => e.event === 'init')?.init as { conversation_id?: string } | undefined
-  const nativeId = payload?.conversation_id ?? init?.conversation_id ?? events.find(e => typeof e.conversation_id === 'string')?.conversation_id
+  const nativeId = payload?.conversation_id ?? init?.conversation_id ?? events.map(nativeSession).find(Boolean)
   const response = health !== 'completed' ? undefined : actions.size
     ? payload!.response + '\n\n以下操作未获授权，未能完成：' + [...actions].join('、') : payload!.response
-  return { ...result, health, nativeId: typeof nativeId === 'string' ? nativeId : undefined, response }
+  return { ...result, health, nativeId: typeof nativeId === 'string' ? nativeId : undefined, response,
+    ...(refused && actions.size ? { deniedDetail: [...actions].join('、') } : {}) }
 }
 
 export interface Activation {
@@ -960,10 +1123,40 @@ export interface Activation {
 export interface BackendServices {
   host: HostProcessRunner
   startIsolated?: (request: SpecialistRequest & { agentPreset: 'kin-swarm-isolated' }) => Promise<Activation>
+  preferIsolatedDsh?: boolean
   /** In-memory fixtures implement this instead of calling the process entry point. */
   synthetic?: (request: SpecialistRequest) => Promise<ProcessResult>
 }
+function deniedDetail(result: ProcessResult, root: string) {
+  const clean = (value: string) => sanitizeDistillText(value.replaceAll(root + '/', '')).replace(/\s+/g, ' ').slice(0, 180)
+  if (result.deniedDetail) return clean(result.deniedDetail)
+  const denial = (value: string) => value.split(/\r?\n/).find(line =>
+    PERMISSION_DENIED_RE.test(line) || /approval[_. -](required|unavailable)|权限不足/i.test(line))
+  for (const event of parseCliEvents(result.stdout).reverse()) {
+    const denied = Array.isArray(event.permission_denials) && event.permission_denials[0]
+    if (denied) {
+      const path = denied.tool_input?.file_path ?? denied.tool_input?.path ?? denied.tool_input?.command?.split?.(/\s+/)[0]
+      const action = [denied.tool_name, path].filter(v => typeof v === 'string').join(' ')
+      if (action) return clean(action)
+    }
+    const item = event.item as { aggregated_output?: string } | undefined
+    const error = event.error as { message?: string; code?: string } | undefined
+    for (const detail of [item?.aggregated_output, error?.message, error?.code, event.error]) {
+      const line = typeof detail === 'string' && denial(detail)
+      if (line) return clean(line)
+    }
+  }
+  const { structured, plain } = extractStdoutDiagnostics(result.stdout)
+  return clean(denial(result.stderr) ?? denial(structured) ?? denial(plain) ?? denial(result.response ?? '') ?? '')
+}
+
 export async function runSpecialist(services: BackendServices, req: SpecialistRequest): Promise<ProcessResult> {
+  const result = await executeSpecialist(services, req)
+  if (result.health !== 'permission-denied') return result
+  return { ...result, deniedDetail: deniedDetail(result, req.boundary.workspaceRoot) }
+}
+
+async function executeSpecialist(services: BackendServices, req: SpecialistRequest): Promise<ProcessResult> {
   const { signal, profile, boundary } = req
   const unsupported: ProcessResult = { health: 'unsupported', code: null, stdout: '', stderr: '' }
   signal.throwIfAborted()
@@ -974,9 +1167,14 @@ export async function runSpecialist(services: BackendServices, req: SpecialistRe
     req.beforeStart?.()
     const result = await services.synthetic(req)
     signal.throwIfAborted()
+    if (!result.nativeId) {
+      const id = parseCliEvents(result.stdout).map(nativeSession).find(Boolean)
+      if (id) return { ...result, nativeId: id }
+    }
     return result
   }
-  if (profile.backend === 'dsh-route') {
+  if (profile.backend === 'dsh-route' && (req.ephemeral || boundary.strictIsolation || boundary.writeScope === 'strict-roots-only' ||
+      (!req.resume && (services.preferIsolatedDsh || isExternalExecDisabled())))) {
     if (req.needsApproval || !services.startIsolated || req.resume) return unsupported
     let handle: Activation
     try {
@@ -1008,21 +1206,42 @@ export async function runSpecialist(services: BackendServices, req: SpecialistRe
   }
   assertOnline()
   const result = await execExternalCli(services.host, { ...req, purpose: req.purpose ?? 'specialist', backend: profile.backend, argv: cliArguments(req),
+    runtimeWritableDir: profile.backend === 'dsh-route' ? services.host.dshHome(req.workId + ':' + profile.id) : req.runtimeWritableDir,
+    claudeSeat: profile.backend === 'claude-cli' ? profile.id : undefined,
     input: profile.backend === 'agy-cli' ? undefined : req.prompt,
     agy: profile.backend === 'agy-cli' ? { candidates: req.candidatePaths ?? [], polish: req.purpose === 'polish' } : undefined,
-    codexHome: profile.backend === 'codex-cli' ? { workId: req.workId, ephemeral: !!req.ephemeral || req.purpose === 'gate-audit' || req.purpose === 'audit' } : undefined })
+    codexHome: profile.backend === 'codex-cli' ? { workId: req.workId, seat: profile.id, ephemeral: !!req.ephemeral || req.purpose === 'gate-audit' || req.purpose === 'audit' } : undefined })
   if (profile.backend !== 'agy-cli') {
     const events = parseCliEvents(result.stdout)
-    const nativeId = events.find(e => typeof e.thread_id === 'string')?.thread_id ??
-      events.find(e => typeof e.session_id === 'string')?.session_id
+    const nativeId = events.map(nativeSession).find(Boolean)
+    const final = events.at(-1)
+    if (final && (final.type === 'final' || final.type === 'result') &&
+        nativeSession(final) && nativeSession(final) !== nativeId) throw Error('native-session-mismatch')
+    if (profile.backend === 'dsh-route') {
+      const reason = final?.reason as { kind?: string } | undefined
+      const ok = final?.type === 'final' && reason?.kind === 'completed' && result.code === 0
+      const denied = events.some(e => e.type === 'tool_result' && e.status === 'error' &&
+        /permission[_. -]denied|approval[_. -](?:required|unavailable)|EACCES/i.test(JSON.stringify(e.error ?? {})))
+      const health = denied && ['completed', 'failed'].includes(result.health) ? 'permission-denied'
+        : !ok && result.health === 'completed' ? 'failed' : result.health
+      return { ...result, nativeId, health,
+        response: ok && typeof final?.text === 'string' ? final.text : undefined }
+    }
     const last = events.findLast(e => e.type === 'result' || e.type === 'turn.completed' || e.type === 'turn.failed' || e.type === 'error')
     const complete = profile.backend === 'codex-cli' ? last?.type === 'turn.completed'
       : last?.type === 'result' && !last.is_error
     let health = result.health
     if (health === 'completed' && !complete) {
       const classified = classifyProcessHealth(1, result.stdout, result.stderr, profile.backend)
-      health = classified === 'auth-required' || classified === 'rate-limited' ? classified : 'failed'
+      health = ['auth-required', 'rate-limited', 'permission-denied'].includes(classified) ? classified : 'failed'
     }
+    if (profile.backend === 'codex-cli' && ['completed', 'failed'].includes(health) && events.some(e => {
+      const item = e.item as { type?: string; status?: string; exit_code?: number; aggregated_output?: string } | undefined
+      return e.type === 'item.completed' && item?.type === 'command_execution' &&
+        (item.status === 'failed' || !!item.exit_code) && PERMISSION_DENIED_RE.test(item.aggregated_output ?? '')
+    })) health = 'permission-denied'
+    if (profile.backend === 'claude-cli' && last?.type === 'result' && Array.isArray(last.permission_denials) &&
+        last.permission_denials.length && !['auth-required', 'rate-limited'].includes(health)) health = 'permission-denied'
     return { ...result, health, nativeId: typeof nativeId === 'string' ? nativeId : undefined }
   }
   return result

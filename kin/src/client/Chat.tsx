@@ -5,6 +5,7 @@
  * own composer sends them: a picture as its bytes in the prompt, any other file staged on the host first.
  * What is said into the microphone is written out on her host and lands in the box, to be looked over before sending.
  */
+import { KinWordmark } from './lg/art/index.js'
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ISession, ISessions, PendingSubmission, SessionBinding, SessionEventLikeEntry } from '@deepseek-ai/dsh-api-session-controller/client'
@@ -20,6 +21,7 @@ import { copyText, RichText } from './RichText.js'
 import { isTurnCompletionEvent, sendKeyOf } from './threadLedger.js'
 import { SecondOpinion } from './SecondOpinion.js'
 import type { OpinionSelection } from '../steward/swarm-contracts.js'
+import { summarizeToolStep, summarizeToolSteps, type ToolStepSummary } from './lg/words/tools.js'
 import { clock, day } from './time.js'
 
 declare module '@deepseek-ai/dsh-api-session-controller/client' {
@@ -39,12 +41,11 @@ type Item =
   | { kind: 'day'; key: string; label: string }
   | { kind: 'me'; key: string; text: string; at: number; pictures: Shot[]; files: { name: string; bytes: number }[]; pending?: boolean; via?: string }
   | { kind: 'kin'; key: string; seq: number; text: string; at: number; selection?: OpinionSelection; live?: boolean; sensitive?: boolean; resolving?: boolean; media?: { kind: 'image' | 'voice'; file: string } }
-  | { kind: 'act'; key: string; name: string; arguments: string; at: number }
+  | { kind: 'act'; key: string; id: string; name: string; arguments: string; at: number; resultText?: string; isError?: boolean; durationMs?: number }
 
 type DisplayRow =
   | { kind: 'day'; key: string; label: string }
-  | { kind: 'act'; key: string; text: string; at: number }
-  | { kind: 'act-group'; key: string; acts: { key: string; text: string; at: number }[] }
+  | { kind: 'act-group'; key: string; headline: string; acts: ToolStepSummary[] }
   | { kind: 'me'; key: string; text: string; at: number; pictures: Shot[]; files: { name: string; bytes: number }[]; pending?: boolean; via?: string; first: boolean }
   | (Extract<Item, { kind: 'kin' }> & { first: boolean })
 
@@ -59,14 +60,16 @@ function groupRows(items: Item[], resolved: Readonly<Record<string, string>>): D
       continue
     }
     if (item.kind === 'act') {
-      const acts: { key: string; text: string; at: number }[] = []
+      const acts: ToolStepSummary[] = []
       while (i < items.length && items[i]!.kind === 'act') {
         const cur = items[i] as Extract<Item, { kind: 'act' }>
-        acts.push({ key: cur.key, text: actOf(cur.name, cur.arguments, resolved), at: cur.at })
+        const step = summarizeToolStep({ ...cur, arguments: replaceSensitiveRefs(cur.arguments, resolved, '…'),
+          resultText: cur.resultText == null ? undefined : replaceSensitiveRefs(cur.resultText, resolved) })
+        if (step.status === 'done' && step.summary === '动手做了点事') step.summary = actOf(cur.name, cur.arguments, resolved)
+        acts.push(step)
         i++
       }
-      if (acts.length >= 2) rows.push({ kind: 'act-group', key: 'ag:' + acts[0]!.key, acts })
-      else rows.push({ kind: 'act', ...acts[0]! })
+      rows.push({ kind: 'act-group', key: 'ag:' + item.key, acts, headline: summarizeToolSteps(acts).headline })
       continue
     }
     const prev = items[i - 1]
@@ -184,7 +187,6 @@ export function createChat(ctx: Context) {
     const [atBottom, setAtBottom] = useState(true)
     const [unreadCount, setUnreadCount] = useState(0)
     useEffect(() => { onUnreadChange?.(unreadCount) }, [unreadCount, onUnreadChange])
-    const [expandedActs, setExpandedActs] = useState<Record<string, boolean>>({})
     const [elsewhereOpen, setElsewhereOpen] = useState(false)
     // The microphone shows only where her host can write out what is said (channels/index.ts).
     const hear = useApi<{ hearing: boolean }>('api/kin/hear')
@@ -456,7 +458,7 @@ export function createChat(ctx: Context) {
         {mode ? (
           <header className="kin-chat-head">
             <Orb size={38} warmth={warmth} speaking={speaking} />
-            <div className="kin-who"><strong>KIN</strong><span>{status}</span></div>
+            <div className="kin-who"><strong><KinWordmark /></strong><span>{status}</span></div>
             {mode === 'drawer' ? <>
               <button type="button" className="kin-icon-btn" aria-label="展开全屏" title="展开全屏" onClick={onExpandFull}><Expand size={18} /></button>
               <button type="button" className="kin-icon-btn" aria-label="关闭聊天" onClick={onCloseDrawer}><Close size={18} /></button>
@@ -521,28 +523,17 @@ export function createChat(ctx: Context) {
                 )) : null}
               {rows.map((row) => {
                 if (row.kind === 'day') return <div key={row.key} className="kin-day"><span>{row.label}</span></div>
-                if (row.kind === 'act') {
-                  return <div key={row.key} className="kin-act"><Helper size={14} /><span>{row.text}</span></div>
-                }
-                if (row.kind === 'act-group') {
-                  const open = Boolean(expandedActs[row.key])
-                  const latest = row.acts.at(-1)!
-                  return (
-                    <div key={row.key} className="kin-act-group">
-                      <button type="button" className="kin-act-toggle" aria-expanded={open}
-                        onClick={() => setExpandedActs((now) => ({ ...now, [row.key]: !now[row.key] }))}>
-                        <Helper size={14} />
-                        <span>做了 {row.acts.length} 件事 · {latest.text}</span>
-                        <ChevronDown size={12} className={open ? 'kin-rot' : undefined} />
-                      </button>
-                      {open ? (
-                        <div className="kin-act-sublist">
-                          {row.acts.map((act) => <div key={act.key} className="kin-act"><span>{act.text}</span></div>)}
-                        </div>
-                      ) : null}
+                if (row.kind === 'act-group') return (
+                  <details key={row.key} className="kin-act-group">
+                    <summary className="kin-act-toggle"><Helper size={14} />{row.headline}<ChevronDown size={12} /></summary>
+                    <div className="kin-act-sublist">
+                      {row.acts.map((act, i) => <div key={act.id ?? i}>
+                        <span>{act.summary} · {{ running: '进行中', done: '已完成', error: '失败' }[act.status]}{act.durationMs != null && ' · ' + act.durationMs + ' ms'}</span>
+                        <pre>{act.name} {act.arguments}{act.detail && '\n' + act.detail}</pre>
+                      </div>)}
                     </div>
-                  )
-                }
+                  </details>
+                )
                 const attached = row.kind === 'me' && row.pictures.length + row.files.length > 0
                 const canCopy = Boolean(row.text.trim()) && !(row.kind === 'kin' && row.live)
                 const selection = row.kind === 'kin' && !row.live && !row.media && !row.resolving && canCopy
@@ -965,6 +956,7 @@ function sizeOf(bytes: number): string {
 /** The event window as bubbles: what a person said, what she said, and what she did in between. */
 function assemble(entries: readonly SessionEventLikeEntry[], pending: readonly PendingSubmission[], sessionId?: string): Item[] {
   const items: Item[] = []
+  const calls = new Map<string, Extract<Item, { kind: 'act' }>>()
   const streaming = new Map<string, Extract<Item, { kind: 'kin' }>>()
   const settled = new Set<string>()
   // DSH keeps a reply's live rows until its step ends (a tool may still be running); once the reply of that
@@ -1023,8 +1015,20 @@ function assemble(entries: readonly SessionEventLikeEntry[], pending: readonly P
           selection: sessionId && event.data.message.id && !event.data.interrupted
             ? { sessionId, seq: event.seq, messageId: event.data.message.id, kind: 'assistant', blockIndex: index } : undefined,
         })
-        else if (block.type === 'tool-call') add({ kind: 'act', key, name: block.name, arguments: block.arguments, at })
+        else if (block.type === 'tool-call') {
+          const call = { kind: 'act' as const, key, id: block.id, name: block.name, arguments: block.arguments, at }
+          calls.set(event.data.turn + ':' + block.id, call)
+          add(call)
+        }
       })
+    } else if (event.type === 'tool/result') {
+      const message = event.data.message
+      const call = calls.get(event.data.turn + ':' + (message.source?.callId ?? message.toolCallId))
+      if (call) {
+        call.durationMs = at - call.at
+        call.isError = message.isError
+        call.resultText = stripInternalMarkers(textOf(message.content))
+      }
     }
   }
   for (const submission of pending) {
@@ -1549,7 +1553,7 @@ export function actOf(name: string, raw: string, resolvedRefs?: Readonly<Record<
     case 'subagent': return '叫了个小帮手' + said('description', 'prompt')
     case 'send_message': return '给小帮手捎了句话' + said('message', 'text')
     case 'list_agents': return '看了看小帮手们在忙什么'
-    case 'kin_delegate': return (args.team ? '交给一队帮手' : '交给帮手') + said('title', 'task')
+    case 'kin_delegate': return '交给帮手' + said('title', 'task')
     case 'kin_background': return '交给后台去办了' + said('title', 'task', 'goal')
     case 'kin_work': return '看了看手头的活'
     case 'kin_work_tell': return '给帮手捎了句话' + said('message')

@@ -332,7 +332,7 @@ def recent_target_balance(conn, scope, *, limit: int = 8) -> dict:
         return {"recent_count": 0, "play_count": 0, "knowledge_count": 0, "play_underrepresented": False}
     rows = conn.execute(
         "SELECT COALESCE(json_extract(data,'$.exploration_target'),'knowledge') "
-        "FROM mind_explorations WHERE scope=? AND state IN ('completed','running') "
+        "FROM mind_explorations WHERE scope=? AND state IN ('complete','completed','running') "
         "AND json_extract(data,'$.origin') IS NOT 'owner' "
         "ORDER BY created_at DESC LIMIT ?",
         (scope, max(1, int(limit))),

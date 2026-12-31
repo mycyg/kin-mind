@@ -1,10 +1,12 @@
 // Synthetic boundary regressions; generated modules and databases stay in this worktree's .dev.
+import { finishSuite } from './env.mjs'
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { spawnSync } from 'node:child_process'
 import { build } from 'esbuild'
+let passed = 0
 const kin = resolve(import.meta.dirname, '..'), repo = resolve(kin, '..')
 const scratch = join(kin, '.dev/review-health')
 mkdirSync(scratch, { recursive: true })
@@ -43,7 +45,7 @@ try {
   const friendGate = await realMind.run('companion-host-call', { person_id: FRIEND, conversation_key: 'friend', action: 'read', request: { projection: 'interaction' } })
   assert.equal(friendGate.state.contact.host_gate.reason, 'enough-today')
   assert.equal((await realMind.call('read', { projection: 'interaction' })).state.contact.host_gate, undefined)
-  console.log('✓ real resident host scopes daily-limit receipts to their recipient without blocking the owner')
+  passed++; console.log('✓ real resident host scopes daily-limit receipts to their recipient without blocking the owner')
   await beat.start()
   for (let i = 0; i < 1000 && !reviewArgs && beat.beats.review?.state !== 'failed'; i++) await new Promise((r) => setTimeout(r, 10))
   assert.notEqual(beat.beats.review?.state, 'failed', beat.beats.review?.reason)
@@ -66,17 +68,17 @@ assert.deepEqual(Object.keys(reviewArgs.unified_targets).sort(), [OWNER, FRIEND,
 assert.equal(reviewArgs.unified_targets[FRIEND].route.conversation_key, 'friend')
 assert.equal(reviewArgs.recipient_person_id, undefined)
 writeFileSync(join(scratch, 'targets.json'), JSON.stringify(reviewArgs.unified_targets))
-console.log('✓ main heartbeat expands bound routes through real Mind/Python host into unified review')
+passed++; console.log('✓ main heartbeat expands bound routes through real Mind/Python host into unified review')
 assert.deepEqual(ownReview, { recipient_person_id: FRIEND, conversation_key: 'friend', unified_targets: reviewArgs.unified_targets })
 writeFileSync(join(scratch, 'friend-review.json'), JSON.stringify(ownReview))
-console.log('✓ other-person review retains its origin and expands the same bound agendas through real Mind/Python host')
+passed++; console.log('✓ other-person review retains its origin and expands the same bound agendas through real Mind/Python host')
 const health = await selfCheck({ mind: { call: async () => ({}), run: async () => ({ digests: { failed: 10 }, digest_failures: { missing_evidence: 7, retryable: 2, exhausted: 1 } }) } })
 assert.equal(health.length, 3)
 assert.match(health.find((p) => p.key === 'digests-evidence').title, /^7 /)
 assert.match(health.find((p) => p.key === 'digests-evidence').todo, /不能补回依据/)
 assert.match(health.find((p) => p.key === 'digests').title, /^2 /)
 assert.match(health.find((p) => p.key === 'digests-exhausted').title, /^1 /)
-console.log('✓ digest health separates missing evidence, temporary errors and exhausted retries')
+passed++; console.log('✓ digest health separates missing evidence, temporary errors and exhausted retries')
 const finished_at = new Date().toISOString()
 const attempts = Array.from({ length: 50 }, () => ({ outcome: 'failed', finished_at, waiting_reason: 'deepseek-foreground-priority' }))
 const dailyHost = { config: { dataDir: scratch }, mind: { run: async () => ({ attempts }) } }
@@ -89,7 +91,7 @@ assert.equal(summary.reviews.failed, 1)
 assert(summary.found.some((p) => p.key === 'reviews'))
 attempts.push({ outcome: 'committed', finished_at })
 assert(!(await daily(dailyHost)).found.some((p) => p.key === 'reviews'))
-console.log('✓ foreground yields count as waiting without hiding real failures')
+passed++; console.log('✓ foreground yields count as waiting without hiding real failures')
 const pytest = join(scratch, 'test_core_boundaries.py')
 writeFileSync(pytest, `import json
 from pathlib import Path
@@ -218,4 +220,5 @@ const result = spawnSync(join(repo, 'core/.venv/bin/python'), ['-m', 'pytest', '
 process.stdout.write(result.stdout ?? '')
 process.stderr.write(result.stderr ?? '')
 assert.equal(result.status, 0, 'Core synthetic regression tests pass')
-console.log('✓ real Core host commits friend-origin owner wishes and plan changes, rejects unbound targets and retains scope')
+passed++; console.log('✓ real Core host commits friend-origin owner wishes and plan changes, rejects unbound targets and retains scope')
+await finishSuite(import.meta.filename, passed)

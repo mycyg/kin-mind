@@ -11,6 +11,7 @@ as sources or records and never feed back into new factual claims.
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 import time
@@ -39,6 +40,8 @@ MULTI_PERSON_TOTAL_BUDGET = 2400
 MULTI_PERSON_FULL_LIMIT = 3
 RECENT_TTL_DAYS = 14
 REFRESH_COOLDOWN_SECONDS = 6 * 3600
+CATCHUP_COOLDOWN_SECONDS = 30
+FORCE_MAX_BATCHES = 8
 FEATURE_FLAG = "person_impressions"
 
 TOOL = "submit_person_impression"
@@ -99,8 +102,11 @@ IMPRESSION_SYSTEM = (
     "已经过时、结束或被更正的旧条目放进 retire_ids，不要越攒越长；\n"
     "3. 详细往事和具体原话不用硬塞进印象卡，在 recall_hint 里留一两个短关键词线索（给 kin_recall 以后顺藤摸瓜）就够了；\n"
     "4. 只写输入里有依据的内容：每条 upsert 的 evidence_ids 都要取自本次输入里的真实 src_* 或 mem_* 编号，不要自己编造；\n"
-    "5. 标了 owner_edited=true 的条目是对方亲手改过或记住的，除非本次新增资料里出现了更新且明确的本人直接陈述与之矛盾并附上该新证据编号，"
-    "否则不要覆盖也不要 retire；\n"
+    "5. owner_edited=true 是小光手动记下的。新材料与它冲突时，用原 id 提交修改并引用对应证据。"
+    "有小光后来明确说过的话就据此更新，推测要标为 inferred，间接证据或推测会留给小光确认。"
+    "离世、搬家、换工作等状态变化优先引用原事实 id 更新。只有整条已经不适用时才放进 retire_ids，"
+    "并在 retire_evidence 中按该条 id 列出直接支持淘汰的证据编号数组。"
+    "群聊和家人提及的共同事物只补充相关事实，按 speaker 区分说话人，不把别人的个人经历或偏好写给当前对象。\n"
     "6. 如果这次的新资料里没有值得新增、更新或淘汰的内容，把 no_change 设为 true 并留空 upserts 和 retire_ids。\n"
     "整理完成后直接调用 " + TOOL + " 提交。"
 )
@@ -121,6 +127,7 @@ class ImpressionUpsert(Model):
 class PersonImpressionUpdate(Model):
     upserts: list[ImpressionUpsert] = Field(default_factory=list, max_length=MAX_UPSERTS)
     retire_ids: list[str] = Field(default_factory=list, max_length=MAX_RETIRES)
+    retire_evidence: dict[str, list[str]] = Field(default_factory=dict, max_length=MAX_RETIRES)
     no_change: bool = False
 
 
@@ -254,6 +261,7 @@ def _item_from_row(row) -> dict:
         "topic_key": data.get("topic_key") or None,
         "evidence_ids": [e for e in (data.get("evidence_ids") or []) if isinstance(e, str) and e],
         "pinned": bool(data.get("pinned")) or row["basis"] == "owner_edited",
+        "pending_suggestion": data.get("pending_suggestion") if isinstance(data.get("pending_suggestion"), dict) else None,
         "basis": row["basis"],
         "status": row["status"],
         "revision": int(row["revision"]),
@@ -274,6 +282,7 @@ def _public_item(item: dict) -> dict:
         "status": item["status"],
         "revision": item["revision"],
         "updated_at": item["updated_at"],
+        **({"pending_suggestion": item["pending_suggestion"]} if item.get("pending_suggestion") else {}),
     }
 
 
@@ -486,23 +495,122 @@ def _aliases_for_person(conn, scope: str, person_id: str, person_name: str) -> l
     return names
 
 
+_FACT_STOPWORDS = frozenset("""
+一起 生活 家里 现在 喜欢 平时 经常 比较 一个 没有 已经 目前 最近 基本 主要 非常 特别 一直 还是 但是 因为 所以
+如果 可以 需要 应该 我们 你们 他们 她们 自己 对方 别人 朋友 家人 同事 同学 伴侣 关系 工作 公司 上班 下班
+周末 每天 白天 晚上 早上 中午 下午 上午 今天 昨天 明天 今年 去年 明年 时候 时间 地方 城市 这里 那里 附近
+旁边 里面 外面 习惯 偏好 爱好 兴趣 状态 情况 问题 事情 东西 内容 信息 记得 知道 觉得 希望 准备 打算 开始
+结束 完成 继续 保持 注意 联系 聊天 说话 见面 出门 回家 吃饭 喝水 睡觉 休息 散步 运动 学习 读书 看书
+养了 两只 一只 三只 几只 小猫 小狗 猫咪 狗狗 宠物 孩子 女儿 儿子 父母 爸妈 爸爸 妈妈 哥哥 姐姐 弟弟 妹妹
+老公 老婆 丈夫 妻子 先生 太太 住在 居住 老家 小区 房子 租房 买房 搬家 医院 学校 幼儿园 小学 中学 大学
+项目 产品 部门 团队 负责 参与 开发 设计 身体 健康 过敏 饮食 口味 清淡 咖啡 奶茶 茶叶 早餐 午餐 晚餐 夜宵
+水果 蔬菜 天气 旅游 旅行 出差 放假 生日 纪念日 节日 手机 电脑 游戏 电影 音乐 照片 微信 飞书 共同 彼此 互相
+在一起 同住 合住 同居 名叫 叫做 叫作 昵称 名字 起名 外号 还有 以及 一些 这个 那个 它们 两个 一家 一般 常常
+计划 猫叫 狗叫 一名 一位 公园 一点 正在 一种 喜爱 取名 叫做
+child children son daughter kids kid two three one works working project projects city place moved long new partner
+called named living near goes school enjoys often usually daily weekend weekends every
+the an and or of to in on at by for with from as is am are was were be been being have has had do does did
+it its he she his her him they them their we us our you your my me this that these those not but if so very
+also like likes love loves live lives together home work family friend friends name named called pet pets cat cats dog dogs
+""".split())
+_FACT_TOKEN = re.compile(r"[\u3400-\u9fff]{2,8}|[a-zA-Z][a-zA-Z0-9-]{1,31}(?: [A-Z][a-zA-Z0-9-]+){0,2}")
+_NAMING = re.compile(r"(?:名叫|叫做|叫作|昵称|名字是|取名为?|起名叫|外号叫|叫|住在|搬到|项目名为)[：:\s]*"
+                     r"([\u3400-\u9fff]{2,8}?)(?=[的了和与在是都也很，。；、\s]|$)")
+_LIST_PREFIX = re.compile(r"^(?:养了|有|叫|和|跟|与|一只|两只|三只|小猫|小狗|猫咪|狗狗|宠物)+")
+
+
+def _anchor_pattern(term):
+    if term.isascii():
+        return r"(?<![a-zA-Z0-9])" + re.escape(term) + r"(?![a-zA-Z0-9])"
+    return re.escape(term)
+
+
+def _extract_fact_anchors_from_text(text: str, *, exclude_terms: set[str] | None = None) -> list[str]:
+    """Collect names before segmentation so parts of a nickname don't become independent matches."""
+    import jieba
+
+    text = re.sub(r"[0-9〇零一二三四五六七八九十两]+[年月日号]", " ", text)
+    for alias in sorted(exclude_terms or (), key=len, reverse=True):
+        if alias:
+            text = re.sub(_anchor_pattern(alias), " ", text, flags=re.I)
+    anchors = {}
+
+    def add(term):
+        term = term.strip()
+        if _FACT_TOKEN.fullmatch(term) and term.casefold() not in _FACT_STOPWORDS:
+            anchors[term] = None
+
+    for group in re.findall(r"""[（(「『“《"]([^）)」』”》"]+)[）)」』”》"]""", text):
+        for term in re.split(r"[、，,/／和与及&]|\band\b", group):
+            add(term)
+    for name in _NAMING.findall(text):
+        add(name)
+    for clause in re.split(r"[，,。；;！!？?：:\s]+", text):
+        if "、" in clause:
+            for term in clause.split("、"):
+                add(_LIST_PREFIX.sub("", term.rsplit("叫", 1)[-1]).rstrip("的了和与在是都也很"))
+    for name in re.findall(r"(?:\b(?i:named|called|project)\s+|叫|名叫|项目)\s*([a-zA-Z][a-zA-Z0-9-]+(?: [A-Z][a-zA-Z0-9-]+){0,2})", text):
+        add(name)
+    for name in re.findall(r"\b(?:in|at)\s+([A-Z][a-zA-Z0-9-]+(?: [A-Z][a-zA-Z0-9-]+){0,2})", text):
+        add(name)
+    for term in sorted(anchors, key=len, reverse=True):
+        text = re.sub(_anchor_pattern(term), " ", text)
+    for term in re.findall(r"[A-Za-z][A-Za-z0-9-]+", text):
+        if term[0].isupper() or term == text.strip():
+            add(term)
+    for term in jieba.lcut(re.sub(r"[a-zA-Z0-9-]+", " ", text)):
+        add(term)
+    return list(anchors)
+
+
+def _active_fact_anchors(conn, scope: str, *, person_id: str | None = None) -> dict[str, list[str]]:
+    if not installed(conn):
+        return {}
+    owner_names = set(_aliases_for_person(conn, scope, person_a, _default_name(person_a, conn=conn, scope=scope)))
+    query = (
+        "SELECT person_id,text FROM mind_person_impression_items WHERE scope=? AND person_id<>? AND status='active'"
+        " AND (basis='owner_edited' OR bucket='fact')"
+    )
+    if person_id:
+        query += " AND person_id=?"
+    anchors = {}
+    for pid, text in conn.execute(query, (scope, person_a, person_id) if person_id else (scope, person_a)):
+        terms = _extract_fact_anchors_from_text(text, exclude_terms=owner_names)
+        anchors.setdefault(pid, {}).update(dict.fromkeys(terms))
+    return {pid: list(terms) for pid, terms in anchors.items() if terms}
+
+
+def _fact_anchors_for_person(conn, scope, person_id):
+    return _active_fact_anchors(conn, scope, person_id=person_id).get(person_id, [])
+
+
+def _matches_anchor(text, anchors):
+    if not anchors:
+        return False
+    return any(re.search(_anchor_pattern(term), text, re.I) for term in anchors)
+
+
 def mark_mentioned_dirty(
     conn,
     scope: str,
     text: str,
     *,
     exclude_person_id: str | None = None,
+    speaker_person_id: str | None = None,
+    recipient_person_id: str | None = None,
+    conversation_kind: str | None = None,
     now: float | None = None,
 ) -> list[str]:
-    """Mark any OTHER known person dirty when their name or nickname (>=2 chars) appears in `text`."""
+    """Names match for any speaker. Shared facts also link attributed family messages."""
     if not text:
         return []
     aliases_map = _load_people_aliases(conn, scope)
+    facts = _active_fact_anchors(conn, scope) if is_person(speaker_person_id) else {}
     marked: list[str] = []
-    for pid, aliases in aliases_map.items():
+    for pid in dict.fromkeys([*aliases_map, *facts]):
         if pid == exclude_person_id or not is_person(pid):
             continue
-        if any(alias in text for alias in aliases):
+        if any(alias in text for alias in aliases_map.get(pid, ())) or _matches_anchor(text, facts.get(pid)):
             mark_dirty(conn, scope, pid, immediate=False, now=now)
             marked.append(pid)
     return marked
@@ -602,6 +710,25 @@ def _load_source_meta_map(conn, scope: str, source_ids: list[str]) -> dict[str, 
     return out
 
 
+def _source_speaker(info):
+    return (info.get("annotation") or {}).get("speaker_person_id") or (info.get("metadata") or {}).get("speaker_person_id")
+
+
+def _group_context(info):
+    return info.get("conversation_kind") == "group" or is_group(info.get("recipient_person_id"))
+
+
+def _explicit_owner_source(info):
+    meta = info.get("metadata") or {}
+    ann = info.get("annotation") or {}
+    return (info.get("authority") == "explicit" and meta.get("role") in (None, "user")
+            and meta.get("host_event") in (None, "message")
+            and (_source_speaker(info) == person_a or info.get("namespace") == "kin-owner-input")
+            and all(d.get("speaker_person_id") in (None, "", person_a)
+                    and d.get("recipient_person_id") in (None, "", person_a)
+                    and not _group_context(d) for d in (ann, meta)))
+
+
 def _matches_person_turn(
     event: dict,
     src_info: dict | None,
@@ -609,6 +736,7 @@ def _matches_person_turn(
     person_name: str,
     *,
     aliases: list[str] | None = None,
+    fact_anchors: list[str] | None = None,
 ) -> bool:
     ann = (src_info or {}).get("annotation") or {}
     meta = (src_info or {}).get("metadata") or {}
@@ -633,6 +761,56 @@ def _matches_person_turn(
     match_names = aliases if aliases is not None else ([person_name] if person_name and len(person_name) >= 2 else [])
     if any(len(name) >= 2 and name in text for name in match_names):
         return True
+    return (event.get("kind") == "owner-message" and is_person(speaker)
+            and _matches_anchor(text, fact_anchors))
+
+
+_NON_PERSONAL_ORIGINS = frozenset({"external_material"})
+_NON_PERSONAL_NAMESPACES = frozenset({
+    "kin-web-observation",
+    "kin-archive-memory",
+    "mind-internal-event",
+    "owner-approved-configuration",
+})
+_RAW_OBSERVATION_NAMESPACES = frozenset({
+    "kin-web-observation",
+    "kin-wechat-observation",
+    "kin-computer-observation",
+    "kin-exploration",
+})
+_NON_PERSONAL_HOST_EVENTS = frozenset({
+    "web-observation",
+    "wechat-observation",
+    "computer-observation",
+    "exploration-result",
+    "artifact-created",
+    "artifact-observed",
+    "delivery",
+    "task-result",
+    "archive-memory",
+})
+_MAX_SKIPPED_RECORD_PAGES = 25
+
+
+def _is_non_personal_record(kind: str, attrs: dict, src_infos: list[dict]) -> bool:
+    if attrs.get("self_knowledge") or attrs.get("origin_kind") in NON_EXPERIENCE:
+        return True
+    if attrs.get("origin_kind") in _NON_PERSONAL_ORIGINS:
+        return True
+    if attrs.get("host_event") in _NON_PERSONAL_HOST_EVENTS:
+        return True
+    if attrs.get("internal") and attrs.get("host_event") != "diary":
+        return True
+    if src_infos:
+        if all(
+            (info.get("namespace") or "") in _NON_PERSONAL_NAMESPACES
+            or (info.get("metadata") or {}).get("origin_kind") in _NON_PERSONAL_ORIGINS
+            or (info.get("metadata") or {}).get("host_event") in _NON_PERSONAL_HOST_EVENTS
+            for info in src_infos
+        ):
+            return True
+        if kind == "observation" and all((info.get("namespace") or "") in _RAW_OBSERVATION_NAMESPACES for info in src_infos):
+            return True
     return False
 
 
@@ -643,6 +821,7 @@ def _matches_person_record(
     person_name: str,
     *,
     aliases: list[str] | None = None,
+    fact_anchors: list[str] | None = None,
 ) -> bool:
     attrs = record.get("attributes") if isinstance(record.get("attributes"), dict) else {}
     mentioned_people: set[str] = set()
@@ -671,11 +850,12 @@ def _matches_person_record(
     if person_id == person_a and not mentioned_people:
         return True
     match_names = aliases if aliases is not None else ([person_name] if person_name and len(person_name) >= 2 else [])
-    if match_names:
-        blob = f"{record.get('title') or ''} {record.get('content') or ''}"
-        if any(len(name) >= 2 and name in blob for name in match_names):
-            return True
-    return False
+    blob = f"{record.get('title') or ''} {record.get('content') or ''}"
+    if any(len(name) >= 2 and name in blob for name in match_names):
+        return True
+    return (_matches_anchor(blob, fact_anchors) and attrs.get("role") != "assistant"
+            and (is_person(attrs.get("speaker_person_id")) or any(is_person(_source_speaker(i)) for i in src_infos)))
+
 
 
 def _collect_material(
@@ -698,6 +878,7 @@ def _collect_material(
     scope = mind.scope.key()
     prefixes = envelope_prefixes(mind.engine, conn)
     aliases = _aliases_for_person(conn, scope, person_id, person_name)
+    fact_anchors = _fact_anchors_for_person(conn, scope, person_id) if person_id != person_a else None
     display_name = person_name
     fallback_slug = person_id.split(":", 1)[-1]
     if display_name == fallback_slug:
@@ -706,6 +887,13 @@ def _collect_material(
             display_name = configured[0]
     allowed_ids: set[str] = set()
     explicit_user_times: dict[str, str] = {}
+    shared_only: dict[str, list[str]] = {}
+
+    def shared_evidence(ids, text):
+        terms = [t for t in fact_anchors or () if _matches_anchor(text, [t])]
+        for eid in ids:
+            shared_only[eid] = terms
+
     max_seen_at = last_source_at
     max_seen_seq = int(last_event_seq or 0)
     resume = resume or {}
@@ -716,6 +904,10 @@ def _collect_material(
     turn_positions = []
     graph_positions = []
     more_turns = False
+
+    def note_explicit(eid, ts):
+        if ts and (eid not in explicit_user_times or _epoch(ts) > _epoch(explicit_user_times[eid])):
+            explicit_user_times[eid] = ts
 
     def bump_seen(ts: str | None):
         nonlocal max_seen_at
@@ -765,18 +957,22 @@ def _collect_material(
             src_info = src_map.get(sid)
             if src_info is None:
                 continue
-            if not _matches_person_turn(ev, src_info, person_id, display_name, aliases=aliases):
+            if not _matches_person_turn(ev, src_info, person_id, display_name, aliases=aliases, fact_anchors=fact_anchors):
                 continue
             text = " ".join(str(ev.get("text") or "").split()).strip()
             if not text:
                 continue
             role = "user" if ev.get("kind") == "owner-message" else "assistant"
-            speaker = ev.get("speaker_person_id") or (person_a if role == "user" else "agent:kin")
+            speaker = ev.get("speaker_person_id") or _source_speaker(src_info) or ev.get("actor") or (
+                person_a if role == "user" else "agent:kin"
+            )
             ts = utc_time(ev.get("at") or occurred_at) or occurred_at
             turn_positions.append(seq)
             allowed_ids.add(sid)
-            if role == "user" and src_info.get("authority") == "explicit":
-                explicit_user_times[sid] = ts
+            if role == "user" and speaker in (None, "", person_a) and _explicit_owner_source(src_info):
+                note_explicit(sid, ts)
+            if fact_anchors and not _matches_person_turn(ev, src_info, person_id, display_name, aliases=aliases):
+                shared_evidence([sid], text)
             turns_out.append({
                 "source_id": sid,
                 "role": role,
@@ -791,104 +987,117 @@ def _collect_material(
     # 2. Structured memory records from `records`
     records_out: list[dict] = []
     corrections_out: list[dict] = []
-    if is_bootstrap:
-        stable_rows = conn.execute(
-            "SELECT id, kind, updated_at, valid_from, revision, importance, data FROM records"
-            " WHERE scope=? AND deleted=0 AND status='active'"
-            " AND kind IN ('preference','fact','commitment','relationship','self_narrative')"
-            " ORDER BY importance DESC, updated_at DESC LIMIT 80",
-            (scope,),
-        ).fetchall()
-        recent_rows = conn.execute(
-            "SELECT id, kind, updated_at, valid_from, revision, importance, data FROM records"
-            " WHERE scope=? AND deleted=0 AND status='active'"
-            " AND kind IN ('episode','observation','knowledge')"
-            " ORDER BY updated_at DESC LIMIT 50",
-            (scope,),
-        ).fetchall()
-        rec_rows = [*stable_rows, *recent_rows]
-    else:
-        rec_rows = conn.execute(
-            "SELECT id, kind, updated_at, valid_from, revision, importance, data FROM records"
-            " WHERE scope=? AND deleted=0 AND status='active'"
-            " AND kind IN ('fact','preference','commitment','observation','relationship','episode','self_narrative','knowledge')"
-            " AND (updated_at,id)>=(?,?) ORDER BY updated_at,id LIMIT 81",
-            (scope, *resume.get("records", (last_source_at or "", None))),
-        ).fetchall()
-        if len(rec_rows) > 80:
-            tail = rec_rows.pop()
-            remaining["records"] = (tail["updated_at"], tail["id"])
-
-    # Load evidence source_ids for candidate records in batch
-    rec_ids = [r["id"] for r in rec_rows]
-    rec_to_sids: dict[str, list[str]] = {}
-    all_rec_sids: list[str] = []
-    for start in range(0, len(rec_ids), 400):
-        page = rec_ids[start:start + 400]
-        marks = ",".join("?" * len(page))
-        for erow in conn.execute(
-            f"SELECT record_id, source_id FROM evidence WHERE record_id IN ({marks})",
-            page,
-        ).fetchall():
-            rec_to_sids.setdefault(erow["record_id"], []).append(erow["source_id"])
-            all_rec_sids.append(erow["source_id"])
-    rec_src_map = _load_source_meta_map(conn, scope, all_rec_sids)
-
     seen_rec_ids: set[str] = set()
-    for row in rec_rows:
-        rid = row["id"]
-        if rid in seen_rec_ids:
-            continue
-        seen_rec_ids.add(rid)
-        try:
-            rec = json.loads(row["data"])
-        except ValueError:
-            continue
-        attrs = rec.get("attributes") if isinstance(rec.get("attributes"), dict) else {}
-        if attrs.get("self_knowledge") or attrs.get("origin_kind") in NON_EXPERIENCE:
-            continue
-        content = str(rec.get("content") or "").strip()
-        if not content or host_envelope(content):
-            continue
-        linked_sids = [sid for sid in rec_to_sids.get(rid, []) if sid in rec_src_map]
-        # Skip records whose backing sources are all deleted or never_evidence.
-        if rec_to_sids.get(rid) and not linked_sids:
-            continue
-        src_infos = [rec_src_map[sid] for sid in linked_sids]
-        if not _matches_person_record(rec, src_infos, person_id, display_name, aliases=aliases):
-            continue
-        allowed_ids.add(rid)
-        for sid in linked_sids:
-            allowed_ids.add(sid)
-        is_correction = "\n更正：" in content
-        is_explicit_rec = (
-            rec.get("confirmation") == "explicit"
-            and not rec.get("generated")
-            and (attrs.get("role") == "user" or is_correction)
-        )
-        rec_ts = row["updated_at"] if is_correction else (utc_time(row["valid_from"]) or row["valid_from"])
-        if is_explicit_rec or is_correction:
-            if rid not in explicit_user_times or rec_ts > explicit_user_times[rid]:
-                explicit_user_times[rid] = rec_ts
-            for sid in linked_sids:
-                if rec_src_map[sid].get("authority") == "explicit" or is_correction:
-                    src_ts = row["updated_at"] if is_correction else (utc_time(rec_src_map[sid].get("occurred_at")) or rec_ts)
-                    if sid not in explicit_user_times or src_ts > explicit_user_times[sid]:
-                        explicit_user_times[sid] = src_ts
+    last_scanned_rec_at: str | None = None
+    rec_cursor = resume.get("records", (last_source_at or "", None))
+    max_record_pages = 1 if is_bootstrap else _MAX_SKIPPED_RECORD_PAGES
 
-        entry = {
-            "record_id": rid,
-            "kind": row["kind"],
-            "title": str(rec.get("title") or "")[:120],
-            "content": content[:380],
-            "at": row["valid_from"] or row["updated_at"],
-            "updated_at": row["updated_at"],
-            **({"source_ids": linked_sids[:4]} if linked_sids else {}),
-        }
-        if "\n更正：" in content or int(row["revision"] or 1) > 1:
-            corrections_out.append(entry)
+    for _page in range(max_record_pages):
+        if is_bootstrap:
+            stable_rows = conn.execute(
+                "SELECT id, kind, updated_at, valid_from, revision, importance, data FROM records"
+                " WHERE scope=? AND deleted=0 AND status='active'"
+                " AND kind IN ('preference','fact','commitment','relationship','self_narrative')"
+                " ORDER BY importance DESC, updated_at DESC LIMIT 80",
+                (scope,),
+            ).fetchall()
+            recent_rows = conn.execute(
+                "SELECT id, kind, updated_at, valid_from, revision, importance, data FROM records"
+                " WHERE scope=? AND deleted=0 AND status='active'"
+                " AND kind IN ('episode','observation','knowledge')"
+                " ORDER BY updated_at DESC LIMIT 50",
+                (scope,),
+            ).fetchall()
+            rec_rows = [*stable_rows, *recent_rows]
         else:
-            records_out.append(entry)
+            rec_rows = conn.execute(
+                "SELECT id, kind, updated_at, valid_from, revision, importance, data FROM records"
+                " WHERE scope=? AND deleted=0 AND status='active'"
+                " AND kind IN ('fact','preference','commitment','observation','relationship','episode','self_narrative','knowledge')"
+                " AND (updated_at,id)>=(?,?) ORDER BY updated_at,id LIMIT 81",
+                (scope, *rec_cursor),
+            ).fetchall()
+            if len(rec_rows) > 80:
+                tail = rec_rows.pop()
+                remaining["records"] = (tail["updated_at"], tail["id"])
+            else:
+                remaining.pop("records", None)
+        if rec_rows:
+            last_scanned_rec_at = rec_rows[-1]["updated_at"]
+
+        # Load evidence source_ids for candidate records in batch
+        rec_ids = [r["id"] for r in rec_rows]
+        rec_to_sids: dict[str, list[str]] = {}
+        all_rec_sids: list[str] = []
+        for start in range(0, len(rec_ids), 400):
+            page = rec_ids[start:start + 400]
+            marks = ",".join("?" * len(page))
+            for erow in conn.execute(
+                f"SELECT record_id, source_id FROM evidence WHERE record_id IN ({marks})",
+                page,
+            ).fetchall():
+                rec_to_sids.setdefault(erow["record_id"], []).append(erow["source_id"])
+                all_rec_sids.append(erow["source_id"])
+        rec_src_map = _load_source_meta_map(conn, scope, all_rec_sids)
+
+        for row in rec_rows:
+            rid = row["id"]
+            if rid in seen_rec_ids:
+                continue
+            seen_rec_ids.add(rid)
+            try:
+                rec = json.loads(row["data"])
+            except ValueError:
+                continue
+            attrs = rec.get("attributes") if isinstance(rec.get("attributes"), dict) else {}
+            content = str(rec.get("content") or "").strip()
+            if not content or host_envelope(content):
+                continue
+            linked_sids = [sid for sid in rec_to_sids.get(rid, []) if sid in rec_src_map]
+            # Skip records whose backing sources are all deleted or never_evidence.
+            if rec_to_sids.get(rid) and not linked_sids:
+                continue
+            src_infos = [rec_src_map[sid] for sid in linked_sids]
+            if _is_non_personal_record(row["kind"], attrs, src_infos):
+                continue
+            if not _matches_person_record(rec, src_infos, person_id, display_name, aliases=aliases, fact_anchors=fact_anchors):
+                continue
+            allowed_ids.add(rid)
+            allowed_ids.update(linked_sids)
+            # A later extraction or valid_from must not turn old words into a new statement.
+            owner_record = (attrs.get("speaker_person_id") in (None, "", person_a)
+                            and attrs.get("role") != "assistant" and not _group_context(attrs))
+            for info in src_infos:
+                if _explicit_owner_source(info):
+                    note_explicit(info["id"], info["occurred_at"])
+                    if owner_record:
+                        note_explicit(rid, info["occurred_at"])
+            if (owner_record and not src_infos and rec.get("confirmation") == "explicit"
+                    and not rec.get("generated") and attrs.get("role") == "user"):
+                note_explicit(rid, row["valid_from"])
+            if "\n更正：" in content and row["revision"] > 1 and owner_record and any(map(_explicit_owner_source, src_infos)):
+                note_explicit(rid, row["updated_at"])
+
+            if fact_anchors and not _matches_person_record(rec, src_infos, person_id, display_name, aliases=aliases):
+                shared_evidence([rid, *linked_sids], f"{rec.get('title')} {content}")
+            entry = {
+                "speaker": attrs.get("speaker_person_id") or list(dict.fromkeys(filter(None, map(_source_speaker, src_infos)))),
+                "record_id": rid,
+                "kind": row["kind"],
+                "title": str(rec.get("title") or "")[:120],
+                "content": content[:380],
+                "at": row["valid_from"] or row["updated_at"],
+                "updated_at": row["updated_at"],
+                **({"source_ids": linked_sids[:4]} if linked_sids else {}),
+            }
+            if "\n更正：" in content or int(row["revision"] or 1) > 1:
+                corrections_out.append(entry)
+            else:
+                records_out.append(entry)
+
+        if records_out or corrections_out or "records" not in remaining:
+            break
+        rec_cursor = remaining["records"]
 
     # 3. Recently corrected graph nodes (exposing their real source_ids / record_ids)
     if last_source_at and conn.execute(
@@ -918,11 +1127,23 @@ def _collect_material(
             live_sids = [s for s in sids if s in g_src_map]
             if not live_sids:
                 continue
+            infos = [g_src_map[s] for s in live_sids]
+            if not _matches_person_record(
+                {**gdata, "content": gdata.get("text")}, infos,
+                person_id, display_name, aliases=aliases, fact_anchors=fact_anchors,
+            ):
+                continue
+            if fact_anchors and not _matches_person_record(
+                {**gdata, "content": gdata.get("text")}, infos, person_id, display_name, aliases=aliases,
+            ):
+                shared_evidence(live_sids, f"{gdata.get('title')} {gdata.get('text')}")
             for s in live_sids:
                 allowed_ids.add(s)
-                explicit_user_times[s] = updated_at
+                if _explicit_owner_source(g_src_map[s]):
+                    note_explicit(s, g_src_map[s]["occurred_at"])
             corrections_out.append({
                 "kind": "graph_correction",
+                "speaker": list(dict.fromkeys(filter(None, map(_source_speaker, infos)))),
                 "title": str(gdata.get("title") or "")[:120],
                 "content": str(gdata.get("text") or "")[:380],
                 "updated_at": updated_at,
@@ -1017,9 +1238,9 @@ def _collect_material(
     if seed_tail:
         seed_tail["scanned_at"] = max((row["updated_at"] for row in rec_rows), default=last_source_at)
         remaining["seed"] = seed_tail
-    if not is_bootstrap and "records" not in remaining and rec_rows:
+    if not is_bootstrap and "records" not in remaining and last_scanned_rec_at:
         # An exhausted page includes rows safely filtered out for other people.
-        bump_seen(rec_rows[-1]["updated_at"])
+        bump_seen(last_scanned_rec_at)
 
     # Recompute exact allowed_ids from what is actually shown in the trimmed payload + live existing evidence.
     shown_ids: set[str] = set()
@@ -1040,6 +1261,7 @@ def _collect_material(
     return {
         "payload": payload,
         "allowed_ids": allowed_ids,
+        "shared_only": shared_only,
         "explicit_user_times": {k: v for k, v in explicit_user_times.items() if k in allowed_ids},
         "evaluated_ids": sorted(shown_ids),
         "max_seen_at": max_seen_at,
@@ -1053,6 +1275,7 @@ def _collect_material(
 # --- background incremental synthesis -------------------------------------------------------------
 
 def _advance(data, material):
+    data.pop("rejected_retries", None)
     data["last_event_seq"] = material["max_seen_seq"]
     if material["resume"]:
         data["resume"] = material["resume"]
@@ -1081,6 +1304,7 @@ def _apply_update(
     allowed_ids: set[str],
     explicit_user_times: dict[str, str],
     existing_by_id: dict[str, dict],
+    shared_only: dict[str, list[str]],
 ) -> dict:
     """Validate and apply model-proposed upserts and retirements inside the caller's write txn."""
     from .erasure import held, tombstoned
@@ -1090,11 +1314,38 @@ def _apply_update(
     retired_count = 0
     accepted_evidence: set[str] = set()
     upserted_ids: set[str] = set()
+    suggested_ids: set[str] = set()
+    suggestions_added = 0
+    updated_owner_edited = []
+    retired_owner_edited = []
     changed = False
+
+    def suggest(target, suggestion):
+        nonlocal changed, suggestions_added
+        suggested_ids.add(target["id"])
+        previous = target.get("pending_suggestion")
+        if previous and {**previous, "created_at": now_iso} == suggestion:
+            return
+        conn.execute(
+            "UPDATE mind_person_impression_items SET data=json_set(data,'$.pending_suggestion',json(?))"
+            " WHERE scope=? AND id=?",
+            (dumps(suggestion), scope, target["id"]),
+        )
+        suggestions_added += 1
+        target["pending_suggestion"] = suggestion
+        changed = True
+        reason = "owner-edited-suggested" if suggestion["action"] == "update" else suggestion["reason"]
+        rejected_upserts.append({"bucket": suggestion["suggested_bucket"], "reason": reason, "item_id": target["id"]})
 
     # Pre-check live status of every cited ID in this update.
     cited_all = [eid for u in update.upserts for eid in u.evidence_ids]
+    cited_all.extend(eid for rid in update.retire_ids for eid in update.retire_evidence.get(rid, []))
     live_ids = (held(conn, cited_all) - tombstoned(conn, cited_all)) if cited_all else set()
+
+    def newer_owner_evidence(eid, target):
+        # Evidence routed solely by a shared topic cannot displace another fact on the same card.
+        return (eid in explicit_user_times and _epoch(explicit_user_times[eid]) > _epoch(target["updated_at"])
+                and (eid not in shared_only or _matches_anchor(target["text"], shared_only[eid])))
 
     by_topic = {
         item["topic_key"]: item
@@ -1103,10 +1354,13 @@ def _apply_update(
     }
 
     if not update.no_change:
-        for upsert in update.upserts:
+        for index, upsert in enumerate(update.upserts):
+            item = {"bucket": upsert.bucket, "index": index}
+            if upsert.id:
+                item["item_id"] = upsert.id
             text = " ".join(upsert.text.split()).strip()
             if not text or len(text) > MAX_ITEM_TEXT:
-                rejected_upserts.append({"bucket": upsert.bucket, "reason": "invalid-text"})
+                rejected_upserts.append({**item, "reason": "invalid-text"})
                 continue
 
             # Strict evidence verification: every cited ID must be real, live, and shown in input.
@@ -1115,25 +1369,29 @@ def _apply_update(
                 not eid.startswith(("src_", "mem_")) or eid not in allowed_ids or eid not in live_ids
                 for eid in eids
             ):
-                rejected_upserts.append({"bucket": upsert.bucket, "reason": "invalid-evidence"})
+                rejected_upserts.append({**item, "reason": "invalid-evidence"})
+                continue
+
+            if all(eid in shared_only for eid in eids) and not any(_matches_anchor(text, shared_only[e]) for e in eids):
+                rejected_upserts.append({**item, "reason": "unrelated-shared-fact"})
                 continue
 
             # Bucket-specific date validation
             as_of = _safe_iso_date(upsert.as_of) if upsert.as_of else None
             if upsert.as_of and as_of is None:
-                rejected_upserts.append({"bucket": upsert.bucket, "reason": "invalid-as-of"})
+                rejected_upserts.append({**item, "reason": "invalid-as-of"})
                 continue
             expires_at = _safe_iso_date(upsert.expires_at) if upsert.expires_at else None
             if upsert.expires_at and expires_at is None:
-                rejected_upserts.append({"bucket": upsert.bucket, "reason": "invalid-expires-at"})
+                rejected_upserts.append({**item, "reason": "invalid-expires-at"})
                 continue
 
             if upsert.bucket == "dated_cue":
                 if not as_of:
-                    rejected_upserts.append({"bucket": upsert.bucket, "reason": "dated-cue-missing-date"})
+                    rejected_upserts.append({**item, "reason": "dated-cue-missing-date"})
                     continue
                 if _RELATIVE_TIME_RE.search(text):
-                    rejected_upserts.append({"bucket": upsert.bucket, "reason": "dated-cue-relative-time"})
+                    rejected_upserts.append({**item, "reason": "dated-cue-relative-time"})
                     continue
                 expires_at = None
             elif upsert.bucket == "recent":
@@ -1141,7 +1399,7 @@ def _apply_update(
                 if not expires_at:
                     expires_at = (date.fromisoformat(as_of) + timedelta(days=RECENT_TTL_DAYS)).isoformat()
                 if expires_at < today_str:
-                    rejected_upserts.append({"bucket": upsert.bucket, "reason": "recent-already-expired"})
+                    rejected_upserts.append({**item, "reason": "recent-already-expired"})
                     continue
             else:
                 expires_at = None
@@ -1156,15 +1414,24 @@ def _apply_update(
             elif topic_key and topic_key in by_topic:
                 target = by_topic[topic_key]
 
-            # Protect owner_edited items unless explicit newer user evidence exists
+            basis = upsert.basis
             if target is not None and target["basis"] == "owner_edited":
-                has_newer_explicit = any(
-                    eid in explicit_user_times and explicit_user_times[eid] > target["updated_at"]
-                    for eid in eids
-                )
-                if not has_newer_explicit:
-                    rejected_upserts.append({"bucket": upsert.bucket, "reason": "owner-edited-protected"})
+                has_newer_explicit = any(newer_owner_evidence(eid, target) for eid in eids)
+                if not has_newer_explicit or basis == "inferred":
+                    if text != target["text"] or upsert.bucket != target["bucket"]:
+                        suggest(target, {
+                            "suggested_text": text, "suggested_bucket": upsert.bucket, "action": "update",
+                            "reason": "inferred-conflict" if basis == "inferred" else "owner-edited-conflict",
+                            "evidence_ids": eids, "created_at": now_iso,
+                            **({"suggested_as_of": as_of} if as_of else {}),
+                            **({"suggested_expires_at": expires_at} if expires_at else {}),
+                            **({"suggested_recall_hint": recall_hint} if recall_hint else {}),
+                        })
                     continue
+                basis = "explicit"
+                updated_owner_edited.append({
+                    "id": target["id"], "previous_text": target["text"], "text": text, "evidence_ids": eids,
+                })
 
             item_id = target["id"] if target is not None else "imp_" + uuid4().hex[:16]
             new_rev = (target["revision"] + 1) if target is not None else 1
@@ -1182,14 +1449,14 @@ def _apply_update(
                 " revision=excluded.revision, updated_at=excluded.updated_at, data=excluded.data",
                 (
                     scope, item_id, person_id, upsert.bucket, text, as_of, expires_at,
-                    upsert.basis, "active", new_rev, now_iso, dumps(item_data),
+                    basis, "active", new_rev, now_iso, dumps(item_data),
                 ),
             )
             new_record = {
                 "id": item_id, "person_id": person_id, "bucket": upsert.bucket, "text": text,
                 "as_of": as_of, "expires_at": expires_at, "recall_hint": recall_hint,
                 "topic_key": topic_key, "evidence_ids": eids, "pinned": False,
-                "basis": upsert.basis, "status": "active", "revision": new_rev, "updated_at": now_iso,
+                "basis": basis, "status": "active", "revision": new_rev, "updated_at": now_iso,
             }
             existing_by_id[item_id] = new_record
             if topic_key:
@@ -1199,18 +1466,27 @@ def _apply_update(
             accepted_upserts += 1
             changed = True
 
-        # Retirements (never retire owner_edited items or items upserted in this same pass)
         for rid in dict.fromkeys(update.retire_ids):
-            if rid in upserted_ids:
+            if rid in upserted_ids or rid in suggested_ids:
                 continue
             target = existing_by_id.get(rid)
             if not target or target.get("status") != "active":
                 continue
             if target["basis"] == "owner_edited":
-                rejected_upserts.append({"bucket": target["bucket"], "reason": "owner-edited-protected"})
-                continue
+                cited = set(update.retire_evidence.get(rid, [])) & allowed_ids & live_ids
+                newer = sorted(eid for eid in cited if newer_owner_evidence(eid, target))
+                if not newer:
+                    suggest(target, {
+                        "suggested_text": "", "suggested_bucket": target["bucket"], "action": "retire",
+                        "reason": "owner-edited-retire-suggested",
+                        "evidence_ids": sorted(cited or allowed_ids - set(target.get("evidence_ids") or ()))[:6],
+                        "created_at": now_iso,
+                    })
+                    continue
+                retired_owner_edited.append({"id": rid, "previous_text": target["text"], "evidence_ids": newer[:6]})
             conn.execute(
-                "UPDATE mind_person_impression_items SET status='retired', revision=revision+1, updated_at=?"
+                "UPDATE mind_person_impression_items SET status='retired', revision=revision+1, updated_at=?,"
+                " data=json_remove(data,'$.pending_suggestion')"
                 " WHERE scope=? AND id=?",
                 (now_iso, scope, rid),
             )
@@ -1223,11 +1499,38 @@ def _apply_update(
         "accepted_upserts": accepted_upserts,
         "rejected_upserts": rejected_upserts,
         "retired": retired_count,
+        "suggestions_added": suggestions_added,
+        "updated_owner_edited": updated_owner_edited,
+        "retired_owner_edited": retired_owner_edited,
         "evidence_ids": sorted(accepted_evidence),
     }
 
 
-def _run_one_person(mind, provider, person_id: str, person_name: str, *, force: bool) -> dict:
+def _recover_runs(conn, scope, now):
+    for row in conn.execute(
+        "SELECT id,person_id,created_at,data FROM mind_person_impression_runs WHERE scope=? AND state='running'",
+        (scope,),
+    ).fetchall():
+        data = json.loads(row["data"])
+        pid = data.get("owner_pid")
+        if _epoch(row["created_at"]) + LEASE_SECONDS > now:
+            if not pid:
+                continue
+            try:
+                os.kill(pid, 0)
+                continue
+            except PermissionError:
+                continue
+            except ProcessLookupError:
+                pass
+        conn.execute("UPDATE mind_person_impression_runs SET state='failed', data=? WHERE scope=? AND id=?",
+                     (dumps({**data, "error": "interrupted"}), scope, row["id"]))
+        conn.execute("UPDATE mind_person_impressions SET dirty=1, next_at=0, attempts=0 WHERE scope=? AND person_id=?",
+                     (scope, row["person_id"]))
+
+
+def _run_one_person(mind, provider, person_id: str, person_name: str, *, force: bool, deadline: float,
+                    allow_reseed: bool = True) -> dict | None:
     from . import attempts, erasure
     from .appraisal import DeepSeek
     from .model_lanes import ModelAdmissionWait
@@ -1263,6 +1566,10 @@ def _run_one_person(mind, provider, person_id: str, person_name: str, *, force: 
                 "data": json.loads(meta_row["data"]) if meta_row["data"] else {},
             }
 
+        if conn.execute("SELECT 1 FROM mind_person_impression_runs WHERE scope=? AND person_id=? AND state='running'",
+                        (scope, person_id)).fetchone():
+            return None
+
         # Retire expired recent items right away inside the transaction.
         all_rows = conn.execute(
             "SELECT * FROM mind_person_impression_items WHERE scope=? AND person_id=? AND status='active'",
@@ -1273,8 +1580,8 @@ def _run_one_person(mind, provider, person_id: str, person_name: str, *, force: 
         live_items = [item for item in active_items if not _is_expired(item, today_str)]
         for exp in expired_items:
             conn.execute(
-                "UPDATE mind_person_impression_items SET status='retired', revision=revision+1, updated_at=?"
-                " WHERE scope=? AND id=?",
+                "UPDATE mind_person_impression_items SET status='retired', revision=revision+1, updated_at=?,"
+                " data=json_remove(data,'$.pending_suggestion') WHERE scope=? AND id=?",
                 (now_iso, scope, exp["id"]),
             )
         if expired_items:
@@ -1290,7 +1597,7 @@ def _run_one_person(mind, provider, person_id: str, person_name: str, *, force: 
         seed = resume.pop("seed", {})
         # Urgent corrections look for new evidence immediately. The historical
         # remainder still gets its regular refresh even if that look is empty.
-        seed_due = _epoch(meta["refreshed_at"]) + REFRESH_COOLDOWN_SECONDS
+        seed_due = _epoch(meta["refreshed_at"]) + CATCHUP_COOLDOWN_SECONDS
         if seed and (force or not meta["data"].get("urgent_dirty") or now_ts >= seed_due):
             last_seq = min(last_seq, seed.get("seq", last_seq))
             if "records" in seed:
@@ -1315,7 +1622,8 @@ def _run_one_person(mind, provider, person_id: str, person_name: str, *, force: 
             material["resume"]["seed"] = seed
             material["more"] = True
         # If forced manual refresh found no new incremental delta, re-seed from historical records.
-        if force and not is_bootstrap and not material["has_material"] and not material["more"]:
+        if force and allow_reseed and not is_bootstrap and not material["has_material"] and not material["more"]:
+            is_bootstrap = True
             material = _collect_material(
                 mind,
                 conn,
@@ -1328,31 +1636,38 @@ def _run_one_person(mind, provider, person_id: str, person_name: str, *, force: 
                 today_str=today_str,
             )
 
+        # An empty bootstrap cannot advance: the next run would sample the same rows.
+        advanced = not is_bootstrap and (
+            material["max_seen_seq"] > int(meta["data"].get("last_event_seq") or 0)
+            or (material["max_seen_at"] or "") > (meta["last_source_at"] or "")
+            or dumps(material["resume"]) != dumps(meta["data"].get("resume") or {})
+        )
+        batch = {
+            "person_id": person_id, "expired_retired": len(expired_items),
+            "has_more": material["more"], "remaining_dirty": material["more"],
+            "progress": bool(advanced or expired_items or material["has_material"]),
+            "accepted_upserts": 0, "retired": 0, "suggestions_added": 0, **{key: [] for key in CHANGE_LISTS},
+        }
         # Short-circuit with 0 LLM calls when nothing meaningful changed.
         if not material["has_material"]:
             meta_data = {k: v for k, v in meta["data"].items() if k not in ("urgent_dirty", "erased_dirty", "force_reason", "error")}
             _advance(meta_data, material)
-            next_at = seed_due if seed else 0
-            # A bootstrap without a model call will seed the same rows again.
-            stalled = is_bootstrap or (
-                material["max_seen_seq"] == int(meta["data"].get("last_event_seq") or 0)
-                and material["max_seen_at"] == meta["last_source_at"]
-                and dumps(material["resume"]) == dumps(meta["data"].get("resume") or {})
-            )
-            if material["more"] and stalled:
-                next_at = max(next_at, now_ts + BACKOFF_SECONDS)
+            cooldown = CATCHUP_COOLDOWN_SECONDS if material["more"] else REFRESH_COOLDOWN_SECONDS
+            next_at = seed_due if seed else now_ts + cooldown
             conn.execute(
                 "UPDATE mind_person_impressions SET dirty=?, last_source_at=COALESCE(?, last_source_at),"
                 " attempts=0, next_at=?, data=? WHERE scope=? AND person_id=?",
                 (material["more"], material["max_seen_at"], next_at, dumps(meta_data), scope, person_id),
             )
             return {
-                "person_id": person_id,
+                **batch,
                 "outcome": "refreshed" if expired_items else "skipped",
                 "reason": "expired-retired" if expired_items else "no-delta",
                 "model_calls": 0,
-                "expired_retired": len(expired_items),
             }
+
+        if deadline - time.monotonic() < 30:
+            return None
 
         # Lease this person so concurrent background workers don't duplicate the call.
         claimed_version = meta["data"].get("dirty_version", 0)
@@ -1371,6 +1686,7 @@ def _run_one_person(mind, provider, person_id: str, person_name: str, *, force: 
                 "running",
                 now_iso,
                 dumps({
+                    "owner_pid": os.getpid(),
                     "evaluated_ids": material["evaluated_ids"],
                     "tombstone_mark": mark,
                     "mode": "bootstrap" if is_bootstrap else "incremental",
@@ -1381,12 +1697,10 @@ def _run_one_person(mind, provider, person_id: str, person_name: str, *, force: 
 
     # Execute structured LLM call outside the SQLite write lock.
     active_provider = provider or DeepSeek.from_engine(mind.engine, role="memoryMaintenance")
-    if not hasattr(active_provider, "background"):
-        active_provider.background = True
-    else:
-        active_provider.background = True
-    if hasattr(active_provider, "timeout"):
-        active_provider.timeout = min(TIMEOUT_SECONDS, getattr(active_provider, "timeout", TIMEOUT_SECONDS) or TIMEOUT_SECONDS)
+    active_provider.background = True
+    previous_timeout = getattr(active_provider, "timeout", None)
+    active_provider.timeout = min(TIMEOUT_SECONDS, previous_timeout or TIMEOUT_SECONDS,
+                                  deadline - time.monotonic() - 1)
 
     update_obj: PersonImpressionUpdate | None = None
     receipt: dict | None = None
@@ -1400,12 +1714,16 @@ def _run_one_person(mind, provider, person_id: str, person_name: str, *, force: 
                 IMPRESSION_SYSTEM,
                 material["payload"],
                 max_tokens=8192,
+                retries=0,
             )
         except ModelAdmissionWait as error:
             err_code = _error_code(error)
             transient_wait = True
         except Exception as error:  # noqa: BLE001 - retry with backoff on model/network failure
             err_code = _error_code(error)
+
+        finally:
+            active_provider.timeout = previous_timeout
 
     # Settle inside a write transaction.
     with mind.engine.db.connect(write=True) as conn:
@@ -1450,7 +1768,7 @@ def _run_one_person(mind, provider, person_id: str, person_name: str, *, force: 
                 (dumps(meta_data), scope, person_id),
             )
             return {
-                "person_id": person_id,
+                **batch, "remaining_dirty": True,
                 "outcome": "skipped",
                 "reason": "evidence-erased-during-run",
                 "model_calls": len(calls) or 1,
@@ -1472,7 +1790,7 @@ def _run_one_person(mind, provider, person_id: str, person_name: str, *, force: 
                 (next_attempts, next_at, dumps(meta_data), scope, person_id),
             )
             return {
-                "person_id": person_id,
+                **batch, "remaining_dirty": True,
                 "outcome": "failed",
                 "error": run_data["error"],
                 "model_calls": len(calls) or 1,
@@ -1495,17 +1813,20 @@ def _run_one_person(mind, provider, person_id: str, person_name: str, *, force: 
             allowed_ids=material["allowed_ids"],
             explicit_user_times=material["explicit_user_times"],
             existing_by_id=existing_by_id,
+            shared_only=material["shared_only"],
         )
-        run_data.update({
-            "evidence_ids": applied["evidence_ids"],
-            "accepted_upserts": applied["accepted_upserts"],
-            "rejected_upserts": applied["rejected_upserts"],
-            "retired": applied["retired"],
-            "no_change": bool(update_obj.no_change),
-        })
+        rejected_only = bool(applied["rejected_upserts"]) and not any(
+            applied[k] for k in ("accepted_upserts", "suggestions_added", "retired")
+        )
+        # Keep the cursor for two retries. A permanently invalid page must not block later evidence.
+        retries = cur_data.pop("rejected_retries", 0)
+        retry = rejected_only and retries < 2
+        if retry:
+            cur_data["rejected_retries"] = retries + 1
+        run_data.update(applied, no_change=bool(update_obj.no_change))
         conn.execute(
-            "UPDATE mind_person_impression_runs SET state='complete', data=? WHERE scope=? AND id=?",
-            (dumps(run_data), scope, run_id),
+            "UPDATE mind_person_impression_runs SET state=?, data=? WHERE scope=? AND id=?",
+            ("partial" if rejected_only else "complete", dumps(run_data), scope, run_id),
         )
 
         # Bump revision if anything changed (or if this was the first refresh).
@@ -1516,8 +1837,25 @@ def _run_one_person(mind, provider, person_id: str, person_name: str, *, force: 
             for k in ("urgent_dirty", "erased_dirty", "force_reason"):
                 cur_data.pop(k, None)
         cur_data["last_run_id"] = run_id
-        _advance(cur_data, material)
+        if rejected_only:
+            cur_data["error"] = applied["rejected_upserts"][0]["reason"]
+        if retry:
+            material["more"] = True
+            material["max_seen_at"] = None
+            batch.update(has_more=True, progress=False)
+        else:
+            _advance(cur_data, material)
 
+        if urgent:
+            next_at = cur_row["next_at"]
+        elif material["more"]:
+            next_at = now_ts + CATCHUP_COOLDOWN_SECONDS
+            if requested:
+                next_at = min(cur_row["next_at"], next_at)
+        elif requested:
+            next_at = cur_row["next_at"]
+        else:
+            next_at = now_ts + REFRESH_COOLDOWN_SECONDS
         conn.execute(
             "UPDATE mind_person_impressions SET revision=?, dirty=?, last_source_at=COALESCE(?, last_source_at),"
             " refreshed_at=?, next_at=?, attempts=0, data=?"
@@ -1526,8 +1864,8 @@ def _run_one_person(mind, provider, person_id: str, person_name: str, *, force: 
                 new_rev,
                 requested or material["more"],
                 material["max_seen_at"],
-                now_iso,
-                cur_row["next_at"] if requested else now_ts + REFRESH_COOLDOWN_SECONDS,
+                meta["refreshed_at"] if retry else now_iso,
+                next_at,
                 dumps(cur_data),
                 scope,
                 person_id,
@@ -1549,25 +1887,42 @@ def _run_one_person(mind, provider, person_id: str, person_name: str, *, force: 
             ),
         )
 
-    outcome = "refreshed" if (applied["changed"] or expired_items or not update_obj.no_change) else "skipped"
+    outcome = "refreshed" if (applied["changed"] or expired_items) else "skipped"
     return {
-        "person_id": person_id,
+        **batch,
         "outcome": outcome,
+        **({"reason": "no-change"} if outcome == "skipped" else {}),
+        "remaining_dirty": requested or material["more"],
+        "suggestions_added": applied["suggestions_added"],
         "accepted_upserts": applied["accepted_upserts"],
-        "rejected_upserts": applied["rejected_upserts"],
+        **{key: applied[key] for key in CHANGE_LISTS},
+        **({"partial": True, "reason": cur_data["error"]} if rejected_only else {}),
         "retired": applied["retired"],
-        "expired_retired": len(expired_items),
         "model_calls": len(calls) or 1,
     }
 
 
-def run(mind, provider=None, *, person_id: str | None = None, people=None, force: bool = False, limit: int | None = None) -> dict:
-    """Run incremental or forced synthesis for due / requested people."""
+CHANGE_LISTS = ("updated_owner_edited", "retired_owner_edited", "rejected_upserts")
+
+
+def run(mind, provider=None, *, person_id: str | None = None, people=None, force: bool = False,
+        limit: int | None = None, max_batches: int | None = None, budget_ms: int = 240_000,
+        dirty_only: bool = False, on_progress=None) -> dict:
+    """Run one background batch or catch up each requested person on a manual refresh."""
+    deadline = time.monotonic() + min(TIMEOUT_SECONDS, budget_ms / 1000)
+    counters = ("model_calls", "accepted_upserts", "retired", "suggestions_added")
+    result = {
+        "processed_batches": 0, "remaining_people": 0, "progress": False, **{k: [] for k in CHANGE_LISTS},
+        "state": "idle", "ok": True, "refreshed": [], "skipped": [], "failed": [], "details": [],
+        "has_more": False, "remaining_dirty": False, "batches_run": 0, **dict.fromkeys(counters, 0),
+    }
     scope = mind.scope.key()
-    with mind.engine.db.connect() as conn:
+    with mind.engine.db.connect(write=True) as conn:
         if not is_enabled(conn, scope):
-            return {"state": "disabled", "ok": True, "refreshed": [], "skipped": [], "failed": [], "model_calls": 0}
+            return {**result, "state": "disabled"}
         now_ts = _now(mind)
+        if installed(conn):
+            _recover_runs(conn, scope, now_ts)
         parsed_people = _parse_people_arg(people)
         name_map = {pid: name for pid, name in parsed_people if name}
         targets: list[str] = []
@@ -1576,6 +1931,12 @@ def run(mind, provider=None, *, person_id: str | None = None, people=None, force
             if not is_person(person_id):
                 raise ValueError(f"Invalid person_id: {person_id}")
             targets = [person_id]
+        elif force and dirty_only:
+            if installed(conn):
+                targets = [pid for (pid,) in conn.execute(
+                    "SELECT person_id FROM mind_person_impressions WHERE scope=? AND dirty=1 ORDER BY person_id",
+                    (scope,),
+                ) if is_person(pid)]
         elif force:
             seen: set[str] = set()
             for pid, _ in parsed_people:
@@ -1594,7 +1955,7 @@ def run(mind, provider=None, *, person_id: str | None = None, people=None, force
                 targets = [person_a]
         else:
             if not installed(conn):
-                return {"state": "idle", "ok": True, "refreshed": [], "skipped": [], "failed": [], "model_calls": 0}
+                return result
             rows = conn.execute(
                 "SELECT person_id FROM mind_person_impressions"
                 " WHERE scope=? AND dirty=1 AND next_at<=? AND attempts<?"
@@ -1607,35 +1968,99 @@ def run(mind, provider=None, *, person_id: str | None = None, people=None, force
         targets = targets[:limit]
 
     if not targets:
-        return {"state": "idle", "ok": True, "refreshed": [], "skipped": [], "failed": [], "model_calls": 0}
+        return result
 
-    refreshed: list[str] = []
-    skipped: list[str] = []
-    failed: list[str] = []
-    total_calls = 0
-    details: list[dict] = []
+    effective_max = max_batches if max_batches is not None and max_batches > 0 else FORCE_MAX_BATCHES
+    if not force:
+        effective_max = 1
+    partial = False
+    remaining = set()
+    for index, pid in enumerate(targets):
+        if deadline - time.monotonic() < 30:
+            remaining.update(targets[index:])
+            break
+        name = _default_name(pid, name_map, conn=mind, scope=scope)
+        detail = {"person_id": pid, "outcome": "skipped", **{k: [] for k in CHANGE_LISTS}, "expired_retired": 0,
+                  **dict.fromkeys(counters, 0)}
+        for batch_idx in range(effective_max):
+            batch = None
+            if deadline - time.monotonic() >= 30:
+                try:
+                    batch = _run_one_person(mind, provider, pid, name, force=force, deadline=deadline,
+                                            allow_reseed=batch_idx == 0)
+                except Exception as exc:
+                    if person_id or not force:
+                        raise
+                    # Preserve settled batches and continue with the other cards.
+                    detail.update(outcome="failed", error=str(exc), remaining_dirty=True)
+                    detail.setdefault("batches_run", 0)
+                    detail.setdefault("has_more", False)
+                    result.setdefault("error", detail["error"])
+                    break
+            if batch is None:
+                remaining.add(pid)
+                detail.update(remaining_dirty=True, has_more=True)
+                break
+            detail["batches_run"] = batch_idx + 1
+            for key in (*counters, "expired_retired"):
+                detail[key] += batch[key]
+            for key in CHANGE_LISTS:
+                detail[key].extend(batch.get(key, []))
+            if batch["outcome"] != "failed" and batch.get("progress") and batch.get("reason") != "evidence-erased-during-run":
+                result["progress"] = True
+            detail.update(has_more=batch["has_more"], remaining_dirty=batch["remaining_dirty"])
+            if on_progress:
+                outstanding = len(remaining) + len(targets) - index - 1 + int(batch["remaining_dirty"])
+                on_progress(pid, result["batches_run"] + detail["batches_run"], outstanding)
+            if batch["outcome"] == "failed":
+                detail.update(outcome="failed", error=batch["error"])
+                result.setdefault("error", batch["error"])
+                break
+            if batch["outcome"] == "refreshed":
+                detail["outcome"] = "refreshed"
+            if batch.get("partial"):
+                partial = True
+                detail["reason"] = batch["reason"]
+                break
+            if batch.get("reason") == "evidence-erased-during-run":
+                detail["outcome"] = "skipped"
+                break
+            if not batch["has_more"] or (batch["outcome"] == "skipped" and batch.get("reason") == "no-delta"
+                                         and not batch["progress"]):
+                break
+        if "batches_run" not in detail:
+            continue
+        if detail["remaining_dirty"]:
+            remaining.add(pid)
+        for key in CHANGE_LISTS:
+            result[key].extend(detail[key])
+        if batch and detail["outcome"] == "skipped" and batch.get("reason"):
+            detail["reason"] = batch["reason"]
+        elif detail["outcome"] == "refreshed" and detail["expired_retired"] and not detail["model_calls"]:
+            detail["reason"] = "expired-retired"
+        result["details"].append(detail)
+        result[detail["outcome"]].append(pid)
+        for key in (*counters, "batches_run"):
+            result[key] += detail[key]
+        result["has_more"] |= detail["has_more"]
+        result["remaining_dirty"] |= detail["remaining_dirty"]
 
-    for pid in targets:
-        res = _run_one_person(mind, provider, pid, _default_name(pid, name_map, conn=mind, scope=scope), force=force)
-        details.append(res)
-        total_calls += int(res.get("model_calls") or 0)
-        if res["outcome"] == "refreshed":
-            refreshed.append(pid)
-        elif res["outcome"] == "failed":
-            failed.append(pid)
-        else:
-            skipped.append(pid)
-
-    state = "failed" if (failed and not refreshed and not skipped) else "complete"
-    return {
-        "state": state,
-        "ok": state != "failed",
-        "refreshed": refreshed,
-        "skipped": skipped,
-        "failed": failed,
-        "model_calls": total_calls,
-        "details": details,
-    }
+    result["ok"] = not result["failed"]
+    if remaining and force:
+        with mind.engine.db.connect(write=True) as conn:
+            _ensure(conn)
+            for pid in remaining:
+                if not conn.execute("SELECT 1 FROM mind_person_impressions WHERE scope=? AND person_id=? AND dirty=1",
+                                    (scope, pid)).fetchone():
+                    mark_dirty(conn, scope, pid, now=now_ts)
+    if dirty_only and not person_id:
+        with mind.engine.db.connect() as conn:
+            remaining.update(pid for (pid,) in conn.execute(
+                "SELECT person_id FROM mind_person_impressions WHERE scope=? AND dirty=1", (scope,),
+            ) if is_person(pid))
+    result.update(processed_batches=result["batches_run"], remaining_people=len(remaining), remaining_dirty=bool(remaining))
+    result["state"] = "failed" if not result["ok"] else "partial" if partial or remaining else "complete"
+    return result
 
 
 # --- standing context & appraisal static prefix export --------------------------------------------
@@ -1958,6 +2383,7 @@ def edit_item(
         else:
             target_id = "imp_" + uuid4().hex[:16]
 
+        # A manual edit replaces any pending suggestion and its evidence.
         item_data = {
             "evidence_ids": [],
             "recall_hint": clean_hint,
@@ -1994,6 +2420,68 @@ def edit_item(
         card = _person_card(conn, mind, scope, person_id, name or _default_name(person_id, conn=conn, scope=scope), today_str)
         saved_item = next((i for i in card["items"] if i["id"] == target_id), None)
     return {"ok": True, "person": card, "item": saved_item}
+
+
+def accept_suggestion(mind, *, person_id: str, item_id: str, name: str | None = None) -> dict:
+    return _resolve_suggestion(mind, person_id, item_id, name, accept=True)
+
+
+def dismiss_suggestion(mind, *, person_id: str, item_id: str, name: str | None = None) -> dict:
+    return _resolve_suggestion(mind, person_id, item_id, name, accept=False)
+
+
+def _resolve_suggestion(mind, person_id, item_id, name, *, accept):
+    if not is_person(person_id):
+        raise ValueError(f"Invalid person_id: {person_id}")
+    if not isinstance(item_id, str) or not item_id.strip():
+        raise ValueError("item_id is required")
+    scope = mind.scope.key()
+    with mind.engine.db.connect(write=True) as conn:
+        _ensure(conn)
+        row = conn.execute(
+            "SELECT * FROM mind_person_impression_items WHERE scope=? AND id=?", (scope, item_id),
+        ).fetchone()
+        if row is None:
+            raise Missing(item_id)
+        if row["person_id"] != person_id:
+            raise Conflict("Impression item belongs to another person")
+        data = json.loads(row["data"])
+        suggestion = data.pop("pending_suggestion", None)
+        if row["status"] != "active" or not isinstance(suggestion, dict):
+            raise ValueError("Impression item has no pending suggestion")
+        action = suggestion["action"] if accept else "dismiss"
+        today = _today(mind, conn=conn, scope=scope)
+        now_iso = mind.clock()
+        if action == "update":
+            bucket = suggestion.get("suggested_bucket") or row["bucket"]
+            as_of = suggestion.get("suggested_as_of")
+            expires_at = None
+            if bucket in ("recent", "dated_cue"):
+                as_of = as_of or row["as_of"] or today
+            if bucket == "recent":
+                expires_at = suggestion.get("suggested_expires_at") or row["expires_at"] or (
+                    date.fromisoformat(as_of) + timedelta(days=RECENT_TTL_DAYS)
+                ).isoformat()
+            data.update(pinned=True, evidence_ids=[],
+                        recall_hint=suggestion.get("suggested_recall_hint", data.get("recall_hint")))
+            conn.execute(
+                "UPDATE mind_person_impression_items SET bucket=?, text=?, as_of=?, expires_at=?,"
+                " basis='owner_edited', status='active', revision=revision+1, updated_at=?, data=? WHERE scope=? AND id=?",
+                (bucket, suggestion["suggested_text"], as_of, expires_at, now_iso, dumps(data), scope, item_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE mind_person_impression_items SET status=?, revision=revision+1, updated_at=?, data=?"
+                " WHERE scope=? AND id=?",
+                ("retired" if action == "retire" else row["status"], now_iso, dumps(data), scope, item_id),
+            )
+        conn.execute(
+            "UPDATE mind_person_impressions SET revision=revision+1 WHERE scope=? AND person_id=?", (scope, person_id),
+        )
+        card = _person_card(conn, mind, scope, person_id, name or _default_name(person_id, conn=conn, scope=scope), today)
+        saved_item = next((item for item in card["items"] if item["id"] == item_id), None)
+    return {"ok": True, "action": action, "person": card, "item": saved_item,
+            **({"retired_id": item_id} if action == "retire" else {})}
 
 
 def delete_item(mind, *, person_id: str, item_id: str, name: str | None = None) -> dict:

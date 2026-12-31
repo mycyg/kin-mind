@@ -204,8 +204,10 @@ test('HostProcessRunner & runSpecialist classify Claude 401 stdout + Seatbelt st
 })
 
 test('confine grants tightly scoped claude-cli OAuth refresh writes while preserving strict home/privacy isolation', async t => {
-  const { boundary, dataDir } = makeBoundary(t)
+  const { boundary } = makeBoundary(t)
   const home = realpathSync(homedir())
+  // Profile generation only. A production data root cannot sit under Seatbelt's writable tmp.
+  const dataDir = boundary.dataDir = join(home, '.synthetic-profile-data')
   const claudeDir = join(home, '.claude')
   const keychainsDir = join(home, 'Library/Keychains')
 
@@ -253,24 +255,25 @@ test('confine grants tightly scoped claude-cli OAuth refresh writes while preser
     assert.equal(confined[2].includes('.oauth_refresh.lock'), false)
     assert.equal(confined[2].includes('login.keychain'), false)
   }
+})
 
-  // Empirical macOS sandbox-exec verification on a synthetic temp directory mirroring our scoped rules.
-  if (process.platform === 'darwin') {
-    const probe = realpathSync(mkdtempSync(join(tmpdir(), 'kin-sbpl-oauth-')))
-    t.after(() => rmSync(probe, { recursive: true, force: true }))
-    const profile = [
-      '(version 1) (allow default) (deny file-write*) (allow file-write* (literal "/dev/null"))',
-      `(allow file-write* (prefix ${JSON.stringify(join(probe, '.oauth_refresh.lock'))}) (prefix ${JSON.stringify(join(probe, '.credentials.json'))}) (prefix ${JSON.stringify(join(probe, 'login.keychain'))}))`,
-    ].join(' ')
-    execFileSync('/usr/bin/sandbox-exec', [
-      '-p', profile, '--', '/bin/sh', '-c',
-      `mkdir ${JSON.stringify(join(probe, '.oauth_refresh.lock'))} && echo 1 > ${JSON.stringify(join(probe, '.oauth_refresh.lock.owner.tmp.1'))} && echo ok > ${JSON.stringify(join(probe, '.credentials.json.tmp'))}`,
-    ])
-    for (const forbidden of ['settings.json', 'history.jsonl', 'metadata.keychain-db', '.claude.json']) {
-      assert.throws(() => execFileSync('/usr/bin/sandbox-exec', [
-        '-p', profile, '--', '/bin/sh', '-c', `echo x > ${JSON.stringify(join(probe, forbidden))}`,
-      ], { stdio: 'pipe' }))
-    }
+test('sandbox-exec permits scoped OAuth writes and blocks unrelated files', {
+  skip: process.platform !== 'darwin' && 'macOS sandbox-exec only',
+}, t => {
+  const probe = realpathSync(mkdtempSync(join(tmpdir(), 'kin-sbpl-oauth-')))
+  t.after(() => rmSync(probe, { recursive: true, force: true }))
+  const profile = [
+    '(version 1) (allow default) (deny file-write*) (allow file-write* (literal "/dev/null"))',
+    `(allow file-write* (prefix ${JSON.stringify(join(probe, '.oauth_refresh.lock'))}) (prefix ${JSON.stringify(join(probe, '.credentials.json'))}) (prefix ${JSON.stringify(join(probe, 'login.keychain'))}))`,
+  ].join(' ')
+  execFileSync('/usr/bin/sandbox-exec', [
+    '-p', profile, '--', '/bin/sh', '-c',
+    `mkdir ${JSON.stringify(join(probe, '.oauth_refresh.lock'))} && echo 1 > ${JSON.stringify(join(probe, '.oauth_refresh.lock.owner.tmp.1'))} && echo ok > ${JSON.stringify(join(probe, '.credentials.json.tmp'))}`,
+  ])
+  for (const forbidden of ['settings.json', 'history.jsonl', 'metadata.keychain-db', '.claude.json']) {
+    assert.throws(() => execFileSync('/usr/bin/sandbox-exec', [
+      '-p', profile, '--', '/bin/sh', '-c', `echo x > ${JSON.stringify(join(probe, forbidden))}`,
+    ], { stdio: 'pipe' }))
   }
 })
 
@@ -358,4 +361,70 @@ test('agy-cli Seatbelt state logs (~/.gemini/antigravity and antigravity-cli) do
     classifyProcessHealth(1, '', seatbeltStderr + '\npermission denied: /etc/shadow', 'agy-cli'),
     'permission-denied',
   )
+})
+
+test('Claude yolo still requires full Seatbelt enforcement before launch', async t => {
+  const { boundary, dataDir } = makeBoundary(t)
+  let calls = 0
+  const host = new HostProcessRunner(dataDir, {
+    ...fakeSandbox,
+    async confine(argv, policy) {
+      calls++
+      return { ...await fakeSandbox.confine(argv, policy), enforcement: 'none' }
+    },
+  })
+  await assert.rejects(runSpecialist({ host }, {
+    workId: 'work', runId: 'attempt', generation: 1, boundary, approvedMode: 'yolo',
+    profile: { id: 'seat', backend: 'claude-cli', model: 'opus', enabled: true, approvalMode: 'yolo', binaryPath: '/bin/echo' },
+    prompt: 'sample', write: false, ephemeral: false, signal: new AbortController().signal,
+    silenceMs: 5000, stallMs: 10000,
+  }), /worktree-slot-sandbox-required/)
+  assert.equal(calls, 1)
+})
+
+async function resumeProfile(t) {
+  const { dir, boundary, dataDir, workspaceRoot } = makeBoundary(t)
+  const originalHome = process.env.HOME
+  const home = join(dir, 'synthetic-home')
+  mkdirSync(home)
+  process.env.HOME = home
+  try {
+    assert.equal(homedir(), home)
+    const id = '0a670b81-7798-4435-b742-0b832b089425'
+    const projects = join(home, '.claude/projects')
+    const project = join(projects, workspaceRoot.replace(/[^a-zA-Z0-9]/g, '-'))
+    mkdirSync(project, { recursive: true })
+    const owned = join(project, id + '.jsonl')
+    const sibling = join(project, 'another.jsonl')
+    const other = join(projects, 'other', id + '.jsonl')
+    const raw = join(dataDir, 'original')
+    mkdirSync(join(projects, 'other'))
+    for (const path of [owned, sibling, other, raw]) writeFileSync(path, path === owned ? 'safe' : 'private')
+    const argv = cliArguments({ boundary, resume: id, approvedMode: 'yolo', write: false,
+      profile: { backend: 'claude-cli', binaryPath: '/bin/cat', model: 'opus' } })
+    assert.ok(argv.includes('--resume') && argv.includes('bypassPermissions'))
+    const generate = session => confine(fakeSandbox, argv, boundary, false, undefined, undefined, 'claude-cli', session)
+    await assert.rejects(generate(undefined), /claude-session-unavailable/)
+    await assert.rejects(generate('other'), /claude-session-unavailable/)
+    const [, , profile] = await generate(id)
+    return { profile, projects, project, owned, sibling, other, raw, dataDir }
+  } finally { process.env.HOME = originalHome }
+}
+
+test('Claude yolo resume keeps the projects and host denies with one literal session exception', async t => {
+  const { profile, projects, project, owned, sibling, other, dataDir } = await resumeProfile(t)
+  const deny = profile.lastIndexOf(`(deny file-read-data (subpath ${JSON.stringify(projects)}))`)
+  assert.ok(deny >= 0)
+  assert.ok(profile.indexOf(`(allow file-read* file-read-data file-write* (literal ${JSON.stringify(owned)}))`) > deny)
+  assert.ok(profile.includes(`(deny file-read-data (subpath ${JSON.stringify(dataDir)}))`))
+  for (const path of [project, projects, sibling, other]) {
+    assert.equal(profile.includes(`(allow file-read-data (subpath ${JSON.stringify(path)}))`), false)
+  }
+})
+
+test('real Seatbelt permits owned Claude history and refuses other histories and original files', async t => {
+  const { profile, owned, sibling, other, raw } = await resumeProfile(t)
+  const read = file => execFileSync('/usr/bin/sandbox-exec', ['-p', profile, '--', '/bin/cat', file], { encoding: 'utf8', stdio: 'pipe' })
+  assert.equal(read(owned), 'safe')
+  for (const file of [sibling, other, raw]) assert.throws(() => read(file), /Operation not permitted|Permission denied/)
 })

@@ -70,6 +70,11 @@ function makeHost(dataDir, { mindCall, llmStream, files = {}, conversations = {}
   const beats = new Map()
   const forgotHooks = []
   const logs = []
+  const mindRequests = []
+  const recordMind = method => async (action, args) => {
+    mindRequests.push({ method, action, args })
+    return mindCall ? mindCall(action, args) : {}
+  }
   const host = {
     ready: Promise.resolve(),
     swarmRecoveryReady: () => Promise.resolve(),
@@ -103,10 +108,8 @@ function makeHost(dataDir, { mindCall, llmStream, files = {}, conversations = {}
       isSensitive: () => false,
       finishCreation: () => {},
     },
-    mind: {
-      call: async (action, args) => (mindCall ? mindCall(action, args) : {}),
-      run: async (action, args) => (mindCall ? mindCall(action, args) : {}),
-    },
+    mind: { call: recordMind('call'), run: recordMind('run') },
+    _mindRequests: mindRequests,
     heartbeat: {
       every: (name, fn) => beats.set(name, fn),
       note: () => {},
@@ -475,6 +478,11 @@ describe('P0-02 & P1-11 group chat wishes, othersReview() round-robin rotation, 
     // P0-02: round() reaches group:weekend and executes standard candidate→claim→draft→send for the group wish!
     await reaching.round()
     assert.deepEqual(sentChats, ['grp_w'])
+    assert.deepEqual(new Set(host._mindRequests.map(({ method, action }) => method + ':' + action)), new Set([
+      'call:review-due', 'run:companion-targets', 'run:review',
+      'call:contact-gate', 'call:reconsider', 'call:candidate', 'call:claim', 'call:creations',
+      'call:memory-context', 'call:check', 'call:settle',
+    ]))
   })
 })
 
@@ -682,6 +690,9 @@ describe('P1-10 pending creation review backoff does not head-of-line block plan
     await beat()
     assert.equal(reviewAttempts, 1)
     assert.equal(claims, 1)
+    assert.deepEqual(host._mindRequests.map(({ method, action }) => [method, action]), [
+      ['run', 'plan-recover'], ['run', 'plan-result'], ['run', 'plan-recover'], ['call', 'plan-claim'],
+    ])
   })
 })
 
@@ -839,7 +850,6 @@ describe('P0-03-A, P0-03-B, R2-02, R2-03, R2-04, R2-05 Host delivery & proactive
     writeFileSync(png1, Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]))
     writeFileSync(png2, Buffer.from([0x89, 0x50, 0x4e, 0x47, 5, 6, 7, 8]))
 
-    const mindCalls = []
     const host = makeHost(dir, {
       conversations: {
         'wechat:fr_1': { sessionId: 's_wx', channel: 'wechat', recipient: 'person:friend_1', address: { chat: 'fr_1', kind: 'direct' } },
@@ -876,11 +886,10 @@ describe('P0-03-A, P0-03-B, R2-02, R2-03, R2-04, R2-05 Host delivery & proactive
           },
         },
       },
-      mindCall: async (action, args) => { mindCalls.push({ action, args }); return {} },
       services: {
         kin: { persona: () => '你是 Kin。', dimensions: () => ({}), nameOf: () => '苏禾', linkMessage: () => {} },
         kinTransports: {
-          get: () => ({ status: () => ({ state: 'connected' }), send: async (_to, _p, id) => ({ state: 'accepted', id: `wx_${id}` }) }),
+          get: () => ({ status: () => ({ state: 'connected' }), send: async (_to, _p, id) => ({ state: 'accepted', platformId: `wx_${id}` }) }),
           onInbound: () => () => {},
           stickers: () => [],
           usedSticker: () => {},
@@ -890,15 +899,24 @@ describe('P0-03-A, P0-03-B, R2-02, R2-03, R2-04, R2-05 Host delivery & proactive
     contact(host)
     await host._beats.get('deliveries')()
 
+    const mindCalls = host._mindRequests
     // R2-02 check: missing required PDF -> partial: true!
     const settleMissing = mindCalls.find((c) => c.action === 'settle' && c.args.attempt_id === 'att-missing-pdf')
     assert.ok(settleMissing)
     assert.equal(settleMissing.args.state, 'accepted')
     assert.equal(settleMissing.args.partial, true)
+    assert.equal(settleMissing.args.message_id, 'wx_att-missing-pdf:0')
+    assert.deepEqual(settleMissing.args.message_ids, ['wx_att-missing-pdf:0'])
+    const platformIds = [0, 1, 2, 3].map(i => `wx_att-multi-part:${i}`)
+    const settleMulti = mindCalls.find(c => c.action === 'settle' && c.args.attempt_id === 'att-multi-part')
+    assert.equal(settleMulti.args.message_id, platformIds[0])
+    assert.deepEqual(settleMulti.args.message_ids, platformIds)
 
     // R2-05 + P1-06 check: 4 runtime-events, all with distinct bubble_ids, references on part 0, and BOTH png1 & png2 artifact paths!
     const multiEvents = mindCalls.filter((c) => c.action === 'runtime-event' && c.args.delivery_id === 'att-multi-part')
     assert.equal(multiEvents.length, 4)
+    assert.deepEqual(multiEvents.map(e => e.args.message_id), platformIds)
+    assert.deepEqual(multiEvents.map(e => e.args.message_ids), [platformIds, ...platformIds.slice(1).map(id => [id])])
     assert.equal(new Set(multiEvents.map((e) => e.args.bubble_id)).size, 4)
     assert.equal(multiEvents[0].args.draft_id, 'att-multi-part')
     assert.deepEqual(multiEvents[0].args.references, [{ unit_id: 'finding_1', version: 1 }])
@@ -1004,6 +1022,9 @@ describe('P1-11 error-resilient othersReview, P1-12 persisted calendar retries, 
     const res = await reaching.othersReview()
     assert.equal(res.state, 'complete')
     assert.deepEqual(reviewed, ['person:friend_c'])
+    assert.deepEqual(host._mindRequests.map(({ method, action }) => [method, action]), [
+      ['call', 'review-due'], ['call', 'review-due'], ['run', 'companion-targets'], ['run', 'review'],
+    ])
   })
 
   it('persists incomplete calendar batches across restarts (P1-12) and scopes findCycle strictly to recipient (R2-10)', async (t) => {
@@ -1152,19 +1173,25 @@ describe('Round 3 surgical fixes: R3-03, R3-05, R3-11, R3-12, R3-14', () => {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), 'kin-r3-conv-')))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
     const { Conversations } = await import(pathToFileURL(join(outDir, 'contact/conversations.js')).href)
-    const events = [{ type: 'system/message', seq: 0, data: {} }]
     let flushFails = true
-    const session = {
-      surface: { nodes: [0] },
-      get seq() { return events.length },
-      eventAt: (s) => events[Number(s)],
-      append: (type, data) => {
-        const ev = { type, data: { ...data, id: `ev-${events.length}` }, seq: events.length }
-        events.push(ev)
-        return ev
-      },
+    const makeAgent = events => {
+      const session = {
+        surface: { nodes: [0] },
+        get seq() { return events.length },
+        eventAt: (s) => events[Number(s)],
+        append: (type, data) => {
+          const ev = { type, data: { ...data, id: `ev-${events.length}` }, seq: events.length }
+          events.push(ev)
+          return ev
+        },
+      }
+      return { session, whenIdle: async () => {}, runMaintenance: async fn => fn() }
     }
-    const agent = { session, whenIdle: async () => {}, runMaintenance: async (fn) => fn() }
+    const events = [{ type: 'system/message', seq: 0, data: {} }]
+    const other = makeAgent([{ type: 'system/message', seq: 0, data: {} }])
+    const otherAppend = t.mock.method(other.session, 'append')
+    const agents = new Map([['sess-desktop', makeAgent(events)], ['sess_app', other]])
+    const resolvedSessions = []
     let releaseRetryA
     const retryAStarted = new Promise((r) => { releaseRetryA = r })
     let finishRetryA
@@ -1180,7 +1207,10 @@ describe('Round 3 surgical fixes: R3-03, R3-05, R3-11, R3-12, R3-14', () => {
         return {}
       },
       services: {
-        sessionController: { resolveAgent: async () => ({ agent }) },
+        sessionController: { resolveAgent: async sessionId => {
+          resolvedSessions.push(sessionId)
+          return { agent: agents.get(sessionId) }
+        } },
         sessions: { flush: async () => { if (flushFails) throw new Error('disk-busy') } },
         kin: { nameOf: () => '林星', linkMessage: () => {} },
       },
@@ -1201,6 +1231,9 @@ describe('Round 3 surgical fixes: R3-03, R3-05, R3-11, R3-12, R3-14', () => {
       directDesktop: { sessionId: 'sess-desktop', sayId: 'msg-desk-1' },
     })
     await delRef.send('msg-desk-1', () => true)
+    assert.deepEqual(resolvedSessions, ['sess-desktop', 'sess-desktop'])
+    assert.equal(otherAppend.mock.callCount(), 0)
+    assert.equal(delRef.get('msg-desk-1').state, 'accepted')
     assert.equal(events.length, 2) // Deduplicated by exact sayId: zero duplicate bubble!
 
     // R3-12: queueing attachment B while attachment A is mid-retry must NOT lose B when A finishes!

@@ -178,13 +178,14 @@ export function apply(ctx: Context) {
     name: 'kin_cycle',
     description: '追踪会按周期循环且需要自适应校准的事项（如生理期、定期复查、宠物驱虫、耗材更换等）。'
       + '用贝叶斯收缩 + 指数加权算法自动校准周期长度与波动范围（自动过滤漏记/异常间隔），并自动在日程上排好提前提醒和逾期未确认跟进提醒。'
-      + 'add 新建周期追踪；log 记录最新确认的实际开始日期（自动重算周期并续排下一轮提醒）；list 查看所有周期事项和推算窗口；update 修改参数或暂停/恢复；remove 删除。',
+      + 'add 新建周期追踪；log 记录最新确认的实际开始日期（自动重算周期并续排下一轮提醒）；unlog 撤销误记的日期并重算；list 查看所有周期事项和推算窗口；update 修改参数或暂停/恢复；remove 删除。',
     parameters: {
-      action: { type: 'string', enum: ['add', 'log', 'list', 'update', 'remove'], required: true },
-      id: { type: 'string', description: 'log/update/remove：周期编号（log 也可填事项标题）' },
+      action: { type: 'string', enum: ['add', 'log', 'unlog', 'list', 'update', 'remove'], required: true },
+      id: { type: 'string', description: 'log/unlog/update/remove：周期编号（log/unlog 也可填事项标题）' },
       title: { type: 'string', description: 'add/update：周期事项名称，如「生理期」「猫驱虫」' },
-      recipient: { type: 'string', description: 'add/log/update：对象，own 表示自己，或填联系人名字/外号/编号（如 person:person_a）' },
-      date: { type: 'string', description: 'add（可选最近一次开始日）/ log（必填实际开始日）：YYYY-MM-DD' },
+      purpose: { type: 'string', enum: ['period', 'other'], description: 'add/update：可选，周期分类；生理期填 period，其他填 other' },
+      recipient: { type: 'string', description: 'add/log/unlog/update：对象，own 表示自己，或填联系人名字/外号/编号（如 person:person_a）' },
+      date: { type: 'string', description: 'add（可选最近一次开始日）/ log（必填实际开始日）/ unlog（必填要撤销的日期）：YYYY-MM-DD' },
       prior_days: { type: 'integer', description: 'add/update：先验周期天数（7–365，默认 28）' },
       duration_days: { type: 'integer', description: 'add/update：可选持续天数（如 5–7）' },
       lead_days: { type: 'integer', description: 'add/update：可选固定提前提醒天数（不填则根据个人周期波动自动决定 2–5 天）' },
@@ -193,7 +194,7 @@ export function apply(ctx: Context) {
       paused: { type: 'boolean', description: 'update：true 暂停追踪，false 恢复' },
     },
     output: answer,
-    async execute({ action, id, title, recipient, date, prior_days, duration_days, lead_days, remind_time, note, paused }) {
+    async execute({ action, id, title, purpose, recipient, date, prior_days, duration_days, lead_days, remind_time, note, paused }) {
       const today = dayKey(new Date())
       if (action === 'list') {
         const items = kinCalendar.cycles()
@@ -208,6 +209,7 @@ export function apply(ctx: Context) {
         if (!title?.trim()) throw new Error('写上周期事项名称')
         const added = await kinCalendar.addCycle({
           title: title.trim(),
+          purpose: purpose as 'period' | 'other' | undefined,
           recipient,
           lastStart: date?.trim() || undefined,
           priorDays: prior_days,
@@ -229,9 +231,20 @@ export function apply(ctx: Context) {
           : ''
         return `已记录 ${date.trim()} 并自动续排下一轮提醒${deltaNote}：\n- ` + formatCycleLine(c, kinCalendar.recipientLabel(c.recipient), today)
       }
+      if (action === 'unlog') {
+        const target = id?.trim() || title?.trim() || ''
+        if (!target || !date?.trim()) throw new Error('写上周期编号（或名称）和要撤销的日期 YYYY-MM-DD')
+        const res = await kinCalendar.unlogCycle(target, date.trim(), recipient)
+        const c = res.cycle
+        const deltaNote = res.previousEstimatedDays !== c.estimatedDays
+          ? `（周期已由 ${res.previousEstimatedDays} 天重新计算为 ${c.estimatedDays} 天）`
+          : ''
+        return `已撤销 ${date.trim()} 并重新计算周期与提醒${deltaNote}：\n- ` + formatCycleLine(c, kinCalendar.recipientLabel(c.recipient), today)
+      }
       if (!id?.trim()) throw new Error('写上要修改的周期编号')
       const updated = await kinCalendar.updateCycle(id.trim(), {
         title,
+        purpose: purpose as 'period' | 'other' | undefined,
         recipient,
         priorDays: prior_days,
         durationDays: duration_days,

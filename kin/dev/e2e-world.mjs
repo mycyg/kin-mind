@@ -7,7 +7,7 @@
 // Usage: node dev/e2e-world.mjs        (run `npm run build` first; about two minutes)
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { bootDsh, kinDir, repo, signIn, stopDsh } from './env.mjs'
+import { finishChecks, bootDsh, kinDir, repo, signIn, stopDsh } from './env.mjs'
 import { fakeFeishu, fakeWeChat } from './fake-platforms.mjs'
 
 const root = join(repo, '.dev', 'e2e-world')
@@ -173,4 +173,5 @@ if (!Object.values(checks).every(Boolean)) {
   console.log('\nKIN log tail:\n' + log.split('\n').slice(-40).join('\n'))
   console.log(`\nWeChat to the owner: ${JSON.stringify(wechatSent('wx-owner'))}\nFeishu: ${JSON.stringify([...lark.state.sent.values()].map((m) => m.chat_id + ' ' + m.content))}`)
 }
+await finishChecks(import.meta.filename, checks)
 process.exit(Object.values(checks).every(Boolean) ? 0 : 1)

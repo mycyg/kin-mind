@@ -253,6 +253,15 @@ export class CompactionArchiveStore {
     return { removedPaths: doomed.map(([path]) => path), remaining: index.size };
   }
 
+  purgeBySessions(sessionIds: Iterable<string>): { removedPaths: string[]; remaining: number } {
+    const gone = new Set(sessionIds);
+    const index = this.#readIndex();
+    const doomed = [...index].filter(([, entry]) => gone.has(entry.sessionId));
+    this.#remove(index, doomed);
+    if (doomed.length) this.#writeIndex(index);
+    return { removedPaths: doomed.map(([path]) => path), remaining: index.size };
+  }
+
   #pathOf({ sessionId, compactionId }: Pick<IndexEntry, 'sessionId' | 'compactionId'>): string {
     return join(this.#root, safeName(sessionId), `${safeName(compactionId)}.md`);
   }

@@ -5,7 +5,7 @@
  */
 import { useEffect, useRef, useState } from 'react'
 import {
-  api, invalidateApi, useApi,
+  api, impressionReason, impressionRefreshMessage, invalidateApi, useApi, type ImpressionRefreshResponse,
   type ImpressionBucket, type ImpressionItem, type ImpressionsResponse, type PersonImpressionCard,
 } from './api.js'
 import { ChevronDown } from './icons.js'
@@ -25,7 +25,6 @@ export const IMPRESSION_BUCKETS: { key: ImpressionBucket; label: string; hint: s
 ]
 
 interface EditResponse { ok: true; person?: PersonImpressionCard }
-interface RefreshResponse { ok: true; refreshed?: string[]; skipped?: string[] }
 
 interface FormState {
   id?: string
@@ -187,7 +186,7 @@ function ImpressionItemForm({
         <div className="kin-imp-form-acts">
           <button type="button" className="kin-link" disabled={busy} onClick={onCancel}>取消</button>
           <button type="button" className="kin-btn" data-primary="" disabled={busy} onClick={onSubmit}>
-            {busy ? '保存中…' : submitLabel}
+            {submitLabel}
           </button>
         </div>
       </div>
@@ -203,6 +202,7 @@ function PersonImpressionBody({
   budget,
   onChanged,
   onCardUpdated,
+  refreshingAll = false,
   showHeaderMeta = true,
 }: {
   personId: string
@@ -211,6 +211,7 @@ function PersonImpressionBody({
   budget: number
   onChanged?: () => void
   onCardUpdated?: (next: PersonImpressionCard) => void
+  refreshingAll?: boolean
   showHeaderMeta?: boolean
 }) {
   const [overrideCard, setOverrideCard] = useState<PersonImpressionCard>()
@@ -229,11 +230,13 @@ function PersonImpressionBody({
   const [editForm, setEditForm] = useState<FormState>(() => emptyForm())
   const [confirmDeleteId, setConfirmDeleteId] = useState<string>()
   const [saving, setSaving] = useState(false)
-  const [deletingId, setDeletingId] = useState<string>()
+  const [pendingItemId, setPendingItemId] = useState<string>()
   const [refreshing, setRefreshing] = useState(false)
+  const busy = saving || !!pendingItemId || refreshing || refreshingAll
   const [formError, setFormError] = useState<string>()
   const [actionError, setActionError] = useState<string>()
-  const [statusNote, setStatusNote] = useState<string>()
+  const [refreshResult, setRefreshResult] = useState<ImpressionRefreshResponse>()
+  const message = refreshResult && impressionRefreshMessage(refreshResult, [localCard], false)
 
   const effectiveBudget = localCard.budget || budget || DEFAULT_BUDGET
   const charCount = localCard.charCount ?? 0
@@ -248,7 +251,7 @@ function PersonImpressionBody({
   }
 
   const submitUpsert = (form: FormState, mode: 'add' | 'edit') => {
-    if (saving) return
+    if (busy) return
     const problem = validateForm(form)
     if (problem) {
       setFormError(problem)
@@ -257,7 +260,7 @@ function PersonImpressionBody({
     setSaving(true)
     setFormError(undefined)
     setActionError(undefined)
-    setStatusNote(undefined)
+    if (!refreshResult?.hasMore) setRefreshResult(undefined)
     const payload: Record<string, unknown> = {
       action: 'upsert',
       personId,
@@ -280,43 +283,39 @@ function PersonImpressionBody({
         }
         setFormError(undefined)
         invalidateImpressions()
-        onChanged?.()
+        return onChanged?.()
       })
       .catch((reason: Error) => setFormError(reason.message || '保存失败'))
       .finally(() => setSaving(false))
   }
 
-  const confirmDelete = (itemId: string) => {
-    if (deletingId) return
-    setDeletingId(itemId)
+  const editItem = (action: 'delete' | 'accept_suggestion' | 'dismiss_suggestion', itemId: string) => {
+    if (busy) return
+    setPendingItemId(itemId)
     setActionError(undefined)
-    setStatusNote(undefined)
-    void api<EditResponse>('api/kin/impressions/edit', { action: 'delete', personId, id: itemId })
+    if (!refreshResult?.hasMore) setRefreshResult(undefined)
+    void api<EditResponse>('api/kin/impressions/edit', { action, personId, id: itemId })
       .then((res) => {
         applyUpdated(res?.person)
         setConfirmDeleteId(undefined)
         if (editingId === itemId) setEditingId(undefined)
         invalidateImpressions()
-        onChanged?.()
+        return onChanged?.()
       })
-      .catch((reason: Error) => setActionError(reason.message || '删除失败'))
-      .finally(() => setDeletingId(undefined))
+      .catch((reason: Error) => setActionError(reason.message || (action === 'delete' ? '删除失败' : '处理建议失败')))
+      .finally(() => setPendingItemId(undefined))
   }
 
   const refreshOne = () => {
-    if (refreshing) return
+    if (busy) return
     setRefreshing(true)
     setActionError(undefined)
-    setStatusNote(undefined)
-    void api<RefreshResponse>('api/kin/impressions/refresh', { personId })
+    setRefreshResult(undefined)
+    void api<ImpressionRefreshResponse>('api/kin/impressions/refresh', { personId })
       .then((res) => {
-        const refreshed = res?.refreshed ?? []
-        const skipped = res?.skipped ?? []
-        if (refreshed.includes(personId) || refreshed.length > 0) setStatusNote('已重新整理')
-        else if (skipped.length > 0) setStatusNote('已是最新，暂无新变化')
-        else setStatusNote('整理完成')
+        setRefreshResult(res)
         invalidateImpressions()
-        onChanged?.()
+        return onChanged?.()
       })
       .catch((reason: Error) => setActionError(reason.message || '整理失败'))
       .finally(() => setRefreshing(false))
@@ -355,11 +354,11 @@ function PersonImpressionBody({
             {localCard.dirty ? <span className="kin-tag kin-imp-tag-dirty">有新记忆待整理</span> : null}
           </div>
           <div className="kin-imp-meta-acts">
-            <button type="button" className="kin-link" disabled={saving || refreshing} onClick={adding ? () => { setAdding(false); setFormError(undefined) } : startAdd}>
+            <button type="button" className="kin-link" disabled={busy} onClick={adding ? () => { setAdding(false); setFormError(undefined) } : startAdd}>
               {adding ? '收起添加' : '添加一条'}
             </button>
-            <button type="button" className="kin-btn kin-imp-btn-sm" disabled={refreshing} onClick={refreshOne}>
-              {refreshing ? '整理中…' : '立刻整理'}
+            <button type="button" className="kin-btn kin-imp-btn-sm" disabled={busy} onClick={refreshOne}>
+              {refreshing ? '整理中…' : refreshResult?.hasMore ? '继续整理' : '立刻整理'}
             </button>
           </div>
         </div>
@@ -376,15 +375,16 @@ function PersonImpressionBody({
         <i style={{ width: `${pct}%` }} data-near={nearLimit ? '' : undefined} />
       </div>
 
-      {statusNote ? <p className="kin-imp-status" role="status">{statusNote}</p> : null}
-      {actionError ? <p className="kin-error">{actionError}</p> : null}
+      {message?.note && <p className="kin-imp-status" role="status">{message.note}</p>}
+      {message?.error && <p className="kin-error" role="alert">{message.error}</p>}
+      {actionError && <p className="kin-error" role="alert">{actionError}</p>}
 
       {adding ? (
         <ImpressionItemForm
           form={addForm}
-          busy={saving}
+          busy={busy}
           error={formError}
-          submitLabel="记下来"
+          submitLabel={saving ? '保存中…' : '记下来'}
           onPatch={(patch) => { setAddForm((now) => ({ ...now, ...patch })); setFormError(undefined) }}
           onSubmit={() => submitUpsert(addForm, 'add')}
           onCancel={() => { setAdding(false); setFormError(undefined) }}
@@ -403,15 +403,16 @@ function PersonImpressionBody({
                 {section.items.map((item) => {
                   const isEditing = editingId === item.id
                   const isConfirming = confirmDeleteId === item.id
-                  const isDeleting = deletingId === item.id
+                  const isDeleting = pendingItemId === item.id && isConfirming
+                  const suggestion = item.pendingSuggestion
                   return (
                     <li key={item.id} className="kin-imp-item" data-manual={item.basis === 'owner_edited' ? '' : undefined}>
                       {isEditing ? (
                         <ImpressionItemForm
                           form={editForm}
-                          busy={saving}
+                          busy={busy}
                           error={formError}
-                          submitLabel="保存"
+                          submitLabel={saving ? '保存中…' : '保存'}
                           onPatch={(patch) => { setEditForm((now) => ({ ...now, ...patch })); setFormError(undefined) }}
                           onSubmit={() => submitUpsert(editForm, 'edit')}
                           onCancel={() => { setEditingId(undefined); setFormError(undefined) }}
@@ -428,16 +429,34 @@ function PersonImpressionBody({
                             </div>
                           </div>
                           <div className="kin-imp-item-acts">
-                            <button type="button" className="kin-link" disabled={saving || Boolean(deletingId)} onClick={() => startEdit(item)}>编辑</button>
+                            <button type="button" className="kin-link" disabled={busy} onClick={() => startEdit(item)}>编辑</button>
                             <button
                               type="button"
                               className="kin-link kin-channel-danger"
-                              disabled={saving || Boolean(deletingId)}
+                              disabled={busy}
                               onClick={() => setConfirmDeleteId(isConfirming ? undefined : item.id)}
                             >
                               删除
                             </button>
                           </div>
+                          {suggestion && !isConfirming && (
+                            <div className="kin-imp-form">
+                              <p className="kin-imp-item-text">
+                                {suggestion.action === 'retire' ? 'Kin 建议移除这条印象' : <>
+                                  Kin 建议更新为：{suggestion.suggestedText}
+                                  {suggestion.suggestedBucket && suggestion.suggestedBucket !== item.bucket &&
+                                    <>（分类改为{IMPRESSION_BUCKETS.find(b => b.key === suggestion.suggestedBucket)?.label}）</>}
+                                </>}
+                              </p>
+                              {suggestion.reason && <span className="kin-dim">{impressionReason(suggestion.reason)}</span>}
+                              <div className="kin-imp-form-acts">
+                                <button type="button" className="kin-btn kin-imp-btn-sm" disabled={busy}
+                                  onClick={() => editItem('accept_suggestion', item.id)}>采用更新</button>
+                                <button type="button" className="kin-link" disabled={busy}
+                                  onClick={() => editItem('dismiss_suggestion', item.id)}>保留原样</button>
+                              </div>
+                            </div>
+                          )}
                           {isConfirming ? (
                             <div className="kin-imp-confirm" role="alert">
                               <span>确定删除这条印象吗？</span>
@@ -445,15 +464,15 @@ function PersonImpressionBody({
                                 <button
                                   type="button"
                                   className="kin-link kin-channel-danger"
-                                  disabled={isDeleting}
-                                  onClick={() => confirmDelete(item.id)}
+                                  disabled={busy}
+                                  onClick={() => editItem('delete', item.id)}
                                 >
                                   {isDeleting ? '删除中…' : '确认删除'}
                                 </button>
                                 <button
                                   type="button"
                                   className="kin-link"
-                                  disabled={isDeleting}
+                                  disabled={busy}
                                   onClick={() => setConfirmDeleteId(undefined)}
                                 >
                                   取消
@@ -569,7 +588,7 @@ export function PersonImpressionDrawer({
 export function ImpressionsView({ openSettings }: { openSettings?: () => void } = {}) {
   const { data, error, reload } = useApi<ImpressionsResponse>('api/kin/impressions', 60_000)
   const [refreshingAll, setRefreshingAll] = useState(false)
-  const [refreshNote, setRefreshNote] = useState<string>()
+  const [refreshResult, setRefreshResult] = useState<ImpressionRefreshResponse>()
   const [refreshError, setRefreshError] = useState<string>()
 
   if (!data) {
@@ -587,21 +606,17 @@ export function ImpressionsView({ openSettings }: { openSettings?: () => void } 
   const totalItems = people.reduce((acc, p) => acc + (p.items?.length ?? 0), 0)
   const dirtyCount = people.filter((p) => p.dirty).length
 
+  const message = refreshResult && impressionRefreshMessage(refreshResult, people, true)
   const refreshAll = () => {
     if (refreshingAll || people.length === 0) return
     setRefreshingAll(true)
-    setRefreshNote(undefined)
+    setRefreshResult(undefined)
     setRefreshError(undefined)
-    void api<RefreshResponse>('api/kin/impressions/refresh', {})
+    void api<ImpressionRefreshResponse>('api/kin/impressions/refresh', {})
       .then((res) => {
-        const refreshed = res?.refreshed ?? []
-        const skipped = res?.skipped ?? []
-        if (refreshed.length > 0 && skipped.length > 0) setRefreshNote(`已整理 ${refreshed.length} 位，${skipped.length} 位已是最新`)
-        else if (refreshed.length > 0) setRefreshNote(`已整理 ${refreshed.length} 位联系人的印象`)
-        else if (skipped.length > 0) setRefreshNote('所有联系人的印象都已是最新')
-        else setRefreshNote('全部整理完成')
+        setRefreshResult(res)
         invalidateImpressions()
-        void reload()
+        return reload()
       })
       .catch((reason: Error) => setRefreshError(reason.message || '整理失败'))
       .finally(() => setRefreshingAll(false))
@@ -627,11 +642,11 @@ export function ImpressionsView({ openSettings }: { openSettings?: () => void } 
             disabled={refreshingAll || people.length === 0}
             onClick={refreshAll}
           >
-            {refreshingAll ? '全部整理中…' : '全部整理'}
+            {refreshingAll ? '全部整理中…' : refreshResult?.hasMore ? '继续整理' : '全部整理'}
           </button>
         </div>
-        {refreshNote ? <p className="kin-imp-status" role="status">{refreshNote}</p> : null}
-        {refreshError ? <p className="kin-error">{refreshError}</p> : null}
+        {message?.note && <p className="kin-imp-status" role="status">{message.note}</p>}
+        {(refreshError || message?.error) && <p className="kin-error" role="alert">{refreshError || message?.error}</p>}
       </section>
 
       {!enabled ? (
@@ -660,7 +675,8 @@ export function ImpressionsView({ openSettings }: { openSettings?: () => void } 
                 name={person.name || person.personId}
                 card={person}
                 budget={person.budget || budget}
-                onChanged={() => { invalidateImpressions(); void reload() }}
+                refreshingAll={refreshingAll}
+                onChanged={reload}
               />
             </section>
           ))}

@@ -1056,7 +1056,7 @@ if (args.includes('worker')) {
         if (typeof dispose === 'function') cleanups.push(dispose)
         return () => {}
       },
-      inject: () => () => {},
+      inject: () => ({ dispose() {} }),
       on: () => () => {},
       provide: (k, v) => services.set(k, v),
       get: (k) => services.get(k),
@@ -1129,9 +1129,11 @@ if (args.includes('worker')) {
       assert.equal(settingsRes.json.models.budget.idleCompactAt, modelBudgetMod.IDLE_COMPACT_TOKENS)
       assert.equal(settingsRes.json.models.budget.idleCompactMs, modelBudgetMod.IDLE_COMPACT_MS)
     } finally {
+      const errors = []
       for (const dispose of cleanups) {
-        try { dispose() } catch {}
+        try { await dispose() } catch (error) { errors.push(error) }
       }
+      if (errors.length) throw new AggregateError(errors, 'Host teardown failed')
     }
   })
 

@@ -714,7 +714,6 @@ def test_purge_recovers_frozen_observations_until_ack(tmp_path, monkeypatch, sto
     assert dispatch(config, action, {"op": "pending"})["pending"] == []
 
 
-@pytest.mark.skipif(not hasattr(sqlite3.Connection, "setlimit"), reason="requires SQLite connection limits")
 def test_many_conversations_keep_global_search_order_and_limit(tmp_path, monkeypatch):
     from kin_mind.wechat_archive import service
 
@@ -736,7 +735,8 @@ def test_many_conversations_keep_global_search_order_and_limit(tmp_path, monkeyp
             db.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 64)
             yield db
 
-    monkeypatch.setattr(WeChatArchiveStore, "_connect", limited)
+    if hasattr(sqlite3.Connection, "setlimit"):
+        monkeypatch.setattr(WeChatArchiveStore, "_connect", limited)
     result = service.query(tmp_path, {"op": "search", "query": "needle", "limit": 2})
     assert [m["conv_id"] for m in result["hits"]] == [ids[68], ids[0]]
     messages = store.search_messages("needle", conv_ids=ids[1:], sender="synthetic",

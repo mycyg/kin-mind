@@ -421,6 +421,7 @@ def test_compact_db_cleans_bloated_store_with_vacuum_and_is_idempotent(tmp_path)
 
     # Second run is strictly idempotent: 0 mutations.
     second = host.dispatch(cfg, "compact-db", {"vacuum": False})
+    assert second["steps"].keys() == res["steps"].keys()
     assert all(v == 0 for v in second["steps"].values()), second["steps"]
 
     # Erasure still reaches compacted appraisals whose evaluated_ids list was dropped.
@@ -436,7 +437,6 @@ def test_compact_db_cleans_bloated_store_with_vacuum_and_is_idempotent(tmp_path)
 # ---------------------------------------------------------------------------
 
 def test_recall_admission_reuses_lancedb_and_revision_vectors(tmp_path, monkeypatch):
-    pytest.importorskip("lancedb")
     import httpx
     from eventmem.core import local_embedding, providers, vectors
 
@@ -510,27 +510,52 @@ def test_recall_admission_reuses_lancedb_and_revision_vectors(tmp_path, monkeypa
     assert pytest.approx(list(vecs[2]), abs=1e-4) == [0.1, 0.9, 0.0, 0.0]
 
 
-def test_local_embedding_separates_embed_and_rerank_locks_and_uses_mps_fp16(tmp_path):
+def test_local_embedding_separates_embed_and_rerank_locks_and_uses_mps_fp16(tmp_path, monkeypatch):
     from eventmem.core import local_embedding
+    from fastapi.testclient import TestClient
 
-    # Verify source specifies MPS float16 for Qwen3-Embedding-0.6B load().
-    src_text = Path(local_embedding.__file__).read_text(encoding="utf-8")
-    assert 'model_kwargs={"dtype": torch.float16} if device == "mps" else {}' in src_text
+    # Run the embedding loader against a synthetic offline cache and MPS device.
+    for name in ("model.safetensors", "config.json", "modules.json", "tokenizer.json",
+                 "tokenizer_config.json", "1_Pooling/config.json"):
+        path = tmp_path / name
+        path.parent.mkdir(exist_ok=True)
+        path.touch()
+    loaded = []
+
+    class EmbedModel:
+        def __init__(self, path, **kwargs):
+            loaded.append(kwargs)
+
+        def encode(self, texts, **kwargs):
+            return [[1.0] * 32 for _ in texts]
+
+    mps = types.SimpleNamespace(is_available=lambda: True, synchronize=lambda: None)
+    torch = types.SimpleNamespace(backends=types.SimpleNamespace(mps=mps), mps=mps, float16=object())
+    with monkeypatch.context() as patch:
+        patch.setenv("HF_HUB_OFFLINE", "1")
+        patch.setitem(sys.modules, "torch", torch)
+        patch.setitem(sys.modules, "sentence_transformers", types.SimpleNamespace(SentenceTransformer=EmbedModel))
+        patch.setitem(sys.modules, "huggingface_hub", types.SimpleNamespace(snapshot_download=lambda *a, **k: tmp_path))
+        patch.setitem(sys.modules, "huggingface_hub.errors", types.SimpleNamespace(LocalEntryNotFoundError=FileNotFoundError))
+        client = TestClient(local_embedding.create_app(tmp_path))
+        response = client.post("/v1/embeddings", headers={"Authorization": "Bearer " + local_embedding.token(tmp_path)},
+                               json={"model": local_embedding.MODEL, "input": "example", "dimensions": 32})
+    assert response.status_code == 200
+    options, = loaded
+    assert options["device"] == "mps" and options["model_kwargs"]["dtype"] is torch.float16
 
     # Verify embed and rerank do NOT block behind a single shared lock.
     embed_entered = threading.Event()
-    rerank_finished = threading.Event()
     release_embed = threading.Event()
 
     class SlowEmbedModel:
         def encode(self, texts, **kwargs):
             embed_entered.set()
-            release_embed.wait(timeout=3)
+            release_embed.wait()
             return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
 
     class FastReranker:
         def predict(self, pairs, **kwargs):
-            rerank_finished.set()
             return [2.0 for _ in pairs]
 
     app = local_embedding.create_app(tmp_path, loader=lambda: SlowEmbedModel(), rerank_loader=lambda: FastReranker())
@@ -540,29 +565,19 @@ def test_local_embedding_separates_embed_and_rerank_locks_and_uses_mps_fp16(tmp_
     # Extract the FastAPI route handlers to invoke them truly concurrently on separate OS threads.
     embed_route = next(r for r in app.routes if getattr(r, "path", None) == "/v1/embeddings")
     rerank_route = next(r for r in app.routes if getattr(r, "path", None) == "/v1/rerank")
-    embed_resp = {}
-
-    def run_embed():
-        embed_resp["res"] = embed_route.endpoint(
-            types.SimpleNamespace(
-                model=local_embedding.MODEL, input=["hello"], dimensions=4, input_type=None, input_types=None
-            ),
-            authorization=auth,
-        )
-
-    t = threading.Thread(target=run_embed)
-    t.start()
-    assert embed_entered.wait(timeout=3)
-    rr = rerank_route.endpoint(
-        types.SimpleNamespace(
-            model=local_embedding.RERANKER_MODEL, query="q", documents=["d1"], instruction=None
-        ),
-        authorization=auth,
-    )
-    assert rr["results"] and rerank_finished.is_set()
-    release_embed.set()
-    t.join(timeout=3)
-    assert len(embed_resp["res"]["data"]) == 1
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        embed = pool.submit(embed_route.endpoint, types.SimpleNamespace(
+            model=local_embedding.MODEL, input=["hello"], dimensions=4, input_type=None, input_types=None
+        ), authorization=auth)
+        try:
+            assert embed_entered.wait(timeout=3)
+            rerank = pool.submit(rerank_route.endpoint, types.SimpleNamespace(
+                model=local_embedding.RERANKER_MODEL, query="q", documents=["d1"], instruction=None
+            ), authorization=auth)
+            assert rerank.result(timeout=3)["results"] and not embed.done()
+        finally:
+            release_embed.set()
+        assert len(embed.result(timeout=3)["data"]) == 1
 
 
 def test_contexts_build_deduplicates_graph_and_history_with_manifests(tmp_path, monkeypatch):
@@ -618,12 +633,19 @@ def test_sqlite_pooling_synchronous_normal_eviction_and_all_five_indexes(tmp_pat
             assert inner.execute("SELECT 1").fetchone()[0] == 1
 
     # Replacing the DB file on disk (new inode) evicts the stale pooled connection automatically.
-    engine.db.close_pooled()
+    # Empty the WAL without retiring the old handle.
+    with closing(sqlite3.connect(engine.db.path)) as db:
+        assert db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
     alt = tmp_path / "replacement.sqlite3"
-    sqlite3.connect(alt).close()
+    with closing(sqlite3.connect(alt)) as db:
+        db.execute("CREATE TABLE replacement_marker(id INTEGER)")
+    assert conn1.execute("SELECT 1").fetchone()[0] == 1
     os.replace(alt, engine.db.path)
     engine_reopened = Engine(tmp_path / "db")
+    _assert_closed(conn1)
     with engine_reopened.db.connect() as conn3:
+        assert conn3 is not conn1
+        assert conn3.execute("SELECT COUNT(*) FROM replacement_marker").fetchone()[0] == 0
         assert conn3.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] == 1
     # Re-init mind/context/graph schemas on fresh DB for EXPLAIN QUERY PLAN checks.
     mind2 = Mind(engine_reopened, SCOPE)
@@ -646,15 +668,14 @@ def test_sqlite_pooling_synchronous_normal_eviction_and_all_five_indexes(tmp_pat
         assert "record_scope_valid" in p2, p2
 
         # (3) graph.candidates UNION ALL uses indexes on both branches (no full SCAN of mind_graph_nodes)
-        p3 = plan_text(
-            conn,
-            "SELECT data FROM ("
-            "SELECT data, occurred_at FROM mind_graph_nodes INDEXED BY mind_graph_node_recent WHERE scope=? AND state='active' AND occurred_at>=? "
-            "UNION ALL "
-            "SELECT data, occurred_at FROM mind_graph_nodes INDEXED BY mind_graph_node_scope WHERE scope=? AND state='active' AND kind='thread' AND occurred_at<?"
-            ") ORDER BY occurred_at DESC LIMIT 20",
-            (SCOPE.key(), "2026-09-22T00:00:00+00:00", SCOPE.key(), "2026-09-22T00:00:00+00:00"),
-        )
+        statements = []
+        conn.set_trace_callback(statements.append)
+        try:
+            memory2.graph.candidates(conn, limit=20)
+        finally:
+            conn.set_trace_callback(None)
+        query, = [sql for sql in statements if "FROM mind_graph_nodes" in sql and "UNION ALL" in sql]
+        p3 = plan_text(conn, query)
         assert "SCAN mind_graph_nodes" not in p3, p3
         assert "mind_graph_node_recent" in p3 and "mind_graph_node_scope" in p3, p3
 
@@ -847,9 +868,13 @@ def test_switch_timeout_preserves_the_original_and_resumes_borrowers(tmp_path, i
 @pytest.mark.parametrize("interrupted", [False, True])
 def test_restore_closes_all_stage_handles_before_publish_or_cleanup(tmp_path, monkeypatch, interrupted):
     archive, target = tmp_path / "backup.tar.gz", tmp_path / "restored"
-    transfer.backup(Engine(tmp_path / "source"), archive)
+    source = Engine(tmp_path / "source")
+    with source.db.connect(write=True) as conn:
+        source.db.bump(conn)
+    transfer.backup(source, archive)
     target.mkdir()
     handles = []
+    checked = []
     connect, rename, remove = sqlite3.connect, Path.rename, transfer.shutil.rmtree
 
     def track(*args, **kwargs):
@@ -861,6 +886,7 @@ def test_restore_closes_all_stage_handles_before_publish_or_cleanup(tmp_path, mo
         assert len(handles) >= 2  # read-only validation and the stage engine
         for conn in handles:
             _assert_closed(conn)
+        checked.append(stage)
         return (remove if interrupted else rename)(stage, *args, **kwargs)
 
     def interrupt(*args, **kwargs):
@@ -877,21 +903,25 @@ def test_restore_closes_all_stage_handles_before_publish_or_cleanup(tmp_path, mo
         else:
             patch.setattr(Path, "rename", verify_then_move)
             assert transfer.restore(archive, target)["status"] == "restored"
+    stage, = checked
+    assert stage.name.startswith(".memorypalace-restore-")
     assert not list(tmp_path.glob(".memorypalace-restore-*"))
     if not interrupted:
+        assert (target / source.db.path.name).is_file()
         db = Engine(target).db
+        assert db.generation() == 1
         with db.connect(write=True) as conn:
             db.bump(conn)
-        assert db.generation() == 1
+        assert db.generation() == 2
 
 
-@pytest.mark.skipif(not hasattr(sqlite3.Connection, "setlimit"), reason="requires SQLite connection limits")
 def test_queue_repair_respects_connection_variable_limit(tmp_path):
     from eventmem.core import repair
 
     engine = Engine(tmp_path / "db")
     with engine.db.connect(write=True) as conn:
-        conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 64)
+        if hasattr(conn, "setlimit"):
+            conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 64)
         conn.executemany("INSERT INTO dirty VALUES(?,1)", [(f"mem_{i}",) for i in range(2001)])
         plan = repair.plan_queues(conn)
     assert repair.apply_queues(engine, plan)["dirty"] == 2001
@@ -900,10 +930,9 @@ def test_queue_repair_respects_connection_variable_limit(tmp_path):
 
 
 def test_worker_claim_idle_no_write_lock_and_vector_register_and_purge_watermark(tmp_path, monkeypatch):
-    pytest.importorskip("lancedb")
     from eventmem.core import jobs, vectors
 
-    engine, mind, memory, _, add_source, _ = _make_world(tmp_path)
+    engine, *_ = _make_world(tmp_path)
     # Clear any pending jobs so worker is idle.
     with engine.db.connect(write=True) as conn:
         conn.execute("UPDATE jobs SET state='complete'")
@@ -927,13 +956,21 @@ def test_worker_claim_idle_no_write_lock_and_vector_register_and_purge_watermark
     assert vectors.VectorIndex.register(engine, "synthetic-embed", 4, "v1") == idx_id
     assert write_calls == []
 
-    # VectorIndex.purge tracks tombstone watermark so second purge skips optimize().
-    monkeypatch.setattr(engine.db, "connect", orig_connect)
+
+def test_vector_purge_deletes_rows_and_skips_optimization_at_watermark(tmp_path, monkeypatch):
+    from eventmem.core import vectors
+
+    engine, mind, *_ = _make_world(tmp_path)
+    idx_id = vectors.VectorIndex.register(engine, "synthetic-embed", 4, "v1")
     idx = vectors.VectorIndex(engine, idx_id)
-    idx.upsert([{"id": "mem_a", "scope": SCOPE.key(), "revision": 1, "vector": [1.0, 0.0, 0.0, 0.0]}])
+    idx.upsert([{"id": rid, "scope": SCOPE.key(), "revision": 1, "vector": [1.0, 0.0, 0.0, 0.0]}
+                for rid in ("mem_a", "mem_keep")])
+    assert idx.table().count_rows("id = 'mem_a'") == 1
     with engine.db.connect(write=True) as conn:
         conn.execute("INSERT INTO tombstones VALUES('mem_a', ?)", (mind.clock(),))
     assert idx.purge() == 1
+    assert idx.table().count_rows("id = 'mem_a'") == 0
+    assert idx.table().count_rows("id = 'mem_keep'") == 1
 
     optimize_calls = []
     orig_table = idx.table
@@ -1069,15 +1106,14 @@ def test_play_fairness_balance_gives_gentle_tendency_without_rigid_override(tmp_
     src = add_source("play-seed", "synthetic curiosity seed")
 
     # Seed 5 recent completed knowledge explorations and 0 play explorations.
+    from kin_mind.exploration import Explorations
+    Explorations(mind)
     with engine.db.connect(write=True) as conn:
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS mind_explorations(id TEXT PRIMARY KEY,scope TEXT NOT NULL,state TEXT NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,data TEXT NOT NULL)"
-        )
         for i in range(5):
             at = (clock[0] - timedelta(hours=5 - i)).isoformat()
             conn.execute(
-                "INSERT INTO mind_explorations VALUES(?,?,?,?,?,?)",
-                (f"exp_k_{i}", SCOPE.key(), "completed", at, at, dumps({"exploration_target": "knowledge", "origin": "autonomous"})),
+                "INSERT INTO mind_explorations(id,scope,state,created_at,data) VALUES(?,?,?,?,?)",
+                (f"exp_k_{i}", SCOPE.key(), "complete", at, dumps({"exploration_target": "knowledge", "origin": "autonomous"})),
             )
 
     ctx = play.context(mind)

@@ -33,6 +33,26 @@ function findPlugin(plugins, matcher) {
 }
 
 describe('front-desk chat preset (preset-kin) slimming', () => {
+  it('keeps protected compaction on all presets and progress on background workers only', () => {
+    const doc = parseYaml(readFileSync(patchPath, 'utf8'), { customTags: [{ tag: 'tag:yaml.org,2002:js', resolve: s => s }] })
+    for (const id of ['session-search-sqlite', 'session-environment', 'session-title-llm']) assert.equal(doc.find(p => p.id === id).disabled, true)
+    assert.deepEqual(doc.find(p => p.id === 'auxiliary-model-session-title').config.model, { provider: 'kin', model: 'summary' })
+    for (const id of ['kin', 'kin-crew', 'kin-swarm-master', 'kin-swarm-isolated']) {
+      const plugins = doc[0].insert.find(p => p.id === 'preset-' + id).config.plugins
+      const all = collectPlugins(plugins)
+      assert.ok(!all.some(p => p.isolate?.workflowEngine || ['@deepseek-ai/dsh-workflow-ptc', '@deepseek-ai/dsh-tool-workflow'].includes(p.name)))
+      const progress = all.filter(p => p.name === '@deepseek-ai/dsh-progress-updates')
+      const enabled = ['kin-crew', 'kin-swarm-master'].includes(id)
+      assert.equal(progress.length, enabled ? 1 : 0)
+      if (enabled) assert.equal(plugins[plugins.findIndex(p => p.id === 'persona') + 1], progress[0])
+      const swarm = id.startsWith('kin-swarm')
+      assert.deepEqual(all.find(p => p.id === 'compaction-basic').config, {
+        thresholdRatio: 0.9, headroomTokens: 32768, maxTokens: 16384, retainTail: true, retainTokens: 20000,
+        maxSummaryOmissions: 0, summarizationProvider: swarm ? '' : 'kin', summarizationModel: swarm ? '' : 'summary',
+      })
+    }
+  })
+
   it('keeps persistent terminals scoped to background presets rather than the host root', () => {
     const insert = loadPatchInsert()
     assert.equal(

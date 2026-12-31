@@ -1,4 +1,5 @@
-import { describe, it, before, after } from 'node:test'
+import { describe, it, before, after, beforeEach } from 'node:test'
+import { Server } from 'node:http'
 import assert from 'node:assert/strict'
 import { build } from 'esbuild'
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -414,8 +415,119 @@ describe('preset.ts: KV-cache-safe system prompt, cold-restart dedup, compaction
   })
 })
 
+it('checks persisted owner opt-out before phone or calendar access after remount and midnight', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(2026, 0, 1, 12).getTime() })
+  let optedOut = true
+  const calls = []
+  let pendingProbe, pendingPhone
+  const mount = () => {
+    let handlers
+    const services = {
+      kinMcpBridges: {
+        statuses: () => [{ connected: true, id: 'bridge', toolNames: ['phone_status', 'phone_usage'] }],
+        callReadOnlyTool: async (_, name) => {
+          calls.push(name)
+          if (pendingPhone) await pendingPhone.promise
+          return { ok: true, text: '{}' }
+        },
+      },
+      kinCalendar: { items: () => { calls.push('calendar'); return [] } },
+    }
+    indexMod.registerLivingRoutes({
+      route: (path, routes) => { if (path === '/api/kin/owner-state') handlers = routes },
+      ctx: { get: key => services[key] },
+      body: req => req.json(),
+      load: () => ({}),
+      conversations: () => ({}),
+      heartbeat: { nudge: () => calls.push('nudge') },
+      mind: { call: async (action, args) => {
+        if (action === 'ingest') return calls.push(['ingest', args.text])
+        assert.equal(action, 'owner-state')
+        calls.push(args.action)
+        if (args.action === 'read' && pendingProbe) return pendingProbe.promise
+        if (args.action === 'opt-out-today') optedOut = args.enabled
+        if (optedOut) assert.equal(args.phone, undefined)
+        return { doNotReadToday: optedOut }
+      } },
+    }, {})
+    return input => input ? handlers.POST({ method: 'POST', json: async () => input }) : handlers.GET({ method: 'GET' })
+  }
+  for (const input of [undefined, { action: 'correct', axis: 'energy', band: 'low' }, { action: 'clear-correction' }]) {
+    const request = mount()
+    assert.equal((await request(input)).doNotReadToday, true)
+    assert.deepEqual(calls.splice(0), input ? ['read', input.action] : ['read'])
+    await request()
+    assert.deepEqual(calls.splice(0), ['read'])
+  }
+  const request = mount()
+  await request({ action: 'opt-out-today', enabled: true })
+  assert.deepEqual(calls.splice(0), ['opt-out-today'])
+  const assertSignalsBefore = action => {
+    assert.equal(calls.pop(), action)
+    assert.deepEqual(calls.splice(0).sort(), ['calendar', 'phone_status', 'phone_usage'])
+  }
+  await request({ action: 'opt-out-today', enabled: false })
+  assertSignalsBefore('opt-out-today')
+  await request()
+  assertSignalsBefore('read')
+  t.mock.timers.tick(86400000)
+  optedOut = true
+  await request()
+  assert.deepEqual(calls.splice(0), ['read'])
+  optedOut = false
+  await mount()()
+  assert.equal(calls.shift(), 'read')
+  assertSignalsBefore('read')
+
+  const correction = { action: 'correct', axis: 'energy', band: 'steady', note: 'sample' }
+  optedOut = true
+  await mount()(correction)
+  assert.deepEqual(calls.splice(-2), [['ingest', 'sample'], 'nudge'])
+  assert.deepEqual(calls.splice(0), ['read', 'correct'])
+  optedOut = false
+  await mount()(correction)
+  assert.deepEqual(calls.splice(-2), [['ingest', 'sample'], 'nudge'])
+  assert.equal(calls.shift(), 'read')
+  assertSignalsBefore('correct')
+
+  pendingProbe = Promise.withResolvers()
+  const cold = mount()
+  const reads = Promise.all([cold(), cold()])
+  await cold({ action: 'opt-out-today', enabled: true })
+  pendingProbe.resolve({ doNotReadToday: false })
+  pendingProbe = undefined
+  assert.deepEqual((await reads).map(r => r.doNotReadToday), [true, true])
+  assert.deepEqual(calls.splice(0), ['read', 'opt-out-today', 'read', 'read'])
+
+  pendingPhone = Promise.withResolvers()
+  const resume = cold({ action: 'opt-out-today', enabled: false })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(calls.splice(0).sort(), ['calendar', 'phone_status'])
+  await cold({ action: 'opt-out-today', enabled: true })
+  pendingPhone.resolve()
+  assert.equal((await resume).doNotReadToday, true)
+  assert.deepEqual(calls.splice(0), ['opt-out-today', 'read'])
+
+  pendingProbe = Promise.withResolvers()
+  const crossingMidnight = mount()()
+  t.mock.timers.tick(86400000)
+  pendingProbe.resolve({ doNotReadToday: false })
+  pendingProbe = undefined
+  assert.equal((await crossingMidnight).doNotReadToday, true)
+  assert.deepEqual(calls, ['read', 'read'])
+})
+
 describe('HTTP APIs: /api/kin/impressions*, settings feature flag, and world summary', () => {
-  function setupHost({ failImpressions = false } = {}) {
+  beforeEach(t => {
+    // The fake Core never calls the model relay. Route requests go through the registered fetch handler.
+    t.mock.method(Server.prototype, 'listen', function (_port, _host, ready) {
+      this.address = () => ({ port: 1234 })
+      ready()
+      return this
+    }, { times: 1 })
+  })
+
+  function setupHost({ failImpressions = false, refreshResult, pendingItems = [] } = {}) {
     const dir = mkdtempSync(join(tempRoot, 'host-imp-'))
     const dataDir = join(dir, 'home')
     mkdirSync(dataDir, { recursive: true })
@@ -469,7 +581,7 @@ if (args.includes('worker')) {
       refreshed_at: null,
       dirty: true,
       budget: 800,
-      items: [],
+      items: ${JSON.stringify(pendingItems)},
     },
   }
   const renderCard = (card, overrideName) => {
@@ -527,6 +639,10 @@ if (args.includes('worker')) {
       if (!store[pid]) store[pid] = { person_id: pid, name: a.name || pid, revision: 0, refreshed_at: null, dirty: false, budget: 800, items: [] }
       const card = store[pid]
       if (a.action === 'upsert') {
+        if (typeof a.text !== 'string' || !a.text.trim()) {
+          process.stdout.write(JSON.stringify({ id: req.id, ok: false, error: { error: 'ValueError', code: 'text required' } }) + '\\n')
+          return
+        }
         const id = a.id || ('imp_' + (card.items.length + 10))
         const nextItem = {
           id,
@@ -542,6 +658,23 @@ if (args.includes('worker')) {
         const idx = card.items.findIndex((it) => it.id === id)
         if (idx >= 0) card.items[idx] = nextItem
         else card.items.push(nextItem)
+        card.revision += 1
+      } else if (a.action === 'accept_suggestion' || a.action === 'dismiss_suggestion') {
+        const item = card.items.find(it => it.id === a.id)
+        const suggestion = item?.pending_suggestion ?? item?.pendingSuggestion
+        if (!suggestion) {
+          process.stdout.write(JSON.stringify({ id: req.id, ok: true, result: { ok: false, error: 'suggestion expired' } }) + '\\n')
+          return
+        }
+        if (a.action === 'accept_suggestion') {
+          if (suggestion.action === 'retire') card.items = card.items.filter(it => it !== item)
+          else {
+            item.text = suggestion.suggested_text ?? suggestion.suggestedText
+            item.bucket = suggestion.suggested_bucket ?? suggestion.suggestedBucket ?? item.bucket
+          }
+        }
+        delete item.pending_suggestion
+        delete item.pendingSuggestion
         card.revision += 1
       } else if (a.action === 'delete') {
         card.items = card.items.filter((it) => it.id !== a.id)
@@ -560,7 +693,7 @@ if (args.includes('worker')) {
     appendFileSync(${JSON.stringify(actionsLog)}, JSON.stringify({ run: true, action, args: parsed }) + '\\n')
     if (action === 'person-impressions-refresh') {
       const target = parsed.person_id ? [parsed.person_id] : (parsed.people || []).map((p) => p.id)
-      process.stdout.write(JSON.stringify({ refreshed: target, skipped: [] }) + '\\n')
+      process.stdout.write(JSON.stringify(${JSON.stringify(refreshResult ?? null)} ?? { refreshed: target, skipped: [] }) + '\\n')
       return
     }
     process.stdout.write(JSON.stringify({ ok: true }) + '\\n')
@@ -579,7 +712,7 @@ if (args.includes('worker')) {
         if (typeof dispose === 'function') cleanups.push(dispose)
         return () => {}
       },
-      inject: () => () => {},
+      inject: () => ({ dispose() {} }),
       on: () => () => {},
       provide: (k, v) => services.set(k, v),
       get: (k) => services.get(k),
@@ -601,16 +734,45 @@ if (args.includes('worker')) {
     }
 
     const readActions = () => readFileSync(actionsLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l))
-    const cleanup = () => { for (const dispose of cleanups) { try { dispose() } catch {} } }
+    const cleanup = async () => {
+      const errors = []
+      for (const dispose of cleanups.reverse()) {
+        try { await dispose() } catch (error) { errors.push(error) }
+      }
+      if (errors.length) throw new AggregateError(errors, 'Host teardown failed')
+    }
     return { dispatch, readActions, cleanup }
   }
+
+  it('registers and reuses the exact operation URL for a dirty-only bulk refresh', async t => {
+    const host = setupHost({ refreshResult: { refreshed: ['p1'], failed: ['p2'], batches_run: 3,
+      remaining_dirty: true, has_more: true, details: [{ person_id: 'p1', batches_run: 2 }] } })
+    t.after(host.cleanup)
+    const submit = () => host.dispatch('/api/kin/impressions/refresh', 'POST', { async: true, requestId: 'bulk' })
+    const first = await submit()
+    assert.equal(first.status, 202)
+    const poll = () => host.dispatch('/api/kin/operations/' + first.json.operationId)
+    let status
+    for (let i = 0; i < 200; i++) {
+      status = await poll()
+      if (!['queued', 'running'].includes(status.json.state)) break
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    assert.equal(status.json.state, 'partial')
+    assert.equal(status.json.result.batchesRun, 3)
+    assert.equal(status.json.result.details[0].batchesRun, 2)
+    assert.equal((await submit()).json.operationId, first.json.operationId)
+    const runs = host.readActions().filter(a => a.action === 'person-impressions-refresh')
+    assert.equal(runs.length, 1)
+    assert.equal(runs[0].args.dirty_only, true)
+  })
 
   it('serves GET /api/kin/impressions, POST /api/kin/impressions/edit (incl. 400 validation), POST /api/kin/impressions/refresh, feature toggle, and world summary', async () => {
     const host = setupHost()
     try {
       // 1. Settings exposes person_impressions default ON, toggleable to false.
       const s1 = await host.dispatch('/api/kin/settings')
-      assert.equal(s1.status, 200)
+      assert.equal(s1.status, 200, s1.json.error)
       assert.equal(s1.json.features.person_impressions, true, 'person_impressions must default ON when unset')
 
       const toggleOff = await host.dispatch('/api/kin/features', 'POST', { person_impressions: false })
@@ -686,6 +848,11 @@ if (args.includes('worker')) {
       assert.equal(added.json.ok, true)
       assert.equal(added.json.person.personId, 'person:person_b')
       assert.equal(added.json.person.items.length, 1)
+      assert.equal(added.json.person.items[0].text, '每年秋季去看银杏')
+      assert.deepEqual(host.readActions().filter(a => a.action === 'person-impressions-edit').map(a => a.args), [{
+        action: 'upsert', person_id: 'person:person_b', name: nameOf('person:person_b'),
+        bucket: 'dated_cue', text: '每年秋季去看银杏', as_of: '2026-11-10', recall_hint: '银杏公园',
+      }])
       assert.equal(added.json.person.items[0].bucket, 'dated_cue')
       assert.equal(added.json.person.items[0].asOf, '2026-11-10')
       assert.equal(added.json.person.items[0].recallHint, '银杏公园')
@@ -703,11 +870,12 @@ if (args.includes('worker')) {
       // 6. POST /api/kin/impressions/refresh: single person, all people (empty body & {}), and invalid personId 400.
       const refOne = await host.dispatch('/api/kin/impressions/refresh', 'POST', { personId: 'person:person_b' })
       assert.equal(refOne.status, 200)
-      assert.deepEqual(refOne.json, { ok: true, refreshed: ['person:person_b'], skipped: [] })
+      const defaults = { ok: true, skipped: [], failed: [], details: [], batchesRun: 0, hasMore: false, remainingDirty: false }
+      assert.deepEqual(refOne.json, { ...defaults, refreshed: ['person:person_b'] })
 
       const refAll = await host.dispatch('/api/kin/impressions/refresh', 'POST', {})
       assert.equal(refAll.status, 200)
-      assert.deepEqual(refAll.json, { ok: true, refreshed: ['person:person_a', 'person:person_b'], skipped: [] })
+      assert.deepEqual(refAll.json, { ...defaults, refreshed: ['person:person_a', 'person:person_b'] })
 
       const refBad = await host.dispatch('/api/kin/impressions/refresh', 'POST', { personId: 123 })
       assert.equal(refBad.status, 400)
@@ -723,8 +891,138 @@ if (args.includes('worker')) {
       assert.equal(runCalls[1].args.person_id, undefined)
       assert.equal(runCalls[1].args.force, true)
     } finally {
-      host.cleanup()
+      await host.cleanup()
     }
+  })
+
+  it('projects protected fact receipts and forwards all mode with a bounded worker budget', async t => {
+    const changes = { updated_owner_edited: [{ id: 'imp_sample' }], retired_owner_edited: [{ id: 'imp_other' }],
+      rejected_upserts: [{ bucket: 'fact', reason: 'invalid-evidence' }] }
+    const host = setupHost({ refreshResult: { ...changes, details: [{ person_id: 'person:sample', ...changes }] } })
+    t.after(host.cleanup)
+    const { json } = await host.dispatch('/api/kin/impressions/refresh', 'POST', { mode: 'all' })
+    for (const receipt of [json, json.details[0]]) {
+      assert.deepEqual(receipt.updatedOwnerEdited, changes.updated_owner_edited)
+      assert.deepEqual(receipt.retiredOwnerEdited, changes.retired_owner_edited)
+      assert.deepEqual(receipt.rejectedUpserts, changes.rejected_upserts)
+    }
+    const { args } = host.readActions().find(a => a.action === 'person-impressions-refresh')
+    assert.equal(args.dirty_only, false)
+    assert.equal(args.budget_ms, 240000)
+  })
+
+  it('keeps a failed response even without a list of IDs', async t => {
+    const host = setupHost({ refreshResult: { ok: false, hasMore: true, batchesRun: 0 } })
+    t.after(host.cleanup)
+    const response = await host.dispatch('/api/kin/impressions/refresh', 'POST', {})
+    assert.equal(response.status, 200)
+    assert.equal(response.json.ok, false)
+    assert.equal(response.json.hasMore, true)
+    assert.equal(response.json.batchesRun, 0)
+  })
+
+  it('reports partial refresh failures and derives progress from keyed details', async t => {
+    const host = setupHost({ refreshResult: {
+      refreshed: ['p1'], skipped: ['p2'], failed: [{ person_id: 'p3', error: 'model busy' }, 'p4'],
+      details: {
+        p1: { outcome: 'refreshed', batches_run: 2, has_more: true, remaining_dirty: true,
+          accepted_upserts: 3, retired: 1, suggestions_added: 2 },
+        p3: { outcome: 'failed', batches_run: 1 },
+        p4: { outcome: 'failed', error: 'timeout' },
+      },
+    } })
+    t.after(host.cleanup)
+    const response = await host.dispatch('/api/kin/impressions/refresh', 'POST', {})
+    assert.equal(response.status, 200)
+    assert.deepEqual(response.json, {
+      ok: false, refreshed: ['p1'], skipped: ['p2'], failed: ['p3', 'p4'], error: 'model busy',
+      hasMore: true, batchesRun: 3, remainingDirty: true,
+      details: [
+        { personId: 'p1', outcome: 'refreshed', error: null, batchesRun: 2, hasMore: true, remainingDirty: true,
+          acceptedUpserts: 3, retired: 1, suggestionsAdded: 2 },
+        { personId: 'p3', outcome: 'failed', batchesRun: 1, error: 'model busy' },
+        { personId: 'p4', outcome: 'failed', error: 'timeout' },
+      ],
+    })
+  })
+
+  it('retains camelCase failures and reports a failed detail even when omitted from the summary', async t => {
+    const host = setupHost({ refreshResult: {
+      failed: [{ personId: 'p1', error: 'busy' }],
+      details: [{ personId: 'p2', outcome: 'failed', error: 'timeout' }],
+    } })
+    t.after(host.cleanup)
+    const { json } = await host.dispatch('/api/kin/impressions/refresh', 'POST', {})
+    assert.equal(json.ok, false)
+    assert.deepEqual(json.failed, ['p1', 'p2'])
+    assert.deepEqual(json.details.map(d => [d.personId, d.error]), [['p2', 'timeout'], ['p1', 'busy']])
+  })
+
+  it('keeps a failure reason with no repeated ID for a single-person refresh', async t => {
+    const host = setupHost({ refreshResult: { failed: [{ error: 'timeout' }] } })
+    t.after(host.cleanup)
+    const { json } = await host.dispatch('/api/kin/impressions/refresh', 'POST', { personId: 'p1' })
+    assert.equal(json.ok, false)
+    assert.deepEqual(json.failed, ['p1'])
+    assert.equal(json.error, 'timeout')
+  })
+
+  it('preserves explicit totals, array details and errors supplied only in failed', async t => {
+    const detail = { personId: 'p1', outcome: 'refreshed', error: null, acceptedUpserts: 1, suggestionsAdded: 2,
+      batchesRun: 1, hasMore: true, remainingDirty: true }
+    const host = setupHost({ refreshResult: {
+      refreshed: ['p1'], failed: [{ person_id: 'p2', error: 'unavailable' }], error: 'partial failure',
+      has_more: false, batchesRun: 4, remaining_dirty: false, details: [detail],
+    } })
+    t.after(host.cleanup)
+    const response = await host.dispatch('/api/kin/impressions/refresh', 'POST')
+    assert.equal(response.status, 200)
+    assert.deepEqual(response.json, {
+      ok: false, refreshed: ['p1'], skipped: [], failed: ['p2'], error: 'partial failure',
+      hasMore: false, batchesRun: 4, remainingDirty: false, details: [detail, { personId: 'p2', error: 'unavailable' }],
+    })
+  })
+
+  it('normalizes suggestions and forwards validated accept and dismiss decisions to Core', async t => {
+    const personId = 'person:person_b'
+    const base = { person_id: personId, bucket: 'fact', text: '原文', basis: 'owner_edited' }
+    const host = setupHost({ pendingItems: [
+      { ...base, id: 'a', pending_suggestion: { action: 'update', suggested_text: '喜欢画画', suggested_bucket: 'preference',
+        reason: '最近提过几次', created_at: '2026-01-01T00:00:00Z' } },
+      { ...base, id: 'b', pendingSuggestion: { action: 'retire', suggestedText: '', reason: '已过期' } },
+      { ...base, id: 'c', pending_suggestion: { action: 'invalid' } },
+    ] })
+    t.after(host.cleanup)
+    const list = await host.dispatch('/api/kin/impressions')
+    assert.equal(list.status, 200, list.json.error)
+    const items = list.json.people.find(p => p.personId === personId).items
+    assert.deepEqual(items[0].pendingSuggestion, { action: 'update', suggestedText: '喜欢画画', suggestedBucket: 'preference',
+      reason: '最近提过几次', createdAt: '2026-01-01T00:00:00Z' })
+    assert.equal(items[1].pendingSuggestion.action, 'retire')
+    assert.equal(items[2].pendingSuggestion, undefined)
+    const edit = body => host.dispatch('/api/kin/impressions/edit', 'POST', body)
+    for (const action of ['accept_suggestion', 'dismiss_suggestion']) {
+      assert.equal((await edit({ action, personId })).status, 400)
+      assert.equal((await edit({ action, personId, id: '  ' })).status, 400)
+      assert.equal((await edit({ action, personId: '  ', id: 'a' })).status, 400)
+    }
+    const accepted = await edit({ action: 'accept_suggestion', personId, id: ' a ' })
+    assert.equal(accepted.status, 200)
+    assert.equal(accepted.json.ok, true)
+    assert.equal(accepted.json.person.items[0].text, '喜欢画画')
+    assert.equal(accepted.json.person.items[0].bucket, 'preference')
+    assert.equal(accepted.json.person.items[0].pendingSuggestion, undefined)
+    const dismissed = await edit({ action: 'dismiss_suggestion', personId, id: 'b' })
+    assert.equal(dismissed.status, 200)
+    assert.equal(dismissed.json.person.items[1].text, '原文')
+    assert.equal(dismissed.json.person.items[1].pendingSuggestion, undefined)
+    assert.deepEqual(host.readActions().filter(a => a.action === 'person-impressions-edit').map(a => a.args), [
+      { action: 'accept_suggestion', person_id: personId, id: 'a', name: nameOf(personId) },
+      { action: 'dismiss_suggestion', person_id: personId, id: 'b', name: nameOf(personId) },
+    ])
+    const repeated = await edit({ action: 'accept_suggestion', personId, id: 'a' })
+    assert.equal(repeated.status, 400)
+    assert.equal(repeated.json.error, 'suggestion expired')
   })
 
   it('keeps GET /api/kin/world/summary healthy when person-impressions-list fails', async () => {
@@ -735,7 +1033,7 @@ if (args.includes('worker')) {
       assert.equal(summary.json.impressions, undefined, 'failed impressions call must degrade cleanly without failing world summary')
       assert.equal(summary.json.diary.count, 1)
     } finally {
-      host.cleanup()
+      await host.cleanup()
     }
   })
 })

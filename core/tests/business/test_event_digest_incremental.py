@@ -71,10 +71,17 @@ def test_digest_compresses_old_material_once_and_rechecks_corrected_or_deleted_s
     assert corrected["source_versions"][old_record] == 2
 
     mind.engine.delete(old)
-    sources.remove(old)
-    update_members()
+    with mind.engine.db.connect() as conn:
+        node = memory.graph.get(conn, "growing-fictional-event")
+        assert node["source_ids"] == [sources[1]]
+        assert {ref["record_id"] for ref in node["evidence"]} == {new_record}
+        digest = conn.execute("SELECT state,data FROM mind_event_digests WHERE event_id=?",
+                              ("growing-fictional-event",)).fetchone()
+        assert digest["state"] == "dirty" and old_record not in digest["data"]
     after_delete = refresh()
-    assert old_record not in after_delete["source_versions"]
+    assert after_delete["source_versions"] == {new_record: 1}
+    [payload] = [p for tool, p in calls if tool == "submit_event_digest"]
+    assert [r["id"] for r in payload["records"]] == [new_record]
     assert all(old_record not in json.dumps(p) for _, p in calls)
 
 

@@ -63,6 +63,7 @@ function fixture(t, options = {}) {
   const refs = new SensitiveRefStore(dataDir)
   const model = new KinModel(ctx, () => [{ provider: 'local', model: 'synthetic' }], refs)
   const host = {
+    onSessionDeleted(fn) { ctx.on('deleted', fn); return () => {} },
     ctx, model, config: { dataDir }, sensitiveRefs: refs, ready: Promise.resolve(), swarmRecoveryReady: async () => {},
     conversations: () => ({ app: { sessionId, channel: 'app' } }), body, route(path, handlers) { routes[path] = handlers },
     file: name => join(dataDir, name), log: line => logs.push(line), ms: n => n,
@@ -304,11 +305,15 @@ test('the actual frozen chat request supplies 2001 recalls, input, checkpoint an
   assert.equal(target.inputId, retry.id)
   const late = Promise.withResolvers()
   ctx.llm.stream = async function* () { await late.promise; yield* chunks(envelope) }
-  const previous = Array.fromAsync(stream(messages)).catch(error => error)
+  const previous = Array.fromAsync(stream(messages))
   await tick()
   await prepare(2)
   late.resolve()
-  await previous
+  const previousChunks = await previous
+  const terminal = previousChunks.at(-1)
+  assert.equal(terminal?.type, 'finish')
+  assert.equal(terminal.reason.kind, 'aborted')
+  assert.equal(terminal.reason.failure.code, 'ABORTED')
   const next = model.replyTargets.get(sessionId)
   assert.notEqual(next, target)
   assert.equal(next.sourceIds, undefined)
@@ -558,6 +563,10 @@ test('legacy @kin-ref checkpoint expands token measurement so readable compactio
     session: f.session, status: 'idle', options: { provider: 'kin', model: 'chat' },
     runMaintenance: fn => fn(new AbortController().signal),
   }
+  assert.equal(await engine.compactNow(agent, new AbortController().signal), null, 'unanswered input stays on the surface')
+  f.session.append('assistant/message', {
+    turn: 1, step: 1, message: createAssistantMessage({ source: { provider: 'kin', model: 'chat' }, content: [text('已完成')] }),
+  }, { surfaceOp: 'append' })
   const compacted = await engine.compactNow(agent, new AbortController().signal)
   assert.ok(compacted.compactionId)
   const replaced = f.session.eventAt(f.session.surface.nodes[0]).data
@@ -583,4 +592,17 @@ test('plaintext tool results linked by callId track deletion lineage in KinModel
   await f.index.forgot(['src_wx_del'])
   await engine.summarize({ messages: [user('你好'), toolMsg] }, { session: f.session, options: { provider: 'kin', model: 'chat' } })
   assert.ok(!prompts.at(-1).includes('明文微信记录：明天十点开会'))
+})
+
+test('session deletion withdraws only reviews selected from the deleted session', async t => {
+  const f = fixture(t)
+  const { selection } = bubble(f)
+  await f.start(selection)
+  const { runId } = await f.status()
+  const deleted = async id => Promise.all(f.events.deleted.map(fn => fn([id])))
+  await deleted('unrelated')
+  assert.equal((await f.act('output')).runId, runId)
+  await deleted(sessionId)
+  await assert.rejects(f.act('output'), { status: 410 })
+  assert.throws(() => f.orch.outputs.readRunOutput({scope: {sessionId, requestId: 'one'}, runId}), /unavailable/)
 })

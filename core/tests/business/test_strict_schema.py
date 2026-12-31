@@ -8,6 +8,7 @@ fork is sent, and read answers back into what the pydantic models accept.
 import json
 from typing import Any
 
+import jsonschema
 import pytest
 from pydantic import Field, StrictInt
 
@@ -18,7 +19,10 @@ from kin_mind.creation import CompletionReview
 from kin_mind.exploration import Findings
 from kin_mind.lifecycle import EventSummary
 from kin_mind.revalidation import Revalidation
-from kin_mind.strict_schema import STRICT_KEYWORDS, decode, strict_schema
+from kin_mind.strict_schema import decode, strict_schema
+
+STRICT_KEYWORDS = {"type", "properties", "required", "additionalProperties", "items",
+                   "enum", "const", "anyOf", "$ref", "$defs", "description"}
 
 
 def violations(schema):
@@ -74,7 +78,20 @@ def fork_schemas():
 @pytest.mark.parametrize("name,schema", list(fork_schemas()), ids=lambda value: value if isinstance(value, str) else "")
 def test_every_schema_a_fork_is_sent_is_strict(name, schema):
     before = json.dumps(schema, sort_keys=True)
-    assert violations(strict_schema(schema)) == [], name
+    sent = []
+
+    def exchange(request):
+        sent.append(request["schema"])
+        return {"state": "complete", "result": {}, "receipt": {"native_turn_id": "test", "model": "synthetic"}}
+
+    provider = A.NativeReview("https://api.deepseek.com", "synthetic")
+    provider.native_attempt = ("job", "attempt")
+    provider.native_call_number = 0
+    provider.profile = {}
+    provider.exchange = exchange
+    provider._native("submit_appraisal", schema, "", {}, 10)
+    assert sent == [strict_schema(schema)]
+    assert violations(sent[0]) == [], name
     # The pydantic schema it came from is untouched: DeepSeek's tools still take it as it was.
     assert json.dumps(schema, sort_keys=True) == before
 
@@ -151,6 +168,7 @@ def test_a_strict_answer_to_the_assessment_validates():
     answer = {name: None for name in strict_schema(schema)["properties"]}
     answer.update(reason="测试", values=[{"key": "curiosity", "value": 64}],
                   motivations=[{"key": "curiosity", "value": {"target": 70, "half_life_minutes": 60, "reason": "想知道"}}])
+    jsonschema.validate(answer, strict_schema(schema))
     appraisal = A.Appraisal.model_validate(decode(schema, answer))
     assert appraisal.values == {"curiosity": 64} and appraisal.motivations["curiosity"].target == 70
     assert appraisal.next_review_minutes == 20 and appraisal.wishes == []

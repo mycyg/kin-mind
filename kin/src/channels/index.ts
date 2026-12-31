@@ -11,7 +11,8 @@ import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, re
 import { join } from 'node:path'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import type {} from '@deepseek-ai/dsh-credentials'
-import type { Host } from '../index.js'
+import { z } from 'zod'
+import { BadRequestError, type Host } from '../index.js'
 import { Feishu, type FeishuAccount } from './feishu.js'
 import { deleteSticker, listStickers, markUsed, prepareStickerForSend, saveSticker, stickers, stickersAsync, updateSticker, uploadSticker } from './stickers.js'
 import type { Inbound, Transport, Transports } from './transport.js'
@@ -162,12 +163,12 @@ export function channels(host: Host) {
         workDir: host.file('hearing'), baseUrl: process.env.KIN_DEEPSEEK_AUDIO_BASE_URL,
       })
     },
-    async hear(file) {
+    async hear(file, signal?: AbortSignal) {
       if (accounts.voice?.provider !== 'local') {
         const key = await deepseekKey()
         if (key) {
           return hearDeepSeek(file, {
-            apiKey: key, ffmpeg: ffmpegPath(), python: silkPythons(),
+            apiKey: key, signal, ffmpeg: ffmpegPath(), python: silkPythons(),
             workDir: host.file('hearing'), baseUrl: process.env.KIN_DEEPSEEK_AUDIO_BASE_URL,
           })
         }
@@ -180,12 +181,12 @@ export function channels(host: Host) {
           const dir = host.file('hearing')
           mkdirSync(dir, { recursive: true, mode: 0o700 })
           tmpWav = join(dir, `silk-${process.pid}-${randomUUID().slice(0, 8)}.wav`)
-          await decodeSilkToWav(file, tmpWav, { python: silkPythons(), ffmpeg: ffmpegPath() })
+          await decodeSilkToWav(file, tmpWav, { signal, python: silkPythons(), ffmpeg: ffmpegPath() })
           input = tmpWav
         }
         const { stdout } = await promisify(execFile)(accounts.hearing.python,
           [join(host.config.coreSource, '../scripts/transcribe.py'), input], {
-            timeout: 180_000,
+            signal, timeout: 180_000,
             env: { ...process.env, HF_HUB_OFFLINE: '1', TRANSFORMERS_OFFLINE: '1',
               ...(accounts.hearing.model ? { KIN_ASR_MODEL: accounts.hearing.model } : {}) },
           })
@@ -236,9 +237,10 @@ export function channels(host: Host) {
       const key = accounts.voice?.provider !== 'local' ? await deepseekKey() : undefined
       if (key) {
         const text = await hearDeepSeek(bytes, {
-          apiKey: key, ffmpeg: ffmpegPath(), python: silkPythons(),
+          apiKey: key, signal: request.signal, ffmpeg: ffmpegPath(), python: silkPythons(),
           workDir: host.file('hearing'), baseUrl: process.env.KIN_DEEPSEEK_AUDIO_BASE_URL,
         }).catch((error: Error) => {
+          request.signal.throwIfAborted()
           host.log(`a dictation was not heard (deepseek): ${error.message}`)
           throw new Error('语音识别出错了，再试一次吧')
         })
@@ -253,18 +255,19 @@ export function channels(host: Host) {
         let heard = file
         if (isSilkV3(bytes)) {
           heard = file + '.wav'
-          await decodeSilkToWav(file, heard, { python: silkPythons(), ffmpeg: ffmpegPath() })
+          await decodeSilkToWav(file, heard, { signal: request.signal, python: silkPythons(), ffmpeg: ffmpegPath() })
         } else if (!['OggS', 'RIFF', 'fLaC'].includes(bytes.toString('latin1', 0, 4))) {
           const ffmpeg = ffmpegPath()
           if (!accounts.voice?.ffmpeg?.trim() && !accounts.hearing?.ffmpeg?.trim() && !availableFfmpeg(ffmpeg)) throw new Error('录下的声音得先用 ffmpeg 转一下，可还没设 ffmpeg（在设置的「她的声音」里填）')
           heard = file + '.wav'
-          await promisify(execFile)(ffmpeg, ['-nostdin', '-loglevel', 'error', '-i', file, '-ac', '1', '-ar', '16000', heard], { timeout: 60_000 })
+          await promisify(execFile)(ffmpeg, ['-nostdin', '-loglevel', 'error', '-i', file, '-ac', '1', '-ar', '16000', heard], { signal: request.signal, timeout: 60_000 })
             .catch((error: Error) => {
               host.log(`a dictation was not converted: ${error.message}`)
               throw new Error('ffmpeg 没能把这段录音转过来')
             })
         }
-        const text = await transports.hear(heard).catch((error: Error) => {
+        const text = await transports.hear(heard, request.signal).catch((error: Error) => {
+          request.signal.throwIfAborted()
           host.log(`a dictation was not heard: ${error.message}`)
           throw new Error('本地听写出了错，再试一次吧')
         })
@@ -288,7 +291,7 @@ export function channels(host: Host) {
       const clean = typeof payload.text === 'string' ? payload.text.trim() : ''
       if (!clean) return jsonError('没有可以朗读的内容', 400)
       const speakLocal = async () => {
-        const file = await localVoice().speak(clean, `speak:${randomUUID()}`, payload.style)
+        const file = await localVoice().speak(clean, `speak:${randomUUID()}`, payload.style, request.signal)
         try {
           const ogg = readFileSync(file)
           return new Response(new Uint8Array(ogg), { headers: { 'content-type': 'audio/ogg', 'cache-control': 'no-store' } })
@@ -310,11 +313,12 @@ export function channels(host: Host) {
       if (key) {
         try {
           const wav = await synthesizeDeepSeekWav(clean, {
-            apiKey: key, voiceId: payload.voiceId || accounts.voice?.voiceId || 'stella',
+            apiKey: key, signal: request.signal, voiceId: payload.voiceId || accounts.voice?.voiceId || 'stella',
             baseUrl: process.env.KIN_DEEPSEEK_AUDIO_BASE_URL,
           })
           return new Response(new Uint8Array(wav), { headers: { 'content-type': 'audio/wav', 'cache-control': 'no-store' } })
         } catch (error) {
+          request.signal.throwIfAborted()
           if (hasLocal) {
             host.log(`speak: deepseek failed, falling back to local voice: ${(error as Error).message}`)
             try {
@@ -387,6 +391,16 @@ export function channels(host: Host) {
       hasDeepSeekKey: hasKey,
     }
   }
+  host.route('/api/kin/channels/test', { POST: async request => {
+    const parsed = z.strictObject({ id: z.enum(['wechat', 'feishu']) }).safeParse(await host.body(request))
+    if (!parsed.success) throw new BadRequestError('未知渠道')
+    const { id } = parsed.data
+    const start = Date.now()
+    const transport = running.get(id)
+    const result = transport instanceof WeChat || transport instanceof Feishu ? await transport.probe()
+      : { ok: false, error: '请先配置渠道账号' }
+    return { id, ms: Date.now() - start, ...result }
+  } })
   host.route('/api/kin/channels', { GET: async () => view() })
   host.route('/api/kin/channels/wechat', {
     POST: async (request) => {

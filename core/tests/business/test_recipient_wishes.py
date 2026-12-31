@@ -1,6 +1,8 @@
 """One affect state and memory scope, independent recipient execution ledgers."""
+import json
 from datetime import timedelta
 import pytest
+from eventmem.core import Engine
 from eventmem.core.db import Missing
 from kin_mind.companion_view import CompanionView, companion_scope
 from kin_mind.companions import person_a as X, person_b as Y
@@ -8,7 +10,7 @@ from kin_mind.memory import MemoryContinuity
 from kin_mind.plans import AutonomousPlans
 from kin_mind.appraisal import Appraisals
 from kin_mind import recipient, expression_intent
-from kin_mind.state import DesireChange
+from kin_mind.state import DesireChange, Mind
 from test_kin_mind import setup, wish, event
 
 def view(mind,p):
@@ -51,12 +53,19 @@ def test_same_plan_key_and_schedules_survive_restart_separately(setup):
         with pytest.raises(Missing):AutonomousPlans(mind).read(x['id'])
         with mind.engine.db.connect(write=True) as conn:memory.commit_action(conn,[],'y-event',123,{})
     with mind.engine.db.connect(write=True) as conn:
-        memory.commit_action(conn,[],'x-event',30,{})
-        xc=recipient.cursor(conn,mind.scope.key(),'mind_action_schedule')
+        memory.commit_action(conn,[],'x-event',30,{}, idle_review=True)
+    mind.engine.db.close_pooled()
+    mind = Mind(Engine(mind.engine.db.root), mind.scope, clock=mind.clock)
+    with mind.engine.db.connect() as conn:
+        xc = recipient.cursor(conn, mind.scope.key(), 'mind_action_schedule')
+        assert json.loads(xc['data'])['minutes'] == 30
     with view(mind,Y):
         with mind.engine.db.connect() as conn:yc=recipient.cursor(conn,mind.scope.key(),'mind_action_schedule')
         assert yc['next_review']!=xc['next_review']
         assert yc['minutes']==123
+        assert [p['id'] for p in AutonomousPlans(mind).read()['plans']] == [y['id']]
+        with pytest.raises(Missing):
+            AutonomousPlans(mind).read(x['id'])
     assert [p['id'] for p in AutonomousPlans(mind).read()['plans']]==[x['id']]
 
 def test_appraisal_queue_and_legacy_defaults_do_not_cross(setup):

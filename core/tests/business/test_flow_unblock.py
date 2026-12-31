@@ -422,9 +422,13 @@ def test_p2_15_wechat_archive_owner_name_and_owner_sender_search(tmp_path: Path)
 
 
 def test_p2_17_person_impressions_starvation_runs_under_enrichment_backlog(tmp_path: Path, monkeypatch):
-    now = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
+    now = datetime.now(timezone.utc)
     engine, mind, mem, cfg, _ = _init_mind(tmp_path, now_dt=now)
-    mem.configure({"known_people_names": {OWNER_A: "林星", FRIEND_D: "苏禾"}, "operational_lanes": True, "person_impressions": True})
+    mem.configure({"known_people_names": {OWNER_A: "Owner", FRIEND_D: "Friend"}, "operational_lanes": True,
+                   "records": True, "person_impressions": True})
+    turn = mem.ingest({"id": "friend-preference", "kind": "owner-message", "at": mind.clock(),
+                       "text": "I prefer green tea", "speaker_person_id": FRIEND_D,
+                       "recipient_person_id": FRIEND_D, "actor": FRIEND_D})
 
     # Seed a dirty person impression that has waited > STARVED_SECONDS (2 hours ago).
     stale_next_at = now.timestamp() - (person_impressions.STARVED_SECONDS + 600)
@@ -435,7 +439,12 @@ def test_p2_17_person_impressions_starvation_runs_under_enrichment_backlog(tmp_p
             "UPDATE mind_person_impressions SET next_at=? WHERE scope=? AND person_id=?",
             (stale_next_at, SCOPE.key(), FRIEND_D),
         )
+        # A second, newly eligible card must wait for the next background batch.
+        person_impressions.mark_dirty(conn, SCOPE.key(), OWNER_A, now=now.timestamp())
+        conn.execute("UPDATE mind_person_impressions SET next_at=? WHERE scope=? AND person_id=?",
+                     (now.timestamp(), SCOPE.key(), OWNER_A))
 
+    assert person_impressions.due(mind) == 2
     assert person_impressions.due(mind, waited=person_impressions.STARVED_SECONDS) == 1
 
     # Queue a runnable enrichment job so jobs.runnable("enrichment") is truthy!
@@ -447,13 +456,29 @@ def test_p2_17_person_impressions_starvation_runs_under_enrichment_backlog(tmp_p
     jobs.enqueue([src], "v1", stimulus="memory-enrichment")
     assert jobs.runnable("enrichment")
 
-    called = []
-    monkeypatch.setattr(person_impressions, "run", lambda m, prov, limit=1: (called.append(limit), {"state": "complete", "refreshed": [FRIEND_D]})[1])
-    monkeypatch.setattr("kin_mind.appraisal.DeepSeek.from_engine", lambda e: object())
+    calls = []
 
+    class Model:
+        def structured(self, name, schema, system, context, **kwargs):
+            calls.append((name, context))
+            return schema.model_validate({"upserts": [{"bucket": "preference", "text": "Prefers green tea",
+                                                       "basis": "explicit", "evidence_ids": [turn["source_id"]]}],
+                                          "retire_ids": [], "no_change": False}), {"model": "synthetic"}
+
+    monkeypatch.setattr("kin_mind.appraisal.DeepSeek.from_engine", lambda engine: Model())
     out = host.dispatch(cfg, "review-enrichment", {})
-    assert called == [1]
-    assert out["refreshed"] == [FRIEND_D]
+    assert out["refreshed"] == [FRIEND_D] and out["accepted_upserts"] == 1, out
+    assert out["batches_run"] == 1 and person_impressions.due(mind) == 1
+    [(tool, material)] = calls
+    assert tool == person_impressions.TOOL and turn["source_id"] in dumps(material)
+    with engine.db.connect() as conn:
+        row = conn.execute("SELECT dirty,revision FROM mind_person_impressions WHERE scope=? AND person_id=?",
+                           (SCOPE.key(), FRIEND_D)).fetchone()
+        assert not row["dirty"] and row["revision"] > 0
+        [item] = conn.execute("SELECT text FROM mind_person_impression_items WHERE scope=? AND person_id=? "
+                              "AND status='active'", (SCOPE.key(), FRIEND_D)).fetchall()
+        assert item["text"] == "Prefers green tea"
+    assert jobs.runnable("enrichment")
 
 
 def test_r2_p0_02_settle_contact_writes_recipient_on_delivery_action_event(tmp_path: Path):

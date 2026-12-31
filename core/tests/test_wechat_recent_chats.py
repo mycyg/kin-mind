@@ -225,10 +225,13 @@ def test_recent_chats_host_query_resolves_dynamic_owners_without_writing_observa
     convs = store.register_conversations([
         {"platform_key": "wxid_co_owner", "display_name": "林溪", "kind": "p2p", "last_message_at": _iso(now - 3600)},
         {"platform_key": "40001@chatroom", "display_name": "家庭群", "kind": "group", "last_message_at": _iso(now - 60)},
+        {"platform_key": "synthetic-contact", "display_name": "Contact", "kind": "p2p", "last_message_at": _iso(now - 120)},
     ])
     co_owner_conv, group_conv = convs[0].internal_id, convs[1].internal_id
     store.set_tier(co_owner_conv, "query", "person:person_b")
     store.set_tier(group_conv, "memory")
+    contact = convs[2].internal_id
+    store.set_tier(contact, "query", "person:contact_c")
 
     cfg = {
         "root": str(engine.db.root),
@@ -237,7 +240,7 @@ def test_recent_chats_host_query_resolves_dynamic_owners_without_writing_observa
         "wechat_archive_dir": str(archive_dir),
     }
     res = host.dispatch(cfg, "wechat-archive-query", {"op": "recent_chats"})
-    assert [c["conv_id"] for c in res["recent_chats"]["conversations"]] == [co_owner_conv, group_conv]
+    assert [c["conv_id"] for c in res["recent_chats"]["conversations"]] == [co_owner_conv, contact, group_conv]
     _assert_clean_public(res)
 
     # Host snapshot must NOT record observations unless explicitly requested.
@@ -253,8 +256,8 @@ def test_recent_chats_host_query_resolves_dynamic_owners_without_writing_observa
         {"op": "recent_chats", "record_observation": True, "config": {"_scope": scope.model_dump()}},
         engine=engine,
     )
-    assert len(observed["source_ids"]) == 2
-    assert {o["conv_id"] for o in observed["observations"]} == {co_owner_conv, group_conv}
+    assert len(set(observed["source_ids"])) == 3
+    assert {o["conv_id"] for o in observed["observations"]} == {co_owner_conv, contact, group_conv}
     assert conversation_id("wxid_co_owner") == co_owner_conv
 
 
@@ -334,4 +337,6 @@ def test_recent_chats_latest_preview_sanitization_media_fallback_and_tombstones(
     _assert_clean_public(rpc_default)
 
     rpc_no_preview = service.query(tmp_path, {"op": "recent_chats", "include_preview": False})
-    assert all("latest_preview" not in c for c in rpc_no_preview["recent_chats"]["conversations"])
+    conversations = rpc_no_preview["recent_chats"]["conversations"]
+    assert {c["conv_id"] for c in conversations} == {text_id, group_id, file_id}
+    assert all("latest_preview" not in c for c in conversations)

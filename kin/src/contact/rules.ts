@@ -86,8 +86,8 @@ export function hold(rules: Rules, activity: Activity | undefined, now = new Dat
 
 /** The same per-person daily count the gate enforces, in the owner's configured timezone. */
 export function budget(rules: Rules, activity: Activity | undefined, now = new Date()) {
-  return { max_per_day: rules.maxPerDay,
-    sent_today: (activity?.reached ?? []).filter((at) => day(rules, new Date(at)) === day(rules, now)).length }
+  const sent_today = (activity?.reached ?? []).filter(at => day(rules, new Date(at)) === day(rules, now)).length
+  return { max_per_day: rules.maxPerDay, sent_today, remaining: Math.max(0, rules.maxPerDay - sent_today) }
 }
 
 export function quiet(rules: Rules, at = new Date()): boolean {

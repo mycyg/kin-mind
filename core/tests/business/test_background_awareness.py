@@ -781,7 +781,10 @@ def test_wechat_recent_chats_validation_is_fail_closed_for_untiered_or_missing_c
     compacted = compact_wechat_recent_chats(crowded)
     assert compacted is not None
     assert tokens(dumps({"wechat_recent_chats": compacted})) <= 260
-    assert all(c.get("conv_id") and c.get("tier") in {"query", "memory"} for c in compacted["conversations"])
+    expected = {c["conv_id"]: c["tier"] for c in crowded["conversations"]}
+    assert compacted["conversations"]
+    for conversation in compacted["conversations"]:
+        assert conversation["tier"] == expected[conversation["conv_id"]]
 
     # Host prepare-exploration and dsh_executor.run_exploration must NOT enable capabilities on malformed snapshots.
     _, mind, _, _, source = _make_world(tmp_path)
@@ -919,13 +922,17 @@ def test_exploration_recent_chats_enforces_live_archive_and_erasure_lineage(tmp_
         add_wish(f"mid-{action_kind}")
         leaked_marker = f"midleaked{action_kind}marker"
 
+        received = []
+        revoked = False
+
         def runner_mid(_exe, topic, _dir, **options):
-            assert topic.get("wechat_recent_chats") is not None
-            assert topic["wechat_recent_chats"]["conversations"][0]["conv_id"] == cid_live
+            nonlocal revoked
+            received.append(topic.get("wechat_recent_chats"))
             if action_kind == "revoke":
                 service.set_tier(root, cid_live, "off")
             else:
                 service.purge(root, engine=engine, scope=mind.scope, conv_id=cid_live)
+            revoked = True
             return {"state": "complete", "result": {"summary": leaked_marker, "findings": [leaked_marker], "sources": [], "open_questions": []}}
 
         failed = Explorations(mind).run(
@@ -938,6 +945,9 @@ def test_exploration_recent_chats_enforces_live_archive_and_erasure_lineage(tmp_
             wechat_archive_dir=root,
         )
         assert failed["state"] == "failed" and failed["result"] is None, failed
+        assert received == [live_snapshot] and revoked
+        assert received[0]["conversations"][0]["conv_id"] == cid_live
+        assert failed["error"] == "exploration-inputs-changed" and failed["inputs_withheld"]
         assert leaked_marker not in dumps(failed)
         with engine.db.connect() as db:
             stored_row = db.execute("SELECT data FROM mind_explorations WHERE id=?", (failed["id"],)).fetchone()[0]
@@ -1117,25 +1127,6 @@ def test_external_tools_enabled_wires_capability_prompt_helper_body_and_external
     assert "查看林星授权的外部实时状态" in prompt_on
     assert "不要把 kin_external_status 的结果当成网页来源写进 sources 引用" in prompt_on
 
-    # End-to-end host.dispatch("explore") -> Explorations.run -> dsh_executor._exchange with external_tools_enabled.
-    _, mind, _, _, source = _make_world(tmp_path)
-    mind.manage_desire(
-        DesireChange(
-            command_id=f"wish-ext-{target}",
-            agent_version="test-v1",
-            expected_revision=mind.read()["revision"],
-            evidence_ids=[source(f"ext-clue-{target}")],
-            action="create",
-            kind="explore",
-            exploration_target=target,
-            topic=f"外部状态核对-{target}",
-            content="顺手看看外部状态变化",
-            strength=80,
-            expires_at=(datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
-            completion="整理发现",
-            reason="synthetic",
-        )
-    )
     ext_payload = {
         "captured_at": "2026-12-28T03:00:00+00:00",
         "changes": ["家里状态更新：客厅灯已打开"],
@@ -1143,41 +1134,66 @@ def test_external_tools_enabled_wires_capability_prompt_helper_body_and_external
     }
     sent_bodies = []
 
-    def relay_runner(external_reads_payload, sources_in_answer):
-        def _run(_exe, topic, directory, **options):
-            connection = Mock()
-            answer = {
-                "state": "complete",
-                "session": f"sess-{target}",
-                "text": dumps({
-                    "summary": "看了下家里和手机状态",
-                    "findings": ["客厅灯刚打开"],
-                    "sources": sources_in_answer,
-                    "open_questions": [],
-                    "suggested_share": None,
-                }),
-                "external_reads": external_reads_payload,
-            }
+    config = tmp_path / "models.json"
+    config.write_text(dumps({
+        "version": 1,
+        "roleProfiles": {"memoryRecall": {"providerId": "kin", "model": "synthetic"}},
+        "providers": {"kin": {"id": "kin", "baseUrl": "https://relay.invalid", "models": ["synthetic"]}},
+    }))
+    monkeypatch.setenv("KIN_MODEL_CONFIG_FILE", str(config))
 
-            def capture_request(_method, _path, body, _headers):
-                sent_bodies.append(json.loads(body.decode("utf-8")))
-
-            connection.request.side_effect = capture_request
-            connection.getresponse.return_value.status = 200
-            connection.getresponse.return_value.read.return_value = dumps(answer).encode()
-            monkeypatch.setattr(dsh_executor.http.client, "HTTPConnection", Mock(return_value=connection))
-            monkeypatch.setattr(dsh_executor, "credential", lambda _relay: "synthetic")
-
-            def exchange(req, on_started=None):
-                return dsh_executor._exchange(
-                    {"endpoint": "http://relay.invalid"}, req, topic, directory, lambda: False, on_started
-                )
-
-            return dsh_executor.run_exploration(
-                topic, directory, exchange=exchange, owner="林星", owners="林星、周扬", **options
+    def relay_runner(external_reads_payload, sources_in_answer, *, enabled=True):
+        root = tmp_path / f"case-{len(sent_bodies)}"
+        _, mind, _, _, source = _make_world(root, start=datetime.now(timezone.utc).isoformat())
+        mind.manage_desire(
+            DesireChange(
+                command_id=f"wish-ext-{target}",
+                agent_version="test-v1",
+                expected_revision=mind.read()["revision"],
+                evidence_ids=[source(f"ext-clue-{target}")],
+                action="create",
+                kind="explore",
+                exploration_target=target,
+                topic=f"外部状态核对-{target}",
+                content="顺手看看外部状态变化",
+                strength=80,
+                expires_at=(datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+                completion="整理发现",
+                reason="synthetic",
             )
+        )
+        connection = Mock()
+        answer = {
+            "state": "complete",
+            "session": f"sess-{target}",
+            "text": dumps({
+                "summary": "看了下家里和手机状态",
+                "findings": ["客厅灯刚打开"],
+                "sources": sources_in_answer,
+                "open_questions": [],
+                "suggested_share": None,
+            }),
+            "external_reads": external_reads_payload,
+        }
 
-        return _run
+        def capture_request(_method, _path, body, _headers):
+            sent_bodies.append(json.loads(body.decode("utf-8")))
+
+        connection.request.side_effect = capture_request
+        connection.getresponse.return_value.status = 200
+        connection.getresponse.return_value.read.return_value = dumps(answer).encode()
+        monkeypatch.setattr(dsh_executor.http.client, "HTTPConnection", Mock(return_value=connection))
+        monkeypatch.setattr(dsh_executor, "credential", lambda _relay: "synthetic")
+
+        cfg = {"root": str(root / "memory"), "scope": SCOPE.model_dump(), "agent_version": "test-v1",
+               "exploration_backend": "dsh", "exploration_stop_file": str(root / "stop"),
+               "exploration_directory": str(root / "jobs")}
+        request = {"external_context": ext_payload, "workspace_roots": [str(root)] if target == "computer" else []}
+        if enabled:
+            request["external_tools_enabled"] = True
+        report = host.dispatch(cfg, "explore", request)
+        assert connection.request.call_count == 1, report
+        return report
 
     sample_reads = [
         {
@@ -1202,16 +1218,7 @@ def test_external_tools_enabled_wires_capability_prompt_helper_body_and_external
         {"bad": "missing-op"},
         "not-a-dict",
     ]
-    report = Explorations(mind).run(
-        None,
-        tmp_path / f"jobs-ext-{target}",
-        "test-v1",
-        runner=relay_runner(sample_reads, []),
-        model=dsh_executor.MODEL,
-        workspace_roots=[tmp_path] if target == "computer" else (),
-        external_context=ext_payload,
-        external_tools_enabled=True,
-    )
+    report = relay_runner(sample_reads, [])
     assert report["state"] == "complete", report
     assert report["capabilities"]["external_status"] is True
     assert sent_bodies[-1]["external_status"] is True
@@ -1221,59 +1228,17 @@ def test_external_tools_enabled_wires_capability_prompt_helper_body_and_external
     assert report["external_reads"][0]["bridge"] == "home"
     assert report["external_reads"][0]["endpoint"] == "brief"
 
-    # A URL appearing only in external_reads cannot back a Findings citation.
-    ledger = dsh_executor.build_ledger(
-        {"capabilities": {"external_status": True}}, execution_id=report["id"], attempt=1
-    )
-    bad = dsh_executor.Findings(
-        summary="s",
-        findings=["f"],
-        open_questions=[],
-        sources=[{"url": "https://example.invalid/not-citable", "title": "ext"}],
-    )
-    rejected, _ = dsh_executor.verify_citations(bad, ledger)
-    assert rejected == ["https://example.invalid/not-citable"]
+    # The relay saw this URL, but only through an external status tool.
+    url = "https://example.invalid/not-citable"
+    rejected = relay_runner(sample_reads, sources_in_answer=[{"url": url, "title": "ext"}])
+    assert rejected["state"] == "failed" and rejected["reason"] == "unbacked-citation", rejected
+    assert rejected["result"] is None and url in rejected["external_reads"][0]["text"]
 
-    # When external_tools_enabled=False, _exchange passes external_status=False and ignores external_reads cleanly.
-    report_off = dsh_executor.run_exploration(
-        {"mode": target, "topic": "off-check"},
-        tmp_path / f"jobs-ext-off-{target}",
-        exchange=lambda req, on_started=None: dsh_executor._exchange(
-            {"endpoint": "http://relay.invalid"}, req, {"mode": target, "topic": "off-check"},
-            tmp_path / f"jobs-ext-off-{target}", lambda: False, on_started
-        ),
-        external_tools_enabled=False,
-    )
+    report_off = relay_runner(sample_reads, [], enabled=False)
     assert report_off["state"] == "complete", report_off
     assert "external_status" not in report_off["capabilities"]
     assert "external_reads" not in report_off
     assert sent_bodies[-1]["external_status"] is False
-
-    # When external_tools_enabled=False, host.dispatch("explore") does not enable external_status.
-    cfg = {
-        "root": str(tmp_path / "memory"),
-        "scope": SCOPE.model_dump(),
-        "agent_version": "test-v1",
-        "exploration_backend": "dsh",
-        "exploration_stop_file": str(tmp_path / "stop"),
-        "exploration_directory": str(tmp_path / "jobs-host"),
-    }
-    forwarded = {}
-
-    def fake_prepare(_cfg, _engine, **_kw):
-        return {"state": "ready", "executable": None, "model": dsh_executor.MODEL, "budget_seconds": 60, "runner": lambda *a, **k: {}}
-
-    def fake_run(self, *args, **kwargs):
-        forwarded.clear()
-        forwarded.update(kwargs)
-        return {"state": "complete"}
-
-    monkeypatch.setattr(dsh_executor, "prepare_dsh_exploration", fake_prepare)
-    monkeypatch.setattr(Explorations, "run", fake_run)
-    host.dispatch(cfg, "explore", {"external_tools_enabled": True, "external_context": ext_payload})
-    assert forwarded.get("external_tools_enabled") is True
-    host.dispatch(cfg, "explore", {"external_context": ext_payload})
-    assert "external_tools_enabled" not in forwarded
 
 
 def test_heartbeat_prompt_balance_and_play_interest_view_diversity(tmp_path):

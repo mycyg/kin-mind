@@ -2,6 +2,7 @@
 only quiet-review clock, and the rows an outage set aside go back by themselves once an appraisal
 commits again."""
 import json
+import time
 from datetime import timedelta
 
 from kin_mind.appraisal import MAX_TRANSIENT_FAILURES, Appraisals
@@ -21,6 +22,11 @@ FAILED = {'state': 'waiting', 'reason': 'fork-failed', 'model_invoked': True, 's
 def due_now(mind, job_id):
     with mind.engine.db.connect(write=True) as conn:
         conn.execute("UPDATE mind_appraisals SET available=0 WHERE id=?", (job_id,))
+
+
+def available(mind, job_id):
+    with mind.engine.db.connect() as conn:
+        return conn.execute("SELECT available FROM mind_appraisals WHERE id=?", (job_id,)).fetchone()[0]
 
 
 def state_of(mind, job_id):
@@ -62,12 +68,12 @@ def test_fresh_assessments_past_the_former_six_an_hour_are_not_held_back(setup):
     jobs = Appraisals(mind)
     for index in range(8):
         job = jobs.enqueue([source('busy-%d' % index)], 'synthetic-v1')['id']
-        due_now(mind, job)
+        assert available(mind, job) <= time.time()
         assert jobs.runnable('action') is True
         assert jobs.run_one(native_provider(mind, lambda request: COMPLETE), job_id=job)['state'] == 'complete'
         clock[0] += timedelta(minutes=1)
     ninth = jobs.enqueue([source('busy-eighth')], 'synthetic-v1')['id']
-    due_now(mind, ninth)
+    assert available(mind, ninth) <= time.time()
     # The generic run, with no job named, claims it too.
     assert jobs.runnable('action') is True
     assert jobs.run_one(native_provider(mind, lambda request: COMPLETE))['state'] == 'complete'
@@ -80,7 +86,7 @@ def test_an_enrichment_lane_is_not_stopped_by_an_hourly_count(setup):
     jobs = Appraisals(mind)
     for index in range(7):
         job = jobs.enqueue([source('enrich-%d' % index)], 'synthetic-v1', stimulus='memory-enrichment')['id']
-        due_now(mind, job)
+        assert available(mind, job) <= time.time()
         assert jobs.runnable('enrichment') is True
         assert jobs.run_one(native_provider(mind, lambda request: COMPLETE), lane='enrichment')['state'] == 'complete'
         clock[0] += timedelta(minutes=1)

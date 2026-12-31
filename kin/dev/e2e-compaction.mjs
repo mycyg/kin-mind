@@ -1,4 +1,5 @@
 // Real DSH compaction transaction and session replay, synthetic model only; no network or contact sends.
+import { finishSuite } from './env.mjs'
 import assert from 'node:assert/strict'
 import { Context } from '@deepseek-ai/cordis'
 import LlmRuntime, { LlmAdapter, createUserMessage, createAssistantMessage, createSystemMessage } from '@deepseek-ai/dsh-llm'
@@ -13,6 +14,7 @@ import Kin, { CHECKPOINT_SECTIONS } from '../lib/compaction.js'
 const Engine = process.env.KIN_COMPACTION_BASELINE ? Basic : Kin
 const sections = [...CHECKPOINT_SECTIONS]
 const valid = sections.map((s, i) => `## ${s}\n- ${i === 2 ? 'Earlier promise: bring the blue notebook on Friday. New correction: meeting is Saturday.' : i === 1 ? 'The speaker prefers quiet mornings; the latest topic was tea.' : '（无）'}`).join('\n\n')
+let passed = 0
 let response = valid, finish = 'stop', requests = [], failures = 0, toolOutput = false
 class Synthetic extends LlmAdapter {
   async resolveModel(provider, id) { return { provider, id, name: id, context: { contextWindow: 100000 } } }
@@ -53,7 +55,7 @@ function harness() {
   const agent = { session, options: { provider: 'synthetic', model: 'synthetic' }, runMaintenance: fn => fn(new AbortController().signal) }
   return { ctx, engine, session, agent }
 }
-async function check(name, fn) { try { await fn(); console.log('✓ ' + name) } catch (error) { failures++; console.error('✗ ' + name + '\n' + error.stack) } }
+async function check(name, fn) { try { await fn(); passed++; console.log('✓ ' + name) } catch (error) { failures++; console.error('✗ ' + name + '\n' + error.stack) } }
 await check('ordinary conversational output is rejected without losing the prior checkpoint or newer messages', async () => {
   const { ctx, engine, session, agent } = harness()
   try {
@@ -145,3 +147,4 @@ if (!process.env.KIN_COMPACTION_BASELINE) {
   })
 }
 process.exitCode = failures ? 1 : 0
+await finishSuite(import.meta.filename, passed, failures)

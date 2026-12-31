@@ -299,20 +299,23 @@ def _references(conn, scope):
     return found
 
 
-def survey(conn, mind, state, at, *, days=DAYS, keep=KEEP):
+def survey(conn, mind, state, at, *, days=DAYS, keep=KEEP, desire_ids=None):
     """The whole decision, read only: `kept` (the newest `keep` inside `days`, newest first),
     `holding` (identifier -> the reasons an open execution holds it), and `moving` (everything else,
     sorted). The apply runs this again inside its own transaction and moves only what it still names."""
-    now = _moment(at)
-    floor = now - timedelta(days=max(0, days))
-    moments = {identifier: activity(desire) for identifier, desire in state["desires"].items()}
-    recent = sorted((identifier for identifier, moment in moments.items() if moment is not None and moment >= floor),
-                    key=lambda identifier: (moments[identifier], identifier), reverse=True)[:max(0, keep)]
+    if desire_ids is None:
+        now = _moment(at)
+        floor = now - timedelta(days=max(0, days))
+        moments = {identifier: activity(desire) for identifier, desire in state["desires"].items()}
+        recent = sorted((identifier for identifier, moment in moments.items() if moment is not None and moment >= floor),
+                        key=lambda identifier: (moments[identifier], identifier), reverse=True)[:max(0, keep)]
+    else:
+        recent = []
     chosen = set(recent)
     references = _references(conn, mind.scope.key())
     holding, moving = {}, []
     for identifier, desire in state["desires"].items():
-        if identifier in chosen:
+        if identifier in chosen or (desire_ids is not None and identifier not in desire_ids):
             continue
         found = set(references.get(identifier, ()))
         delivery = desire.get("delivery") or {}
@@ -411,7 +414,8 @@ def _report(mind, document, found, *, sample=SAMPLE, **extra):
             counts[reason] = counts.get(reason, 0) + 1
     named = set(counts) | ({RECENT} if kept else set())
     return {"scope": mind.scope.key(), "flag": FLAG, "revision": document["revision"],
-            "desires": len(document["desires"]),
+            "desires": len(document["desires"]), "archived_total": extra["archived"],
+            "moved": [], "moved_count": 0,
             "would_archive": moving[:sample], "would_archive_count": len(moving),
             "would_finish_count": len(moving) - len(letting),
             "would_let_go": letting[:sample], "would_let_go_count": len(letting),
@@ -421,24 +425,31 @@ def _report(mind, document, found, *, sample=SAMPLE, **extra):
             "reasons": {k: REASONS[k] for k in sorted(named)}, **extra}
 
 
-def archive(mind, *, apply=False, days=None, keep=None, limit=None, sample=SAMPLE, automatic=False):
+def archive(mind, *, apply=False, days=None, keep=None, limit=None, sample=SAMPLE, automatic=False,
+            desire_ids: list[str] | None = None):
     """Apply the rule: move every wish it does not keep and nothing holds into the archive.
 
     The dry run asks for no flag and writes nothing at all -- not a row, not a revision -- so it can
-    be read against a copy of a live store. An apply asks for the flag, decides again inside its own
-    write transaction against whatever revision it finds there, and records the move as an ordinary
+    be read against a copy of a live store. The flag applies to retention, not to wishes the owner names.
+    An apply decides again inside its own write transaction and records the move as an ordinary
     revision with its own history row; the memory of each wish is queued in the same transaction. A
     run that finds nothing left to move there writes nothing. `automatic` is the host's own run after
     an assessment: it also defers while an assessment that was shown the wishes is still running."""
+    targets = None
+    if desire_ids is not None:
+        if not isinstance(desire_ids, list) or not all(isinstance(i, str) for i in desire_ids):
+            raise ValueError("desire_ids must be a list of identifiers")
+        targets = set(desire_ids)
+        sample = len(targets)
     scope, at = mind.scope.key(), mind.clock()
     with mind.engine.db.connect() as conn:
         from .autonomy_schema import enabled
         days, keep = window(conn, scope, days, keep)
         state = mind._load(conn)
-        found = survey(conn, mind, state, at, days=days, keep=keep)
+        found = survey(conn, mind, state, at, days=days, keep=keep, desire_ids=targets)
         allowed, stored = enabled(conn, scope, FLAG), count(conn, scope)
     moving = found["moving"] if limit is None else found["moving"][:max(0, int(limit))]
-    if apply and not allowed:
+    if apply and not allowed and (automatic or targets is None):
         raise Conflict("Wish archiving is switched off for this scope",
                        kind="runtime", code="desire-archive-disabled")
     settings = {"enabled": allowed, "days": days, "keep": keep, "archived": stored}
@@ -458,7 +469,10 @@ def archive(mind, *, apply=False, days=None, keep=None, limit=None, sample=SAMPL
                                kind="runtime", code=DEFERRED, actual=len(busy))
         # Decided again against the state this transaction holds: between the survey and this write
         # another command may have made a wish, reopened a plan or started a send.
-        again = set(survey(conn, mind, current, mind.clock(), days=days, keep=keep)["moving"])
+        checked = survey(conn, mind, current, mind.clock(), days=days, keep=keep, desire_ids=targets)
+        if targets is not None:
+            found["holding"] = checked["holding"]
+        again = set(checked["moving"])
         chosen = [identifier for identifier in moving if identifier in again]
         if not chosen:
             raise Conflict("Nothing the rule would move is left to move", kind="runtime", code=UNCHANGED)
@@ -489,9 +503,9 @@ def archive(mind, *, apply=False, days=None, keep=None, limit=None, sample=SAMPL
                        **({"reason": DEFERRED} if error.code == DEFERRED else {}))
     with mind.engine.db.connect() as conn:
         current = mind._load(conn)
-        remaining = survey(conn, mind, current, mind.clock(), days=days, keep=keep)
+        remaining = survey(conn, mind, current, mind.clock(), days=days, keep=keep, desire_ids=targets)
         return _report(mind, current, remaining, sample=sample, state="archived",
-                       enabled=True, days=days, keep=keep, archived=count(conn, scope),
+                       enabled=allowed, days=days, keep=keep, archived=count(conn, scope),
                        moved=result["archived"][:sample], moved_count=len(result["archived"]),
                        let_go=result.get("let_go", [])[:sample], let_go_count=len(result.get("let_go", [])),
                        memory_queued=result.get("memory_queued", 0), event_id=result["event_id"])

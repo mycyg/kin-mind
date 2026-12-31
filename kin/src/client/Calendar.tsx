@@ -7,7 +7,8 @@
  * item, or mark some days. The same days show as a week on her collection tile and as a strip on 此刻.
  */
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from 'react'
-import { inOrder, KINDS, timeOf, type CycleTracker, type Item, type Kind } from '../calendar.js'
+import { inOrder, KINDS, timeOf } from '../calendar-display.js'
+import type { CycleTracker, Item, Kind } from '../calendar.js'
 import { api, invalidateApi, useApi } from './api.js'
 import { glide } from './glass.js'
 import { Back, Bubble, Check, Close, Sparkle } from './icons.js'

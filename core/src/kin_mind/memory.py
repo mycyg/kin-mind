@@ -382,7 +382,7 @@ def _store_key(path):
 
 def search_text(node):
     from .erasure import ERASED
-    if node.get("state") == "deleted":
+    if node.get("state") in {"deleted", "archived"}:
         return ""
     words = [node.get(k) for k in ("title", "topic", "summary", "name", "text", "content")]
     words.extend(b.get("text") for b in (node.get("bubbles") or {}).values() if isinstance(b, dict))
@@ -848,6 +848,8 @@ class MemoryContinuity:
             return []
 
     def _fresh(self, conn, node):
+        if node.get("state") in {"deleted", "archived"}:
+            return False
         try:
             return bool(node.get("source_ids")) and self.mind._fresh(conn, self.mind._evidence(conn, node["source_ids"]))
         except (Missing, Conflict):
@@ -872,13 +874,13 @@ class MemoryContinuity:
                     words = query_terms(query)
                     match = " OR ".join('"' + w.replace('"', '""') + '"' for w in words)
                     if match:
-                        base = "FROM mind_memory_nodes n JOIN mind_memory_search f ON f.id=n.id WHERE n.scope=? AND n.kind=? AND mind_memory_search MATCH ?"
+                        base = "FROM mind_memory_nodes n JOIN mind_memory_search f ON f.id=n.id WHERE n.scope=? AND n.kind=? AND COALESCE(json_extract(n.data,'$.state'),'') NOT IN ('deleted','archived') AND mind_memory_search MATCH ?"
                         params.append(match)
                         order = "ORDER BY bm25(mind_memory_search),COALESCE(json_extract(n.data,'$.last_at'),n.updated_at) DESC,n.id"
                     else:
                         return {"items": [], "cursor": None, "total": 0}
                 else:
-                    base = "FROM mind_memory_nodes n WHERE n.scope=? AND n.kind=?"
+                    base = "FROM mind_memory_nodes n WHERE n.scope=? AND n.kind=? AND COALESCE(json_extract(n.data,'$.state'),'') NOT IN ('deleted','archived')"
                     order = "ORDER BY COALESCE(json_extract(n.data,'$.last_at'),n.updated_at) DESC,n.id"
                 total = conn.execute("SELECT count(*) " + base, params).fetchone()[0]
                 rows = conn.execute("SELECT n.data " + base + " " + order + " LIMIT ? OFFSET ?", params + [limit, int(cursor)]).fetchall()

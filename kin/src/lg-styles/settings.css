@@ -1,0 +1,765 @@
+/* 设置: the index, the controls, place and colour, then the sections where she meets others.
+
+   The index lies on the place. One sheet of glass (.set-sheet) holds the open section; it stays and changes its height.
+   Depth comes in three steps: the row says it, the fold (.fold) explains it, the depth switch (.set-depth) shows what is seldom needed.
+   Chosen things carry a lens, one element per group that slides (.set-lens, .ways-lens, .sites-lens, .panes-lens, .seg-lens).
+   Switch, segments and stepper are in material.css, the tray is in shell.css: every page uses them. */
+
+/* The page and its index */
+.kin[data-shell="living-glass"] .settings.page { display: grid; grid-template-columns: 282px minmax(0, 824px); gap: 34px; align-items: start; padding-top: 34px; padding-bottom: 0; }
+.kin[data-shell="living-glass"] .set-home { position: sticky; top: 34px; margin-left: -14px; display: grid; min-width: 0; }
+.kin[data-shell="living-glass"] .set-home .page-head { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; margin: 0; padding: 4px 14px 12px; }
+.kin[data-shell="living-glass"] .set-home .search { width: auto; margin-inline: -14px; }
+.kin[data-shell="living-glass"] .set-home .search .input { width: 100%; }
+.kin[data-shell="living-glass"] .set-home .search kbd { box-shadow: none; }
+@media (hover: none) {
+  .kin[data-shell="living-glass"] .set-home .search kbd { display: none; }
+}
+.kin[data-shell="living-glass"] .set-home .search .input::-webkit-search-cancel-button { appearance: none; width: 16px; height: 16px; margin-right: -22px; cursor: pointer; background: var(--ink-3); -webkit-mask: linear-gradient(45deg, transparent 47.5%, #000 47.5% 52.5%, transparent 52.5%), linear-gradient(-45deg, transparent 47.5%, #000 47.5% 52.5%, transparent 52.5%); mask: linear-gradient(45deg, transparent 47.5%, #000 47.5% 52.5%, transparent 52.5%), linear-gradient(-45deg, transparent 47.5%, #000 47.5% 52.5%, transparent 52.5%); }
+.kin[data-shell="living-glass"] .set-home .search .input:not(:placeholder-shown) ~ kbd { opacity: 0; }
+.kin[data-shell="living-glass"] .set-index { position: relative; display: grid; gap: 1px; margin-top: 4px; }
+.kin[data-shell="living-glass"] .set-index .set-name { flex: none; max-width: 100%; }
+.kin[data-shell="living-glass"] .set-index small { transition: opacity var(--d-quick), translate var(--d-settle) var(--ease-settle); }
+.kin[data-shell="living-glass"] .set-index small[data-changing] { opacity: 0; translate: 0 -4px; }
+.kin[data-shell="living-glass"] .set-index h3 .kin-wordmark { height: 1.55em; }
+.kin[data-shell="living-glass"] .set-index h3 { padding: 14px 14px 5px; font-weight: 400; font-size: var(--t-micro); color: color-mix(in srgb, var(--ink-2) 58%, var(--ink)); text-shadow: var(--words-shade); }
+.kin[data-shell="living-glass"] :is(.set-index button, .set-depth) { position: relative; display: flex; align-items: center; gap: 12px; width: 100%; min-height: 40px; padding: 0 14px; border-radius: 14px; background: none; text-align: left; color: var(--ink); text-shadow: var(--words-shade); transition: transform var(--d-press) var(--ease-settle), opacity var(--d-settle); }
+.kin[data-shell="living-glass"] :is(.set-index button, .set-depth)::before { content: ""; position: absolute; inset: 0; border-radius: inherit; background: color-mix(in srgb, var(--spec) 7%, transparent); opacity: 0; transition: opacity var(--d-quick); pointer-events: none; }
+.kin[data-shell="living-glass"] :is(.set-index button, .set-depth):active { transform: scale(.985); }
+.kin[data-shell="living-glass"] :is(.set-index button, .set-depth) small { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right; font-size: var(--t-small); line-height: 1.4; color: color-mix(in srgb, var(--ink-2) 58%, var(--ink)); text-shadow: var(--words-shade); } /* these words lie on the living leaves, not on glass */
+@media (hover: hover) and (pointer: fine) {
+  .kin[data-shell="living-glass"] :is(.set-index button:not([aria-current="true"]), .set-depth):hover::before { opacity: 1; }
+}
+.kin[data-shell="living-glass"] .set-index button > .i { display: none; color: var(--ink-3); }
+.kin[data-shell="living-glass"] .set-index button[data-dirty] .set-name::after { content: ""; display: inline-block; width: 6px; height: 6px; margin-left: 8px; border-radius: 50%; background: var(--lum); box-shadow: 0 0 8px var(--lum); vertical-align: 2px; }
+.kin[data-shell="living-glass"] .set-lens { position: absolute; left: 0; top: 0; border-radius: 14px; pointer-events: none; opacity: 0; background: var(--lens), color-mix(in srgb, var(--plane) 40%, transparent); /* it lies on the open place, so it brings a little ground for its words */ box-shadow: var(--lens-edge); transition: transform var(--d-lens) var(--spring-lens), height var(--d-lens) var(--spring-lens), opacity var(--d-settle); }
+.kin[data-shell="living-glass"] .set-lens[data-lit] { opacity: 1; }
+/* the two sections whose value can be seen show it */
+.kin[data-shell="living-glass"] .set-mark { width: 22px; height: 22px; margin: 0 -3px 0 -4px; border-radius: 50%; background: center / cover; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--spec) 55%, transparent), 0 2px 8px -3px var(--void); }
+.kin[data-shell="living-glass"] .set-mark[data-of="colour"] { background: radial-gradient(circle at 36% 26%, var(--spec) 0 7%, transparent 26%), radial-gradient(circle at 40% 86%, color-mix(in srgb, var(--lum) 60%, var(--spec)), transparent 58%), linear-gradient(var(--depth), var(--lum) 78%); }
+/* the third depth: what is seldom needed */
+.kin[data-shell="living-glass"] .set-depth { margin-top: 13px; }
+.kin[data-shell="living-glass"] .set-depth::after { content: ""; position: absolute; left: 14px; right: 14px; top: -7px; height: 1px; background: var(--hair); }
+.kin[data-shell="living-glass"] .set-depth .set-name { color: var(--ink-2); font-size: var(--t-label); }
+.kin[data-shell="living-glass"] .set-depth > .i { color: var(--ink-3); transition: transform var(--d-settle) var(--ease-settle); }
+.kin[data-shell="living-glass"] .set-depth[data-menu-open] > .i { transform: rotate(180deg); }
+/* The sheet and its rows */
+.kin[data-shell="living-glass"] .set-pane { min-width: 0; padding-bottom: calc(var(--chrome-bead) + var(--tray-room)); } /* on this column only, so the index beside it never gets pushed up */
+.kin[data-shell="living-glass"] .set-sheet { overflow: clip; transition: background-color var(--d-scene) var(--ease-settle); }
+.kin[data-shell="living-glass"] #set-body { position: relative; }
+.kin[data-shell="living-glass"] .set-page { padding: 24px 38px 26px; }
+.kin[data-shell="living-glass"] .set-page[data-gone] { position: absolute; inset: 0 0 auto; pointer-events: none; }
+.kin[data-shell="living-glass"] .set-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 14px; align-items: start; padding-bottom: 16px; }
+.kin[data-shell="living-glass"] .set-head h2 { display: flex; align-items: center; min-height: 40px; font-family: var(--font-display); font-weight: 400; font-size: var(--t-title-2); line-height: 1.1; }
+.kin[data-shell="living-glass"] .set-head p { margin: 2px 0 0; color: var(--ink-2); max-width: 58ch; text-wrap: pretty; }
+.kin[data-shell="living-glass"] .set-bar { display: none; }
+.kin[data-shell="living-glass"] .set-page .icon-btn:hover { background: color-mix(in srgb, var(--spec) 9%, transparent); }
+.kin[data-shell="living-glass"] .set-page :is(.input, .select, .area) { border-radius: 12px; }
+.kin[data-shell="living-glass"] .set-page .area { font-family: var(--font-chrome); font-size: 1rem; line-height: 1.6; padding: 14px 16px; resize: none; field-sizing: content; min-height: 132px; max-height: 420px; }
+.kin[data-shell="living-glass"] .ctl { position: relative; z-index: 0; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px 28px; align-items: center; padding: 14px 0; border-top: 1px solid var(--hair); scroll-margin: 110px; }
+.kin[data-shell="living-glass"] .ctl[data-wide] { grid-template-columns: minmax(0, 1fr); gap: 14px; padding: 18px 0 22px; }
+.kin[data-shell="living-glass"] .set-page .ctl { min-height: 68px; }
+.kin[data-shell="living-glass"] .ctl-text label { display: block; font-weight: var(--w-medium); line-height: 1.4; }
+.kin[data-shell="living-glass"] .ctl-text > span { display: block; font-weight: var(--w-medium); line-height: 1.4; }
+.kin[data-shell="living-glass"] .ctl-text small { display: block; margin-top: 2px; font-size: var(--t-label); color: var(--ink-3); line-height: 1.45; max-width: 54ch; text-wrap: pretty; }
+.kin[data-shell="living-glass"] .ctl-text .where { color: var(--accent); }
+.kin[data-shell="living-glass"] .ctl-in { min-width: 0; display: flex; align-items: center; justify-content: flex-end; gap: 10px; }
+.kin[data-shell="living-glass"] .ctl[data-wide] .ctl-in { justify-content: stretch; }
+.kin[data-shell="living-glass"] .ctl-in > :is(.select, .input) { width: 232px; }
+.kin[data-shell="living-glass"] .ctl[data-wide] .ctl-in > :is(.input, .area) { width: 100%; }
+.kin[data-shell="living-glass"] .ctl-in > .input[type="number"] { width: 104px; }
+.kin[data-shell="living-glass"] .ctl-in .unit { font-size: var(--t-small); color: var(--ink-3); min-width: 2.2em; }
+.kin[data-shell="living-glass"] .ctl-in .stepper .unit { min-width: 0; }
+.kin[data-shell="living-glass"] .stepper[data-of="span"] .stepper-value > input { width: 7.2em; text-align: center; }
+.kin[data-shell="living-glass"] .stepper[data-of="span"] .stepper-value:has(> .unit) > input { width: 3.6em; }
+.kin[data-shell="living-glass"] .ctl-in input[type="range"] { width: 200px; }
+.kin[data-shell="living-glass"] .ctl-in .slider { width: 264px; }
+.kin[data-shell="living-glass"] .ctl-in output { min-width: 3.4em; text-align: right; font-size: var(--t-label); font-variant-numeric: tabular-nums; color: var(--ink-2); }
+.kin[data-shell="living-glass"] .settings mark { border-radius: 1px; background: none; color: inherit; box-shadow: 0 1.5px 0 var(--lum); }
+/* words over a field, a question in place of its button, and what lies deeper */
+.kin[data-shell="living-glass"] .set-field { display: grid; gap: 6px; min-width: 0; font-size: var(--t-label); color: var(--ink-2); }
+.kin[data-shell="living-glass"] .set-field > :is(.input, .select, .area) { width: 100%; min-width: 0; color: var(--ink); }
+.kin[data-shell="living-glass"] .set-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 16px; width: 100%; }
+.kin[data-shell="living-glass"] .set-fields > :is([data-whole], .set-keys, .note) { grid-column: 1 / -1; }
+.kin[data-shell="living-glass"] .set-keys { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; padding-top: 2px; }
+.kin[data-shell="living-glass"] .set-try { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px 14px; }
+.kin[data-shell="living-glass"] .set-keys > .set-try { flex-direction: row-reverse; }
+.kin[data-shell="living-glass"] .set-page .area.secret { font-family: var(--font-code); font-size: var(--t-label); -webkit-text-security: disc; }
+.kin[data-shell="living-glass"] .set-page .btn[data-danger]:not([data-solid]) { color: color-mix(in srgb, var(--danger) 72%, var(--spec)); } /* on glass this deep the plain red is hard to read */
+.kin[data-shell="living-glass"] .set-ask { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; font-size: var(--t-label); color: var(--ink-2); }
+.kin[data-shell="living-glass"] .set-page .select { max-width: 100%; min-width: 0; }
+/* tried and not kept yet: a point of light beside the name */
+.kin[data-shell="living-glass"] .ctl[data-dirty] > .ctl-text > :is(label, span)::after,
+.kin[data-shell="living-glass"] .look-strip[data-dirty] > .look-name::after { content: ""; display: inline-block; width: 6px; height: 6px; margin-left: 9px; border-radius: 50%; background: var(--lum); box-shadow: 0 0 8px var(--lum); vertical-align: 2px; }
+/* held, and found by the search: the glass of the row lights up */
+.kin[data-shell="living-glass"] .ctl[data-held] { filter: none; }
+.kin[data-shell="living-glass"] .set-page .ctl::after { content: ""; position: absolute; inset: 0 -16px; border-radius: 16px; pointer-events: none; background: var(--lens); opacity: 0; transition: opacity var(--d-settle); z-index: -1; }
+.kin[data-shell="living-glass"] .set-page .ctl[data-held]::after { opacity: .7; }
+.kin[data-shell="living-glass"] .set-page .ctl:focus-visible { outline: none; }
+.kin[data-shell="living-glass"] .set-page .ctl:focus-visible::after { opacity: .5; box-shadow: inset 0 0 0 2px var(--focus); }
+.kin[data-shell="living-glass"] .set-page :is(.where-of, .set-part, .paper-of, .look-strip):focus-visible { outline: 2px solid color-mix(in srgb, var(--focus) 50%, transparent); outline-offset: 12px; border-radius: 8px; }
+.kin[data-shell="living-glass"] .set-page .ctl[data-flash]::after { animation: lg-found 1.6s var(--ease-settle); }
+@keyframes lg-found { 0% { opacity: 0; } 14%, 45% { opacity: .9; } 100% { opacity: 0; } }
+.kin[data-shell="living-glass"] .set-part { margin-top: 24px; }
+.kin[data-shell="living-glass"] .set-head + .set-part { margin-top: 6px; }
+.kin[data-shell="living-glass"] .set-page h3.micro { padding: 0 0 11px; font-weight: 400; color: var(--ink-3); }
+.kin[data-shell="living-glass"] .set-part > .micro button { display: inline-flex; align-items: center; gap: 5px; font: inherit; letter-spacing: inherit; text-transform: inherit; }
+.kin[data-shell="living-glass"] .set-part > .micro button:hover { color: var(--ink); }
+.kin[data-shell="living-glass"] .set-page > .fold > div > h3.micro { padding-top: 26px; }
+.kin[data-shell="living-glass"] .set-page > .fold[data-open] > div { overflow: clip; overflow-clip-margin: 18px; } /* light may spill over the edge of an open fold */
+.kin[data-shell="living-glass"] .deeper { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; padding: 18px 0 2px; border-top: 1px solid var(--hair); }
+.kin[data-shell="living-glass"] .set-page:has(> .again) > .deeper { display: none; } /* nothing to go deeper into */
+.kin[data-shell="living-glass"] .deeper small { flex: 0 1 auto; min-width: 0; font-size: var(--t-label); color: var(--ink-3); text-wrap: pretty; }
+.kin[data-shell="living-glass"] .deeper [data-bare] { margin-left: auto; }
+.kin[data-shell="living-glass"] .set-none { display: grid; gap: 14px; justify-items: start; padding: 22px 14px 14px; color: var(--ink); text-shadow: var(--words-shade); }
+.kin[data-shell="living-glass"] .set-none > div { display: flex; flex-wrap: wrap; gap: 8px; }
+/* what the search found: a list that scrolls by itself, so that the field stays where one types */
+.kin[data-shell="living-glass"] .set-index.found { max-height: calc(100cqh - 300px); overflow: hidden auto; overscroll-behavior: contain; scrollbar-width: none; border-radius: 14px; }
+.kin[data-shell="living-glass"] .set-index.found button { min-height: 40px; }
+.kin[data-shell="living-glass"] .set-index.found button > .set-name { flex: 1; min-width: 0; }
+.kin[data-shell="living-glass"] .set-index.found button[aria-selected="true"] > .i { display: block; }
+/* Pickers */
+.kin[data-shell="living-glass"] .look-pick { display: flex; align-items: center; gap: 10px; text-align: left; cursor: pointer; }
+.kin[data-shell="living-glass"] .look-pick-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kin[data-shell="living-glass"] .look-pick-text small { margin-left: 7px; font-size: var(--t-small); color: var(--ink-3); }
+.kin[data-shell="living-glass"] .look-pick-lead { display: grid; }
+.kin[data-shell="living-glass"] .wall-pic { transition: transform var(--d-press) var(--ease-settle); width: 74px; height: 46px; border-radius: 12px; background: center / cover; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--spec) 40%, transparent); }
+.kin[data-shell="living-glass"] .sky-dot { display: block; width: 22px; height: 22px; border-radius: 50%; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--spec) 46%, transparent), inset 0 3px 4px -2px color-mix(in srgb, var(--spec) 50%, transparent); }
+/* Colour: a year in colours */
+.kin[data-shell="living-glass"] .set-page > .set-head + .ctl { border-top: 0; padding-top: 0; }
+.kin[data-shell="living-glass"] :is(.set-page[data-of="colour"] > .ctl .ctl-in, .set-page[data-of="place"] > .ctl[data-wide] .ctl-in) { display: block; }
+.kin[data-shell="living-glass"] .ways { position: relative; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.kin[data-shell="living-glass"] .ways-lens { position: absolute; left: 0; top: 0; border-radius: 24px; pointer-events: none; background: var(--lens); box-shadow: var(--lens-edge); transition: transform var(--d-lens) var(--spring-lens), width var(--d-lens) var(--spring-lens), height var(--d-lens) var(--spring-lens); }
+.kin[data-shell="living-glass"] .way { position: relative; display: grid; grid-template-columns: 76px minmax(0, 1fr); align-items: center; gap: 18px; min-height: 112px; padding: 16px 20px 16px 18px; border-radius: 24px; text-align: left; transition: transform var(--d-press) var(--ease-settle); }
+.kin[data-shell="living-glass"] .way::before { content: ""; position: absolute; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 1px var(--hair); background: color-mix(in srgb, var(--spec) 4%, transparent); transition: background var(--d-quick), opacity var(--d-settle); }
+.kin[data-shell="living-glass"] .way[aria-checked="true"]::before { opacity: 0; }
+.kin[data-shell="living-glass"] .way:active { transform: scale(.985); }
+@media (hover: hover) and (pointer: fine) {
+  .kin[data-shell="living-glass"] .way:hover::before { background: color-mix(in srgb, var(--spec) 8%, transparent); }
+  .kin[data-shell="living-glass"] .way:hover .way-bead { transform: scale(1.05); }
+}
+.kin[data-shell="living-glass"] .way-bead { position: relative; width: 76px; height: 76px; border-radius: 50%; transition: transform var(--d-lens) var(--spring-lens); filter: drop-shadow(0 10px 12px color-mix(in srgb, var(--void) 42%, transparent)); }
+.kin[data-shell="living-glass"] .way-bead[data-place] { background: radial-gradient(circle at 33% 23%, color-mix(in srgb, var(--spec) 96%, transparent) 0 4%, color-mix(in srgb, var(--spec) 30%, transparent) 9%, transparent 19%), radial-gradient(circle at 50% 50%, transparent 58%, color-mix(in srgb, var(--void) 34%, transparent) 84%, transparent 86%), var(--bead) center / cover; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--spec) 62%, transparent), inset 0 -8px 14px -6px color-mix(in srgb, var(--lum) 60%, transparent); }
+.kin[data-shell="living-glass"] .way-text { position: relative; min-width: 0; }
+.kin[data-shell="living-glass"] .way-text b { display: block; font-weight: var(--w-medium); font-size: 1rem; line-height: 1.3; }
+.kin[data-shell="living-glass"] .way-text small { display: block; margin-top: 3px; font-size: var(--t-label); line-height: 1.4; color: var(--ink-2); }
+.kin[data-shell="living-glass"] .way-panels { position: relative; display: grid; align-items: start; }
+.kin[data-shell="living-glass"] .way-panel { grid-area: 1 / 1; min-width: 0; }
+.kin[data-shell="living-glass"] .way-panel[data-gone] { position: absolute; inset: 0 0 auto; pointer-events: none; }
+.kin[data-shell="living-glass"] .look-moment { padding-top: 26px; }
+.kin[data-shell="living-glass"] .look-moment .micro { display: block; }
+.kin[data-shell="living-glass"] .look-moment-line { display: flex; align-items: center; gap: 12px; min-height: 42px; }
+.kin[data-shell="living-glass"] .look-moment-name { font-family: var(--font-display); font-weight: 400; font-size: 1.625rem; line-height: 1.2; letter-spacing: var(--track-title); font-variant-numeric: lining-nums tabular-nums; white-space: nowrap; }
+.kin[data-shell="living-glass"] .look-moment-note { flex: 1; min-width: 0; padding-top: 5px; font-size: var(--t-label); line-height: 1.4; color: var(--ink-3); }
+.kin[data-shell="living-glass"] .look-keep { margin-left: auto; min-height: 34px; }
+/* the canvas: months across, hours down, and one drop of the colour under the finger */
+.kin[data-shell="living-glass"] .look-year { margin-top: 10px; }
+.kin[data-shell="living-glass"] .year-field { position: relative; height: 212px; touch-action: pan-y; cursor: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+.kin[data-shell="living-glass"] .year-field > canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.kin[data-shell="living-glass"] .year-field:focus-visible { outline-offset: 5px; border-radius: 9px; }
+.kin[data-shell="living-glass"] .year-name { position: absolute; left: 0; top: calc(var(--row) * (25% + 1px)); height: calc(25% - 3px); display: flex; align-items: center; padding: 0 64px 0 13px; border-radius: 9px 0 0 9px; background: linear-gradient(90deg, color-mix(in srgb, var(--void) 36%, transparent), color-mix(in srgb, var(--void) 31%, transparent) 38%, color-mix(in srgb, var(--void) 12%, transparent) 70%, transparent); pointer-events: none; font-size: var(--t-small); font-weight: var(--w-medium); color: var(--ink); text-shadow: 0 0 9px color-mix(in srgb, var(--void) 62%, transparent), 0 1px 2px color-mix(in srgb, var(--void) 50%, transparent); transition: opacity var(--d-quick), transform var(--d-settle) var(--ease-settle); }
+.kin[data-shell="living-glass"] .year-name[data-aside] { opacity: 0; transform: translateX(12px); }
+.kin[data-shell="living-glass"] .year-ring { --c: var(--lum); --d: var(--depth); position: absolute; left: 0; top: 0; width: 30px; height: 30px; margin: -15px 0 0 -15px; pointer-events: none; }
+.kin[data-shell="living-glass"] .year-ring::before {
+  content: ""; position: absolute; inset: 0; border-radius: 50%; transition: transform var(--d-settle) var(--ease-tactile);
+  background: radial-gradient(circle at 35% 24%, color-mix(in srgb, var(--spec) 95%, transparent) 0 7%, transparent 24%), radial-gradient(circle at 58% 92%, color-mix(in srgb, var(--c) 45%, var(--spec)), transparent 52%), linear-gradient(color-mix(in srgb, var(--d) 48%, var(--c)), var(--c) 70%);
+  box-shadow: inset 0 0 0 1.5px var(--spec), 0 0 0 4px color-mix(in srgb, var(--spec) 20%, transparent), 0 8px 18px -5px color-mix(in srgb, var(--void) 80%, transparent);
+}
+.kin[data-shell="living-glass"] .year-field[data-sweep] .year-ring::before { transform: scale(1.32); }
+.kin[data-shell="living-glass"] .year-field[data-thumb] .year-ring::before { transform: scale(1.7); }
+.kin[data-shell="living-glass"] .year-field .year-ring[data-pressed]::before { transform: scale(1.12); }
+.kin[data-shell="living-glass"] .year-ring[data-fly] { z-index: var(--z-pop); }
+.kin[data-shell="living-glass"] .year-hours { position: relative; height: 20px; margin-top: 7px; font: var(--t-micro)/1.4 var(--font-micro); color: var(--ink-3); }
+.kin[data-shell="living-glass"] .year-hours span { position: absolute; transform: translateX(-50%); white-space: nowrap; }
+.kin[data-shell="living-glass"] .year-hours span:first-child { transform: none; }
+.kin[data-shell="living-glass"] .year-hours span:last-child { transform: translateX(-100%); }
+.kin[data-shell="living-glass"] .look-group { margin-top: 18px; }
+.kin[data-shell="living-glass"] .look-group > .ctl:first-child { border-top-color: transparent; }
+.kin[data-shell="living-glass"] .look-strips { position: relative; padding: 6px 0 14px; }
+.kin[data-shell="living-glass"] .look-strip { display: grid; grid-template-columns: 124px minmax(0, 1fr) 104px; align-items: center; gap: 20px; min-height: 56px; }
+.kin[data-shell="living-glass"] .look-name { font-weight: var(--w-medium); }
+.kin[data-shell="living-glass"] .look-strip output { text-align: right; font-size: var(--t-label); color: var(--ink-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.kin[data-shell="living-glass"] .look-group > .look-strip { border-top: 1px solid var(--hair); min-height: 72px; }
+.kin[data-shell="living-glass"] .look-end { display: grid; justify-items: end; gap: 1px; }
+.kin[data-shell="living-glass"] .look-back { position: relative; font-size: var(--t-small); line-height: 1.4; color: var(--ink-3); text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 40%, transparent); text-underline-offset: 3px; transition: color var(--d-quick); }
+.kin[data-shell="living-glass"] .look-back::before { content: ""; position: absolute; inset: -12px -8px; }
+.kin[data-shell="living-glass"] .look-back:hover { color: var(--ink); }
+.kin[data-shell="living-glass"] .twelve { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-top: 14px; }
+.kin[data-shell="living-glass"] .twelve-name { display: block; margin-bottom: 9px; font-size: var(--t-small); color: var(--ink-3); }
+.kin[data-shell="living-glass"] .twelve-group > div { display: flex; gap: 3px; margin-left: -5px; }
+.kin[data-shell="living-glass"] .glass-drop { position: relative; width: 56px; height: 56px; border-radius: 50%; transition: transform var(--d-lens) var(--spring-lens); }
+.kin[data-shell="living-glass"] .glass-drop canvas { position: absolute; inset: 5px; width: 46px; height: 46px; border-radius: 50%; }
+.kin[data-shell="living-glass"] .glass-drop::before { content: ""; position: absolute; left: 14%; right: 14%; bottom: -3px; height: 14px; border-radius: 50%; background: radial-gradient(50% 50%, color-mix(in srgb, var(--c) 46%, transparent), transparent); opacity: .7; transition: opacity var(--d-settle); } /* the light that falls through it */
+.kin[data-shell="living-glass"] .glass-drop::after { content: ""; position: absolute; inset: 1px; border-radius: 50%; box-shadow: 0 0 0 1.5px var(--c), 0 0 22px color-mix(in srgb, var(--c) 60%, transparent); opacity: 0; transform: scale(.8); transition: opacity var(--d-settle), transform var(--d-lens) var(--spring-lens); }
+.kin[data-shell="living-glass"] .glass-drop:active { transform: scale(.92); }
+.kin[data-shell="living-glass"] .glass-drop[aria-checked="true"] { transform: scale(1.16); }
+.kin[data-shell="living-glass"] .glass-drop[aria-checked="true"]::after { opacity: 1; transform: none; }
+@media (hover: hover) and (pointer: fine) {
+  .kin[data-shell="living-glass"] .glass-drop:not([aria-checked="true"], :active):hover { transform: scale(1.09); }
+}
+.kin[data-shell="living-glass"] .colour-note { padding-top: 16px; border-top: 1px solid var(--hair); font-size: var(--t-label); line-height: 1.5; color: var(--ink-2); text-wrap: pretty; }
+.kin[data-shell="living-glass"] .colour-note b { font-weight: var(--w-medium); color: var(--ink); font-variant-numeric: tabular-nums; }
+/* Place */
+.kin[data-shell="living-glass"] .where-of { padding-bottom: 24px; }
+.kin[data-shell="living-glass"] .where-of > .ctl { min-height: 0; padding: 14px 0 18px; }
+.kin[data-shell="living-glass"] .sites { position: relative; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px 16px; }
+.kin[data-shell="living-glass"] .site { display: block; text-align: left; border-radius: 18px; }
+.kin[data-shell="living-glass"] .site:focus-visible { outline: none; }
+.kin[data-shell="living-glass"] .site:focus-visible .site-pic { outline: 2px solid var(--focus); outline-offset: 5px; }
+.kin[data-shell="living-glass"] .site-pic { position: relative; display: block; aspect-ratio: 1.6; border-radius: 18px; overflow: hidden; transition: transform var(--d-settle) var(--ease-settle); box-shadow: 0 14px 26px -18px var(--void); }
+.kin[data-shell="living-glass"] .site-pic i { position: absolute; inset: -9px; background: center / cover; transform: translate(var(--dx, 0px), var(--dy, 0px)); transition: transform 420ms var(--ease-settle), filter var(--d-settle); filter: saturate(.86) brightness(.84); }
+.kin[data-shell="living-glass"] .site-pic::after { content: ""; position: absolute; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--spec) 30%, transparent), inset 0 1px 0 color-mix(in srgb, var(--spec) 40%, transparent); }
+.kin[data-shell="living-glass"] .site[aria-checked="true"] .site-pic i { filter: none; }
+.kin[data-shell="living-glass"] .site:active .site-pic { transform: scale(.975); }
+@media (hover: hover) and (pointer: fine) {
+  .kin[data-shell="living-glass"] .site:hover .site-pic i { filter: none; }
+  .kin[data-shell="living-glass"] .site:not(:hover) .site-pic i { --dx: 0px !important; --dy: 0px !important; }
+}
+.kin[data-shell="living-glass"] .site-name { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 9px 3px 0; font-size: var(--t-label); font-weight: var(--w-medium); line-height: 1.35; }
+.kin[data-shell="living-glass"] .site-name small { font-size: var(--t-small); font-weight: 400; color: var(--ink-3); }
+.kin[data-shell="living-glass"] :is(.sites-lens, .panes-lens) { position: absolute; left: 0; top: 0; z-index: 1; border-radius: 18px; pointer-events: none; box-shadow: 0 0 0 2px var(--lum), 0 0 7px 2px color-mix(in srgb, var(--lum) 42%, transparent), 0 0 34px 2px color-mix(in srgb, var(--lum) 34%, transparent); transition: transform var(--d-lens) var(--spring-lens), width var(--d-lens), height var(--d-lens), border-radius var(--d-settle); }
+.kin[data-shell="living-glass"] .sites[data-follow] .sites-lens { box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--lum) 78%, transparent), 0 0 24px color-mix(in srgb, var(--lum) 26%, transparent); }
+/* a picture on its way to being the place: behind the pages, in front of the world. Its edges are light, not a frame. */
+.kin[data-shell="living-glass"] .journey { position: absolute; inset: 0; z-index: 0; display: grid; place-items: center; overflow: hidden; pointer-events: none; will-change: opacity; }
+.kin[data-shell="living-glass"] .journey img { flex: none; grid-area: 1 / 1; width: 640px; height: 400px; will-change: transform; -webkit-mask: linear-gradient(90deg, transparent, #000 15%, #000 85%, transparent), linear-gradient(transparent, #000 17%, #000 83%, transparent); -webkit-mask-composite: source-in; mask: linear-gradient(90deg, transparent, #000 15%, #000 85%, transparent), linear-gradient(transparent, #000 17%, #000 83%, transparent); mask-composite: intersect; }
+.kin[data-shell="living-glass"] .journey i { position: absolute; inset: 0; opacity: 0; }
+.kin[data-shell="living-glass"] .sky-warning { margin: -4px 0 14px; }
+/* the hours of light there */
+.kin[data-shell="living-glass"] .hours-of { width: 100%; }
+.kin[data-shell="living-glass"] .hours-of .look-moment { padding-top: 0; }
+.kin[data-shell="living-glass"] .sky-foot { position: relative; padding-top: 7px; }
+.kin[data-shell="living-glass"] .sky-marks { position: relative; height: 36px; margin: 0 19px; }
+.kin[data-shell="living-glass"] .sky-marks span { position: absolute; transform: translateX(-50%); text-align: center; font-size: var(--t-label); line-height: 1.3; font-variant-numeric: tabular-nums; color: var(--ink-2); }
+.kin[data-shell="living-glass"] .sky-marks span::before { content: ""; position: absolute; left: 50%; top: -7px; width: 1px; height: 5px; background: var(--ink-3); }
+.kin[data-shell="living-glass"] .sky-marks small { display: block; font-size: var(--t-small); color: var(--ink-3); }
+.kin[data-shell="living-glass"] .sky-moon { display: flex; align-items: center; gap: 9px; margin-top: 8px; font-size: var(--t-label); color: var(--ink-2); }
+.kin[data-shell="living-glass"] .sky-moon .tube-phase { display: grid; color: var(--spec); }
+.kin[data-shell="living-glass"] .sky-arcs { position: absolute; inset: 0 var(--half); pointer-events: none; }
+.kin[data-shell="living-glass"] .sky-arcs svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: hidden; }
+.kin[data-shell="living-glass"] .sky-arcs path { fill: none; stroke: var(--spec); stroke-width: 1.4; vector-effect: non-scaling-stroke; opacity: .62; }
+.kin[data-shell="living-glass"] .sky-arcs .moon { stroke-dasharray: 1.5 4.5; stroke-linecap: round; opacity: .66; }
+.kin[data-shell="living-glass"] .sky-arcs .sea { opacity: .22; stroke-width: 1; }
+.kin[data-shell="living-glass"] .sky-sun { position: absolute; left: 50%; width: 12px; height: 12px; margin: -6px 0 0 -6px; border-radius: 50%; background: var(--spec); box-shadow: 0 0 0 3.5px color-mix(in srgb, var(--spec) 34%, transparent), 0 0 16px 6px color-mix(in srgb, var(--warn) 62%, transparent); transition: opacity var(--d-settle); }
+.kin[data-shell="living-glass"] .sky-sun[data-of="moon"] { width: 9px; height: 9px; margin: -4.5px 0 0 -4.5px; box-shadow: 0 0 0 2px color-mix(in srgb, var(--spec) 20%, transparent), 0 0 12px 2px color-mix(in srgb, var(--spec) 40%, transparent); }
+.kin[data-shell="living-glass"] .sky-sun[data-of="none"] { opacity: 0; }
+/* Glass, letters, band, bead */
+.kin[data-shell="living-glass"] .panes { position: relative; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; width: 100%; }
+.kin[data-shell="living-glass"] .panes-lens { border-radius: 16px; }
+.kin[data-shell="living-glass"] .pane-of { display: block; text-align: center; transition: transform var(--d-press) var(--ease-settle); }
+.kin[data-shell="living-glass"] .pane-of:focus-visible { outline: none; }
+.kin[data-shell="living-glass"] .pane-of:focus-visible .pane-view { outline: 2px solid var(--focus); outline-offset: 5px; }
+.kin[data-shell="living-glass"] .pane-of:active { transform: scale(.98); }
+.kin[data-shell="living-glass"] .pane-view { position: relative; display: grid; place-items: center; height: 98px; border-radius: 16px; background: var(--view) center 62% / cover; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--spec) 26%, transparent); }
+.kin[data-shell="living-glass"] .pane-glass { width: 68%; height: 62%; border-radius: 12px; box-shadow: inset 0 1px 0 color-mix(in srgb, var(--spec) 62%, transparent), inset 0 0 0 1px color-mix(in srgb, var(--spec) 32%, transparent), 0 10px 18px -10px var(--void); transition: transform var(--d-settle) var(--ease-settle); }
+.kin[data-shell="living-glass"] .pane-of:hover .pane-glass { transform: translateY(-2px); }
+.kin[data-shell="living-glass"] .pane-of:is([data-v="glass"], [data-v="clear"]) .pane-glass { background: color-mix(in srgb, var(--plane) 30%, transparent); -webkit-backdrop-filter: blur(3px) saturate(1.4) brightness(.88); backdrop-filter: blur(3px) saturate(1.4) brightness(.88); }
+.kin[data-shell="living-glass"] .pane-of[data-v="frosted"] .pane-glass { background: color-mix(in srgb, var(--plane) 58%, transparent); -webkit-backdrop-filter: blur(12px) saturate(1.3) brightness(.92); backdrop-filter: blur(12px) saturate(1.3) brightness(.92); }
+.kin[data-shell="living-glass"] .pane-of[data-v="solid"] .pane-glass { background: var(--solid-sheet); }
+.kin[data-shell="living-glass"] .pane-name { display: block; padding-top: 9px; font-size: var(--t-label); font-weight: var(--w-medium); color: var(--ink-2); transition: color var(--d-quick); }
+.kin[data-shell="living-glass"] .pane-of[aria-checked="true"] .pane-name { color: var(--ink); }
+/* letters, each in its own face */
+.kin[data-shell="living-glass"] .letters-view { display: grid; align-content: center; gap: 4px; height: 98px; padding: 0 14px; border-radius: 16px; color: var(--ink); background: color-mix(in srgb, var(--spec) 5%, transparent); box-shadow: inset 0 0 0 1px var(--hair); transition: background var(--d-quick); --face: var(--font-display); --hand: var(--font-voice); }
+.kin[data-shell="living-glass"] .letters-view > b { font-family: var(--face); font-weight: 400; font-size: 1.5rem; line-height: 1.25; }
+.kin[data-shell="living-glass"] .letters-view > span { font-family: var(--hand); font-size: var(--t-body); line-height: 1.5; color: var(--ink-2); }
+.kin[data-shell="living-glass"] .pane-of[data-v="muyao"] .letters-view { --face: "Kin-muyao-softbrush", "Muyao-Softbrush", var(--font-hand-fallback); --hand: var(--font-hand-fallback); }
+.kin[data-shell="living-glass"] .pane-of[data-v="suixin"] .letters-view { --face: "Kin-muyao-suixin", "Muyao-Suixin", var(--font-hand-fallback); --hand: var(--face); }
+.kin[data-shell="living-glass"] .pane-of[data-v="sunny"] .letters-view { --face: "Kin-zcool-kuaile", "ZCOOL KuaiLe", var(--font-hand-fallback); --hand: var(--font-hand-fallback); }
+.kin[data-shell="living-glass"] .pane-of[data-v="wenkai"] .letters-view { --face: var(--font-hand-fallback); --hand: var(--face); }
+.kin[data-shell="living-glass"] .pane-of[data-v="clean"] .letters-view { --face: var(--font-chrome); --hand: var(--face); }
+@media (hover: hover) and (pointer: fine) {
+  .kin[data-shell="living-glass"] .pane-of:hover .letters-view { background: color-mix(in srgb, var(--spec) 9%, transparent); }
+}
+.kin[data-shell="living-glass"] .look-band { position: relative; height: 32px; border-radius: 12px; touch-action: pan-y; cursor: grab; -webkit-user-select: none; user-select: none; }
+.kin[data-shell="living-glass"] .look-band[data-drag] { cursor: grabbing; }
+.kin[data-shell="living-glass"] .look-band:focus-visible { outline-offset: 7px; border-radius: 12px; }
+.kin[data-shell="living-glass"] .look-band > canvas { position: absolute; inset: 0; width: 100%; height: 100%; border-radius: 12px; box-shadow: 0 0 0 1px color-mix(in srgb, var(--spec) 13%, transparent); }
+.kin[data-shell="living-glass"] .look-lens { position: absolute; left: 0; top: -5px; bottom: -5px; width: 28px; border-radius: 14px; }
+.kin[data-shell="living-glass"] .look-lens > b { position: absolute; inset: 0; border-radius: inherit; background: linear-gradient(180deg, color-mix(in srgb, var(--spec) 62%, transparent), transparent 34%), radial-gradient(70% 40% at 50% 100%, color-mix(in srgb, var(--spec) 55%, transparent), transparent), var(--c, transparent); box-shadow: inset 0 0 0 1.75px var(--spec), 0 0 0 1px color-mix(in srgb, var(--void) 18%, transparent), 0 8px 18px -7px color-mix(in srgb, var(--void) 85%, transparent); transition: transform var(--d-settle) var(--ease-tactile); }
+.kin[data-shell="living-glass"] .look-band[data-pressed] .look-lens > b { transform: scale(1.1, 1.07); }
+@media (hover: hover) and (pointer: fine) {
+  .kin[data-shell="living-glass"] .look-band:hover:not([data-pressed]) .look-lens > b { transform: scale(1.05); }
+}
+/* a band that is a whole day */
+.kin[data-shell="living-glass"] .look-band[data-kind="day"] { height: 96px; margin-top: 8px; border-radius: 18px; overflow: visible; box-shadow: 0 0 0 1px color-mix(in srgb, var(--spec) 13%, transparent); }
+.kin[data-shell="living-glass"] .look-band[data-kind="day"] > canvas { left: var(--half); width: calc(100% - 2 * var(--half)); border-radius: 0; box-shadow: none; }
+.kin[data-shell="living-glass"] .look-band[data-kind="day"] .look-lens { width: 38px; top: -6px; bottom: -6px; border-radius: 19px; }
+.kin[data-shell="living-glass"] .look-band[data-kind="day"] .look-lens > b { background: linear-gradient(180deg, color-mix(in srgb, var(--spec) 24%, transparent), color-mix(in srgb, var(--spec) 5%, transparent) 40%, color-mix(in srgb, var(--spec) 13%, transparent)); -webkit-backdrop-filter: brightness(.93) saturate(1.5); backdrop-filter: brightness(.93) saturate(1.5); }
+/* Sections with a shape of their own */
+/* who she is: a page of paper one can write on. The lines lie under the words, however long it gets. */
+.kin[data-shell="living-glass"] .paper-of { padding: 2px 0 6px; scroll-margin: 110px; }
+.kin[data-shell="living-glass"] .set-page .area.paper {
+  --line-h: 34px; display: block; width: 100%; min-height: calc(var(--line-h) * 5 + 30px); max-height: none; padding: 14px 26px 16px; overflow: hidden; border-radius: 6px 18px 18px 6px;
+  font-family: var(--font-voice); font-size: 1.0938rem; line-height: var(--line-h); letter-spacing: var(--track-voice); color: var(--ink); caret-color: var(--lum);
+  background: repeating-linear-gradient(transparent 0 calc(var(--line-h) - 1px), color-mix(in srgb, var(--spec) 13%, transparent) calc(var(--line-h) - 1px) var(--line-h)) 0 0 / 100% var(--line-h) content-box, linear-gradient(98deg, color-mix(in srgb, var(--spec) 15%, transparent), color-mix(in srgb, var(--spec) 7%, transparent) 60%), color-mix(in srgb, var(--plane) 34%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--spec) 14%, transparent), inset 3px 0 0 color-mix(in srgb, var(--lum) 34%, transparent), 0 16px 34px -26px var(--void); transition: box-shadow var(--d-settle);
+}
+.kin[data-shell="living-glass"] .set-page .area.paper:focus { outline: none; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--lum) 60%, transparent), inset 3px 0 0 var(--lum), 0 16px 34px -26px var(--void); }
+.kin[data-shell="living-glass"] .set-part-head { display: flex; align-items: center; justify-content: space-between; min-height: 38px; }
+.kin[data-shell="living-glass"] .set-part-head > h3.micro { padding: 0; }
+.kin[data-shell="living-glass"] .set-part-head > .icon-btn { margin-right: -9px; }
+.kin[data-shell="living-glass"] .set-quiet { padding: 8px 0 12px; color: var(--ink-2); }
+/* a day of hers: the sky, and a drop of light for every time she thinks of you */
+.kin[data-shell="living-glass"] .beats-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 12px 24px; }
+.kin[data-shell="living-glass"] .beats-sky { position: relative; height: 74px; border-radius: 18px; overflow: hidden; container-type: inline-size; box-shadow: 0 0 0 1px color-mix(in srgb, var(--spec) 13%, transparent); }
+.kin[data-shell="living-glass"] .beats-sky > canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.kin[data-shell="living-glass"] .beats-sky > i { position: absolute; left: -5px; top: calc(50% - 5px); width: 10px; height: 10px; border-radius: 50%; translate: calc(var(--at) * 100cqw) 0; background: radial-gradient(circle at 36% 28%, var(--spec) 0 22%, transparent 46%), radial-gradient(circle at 60% 84%, color-mix(in srgb, var(--lum) 60%, var(--spec)), color-mix(in srgb, var(--lum) 70%, var(--depth)) 70%); box-shadow: 0 0 0 1px color-mix(in srgb, var(--spec) 70%, transparent), 0 0 12px 2px color-mix(in srgb, var(--spec) 46%, transparent), 0 3px 6px -2px var(--void); transition: translate 720ms var(--spring-sheet), opacity var(--d-settle), scale var(--d-settle); transition-delay: calc(var(--n) * 14ms); }
+.kin[data-shell="living-glass"] .beats-sky > i[data-away] { opacity: 0; scale: .4; }
+.kin[data-shell="living-glass"] .traits { width: 100%; }
+.kin[data-shell="living-glass"] .traits + .btn { margin: 6px 0 0 -15px; }
+.kin[data-shell="living-glass"] [data-id="traits"] + .set-part { margin-top: 38px; }
+.kin[data-shell="living-glass"] .traits li { padding: 13px 0; border-top: 1px solid var(--hair); display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 14px; align-items: center; }
+.kin[data-shell="living-glass"] .traits li:first-child { border-top: 0; }
+.kin[data-shell="living-glass"] .traits p { font-family: var(--font-voice); font-size: 1rem; line-height: 1.45; }
+.kin[data-shell="living-glass"] .traits small { display: block; margin-top: 1px; color: var(--ink-3); font-size: var(--t-small); }
+.kin[data-shell="living-glass"] .traits form { grid-column: 1 / -1; display: flex; gap: 8px; padding: 4px 0 2px; }
+.kin[data-shell="living-glass"] .traits form > .input { flex: 1; min-width: 0; }
+.kin[data-shell="living-glass"] .set-page :is(.traits, .rows, .checks) > li:last-child { padding-bottom: 0; }
+.kin[data-shell="living-glass"] .tags { display: flex; flex-wrap: wrap; gap: 7px; width: 100%; }
+/* The classic interface's own look, and a picture of one's own */
+.kin[data-shell="living-glass"] .preset { border-radius: 18px; padding: 6px 6px 10px; box-shadow: inset 0 0 0 1px var(--line); text-align: center; font-size: var(--t-label); transition: box-shadow var(--d-quick), transform var(--d-press); }
+.kin[data-shell="living-glass"] .preset:active { transform: scale(.98); }
+.kin[data-shell="living-glass"] .preset[aria-pressed="true"] { box-shadow: inset 0 0 0 1.5px var(--lum); }
+.kin[data-shell="living-glass"] .preset i { display: block; height: 56px; margin-bottom: 8px; border-radius: 12px; background: linear-gradient(135deg, var(--sky-1), var(--sky-2), var(--sky-3)); }
+.kin[data-shell="living-glass"] .swatches { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; width: 100%; }
+.kin[data-shell="living-glass"] .swatches label { display: grid; gap: 6px; font-size: var(--t-label); color: var(--ink-2); }
+.kin[data-shell="living-glass"] .swatches input { width: 100%; height: 44px; padding: 4px; border: 0; border-radius: 12px; background: var(--well); box-shadow: var(--well-edge); cursor: pointer; }
+.kin[data-shell="living-glass"] .classic-of { display: grid; gap: 16px; width: 100%; }
+.kin[data-shell="living-glass"] .classic-end { display: flex; align-items: center; gap: 12px; }
+.kin[data-shell="living-glass"] .classic-end > .select { width: 232px; }
+/* a picture may be dropped anywhere on its rows, by a hand that has something to drop */
+@media (pointer: coarse) {
+  .kin[data-shell="living-glass"] .by-mouse { display: none; }
+}
+.kin[data-shell="living-glass"] .wall-of { position: relative; }
+.kin[data-shell="living-glass"] .wall-of[data-over]::before { content: ""; position: absolute; inset: 0 -16px; border-radius: 16px; background: var(--lens); box-shadow: var(--lens-edge); pointer-events: none; }
+/* Narrow panes and phone: the index is the first screen, the sheet slides over it */
+@container kin (max-width: 1099.98px) {
+  .kin[data-shell="living-glass"] .settings.page { grid-template-columns: 244px minmax(0, 1fr); gap: 24px; padding-inline: 30px; }
+  .kin[data-shell="living-glass"] .set-page { padding-inline: 28px; }
+  .kin[data-shell="living-glass"] .glass-drop { width: 46px; height: 46px; }
+  .kin[data-shell="living-glass"] .glass-drop canvas { width: 38px; height: 38px; inset: 4px; }
+  .kin[data-shell="living-glass"] .twelve-group > div { gap: 2px; }
+  .kin[data-shell="living-glass"] .way { gap: 14px; padding-inline: 14px; }
+}
+/* twelve drops in one line no longer fit, and a band this short could not be aimed */
+@container kin (max-width: 989.98px) {
+  .kin[data-shell="living-glass"] .twelve { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 12px; }
+  .kin[data-shell="living-glass"] .glass-drop { width: 56px; height: 56px; }
+  .kin[data-shell="living-glass"] .glass-drop canvas { width: 46px; height: 46px; inset: 5px; }
+  .kin[data-shell="living-glass"] .look-strip { grid-template-columns: minmax(0, 1fr) auto; gap: 9px 12px; padding: 12px 0 10px; min-height: 0; }
+  .kin[data-shell="living-glass"] .look-strip .look-band { grid-column: 1 / -1; grid-row: 2; }
+  .kin[data-shell="living-glass"] .look-group > .look-strip { min-height: 0; padding: 14px 0 16px; }
+}
+@container kin (max-width: 859.98px) {
+  .kin[data-shell="living-glass"] .way { grid-template-columns: 60px minmax(0, 1fr); }
+  .kin[data-shell="living-glass"] .way-bead { width: 60px; height: 60px; }
+}
+@container kin (max-width: 719.98px) {
+  .kin[data-shell="living-glass"] #view-settings { overflow: hidden; }
+  .kin.kin[data-shell="living-glass"][data-view="settings"] .stage::after { height: 118px; }
+  .kin[data-shell="living-glass"] .settings.page { position: relative; display: block; height: 100%; min-height: 0; padding: 0; }
+  .kin[data-shell="living-glass"] :is(.set-home, .set-pane) { position: absolute; inset: 0; overflow: hidden auto; overscroll-behavior: contain; scrollbar-width: none; margin: 0; }
+  .kin[data-shell="living-glass"] .set-home { align-content: start; padding: calc(20px + var(--safe-t)) 12px calc(var(--chrome-bead) + 6px + var(--tray-room)); scroll-padding-bottom: calc(var(--chrome-bead) + var(--tray-room)); }
+  .kin[data-shell="living-glass"] .set-home .page-head { gap: 12px; padding: 0 10px 6px; }
+  .kin[data-shell="living-glass"] .set-home .search { margin-inline: -10px; }
+  .kin[data-shell="living-glass"] .set-index.found { max-height: none; overflow: visible; }
+  .kin[data-shell="living-glass"] .set-index.found button { min-height: 48px; }
+  .kin[data-shell="living-glass"] .set-home .page-head h1 { font-size: 2.375rem; }
+  .kin[data-shell="living-glass"] .set-home .search .input { min-height: 48px; font-size: 1rem; border-radius: 24px; padding-left: 44px; }
+  .kin[data-shell="living-glass"] .set-home .search .i { left: 16px; }
+  .kin[data-shell="living-glass"] .set-home .search kbd { display: none; }
+  .kin[data-shell="living-glass"] .set-index { gap: 0; margin-top: 4px; }
+  .kin[data-shell="living-glass"] .set-index h3 { padding: 15px 10px 4px; }
+  .kin[data-shell="living-glass"] .set-index:not(.found) > .set-lens { display: none; } /* here the index is a list of doors, not a choice */
+  .kin[data-shell="living-glass"] :is(.set-index button, .set-depth) { gap: 10px; min-height: 48px; padding: 0 8px 0 10px; border-radius: 16px; font-size: 1.0625rem; }
+  .kin[data-shell="living-glass"] .set-index button::before { background: var(--lens); }
+  .kin[data-shell="living-glass"] .set-index button:is(:active, [data-back])::before { opacity: 1; }
+  .kin[data-shell="living-glass"] .set-index button[data-back]::before { animation: lg-came 900ms var(--ease-settle) forwards; }
+  .kin[data-shell="living-glass"] .set-index button::after { content: ""; position: absolute; left: 10px; right: 10px; bottom: 0; height: 1px; background: var(--hair); }
+  .kin[data-shell="living-glass"] .set-index button:is(:has(+ h3), :last-child)::after { display: none; }
+  .kin[data-shell="living-glass"] :is(.set-index button, .set-depth) small { font-size: var(--t-label); }
+  .kin[data-shell="living-glass"] .set-index button > .i { display: block; }
+  .kin[data-shell="living-glass"] .set-mark { width: 28px; height: 28px; margin: 0; }
+  .kin[data-shell="living-glass"] .set-depth { margin-top: 20px; }
+  .kin[data-shell="living-glass"] .set-depth .set-name { font-size: 1rem; }
+  .kin[data-shell="living-glass"] .set-pane { padding: calc(8px + var(--safe-t)) 8px calc(var(--chrome-bead) + 6px + var(--tray-room)); scroll-padding-bottom: calc(var(--chrome-bead) + var(--tray-room)); touch-action: pan-y; will-change: transform; }
+  .kin[data-shell="living-glass"] :is(.settings:not([data-inside], [data-moving]) .set-pane, .settings[data-inside]:not([data-moving]) .set-home) { visibility: hidden; }
+  .kin[data-shell="living-glass"] .set-sheet { --sheet-r: 28px; overflow: visible; min-height: calc(100cqh - var(--chrome-bead) - 14px); }
+  .kin[data-shell="living-glass"] .set-page { padding: 0 18px 20px; }
+  .kin[data-shell="living-glass"] .set-bar { position: sticky; top: 2px; z-index: 6; display: grid; grid-template-columns: 44px minmax(0, 1fr) 44px; justify-items: center; align-items: center; height: 44px; margin: 0 -10px; padding-top: 8px; box-sizing: content-box; pointer-events: none; }
+  .kin[data-shell="living-glass"] .set-bar > * { position: relative; pointer-events: auto; width: 44px; height: 44px; margin: 0; color: var(--ink); }
+  .kin[data-shell="living-glass"] .set-bar > b { display: grid; place-items: center; width: auto; padding: 0 20px; font-family: var(--font-display); font-weight: 400; font-size: 1.1875rem; opacity: 0; transform: translateY(10px); transition: opacity var(--d-quick), transform var(--d-settle) var(--ease-settle); pointer-events: none; }
+  .kin[data-shell="living-glass"] .set-bar > *::before { content: ""; position: absolute; inset: 0; z-index: -1; border-radius: 22px; background: var(--sheet-lit), color-mix(in srgb, color-mix(in srgb, var(--lifted) 84%, var(--depth)) 93%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--spec) 26%, transparent), 0 8px 20px -12px var(--void); -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px); opacity: 0; transition: opacity var(--d-settle); }
+  .kin[data-shell="living-glass"] .set-bar[data-under] > *::before { opacity: 1; }
+  .kin[data-shell="living-glass"] .set-bar::after { content: ""; position: absolute; z-index: -2; inset: -12px -8px auto; height: 92px; background: linear-gradient(color-mix(in srgb, color-mix(in srgb, var(--plane) 76%, var(--depth)) 84%, transparent) 12%, transparent); opacity: 0; transition: opacity var(--d-settle); pointer-events: none; }
+  .kin[data-shell="living-glass"] .set-bar[data-under]::after { opacity: 1; }
+  .kin[data-shell="living-glass"] .set-bar[data-under] > b { opacity: 1; transform: none; }
+  .kin[data-shell="living-glass"] .set-head { display: block; margin-top: -44px; padding: 8px 40px 18px; text-align: center; }
+  .kin[data-shell="living-glass"] .set-head h2 { display: block; font-size: 1.625rem; line-height: 44px; margin-top: -8px; }
+  .kin[data-shell="living-glass"] .set-head p { margin: 0 auto; font-size: var(--t-label); line-height: 1.45; }
+  .kin[data-shell="living-glass"] .set-page .ctl { min-height: 64px; gap: 8px 18px; padding: 13px 0; }
+  .kin[data-shell="living-glass"] .set-page .ctl[data-wide] { gap: 14px; padding: 18px 0 22px; }
+  .kin[data-shell="living-glass"] .set-page .ctl::after { inset: 0 -10px; }
+  .kin[data-shell="living-glass"] .set-page .ctl:has(> .ctl-in > :is(.seg, .input, .look-pick)) { grid-template-columns: minmax(0, 1fr); gap: 11px; padding-bottom: 16px; }
+  .kin[data-shell="living-glass"] .set-page .ctl:has(> .ctl-in > .select) { display: flex; flex-wrap: wrap; align-items: center; }
+  .kin[data-shell="living-glass"] .set-page .ctl:has(> .ctl-in > .select) > :first-child { flex: 999 1 38%; min-width: 0; }
+  .kin[data-shell="living-glass"] .set-page .ctl:has(> .ctl-in > .select) > .ctl-in { flex: 1 0 auto; max-width: 100%; }
+  .kin[data-shell="living-glass"] .set-page .ctl:not([data-tight]) .ctl-in > .seg { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); width: 100%; }
+  .kin[data-shell="living-glass"] :is(.ctl-in, .beats-head) > .seg > button { min-height: 44px; text-align: center; padding-inline: 6px; }
+  .kin[data-shell="living-glass"] .ctl-in > :is(.select, .input) { width: 100%; min-height: 48px; font-size: 1rem; }
+  .kin[data-shell="living-glass"] .set-page :is(.input, .select) { min-height: 48px; font-size: 1rem; }
+  .kin[data-shell="living-glass"] .set-page .area { font-size: 1.0313rem; }
+  .kin[data-shell="living-glass"] .set-page .area.paper { padding-inline: 20px 18px; }
+  .kin[data-shell="living-glass"] .set-fields { grid-template-columns: minmax(0, 1fr); }
+  .kin[data-shell="living-glass"] .beats-head { grid-template-columns: minmax(0, 1fr); gap: 14px; }
+  .kin[data-shell="living-glass"] .beats-head > .seg { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); }
+  .kin[data-shell="living-glass"] .beats-sky { height: 84px; }
+  .kin[data-shell="living-glass"] .beats-sky > i { left: -4px; top: calc(50% - 4px); width: 8px; height: 8px; }
+  .kin[data-shell="living-glass"] .set-page button.chip { min-height: 44px; }
+  .kin[data-shell="living-glass"] .settings :is(.icon-btn, .btn) { min-height: 44px; }
+  .kin[data-shell="living-glass"] .ways { gap: 8px; }
+  .kin[data-shell="living-glass"] .way { grid-template-columns: minmax(0, 1fr); justify-items: center; align-content: start; gap: 11px; min-height: 0; padding: 16px 8px 14px; text-align: center; border-radius: 22px; }
+  .kin[data-shell="living-glass"] .ways-lens { border-radius: 22px; }
+  .kin[data-shell="living-glass"] .way-bead { width: 72px; height: 72px; }
+  .kin[data-shell="living-glass"] .way-text b { font-size: .9375rem; }
+  .kin[data-shell="living-glass"] .way-text small { font-size: var(--t-small); margin-top: 2px; }
+  .kin[data-shell="living-glass"] .look-moment { padding-top: 22px; }
+  .kin[data-shell="living-glass"] .look-moment-line { min-height: 46px; }
+  .kin[data-shell="living-glass"] .look-moment-name { font-size: 1.5rem; }
+  .kin[data-shell="living-glass"] .look-keep { min-height: 40px; }
+  .kin[data-shell="living-glass"] .year-field { height: 236px; }
+  .kin[data-shell="living-glass"] .year-name { padding-left: 11px; }
+  .kin[data-shell="living-glass"] .look-end { display: flex; flex-direction: row-reverse; align-items: baseline; gap: 12px; }
+  .kin[data-shell="living-glass"] .look-back { font-size: var(--t-label); }
+  .kin[data-shell="living-glass"] .look-band { height: 38px; border-radius: 14px; }
+  .kin[data-shell="living-glass"] .look-band::before { content: ""; position: absolute; inset: -5px 0; }
+  .kin[data-shell="living-glass"] .look-band > canvas { border-radius: 14px; }
+  .kin[data-shell="living-glass"] .look-lens { width: 32px; border-radius: 16px; }
+  .kin[data-shell="living-glass"] .look-band[data-kind="day"] { height: 112px; }
+  .kin[data-shell="living-glass"] .twelve { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; justify-items: center; }
+  .kin[data-shell="living-glass"] .twelve-group > div { flex-direction: column; margin: 0; gap: 5px; }
+  .kin[data-shell="living-glass"] .twelve-name { text-align: center; margin-bottom: 7px; }
+  .kin[data-shell="living-glass"] .glass-drop { width: 60px; height: 60px; }
+  .kin[data-shell="living-glass"] .glass-drop canvas { width: 50px; height: 50px; inset: 5px; }
+  .kin[data-shell="living-glass"] .glass-drop[aria-checked="true"] { transform: scale(1.12); }
+  .kin[data-shell="living-glass"] .sites { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 10px; }
+  .kin[data-shell="living-glass"] :is(.site-pic, .sites-lens) { border-radius: 16px; }
+  .kin[data-shell="living-glass"] .site-name { display: block; padding: 8px 2px 0; }
+  .kin[data-shell="living-glass"] .site-name small { display: block; }
+  .kin[data-shell="living-glass"] .menu .sky-dot { width: 28px; height: 28px; }
+  .kin[data-shell="living-glass"] .deeper { padding-top: 16px; }
+  .kin[data-shell="living-glass"] .deeper small { flex: 1 1 130px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .kin[data-shell="living-glass"] .panes { gap: 9px; }
+  .kin[data-shell="living-glass"] .panes.letters:is([data-count="4"], [data-count="5"]) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .kin[data-shell="living-glass"] :is(.pane-view, .letters-view) { height: 92px; border-radius: 14px; }
+  .kin[data-shell="living-glass"] .letters-view { padding: 0 6px; }
+  .kin[data-shell="living-glass"] .letters-view > b { font-size: 1.25rem; }
+  .kin[data-shell="living-glass"] .letters-view > span { font-size: var(--t-small); }
+  .kin[data-shell="living-glass"] .panes > .panes-lens { border-radius: 14px; }
+  .kin[data-shell="living-glass"] .pane-glass { width: 74%; }
+}
+@keyframes lg-came { from { opacity: 1; } to { opacity: 0; } }
+@container kin (max-width: 599.98px) {
+  .kin[data-shell="living-glass"] .ctl:not([data-tight]) .ctl-in { justify-content: flex-start; flex-wrap: wrap; }
+  .kin[data-shell="living-glass"] .ctl:not([data-tight]) .ctl-in:has(> :is(.stepper, .switch)) { justify-content: flex-end; flex-wrap: nowrap; }
+}
+/* Low panes: the index gives up air before it gives up a line */
+@container kin (min-width: 720px) and (max-height: 820px) {
+  .kin[data-shell="living-glass"] .settings.page { padding-top: 24px; }
+  .kin[data-shell="living-glass"] .set-home { top: 24px; }
+  .kin[data-shell="living-glass"] .set-home .page-head { padding-bottom: 12px; }
+  .kin[data-shell="living-glass"] .set-home .page-head h1 { font-size: 2.125rem; }
+  .kin[data-shell="living-glass"] .set-index h3 { padding: 11px 14px 4px; }
+  .kin[data-shell="living-glass"] .set-index button { min-height: 35px; }
+  .kin[data-shell="living-glass"] .set-depth { margin-top: 9px; min-height: 36px; }
+}
+/* lower still, a phone on its side: the index scrolls by itself, beside the sheet */
+@container kin (min-width: 720px) and (max-height: 700px) {
+  .kin[data-shell="living-glass"] .set-home { max-height: calc(100cqh - 24px); overflow: hidden auto; overscroll-behavior: contain; scrollbar-width: none; padding-bottom: calc(var(--chrome-bead) + 8px); }
+}
+/* it scrolls anyway: a thumb needs the room */
+@media (pointer: coarse) {
+  .kin[data-shell="living-glass"] .look-band::before { content: ""; position: absolute; inset: -6px 0; }
+  .kin[data-shell="living-glass"] .ctl-in .stepper:not([data-of]) input { min-width: 44px; text-align: right; }
+  @container kin (min-width: 720px) and (max-height: 700px) {
+    .kin[data-shell="living-glass"] :is(.set-index button, .set-depth, .set-home .search .input) { min-height: 44px; }
+  }
+}
+/* Preferences */
+@media (prefers-reduced-motion: reduce) {
+  .kin.kin[data-shell="living-glass"] .site-pic i { transform: none; }
+  .kin.kin[data-shell="living-glass"] :is(.set-lens, .ways-lens, .sites-lens, .panes-lens) { transition: none; }
+}
+@media (prefers-reduced-transparency: reduce) {
+  .kin[data-shell="living-glass"] .set-lens { background: var(--lens), var(--solid-sheet); }
+}
+@media (prefers-contrast: more) {
+  .kin[data-shell="living-glass"] .way::before { box-shadow: inset 0 0 0 1px var(--ink); }
+  .kin[data-shell="living-glass"] :is(.set-lens, .ways-lens) { box-shadow: inset 0 0 0 2px var(--ink); }
+}
+
+
+/* Places and voices, WeChat, models, helpers, health. */
+
+/* What they share */
+.kin[data-shell="living-glass"] .spot { position: relative; min-width: 0; }
+.kin[data-shell="living-glass"] .spot[data-flash]::after, .kin[data-shell="living-glass"] .deep[data-flash]::after { content: ""; position: absolute; inset: 0 -16px; z-index: -1; border-radius: 16px; background: var(--lens); opacity: 0; pointer-events: none; animation: lg-found 1.6s var(--ease-settle); }
+.kin[data-shell="living-glass"] .spot:focus { outline: none; }
+.kin[data-shell="living-glass"] .spot .ctl-text small { text-wrap: balance; }
+.kin[data-shell="living-glass"] .spot.set-part { margin-top: 14px; }
+.kin[data-shell="living-glass"] .spot-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 38px; margin-bottom: 4px; }
+.kin[data-shell="living-glass"] .set-page .spot-head > h3.micro { padding: 0; }
+.kin[data-shell="living-glass"] .spot-head > .more { margin-right: -9px; }
+.kin[data-shell="living-glass"] .spot-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 18px; padding: 12px 0 18px; }
+.kin[data-shell="living-glass"] .spot-foot > p { flex: 1 1 200px; font-size: var(--t-label); color: var(--ink-2); text-wrap: balance; }
+.kin[data-shell="living-glass"] .deep { border-top: 1px solid var(--hair); padding: 9px 0; }
+.kin[data-shell="living-glass"] .deep .ctl:first-child { border-top: 0; }
+.kin[data-shell="living-glass"] .ctl + .deep { margin-top: -9px; border-top: 0; } /* it says more about the row above it */
+.kin[data-shell="living-glass"] .spot > .note { margin: 4px 0 14px; }
+.kin[data-shell="living-glass"] .set-page > .set-head + .thing.thing, .kin[data-shell="living-glass"] .set-head + .spot > .ctl:first-child { border-top: 0; padding-top: 0; } /* the title is line enough */
+.kin[data-shell="living-glass"] .quiet-line { font-size: var(--t-label); line-height: 1.5; color: var(--ink-3); text-wrap: pretty; }
+.kin[data-shell="living-glass"] :is(.bridge, .ctl, .crew-line, .chat-line) .more { margin-right: -9px; }
+
+/* fields that belong together, two beside each other where there is room */
+.kin[data-shell="living-glass"] .fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 18px; align-items: start; width: 100%; padding: 6px 0 8px; }
+.kin[data-shell="living-glass"] .fields > .whole { grid-column: 1 / -1; }
+.kin[data-shell="living-glass"] .named { display: grid; align-content: start; gap: 6px; min-width: 0; }
+.kin[data-shell="living-glass"] :is(.named > span, .fields .path-label) { font-size: var(--t-small); color: var(--ink-2); }
+.kin[data-shell="living-glass"] .named > small[role="alert"] { font-size: var(--t-small); color: var(--warn); }
+.kin[data-shell="living-glass"] .named > .quiet-line { display: flex; align-items: center; min-height: var(--control-h); }
+.kin[data-shell="living-glass"] .fields .area { font-family: var(--font-chrome); font-size: var(--t-body); line-height: 1.5; min-height: var(--control-h); padding: 9px 12px; }
+.kin[data-shell="living-glass"] .pairs { display: grid; gap: 14px; }
+.kin[data-shell="living-glass"] .pairs-more { display: flex; align-items: flex-end; gap: 8px; }
+.kin[data-shell="living-glass"] .pairs-more > .named { flex: 1; }
+.kin[data-shell="living-glass"] .pairs-more > .btn { min-height: var(--control-h); }
+.kin[data-shell="living-glass"] .fields-line { display: flex; align-items: center; justify-content: space-between; gap: 18px; min-height: 40px; font-size: var(--t-label); color: var(--ink-2); }
+
+/* words one adds and takes away */
+.kin[data-shell="living-glass"] .word-list { display: flex; flex-wrap: wrap; gap: 8px; width: 100%; }
+.kin[data-shell="living-glass"] .word-list > .chip { gap: 2px; padding-right: 3px; font-size: var(--t-label); color: var(--ink); }
+.kin[data-shell="living-glass"] .word-list > .chip > .icon-btn { width: 26px; height: 26px; margin-right: 0; color: var(--ink-3); }
+.kin[data-shell="living-glass"] .word-new > .input { width: 9.5em; min-height: 32px; padding-inline: 13px; border-radius: var(--r-pill); font-size: var(--t-label); }
+
+/* a light that runs while something takes its time */
+.kin[data-shell="living-glass"] .running { position: relative; margin-top: 3px; padding-bottom: 9px; font-size: var(--t-label); line-height: 1.45; color: var(--ink-2); }
+.kin[data-shell="living-glass"] .running > i { position: absolute; left: 0; bottom: 0; width: min(100%, 260px); height: 2px; border-radius: 2px; overflow: hidden; background: var(--hair); }
+.kin[data-shell="living-glass"] .running > i::after { content: ""; position: absolute; inset: 0; width: 40%; border-radius: inherit; background: linear-gradient(90deg, transparent, var(--lum), transparent); animation: lg-running 1.7s var(--ease-breathe) infinite; }
+@keyframes lg-running { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
+
+/* a question before a loss */
+.kin[data-shell="living-glass"] .losing p { font-family: var(--font-chrome); font-size: var(--t-body); line-height: 1.55; text-wrap: pretty; }
+.kin[data-shell="living-glass"] .losing-acts { display: flex; justify-content: flex-end; gap: 6px; margin-top: 14px; padding-bottom: 6px; }
+
+/* Places and voices */
+.kin[data-shell="living-glass"] .thing.thing { gap: 0; padding: 18px 0; }
+.kin[data-shell="living-glass"] .bridge { width: 100%; display: grid; grid-template-columns: 40px minmax(0, 1fr) auto; gap: 14px; align-items: center; }
+.kin[data-shell="living-glass"] .bridge > .mark { display: grid; place-items: center; width: 40px; height: 40px; border-radius: 13px; background: var(--key); box-shadow: var(--key-edge); }
+.kin[data-shell="living-glass"] .bridge b { font-weight: var(--w-medium); }
+.kin[data-shell="living-glass"] .bridge small { display: block; margin-top: 1px; color: var(--ink-3); font-size: var(--t-small); text-wrap: pretty; }
+.kin[data-shell="living-glass"] .bridge-end { display: flex; align-items: center; gap: 12px; }
+.kin[data-shell="living-glass"] .thing > .deep { margin-top: 6px; padding: 0; border-top: 0; }
+.kin[data-shell="living-glass"] .thing > .fold .fields { padding: 18px 0 4px 54px; }
+.kin[data-shell="living-glass"] [data-key]:first-child > .thing { border-top-color: transparent; }
+
+/* her voices, each drawn as it sounds */
+.kin[data-shell="living-glass"] .sounds-of { width: 100%; }
+.kin[data-shell="living-glass"] .sounds { position: relative; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.kin[data-shell="living-glass"] .sounds[data-count="3"] { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.kin[data-shell="living-glass"] .sound-lens { position: absolute; left: 0; top: 0; border-radius: 18px; pointer-events: none; background: var(--lens); box-shadow: var(--lens-edge); transition: transform var(--d-lens) var(--spring-lens), width var(--d-lens), height var(--d-lens); }
+.kin[data-shell="living-glass"] .sound { position: relative; display: block; padding: 58px 18px 14px; border-radius: 18px; text-align: left; box-shadow: inset 0 0 0 1px var(--hair); transition: transform var(--d-press) var(--ease-settle), background var(--d-quick); }
+.kin[data-shell="living-glass"] .sound:active { transform: scale(.985); }
+.kin[data-shell="living-glass"] .sound:disabled { opacity: .45; }
+.kin[data-shell="living-glass"] .sound-threads { position: absolute; left: 14px; right: 14px; top: 10px; height: 44px; }
+.kin[data-shell="living-glass"] .sound b { position: relative; display: block; font-weight: var(--w-medium); }
+.kin[data-shell="living-glass"] .sound small { position: relative; display: block; font-size: var(--t-small); color: var(--ink-3); }
+.kin[data-shell="living-glass"] .sound[aria-checked="true"] small { color: var(--ink-2); }
+.kin[data-shell="living-glass"] .sound-line { margin-top: 14px; font-family: var(--font-voice); font-size: var(--t-voice-m); color: var(--ink-2); }
+.kin[data-shell="living-glass"] .sound-line span { transition: color var(--d-settle), opacity var(--d-settle), text-shadow var(--d-settle); }
+.kin[data-shell="living-glass"] .sound-line[data-on] span { opacity: .45; }
+.kin[data-shell="living-glass"] .sound-line[data-on] span[data-said] { opacity: 1; color: var(--ink); text-shadow: 0 0 14px color-mix(in srgb, var(--lum) 70%, transparent); }
+.kin[data-shell="living-glass"] .sounds-of > .note { margin-top: 14px; }
+
+/* a talk: she asks, one answers */
+.kin[data-shell="living-glass"] .asking { margin-top: 14px; }
+.kin[data-shell="living-glass"] .asking .says { margin-bottom: 14px; font-family: var(--font-voice); font-size: var(--t-voice-m); line-height: 1.55; text-wrap: pretty; }
+.kin[data-shell="living-glass"] .asking .note { margin-top: 12px; }
+.kin[data-shell="living-glass"] .overheard { display: grid; gap: 18px; margin-top: 20px; }
+.kin[data-shell="living-glass"] .overheard small { color: var(--ink-3); font-size: var(--t-small); }
+.kin[data-shell="living-glass"] .overheard p { margin-top: 3px; line-height: 1.55; text-wrap: pretty; }
+.kin[data-shell="living-glass"] .overheard [data-by="assistant"] p { font-family: var(--font-voice); font-size: var(--t-voice-m); }
+
+/* WeChat */
+.kin[data-shell="living-glass"] .chat-search { margin-bottom: 8px; }
+.kin[data-shell="living-glass"] .set-page .spot .search > .input { border-radius: var(--r-pill); }
+.kin[data-shell="living-glass"] .chat { border-top: 1px solid var(--hair); padding: 11px 0; }
+.kin[data-shell="living-glass"] .chat:first-child { border-top: 0; }
+.kin[data-shell="living-glass"] :is(.chat-line, .crew-line) .select { width: 158px; min-height: 36px; font-size: var(--t-label); }
+.kin[data-shell="living-glass"] .chat-line { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 14px; align-items: center; }
+.kin[data-shell="living-glass"] :is(.chat-line, .crew-line, .route, .kept) b { display: block; font-weight: var(--w-medium); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kin[data-shell="living-glass"] :is(.chat-line, .crew-line, .route, .kept) small { display: block; margin-top: 1px; font-size: var(--t-small); color: var(--ink-3); }
+.kin[data-shell="living-glass"] .chat[data-off] b { color: var(--ink-2); }
+.kin[data-shell="living-glass"] .chat-days { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; padding: 12px 0 4px; }
+.kin[data-shell="living-glass"] .chat-days > .named { flex: 0 1 168px; }
+.kin[data-shell="living-glass"] .chat-days-acts { display: flex; gap: 4px; }
+
+.kin[data-shell="living-glass"] .kept-find { display: flex; align-items: center; gap: 8px; }
+.kin[data-shell="living-glass"] .kept-find .input { width: 190px; min-height: 36px; font-size: var(--t-label); }
+.kin[data-shell="living-glass"] .kept-find .select { width: 116px; min-height: 36px; font-size: var(--t-label); }
+.kin[data-shell="living-glass"] .kept > li { border-top: 1px solid var(--hair); }
+.kin[data-shell="living-glass"] .kept > li:first-child { border-top: 0; }
+.kin[data-shell="living-glass"] .kept button { position: relative; display: flex; align-items: center; gap: 14px; width: 100%; min-height: 58px; padding: 10px 0; text-align: left; transition: transform var(--d-press); }
+.kin[data-shell="living-glass"] .kept button::before { content: ""; position: absolute; inset: 1px -14px; border-radius: 14px; background: var(--wash); opacity: 0; transition: opacity var(--d-quick); }
+.kin[data-shell="living-glass"] .kept button:active { transform: scale(.99); }
+.kin[data-shell="living-glass"] .kept button > * { position: relative; }
+.kin[data-shell="living-glass"] .kept button > span { flex: 1; min-width: 0; }
+.kin[data-shell="living-glass"] .kept button > .i { color: var(--ink-3); }
+.kin[data-shell="living-glass"] .kept-says { margin-top: 16px; font-family: var(--font-voice); font-size: var(--t-voice-m); line-height: 1.6; text-wrap: pretty; }
+.kin[data-shell="living-glass"] .kept-list { display: grid; gap: 5px; margin-top: 7px; }
+.kin[data-shell="living-glass"] .kept-list > li { position: relative; padding-left: 15px; line-height: 1.5; text-wrap: pretty; }
+.kin[data-shell="living-glass"] .kept-list > li::before { content: ""; position: absolute; left: 2px; top: .62em; width: 5px; height: 5px; border-radius: 50%; background: var(--lum); }
+.kin[data-shell="living-glass"] .kept-way { display: grid; gap: 12px; margin-top: 8px; }
+.kin[data-shell="living-glass"] .kept-way small { font-size: var(--t-small); color: var(--ink-3); }
+.kin[data-shell="living-glass"] .kept-way p { line-height: 1.5; text-wrap: pretty; }
+.kin[data-shell="living-glass"] .kept-form { margin-top: 12px; }
+.kin[data-shell="living-glass"] .kept-steps > li { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 40px; font-size: var(--t-label); }
+
+/* Models: who answers, in order */
+.kin[data-shell="living-glass"] .lane-of { width: 100%; }
+.kin[data-shell="living-glass"] .lane { position: relative; width: 100%; }
+.kin[data-shell="living-glass"] .route { position: relative; display: grid; grid-template-columns: 30px minmax(0, 1fr) auto auto; gap: 0 14px; align-items: center; padding: 11px 0; -webkit-user-select: none; user-select: none; transition: transform var(--d-settle) var(--spring-lens); }
+.kin[data-shell="living-glass"] .route::before { content: ""; position: absolute; inset: 0 -14px; border-radius: 16px; background: var(--lens); box-shadow: var(--lens-edge), 0 18px 30px -18px var(--void); opacity: 0; transition: opacity var(--d-settle); }
+.kin[data-shell="living-glass"] .route:focus-visible { outline: none; }
+.kin[data-shell="living-glass"] .route:focus-visible::before { opacity: 1; background: none; box-shadow: inset 0 0 0 2px var(--focus); }
+.kin[data-shell="living-glass"] .route:not(:first-child)::after { content: ""; position: absolute; left: 0; right: 0; top: 0; height: 1px; background: var(--hair); }
+.kin[data-shell="living-glass"] .route[data-lift] { z-index: 2; transition: none; cursor: grabbing; }
+.kin[data-shell="living-glass"] .route[data-lift]::before { opacity: 1; background: var(--lens), color-mix(in srgb, var(--plane) 90%, transparent); }
+.kin[data-shell="living-glass"] .route[data-lift]:not(:first-child)::after { opacity: 0; }
+.kin[data-shell="living-glass"] .route > * { position: relative; }
+.kin[data-shell="living-glass"] .route-no { display: grid; place-items: center; align-self: stretch; font-family: var(--font-numeral); font-variant-numeric: lining-nums tabular-nums; font-feature-settings: var(--feat-numeral); font-size: 1.375rem; color: var(--ink-3); cursor: grab; touch-action: none; }
+.kin[data-shell="living-glass"] .route:first-child .route-no { color: var(--lum); }
+.kin[data-shell="living-glass"] .route-how { font-size: var(--t-label); color: var(--ink-3); }
+.kin[data-shell="living-glass"] .route > .more { margin-right: -9px; }
+.kin[data-shell="living-glass"] .route-deep { grid-column: 2 / -1; }
+.kin[data-shell="living-glass"] .route-deep .fields { padding: 12px 0 6px; }
+.kin[data-shell="living-glass"] .limit { display: flex; align-items: center; gap: 4px; }
+.kin[data-shell="living-glass"] .named > .btn { justify-self: start; }
+.kin[data-shell="living-glass"] .lane-add { margin-top: 10px; }
+.kin[data-shell="living-glass"] .lane-own { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
+.kin[data-shell="living-glass"] .lane-own > .input { flex: 1 1 220px; }
+.kin[data-shell="living-glass"] .measures { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 9px 24px; width: 100%; font-size: var(--t-label); }
+.kin[data-shell="living-glass"] .measures > dt { color: var(--ink-2); }
+.kin[data-shell="living-glass"] .measures > dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
+
+/* Helpers */
+.kin[data-shell="living-glass"] .crew { width: 100%; }
+.kin[data-shell="living-glass"] .crew-row { padding: 11px 0; border-top: 1px solid var(--hair); }
+.kin[data-shell="living-glass"] .crew-row:first-child { border-top: 0; }
+.kin[data-shell="living-glass"] .crew-line { display: grid; grid-template-columns: 30px minmax(0, 1fr) auto auto auto; gap: 14px; align-items: center; }
+.kin[data-shell="living-glass"] .crew-line > :is(.who, div) { transition: opacity var(--d-settle); }
+.kin[data-shell="living-glass"] .crew-row[data-rest] .crew-line > :is(.who, div) { opacity: .55; }
+.kin[data-shell="living-glass"] .crew-more { padding: 14px 0 10px 44px; }
+.kin[data-shell="living-glass"] :is(.skills, .folders) { width: 100%; }
+.kin[data-shell="living-glass"] :is(.skills, .folders) > li { display: flex; align-items: center; gap: 14px; padding: 11px 0; border-top: 1px solid var(--hair); }
+.kin[data-shell="living-glass"] :is(.skills, .folders) > li:first-child { border-top: 0; }
+.kin[data-shell="living-glass"] :is(.skills, .folders) > li > div { flex: 1; min-width: 0; }
+.kin[data-shell="living-glass"] :is(.skills, .folders) p { line-height: 1.45; text-wrap: pretty; }
+.kin[data-shell="living-glass"] :is(.skills, .folders) b { display: block; font-weight: var(--w-medium); }
+.kin[data-shell="living-glass"] :is(.skills, .folders) small { display: block; margin-top: 1px; font-size: var(--t-small); color: var(--ink-3); }
+.kin[data-shell="living-glass"] :is(.skills, .folders) .more { margin-right: -9px; }
+.kin[data-shell="living-glass"] .folders-of { display: grid; gap: 10px; width: 100%; }
+
+/* Health */
+.kin[data-shell="living-glass"] .health { width: 100%; display: grid; grid-template-columns: 88px minmax(0, 1fr) auto; gap: 22px; align-items: center; }
+.kin[data-shell="living-glass"] .health-says > b { display: block; font-family: var(--font-display); font-weight: 400; font-size: 1.625rem; line-height: 1.2; letter-spacing: var(--track-title); text-wrap: balance; }
+.kin[data-shell="living-glass"] .health-says > small { display: block; margin-top: 4px; font-size: var(--t-label); color: var(--ink-2); }
+.kin[data-shell="living-glass"] .health-dial { position: relative; display: grid; place-items: center; width: 88px; height: 88px; border-radius: 50%; color: var(--ink); }
+.kin[data-shell="living-glass"] .health-dial > svg { position: absolute; inset: 0; overflow: visible; filter: drop-shadow(0 0 7px color-mix(in srgb, var(--ok) 34%, transparent)); }
+.kin[data-shell="living-glass"] .health-dial > svg > path { fill: none; stroke: var(--ok); stroke-width: 3; stroke-linecap: round; transition: opacity var(--d-settle), stroke var(--d-settle); }
+.kin[data-shell="living-glass"] .health-dial > svg > path[data-s="warn"] { stroke: var(--warn); }
+.kin[data-shell="living-glass"] .health-dial > svg > path[data-out] { opacity: .16; }
+.kin[data-shell="living-glass"] .health-dial > .who { position: relative; transition: opacity var(--d-scene), filter var(--d-scene); }
+.kin[data-shell="living-glass"] .health[data-frozen] .health-dial > .who { opacity: .6; filter: saturate(.5); }
+.kin[data-shell="living-glass"] .health[data-frozen] .health-dial > svg > path { stroke: var(--info); opacity: .55; stroke-dasharray: 1 6; }
+.kin[data-shell="living-glass"] .troubles > li { display: grid; gap: 3px; padding: 13px 0; border-top: 1px solid var(--hair); }
+.kin[data-shell="living-glass"] .troubles .state { font-size: var(--t-body); font-weight: var(--w-medium); white-space: normal; }
+.kin[data-shell="living-glass"] .troubles p { padding-left: 14px; line-height: 1.5; text-wrap: pretty; }
+.kin[data-shell="living-glass"] .troubles small { padding-left: 14px; font-size: var(--t-small); color: var(--ink-3); }
+.kin[data-shell="living-glass"] :is(.rest, .tidying) > .fold { grid-column: 1 / -1; }
+.kin[data-shell="living-glass"] :is(.rest, .tidying) > .note { grid-column: 1 / -1; }
+.kin[data-shell="living-glass"] :is(.rest, .tidying) > .fold:not([data-open]) { margin-top: -8px; }
+.kin[data-shell="living-glass"] .rest-own { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 0 4px; }
+.kin[data-shell="living-glass"] .tidying-plan { display: grid; padding-top: 4px; }
+.kin[data-shell="living-glass"] .tidying-plan > li { display: grid; grid-template-columns: 6.5em minmax(0, 1fr); gap: 12px; padding: 9px 0; border-top: 1px solid var(--hair); font-size: var(--t-label); line-height: 1.5; }
+.kin[data-shell="living-glass"] .tidying-plan small { font-size: var(--t-small); line-height: inherit; color: var(--ink-3); }
+.kin[data-shell="living-glass"] .pace-line { padding: 16px 0 18px; border-top: 1px solid var(--hair); font-size: var(--t-label); color: var(--ink-2); }
+
+/* the last two weeks: a light for each day */
+.kin[data-shell="living-glass"] .fortnight { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 20px; padding: 2px 0 14px; }
+.kin[data-shell="living-glass"] .fortnight > p { font-size: var(--t-label); color: var(--ink-2); }
+.kin[data-shell="living-glass"] .days-lights { display: flex; margin-left: -8px; }
+.kin[data-shell="living-glass"] .days-lights > button { position: relative; width: 25px; height: 32px; }
+.kin[data-shell="living-glass"] .days-lights > button::before { content: ""; position: absolute; left: 50%; top: 50%; width: 9px; height: 9px; margin: -4.5px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 8px color-mix(in srgb, var(--ok) 50%, transparent); transition: transform var(--d-settle) var(--spring-lens); }
+.kin[data-shell="living-glass"] .days-lights > button[data-s="warn"]::before { background: var(--warn); border-radius: 2px; rotate: 45deg; box-shadow: 0 0 8px color-mix(in srgb, var(--warn) 50%, transparent); }
+.kin[data-shell="living-glass"] .days-lights > button[aria-pressed="true"]::before { transform: scale(1.5); }
+.kin[data-shell="living-glass"] :is(.mended, .trail, .replies-of) > li { padding: 9px 0; border-top: 1px solid var(--hair); }
+.kin[data-shell="living-glass"] :is(.mended, .trail, .replies-of) small { font-size: var(--t-small); color: var(--ink-3); }
+.kin[data-shell="living-glass"] :is(.mended, .trail) p { font-size: var(--t-label); line-height: 1.5; text-wrap: pretty; }
+.kin[data-shell="living-glass"] .mended { margin-bottom: 6px; }
+.kin[data-shell="living-glass"] .trail > li { display: grid; grid-template-columns: 7em minmax(0, 1fr) auto; gap: 12px; align-items: baseline; }
+.kin[data-shell="living-glass"] :is(.trail, .replies-of) > li:first-child { border-top: 0; }
+.kin[data-shell="living-glass"] .replies-of > li { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 40%); gap: 18px; align-items: center; }
+.kin[data-shell="living-glass"] .replies-of b { font-weight: var(--w-medium); font-size: var(--t-label); }
+.kin[data-shell="living-glass"] .replies-of small { display: block; }
+.kin[data-shell="living-glass"] .answer-steps { display: flex; gap: 2px; height: 5px; border-radius: 5px; overflow: hidden; background: var(--well); }
+.kin[data-shell="living-glass"] .answer-steps > i { flex: 1 1 0; min-width: 2px; background: color-mix(in srgb, var(--lum) 46%, transparent); }
+.kin[data-shell="living-glass"] .answer-steps > i[data-step="recall"] { background: color-mix(in srgb, var(--depth) 80%, var(--lum)); }
+.kin[data-shell="living-glass"] .answer-steps > i[data-step="firstWord"] { background: var(--lum); }
+
+@media (hover: hover) and (pointer: fine) {
+  .kin[data-shell="living-glass"] .sound:hover { background: color-mix(in srgb, var(--spec) 5%, transparent); }
+  .kin[data-shell="living-glass"] .kept button:hover::before { opacity: 1; }
+  .kin[data-shell="living-glass"] :is(.route, .crew-row, .chat, .skills > li, .folders > li) .more { opacity: .55; transition: opacity var(--d-quick); }
+  .kin[data-shell="living-glass"] :is(.route, .crew-row, .chat, .skills > li, .folders > li):is(:hover, :focus-within) .more, .kin[data-shell="living-glass"] .more[data-menu-open] { opacity: 1; }
+}
+@container kin (max-width: 719.98px) {
+  .kin[data-shell="living-glass"] .fields { grid-template-columns: minmax(0, 1fr); gap: 14px; }
+  .kin[data-shell="living-glass"] .spot[data-flash]::after { inset-inline: -10px; }
+  .kin[data-shell="living-glass"] .spot-head { min-height: 44px; }
+  .kin[data-shell="living-glass"] .spot .stepper input { min-width: 44px; }
+  .kin[data-shell="living-glass"] .bridge { gap: 12px; }
+  .kin[data-shell="living-glass"] .bridge-end { gap: 6px; }
+  .kin[data-shell="living-glass"] .word-list > .chip { min-height: 44px; }
+  .kin[data-shell="living-glass"] .word-list > .chip > .icon-btn { width: 44px; height: 44px; margin: 0 -4px 0 -10px; }
+  .kin[data-shell="living-glass"] .word-new > .input { min-height: 44px; font-size: 1rem; }
+  .kin[data-shell="living-glass"] .sounds, .kin[data-shell="living-glass"] .sounds[data-count="3"] { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .kin[data-shell="living-glass"] .sound { padding: 54px 13px 13px; }
+  .kin[data-shell="living-glass"] .sounds[data-count="3"] > .sound:last-child { grid-column: 1 / -1; }
+  .kin[data-shell="living-glass"] .sound-threads { left: 10px; right: 10px; }
+  .kin[data-shell="living-glass"] .chat-line { gap: 6px; }
+  .kin[data-shell="living-glass"] .set-page .chat-line .select { width: 124px; min-height: 44px; font-size: var(--t-body); }
+  .kin[data-shell="living-glass"] .kept-find { flex: 1; justify-content: flex-end; }
+  .kin[data-shell="living-glass"] .kept-find .search { flex: 1; min-width: 0; }
+  .kin[data-shell="living-glass"] .kept-find .input { width: 100%; }
+  .kin[data-shell="living-glass"] .route { grid-template-columns: 34px minmax(0, 1fr) auto 44px; gap: 0 8px; min-height: 64px; padding: 8px 0; }
+  .kin[data-shell="living-glass"] .route::before { inset-inline: -10px; }
+  .kin[data-shell="living-glass"] .route-deep { grid-column: 1 / -1; }
+  .kin[data-shell="living-glass"] .crew-line { grid-template-columns: 30px minmax(0, 1fr) auto 44px; gap: 8px 12px; }
+  .kin[data-shell="living-glass"] .set-page .crew-line > .select { grid-column: 2 / -1; grid-row: 2; width: 178px; min-height: 44px; }
+  .kin[data-shell="living-glass"] :is(.route, .crew-line) > .more { justify-self: end; }
+  .kin[data-shell="living-glass"] .crew-more, .kin[data-shell="living-glass"] .thing > .fold .fields { padding-left: 0; }
+  .kin[data-shell="living-glass"] .health { grid-template-columns: 84px minmax(0, 1fr) auto; gap: 14px; }
+  .kin[data-shell="living-glass"] .health-says > b { font-size: 1.375rem; }
+  .kin[data-shell="living-glass"] .tidying-plan > li { grid-template-columns: minmax(0, 1fr); gap: 1px; }
+  .kin[data-shell="living-glass"] .trail > li { grid-template-columns: minmax(0, 1fr) auto; gap: 1px 12px; }
+  .kin[data-shell="living-glass"] .trail > li > small { grid-column: 1 / -1; }
+  .kin[data-shell="living-glass"] .replies-of > li { grid-template-columns: minmax(0, 1fr); gap: 7px; }
+  .kin[data-shell="living-glass"] .days-lights { width: calc(100% + 8px); }
+  .kin[data-shell="living-glass"] .days-lights > button { flex: 1 1 0; width: auto; max-width: 44px; height: 44px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .kin[data-shell="living-glass"] .sound-lens { transition: none; }
+  .kin[data-shell="living-glass"] .running > i::after { width: 100%; animation: none; opacity: .5; }
+}
+@media (prefers-contrast: more) {
+  .kin[data-shell="living-glass"] :is(.ctl, .traits li, .crew-row, .chat, .kept > li, .skills > li, .troubles > li) { border-top-color: var(--line-strong); }
+}

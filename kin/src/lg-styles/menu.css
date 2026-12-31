@@ -1,0 +1,95 @@
+/* The one menu: a pane of glass on wide panes, a sheet from below on a phone.
+   Built by ui/menu-controller.ts inside the pane; it never leaves it. The finder (shell.css) wears the same parts. */
+
+.kin[data-shell="living-glass"] .menu { position: absolute; z-index: calc(var(--z-pop) + 2); display: flex; flex-direction: column; max-width: calc(100% - 24px); max-height: calc(100% - 24px); border-radius: 20px; overflow: hidden; --glass-fill: color-mix(in srgb, var(--plane) 70%, transparent); --glass-filter: blur(34px) saturate(1.6) brightness(.78); }
+.kin[data-shell="living-glass"][data-surface="frosted"] .menu { --glass-fill: color-mix(in srgb, var(--plane) 84%, transparent); }
+.kin[data-shell="living-glass"][data-surface="solid"] .menu { --glass-fill: color-mix(in srgb, var(--solid-sheet) 90%, var(--lifted)); }
+
+/* The list and its lens */
+.kin[data-shell="living-glass"] .menu-list { position: relative; flex: 1; min-height: 0; overflow: hidden auto; padding: 7px; outline: none; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; overscroll-behavior: contain; }
+.kin[data-shell="living-glass"] .menu-lens { position: absolute; left: 7px; right: 7px; top: 0; border-radius: 13px; pointer-events: none; background: var(--lens); box-shadow: var(--lens-edge); transition: transform var(--d-settle) var(--spring-lens), height var(--d-settle) var(--spring-lens), opacity var(--d-quick), filter var(--d-press); }
+.kin[data-shell="living-glass"] .menu-list[data-pairs] { display: grid; grid-template-columns: 1fr 1fr; align-content: start; column-gap: 4px; }
+.kin[data-shell="living-glass"] .menu-list[data-pairs] > :not(.menu-item) { grid-column: 1 / -1; }
+.kin[data-shell="living-glass"] .menu-list[data-pairs] > .menu-lens { right: auto; }
+.kin[data-shell="living-glass"] .menu-lens[data-danger] { background: color-mix(in srgb, var(--danger) 20%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--danger) 45%, transparent); }
+.kin[data-shell="living-glass"] .menu-lens[data-pressed] { filter: brightness(1.45); }
+
+/* One entry */
+.kin[data-shell="living-glass"] .menu-item { position: relative; display: flex; align-items: center; gap: 11px; width: 100%; min-height: 40px; padding: 7px 12px; border-radius: 13px; text-align: left; font-size: var(--t-body); color: var(--ink-2); transition: color var(--d-quick), transform var(--d-press) var(--ease-settle); }
+.kin[data-shell="living-glass"] .menu-item:is([data-lit], [data-on]) { color: var(--ink); }
+.kin[data-shell="living-glass"] .menu-item:active { transform: scale(.985); }
+.kin[data-shell="living-glass"] .menu-item:disabled { opacity: .45; }
+.kin[data-shell="living-glass"] .menu-item[data-danger] { color: var(--danger); }
+.kin[data-shell="living-glass"] .menu-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.kin[data-shell="living-glass"] .menu-text small { display: block; margin-top: 1px; font-size: var(--t-small); line-height: 1.35; color: var(--ink-3); }
+.kin[data-shell="living-glass"] .menu-icon { flex: none; display: grid; place-items: center; width: 18px; color: var(--ink-3); }
+.kin[data-shell="living-glass"] .menu-item[data-lit] .menu-icon { color: var(--ink); }
+.kin[data-shell="living-glass"] .menu-lead { flex: none; display: grid; place-items: center; }
+.kin[data-shell="living-glass"] .menu-end { flex: none; font-size: var(--t-small); color: var(--ink-3); font-variant-numeric: tabular-nums; }
+/* the chosen one carries a point of light; a switch in a menu is the same point, on or off */
+.kin[data-shell="living-glass"] .menu-tick { flex: none; width: 7px; height: 7px; margin: 0 4px; border-radius: 50%; background: var(--lum); box-shadow: 0 0 10px var(--lum); transform: scale(0); transition: transform var(--d-settle) var(--ease-tactile); }
+.kin[data-shell="living-glass"] .menu-item[data-on] > .menu-tick { transform: none; }
+.kin[data-shell="living-glass"] .menu-item[role="menuitemcheckbox"] > .menu-tick { width: 9px; height: 9px; transform: none; background: none; box-shadow: inset 0 0 0 1.5px var(--ink-3); }
+.kin[data-shell="living-glass"] .menu-item[role="menuitemcheckbox"][data-on] > .menu-tick { background: var(--lum); box-shadow: 0 0 10px var(--lum); }
+
+/* Groups, lines, nothing found */
+.kin[data-shell="living-glass"] .menu-group { padding: 13px 12px 5px; font: 500 var(--t-small)/1.3 var(--font-chrome); color: var(--ink-3); letter-spacing: .01em; }
+.kin[data-shell="living-glass"] .menu-list > .menu-lens + .menu-group { padding-top: 6px; }
+.kin[data-shell="living-glass"] .menu hr { height: 1px; margin: 6px 12px; border: 0; background: var(--hair); }
+.kin[data-shell="living-glass"] .menu-none { padding: 18px 12px; text-align: center; color: var(--ink-3); font-size: var(--t-label); }
+
+/* Search and head */
+.kin[data-shell="living-glass"] .menu-find { flex: none; height: 38px; margin: 8px 8px 0; padding: 0 13px; border: 0; border-radius: 13px; font: inherit; font-size: var(--t-body); color: var(--ink); background: var(--well); box-shadow: var(--well-edge); outline: none; }
+.kin[data-shell="living-glass"] .menu-find::placeholder { color: var(--ink-3); }
+.kin[data-shell="living-glass"] .menu-find:focus { box-shadow: var(--well-edge), inset 0 0 0 1.5px color-mix(in srgb, var(--lum) 60%, transparent); }
+.kin[data-shell="living-glass"] .menu-head { flex: none; display: flex; align-items: center; gap: 4px; min-height: 38px; padding: 7px 12px 0; }
+.kin[data-shell="living-glass"] .menu-head[hidden] { display: none; }
+.kin[data-shell="living-glass"] .menu-head b { font-weight: 500; font-size: var(--t-body); color: var(--ink); }
+.kin[data-shell="living-glass"] .menu-back { display: grid; place-items: center; width: 30px; height: 30px; margin-left: -6px; border-radius: 50%; color: var(--ink-2); }
+
+/* What it was opened from */
+.kin[data-shell="living-glass"] .select[data-menu-open] { box-shadow: var(--well-edge), inset 0 0 0 1.5px color-mix(in srgb, var(--lum) 55%, transparent); }
+.kin[data-shell="living-glass"] [data-held] { filter: brightness(1.18); transition: filter var(--d-quick); }
+
+/* Menus of the shell: what a task is doing */
+.kin[data-shell="living-glass"] .menu-state { display: block; width: 7px; height: 7px; margin: 0 5px; border-radius: 50%; background: var(--ink-3); }
+.kin[data-shell="living-glass"] .menu-state[data-s="needs"] { background: var(--warn); border-radius: 2px; rotate: 45deg; }
+.kin[data-shell="living-glass"] .menu-state[data-s="running"] { background: var(--lum); box-shadow: var(--glow-live); }
+.kin[data-shell="living-glass"] .menu-state[data-s="done"] { background: none; box-shadow: inset 0 0 0 1.5px var(--ok); }
+.kin[data-shell="living-glass"] .menu-state[data-s="away"] { background: none; box-shadow: inset 0 0 0 1.5px var(--ink-3); }
+
+/* Phone: a sheet from below */
+.kin[data-shell="living-glass"] .menu-scrim { position: absolute; inset: 0; z-index: calc(var(--z-pop) + 1); background: color-mix(in srgb, var(--canvas) 30%, transparent); transition: opacity var(--d-settle) var(--ease-settle); animation: lg-menu-dim var(--d-settle) var(--ease-settle); }
+@keyframes lg-menu-dim { from { opacity: 0; } }
+.kin[data-shell="living-glass"] .menu[data-form="sheet"] { left: 8px; right: 8px; bottom: max(8px, calc(var(--safe-b) - 14px)); max-width: none; max-height: min(88%, 744px); border-radius: 30px; touch-action: none; --glass-fill: color-mix(in srgb, color-mix(in srgb, var(--plane) 82%, var(--depth)) 62%, transparent); --glass-filter: blur(34px) saturate(1.5) brightness(.94); }
+.kin[data-shell="living-glass"][data-surface="solid"] .menu[data-form="sheet"] { --glass-fill: color-mix(in srgb, var(--solid-sheet) 90%, var(--lifted)); --glass-filter: none; }
+.kin[data-shell="living-glass"] .menu[data-form="sheet"] .menu-list { padding: 6px 9px 10px; touch-action: pan-y; }
+.kin[data-shell="living-glass"] .menu[data-form="sheet"] .menu-lens { left: 9px; right: 9px; border-radius: 20px; }
+.kin[data-shell="living-glass"] .menu[data-form="sheet"] .menu-item { min-height: 52px; padding: 9px 16px; border-radius: 20px; font-size: 1rem; }
+.kin[data-shell="living-glass"] .menu[data-form="sheet"] .menu-group { padding-left: 16px; }
+.kin[data-shell="living-glass"] .menu[data-form="sheet"] .menu-head { min-height: 42px; padding: 2px 20px 0; }
+.kin[data-shell="living-glass"] .menu[data-form="sheet"] .menu-head b { font-family: var(--font-display); font-weight: 400; font-size: 1.375rem; }
+.kin[data-shell="living-glass"] .menu[data-form="sheet"] .menu-back { width: 44px; height: 44px; margin-left: -14px; }
+.kin[data-shell="living-glass"] .menu[data-form="sheet"] .menu-find { height: 46px; margin: 8px 12px 2px; padding: 0 17px; border-radius: 20px; font-size: 1rem; }
+.kin[data-shell="living-glass"] .menu-grip { flex: none; height: 20px; display: grid; place-items: center; }
+.kin[data-shell="living-glass"] .menu-grip::after { content: ""; width: 38px; height: 4px; border-radius: 4px; background: color-mix(in srgb, var(--ink) 32%, transparent); }
+/* with the keyboard up the sheet stands on it */
+.kin.kin[data-shell="living-glass"][data-keys] .menu[data-form="sheet"] { bottom: calc(var(--keys) + 8px); max-height: calc(100% - var(--keys) - 64px - var(--safe-t)); }
+
+/* a narrow pane with a mouse still gets a finger-sized row */
+@container kin (max-width: 599.98px) {
+  .kin[data-shell="living-glass"] .menu[data-form="drop"] .menu-item { min-height: 44px; }
+}
+
+/* Preferences */
+@media (prefers-reduced-motion: reduce) {
+  .kin.kin[data-shell="living-glass"] :is(.menu-lens, .menu-tick) { transition: none; }
+  .kin.kin[data-shell="living-glass"] .menu-scrim { animation: none; }
+}
+@media (prefers-reduced-transparency: reduce) {
+  .kin[data-shell="living-glass"] .menu-scrim { background: color-mix(in srgb, var(--canvas) 72%, transparent); }
+}
+@media (prefers-contrast: more) {
+  .kin[data-shell="living-glass"] .menu-lens { box-shadow: inset 0 0 0 2px var(--ink); }
+  .kin[data-shell="living-glass"] .menu hr { background: var(--line-strong); }
+}

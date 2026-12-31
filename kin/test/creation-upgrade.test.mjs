@@ -40,6 +40,15 @@ after(() => {
   rmSync(buildDir, { recursive: true, force: true })
 })
 
+function recordPlanResults(calls) {
+  return async (action, args) => {
+    if (action !== 'plan-result') return { still_leased: [], resumable_reviews: [] }
+    calls.push(args)
+    const { result } = args
+    return { state: result.state === 'produced' ? 'completed' : result.state, result }
+  }
+}
+
 describe('Autonomous creation complexity, aesthetic craft & DIY workbench upgrades (steward/create.ts)', () => {
   it('raises bounded artifact limit to 48 and validates multi-file projects while rejecting 49', async (t) => {
     assert.deepEqual(createMod.artifactBounds, { min: 1, max: 48 })
@@ -225,6 +234,7 @@ describe('Autonomous creation complexity, aesthetic craft & DIY workbench upgrad
 
     let beatFn
     const capturedTasks = []
+    const planResults = []
     const host = {
       ctx: { effect: () => () => {}, get: () => undefined },
       config: { dataDir, pace: 1 },
@@ -258,10 +268,7 @@ describe('Autonomous creation complexity, aesthetic craft & DIY workbench upgrad
           if (action === 'plan-renew') return { state: 'renewed' }
           return { ok: true }
         },
-        run: async (action) => {
-          if (action === 'plan-result') return { state: 'completed', result: { summary: 'done' } }
-          return { still_leased: [], resumable_reviews: [] }
-        },
+        run: recordPlanResults(planResults),
       },
     }
 
@@ -286,6 +293,8 @@ describe('Autonomous creation complexity, aesthetic craft & DIY workbench upgrad
 
     // Round 1: empty step-2 workspace gets seeded from step-1.
     const res1 = await beatFn()
+    assert.equal(planResults.length, 1)
+    assert.equal(planResults[0].result.state, 'produced', planResults[0].result.reason)
     assert.equal(res1.state, 'complete')
     assert.deepEqual(capturedTasks[0].readOnlyRoots, [step1Dir])
     assert.deepEqual(capturedTasks[0].exemptReadOnlyRoots, [step1Dir])
@@ -296,6 +305,14 @@ describe('Autonomous creation complexity, aesthetic craft & DIY workbench upgrad
 
     // Round 2: step-2 workspace already has polished edits -> MUST NOT overwrite them with step-1's older version!
     const res2 = await beatFn()
+    assert.equal(planResults.length, 2)
+    for (const [index, { run_id, result }] of planResults.entries()) {
+      assert.equal(run_id, 'run-step-2')
+      assert.equal(result.state, 'produced', result.reason)
+      assert.equal(result.receipt.thread_id, 'sess-step-2-' + (index + 1))
+      assert.equal(result.receipt.exit_code, 0)
+      assert.equal(result.summary, 'Polished UI on top of step 1')
+    }
     assert.equal(res2.state, 'complete')
     assert.equal(readFileSync(join(step2Dir, 'src/engine.js'), 'utf8'), 'export const tick = () => 2 // polished\n')
     assert.doesNotMatch(capturedTasks[1].prompt, /"seeded_from_steps":/)
@@ -391,6 +408,7 @@ describe('Autonomous creation complexity, aesthetic craft & DIY workbench upgrad
     const upstreamSource = 'src_upstream_alpha_0001'
     let beatFn
     const forgotHooks = []
+    const planResults = []
     const host = {
       ctx: { effect: () => () => {}, get: () => undefined },
       config: { dataDir, pace: 1 },
@@ -423,10 +441,7 @@ describe('Autonomous creation complexity, aesthetic craft & DIY workbench upgrad
           if (action === 'plan-renew') return { state: 'renewed' }
           return { ok: true }
         },
-        run: async (action) => {
-          if (action === 'plan-result') return { state: 'completed', result: { summary: 'done' } }
-          return { still_leased: [], resumable_reviews: [] }
-        },
+        run: recordPlanResults(planResults),
       },
     }
 
@@ -446,6 +461,13 @@ describe('Autonomous creation complexity, aesthetic craft & DIY workbench upgrad
     })
 
     const res = await beatFn()
+    assert.equal(planResults.length, 1)
+    const [{ run_id, result }] = planResults
+    assert.equal(run_id, 'run-p0-03')
+    assert.equal(result.state, 'produced', result.reason)
+    assert.equal(result.receipt.thread_id, 'sess-p0-03')
+    assert.equal(result.receipt.exit_code, 0)
+    assert.equal(result.summary, 'Polished index.html')
     assert.equal(res.state, 'complete')
     assert.equal(existsSync(join(step2Dir, 'WORKBENCH.md')), true)
     assert.equal(existsSync(join(step2Dir, 'data.json')), true)
@@ -498,9 +520,16 @@ describe('Autonomous creation complexity, aesthetic craft & DIY workbench upgrad
         },
       },
     }
-    createMod.creating(abortHost, async () => { throw new Error('executor-crashed-before-start') })
+    let executorCalls = 0
+    createMod.creating(abortHost, async () => {
+      executorCalls++
+      throw Object.assign(new Error('executor-crashed-before-write'), { code: 'executor-crashed-before-write' })
+    })
     const aborted = await beatAbort()
+    assert.equal(executorCalls, 1)
     assert.equal(aborted.state, 'interrupted')
+    assert.equal(aborted.reason, 'executor-crashed-before-write')
+    assert.equal(planResults.length, 1, 'the interrupted step must not submit a result')
     assert.equal(existsSync(join(step3Dir, 'WORKBENCH.md')), true)
     refs.purgeBySources([betaSource])
     assert.equal(existsSync(join(step3Dir, 'WORKBENCH.md')), false)
@@ -564,6 +593,9 @@ describe('Autonomous creation complexity, aesthetic craft & DIY workbench upgrad
       const res = await runCount(n, createMod.CREATION_EPHEMERAL_SCHEMA)
       assert.equal(res.structured.artifacts.length, n)
     }
+    await assert.rejects(runCount(2, { ...createMod.CREATION_SCHEMA, properties: {
+      ...createMod.CREATION_SCHEMA.properties, summary: { type: 'string', minLength: 10 },
+    } }), /invalid-tool-call/)
     // 49 fails with CREATION_EPHEMERAL_SCHEMA (maxItems=48) AND with CREATION_SCHEMA (default cap=48 in runner).
     await assert.rejects(runCount(49, createMod.CREATION_EPHEMERAL_SCHEMA), /invalid-tool-call|invalid-artifacts/)
     await assert.rejects(runCount(49, undefined), /invalid-artifacts/)

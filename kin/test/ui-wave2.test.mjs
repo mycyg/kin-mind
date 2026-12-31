@@ -58,6 +58,9 @@ export function useRef(initial) {
   return node.hooks[idx].ref
 }
 
+let nextId = 0
+export const useId = () => useMemo(() => 'id-' + ++nextId, [])
+
 export function useMemo(factory, deps) {
   const node = currentNode
   const idx = hookIndex++
@@ -424,11 +427,15 @@ describe('Wave 2 UI: forms, SWR races, RichText, Chat labels/a11y, and CSS polis
       voice: { provider: 'local', python: '/opt/py', model: '/opt/m', ffmpeg: '/opt/ff' },
       hasDeepSeekKey: false,
     }
+    let channelGets = 0
     let removeCalls = []
     let failFeishuRemove = true
 
     globalThis.fetch = async (url, init) => {
-      if (url === 'api/kin/channels') return { ok: true, status: 200, json: async () => structuredClone(channelData) }
+      if (url === 'api/kin/channels' && (init?.method ?? 'GET') === 'GET') {
+        channelGets++
+        return { ok: true, status: 200, json: async () => structuredClone(channelData) }
+      }
       if (url === 'api/kin/channels/remove') {
         const body = JSON.parse(init.body)
         removeCalls.push(body.id)
@@ -456,9 +463,14 @@ describe('Wave 2 UI: forms, SWR races, RichText, Chat labels/a11y, and CSS polis
     await app.flush()
 
     // Simulate 2s poll returning updated server state -> dirty draft must NOT be wiped!
+    const wechatHead = () => findOne(app.tree, n => hasClass(n, 'kin-channel-head') && textOf(n).startsWith('微信'))
+    assert.match(textOf(wechatHead()), /正在连/)
+    const beforePoll = channelGets
     channelData = { ...channelData, wechat: { ...channelData.wechat, status: { state: 'connected' } } }
     env.runAllIntervals()
     await app.flush()
+    assert.equal(channelGets, beforePoll + 1)
+    assert.match(textOf(wechatHead()), /连上了/)
     assert.equal(findOne(app.tree, (n) => n.type === 'input' && n.props.placeholder.includes('iLink'))?.props.value, 'https://draft.example')
 
     // 3. Clicking "断开" requires confirmation before calling API; Feishu rejection is surfaced cleanly.
@@ -738,12 +750,18 @@ describe('Wave 2 UI: forms, SWR races, RichText, Chat labels/a11y, and CSS polis
 
     // 2. Single-active VoiceBubble playback & keyboard seek.
     const audios = []
+    let firstPausedAtSecondPlay
     const makeAudioHost = () => {
       const a = {
         paused: true,
         currentTime: 0,
+        playCalls: 0,
         pauseCalls: 0,
-        async play() { this.paused = false },
+        async play() {
+          if (this === audios[1]) firstPausedAtSecondPlay = audios[0].paused
+          this.playCalls++
+          this.paused = false
+        },
         pause() { this.paused = true; this.pauseCalls++ },
       }
       audios.push(a)
@@ -764,7 +782,14 @@ describe('Wave 2 UI: forms, SWR races, RichText, Chat labels/a11y, and CSS polis
     audioEls[0].props.onLoadedMetadata({ currentTarget: { duration: 20 } })
     await vbApp.flush()
     playBtns[0].props.onClick()
+    assert.equal(audios[0].playCalls, 1)
+    assert.equal(audios[0].paused, false)
+    assert.equal(audios[0].pauseCalls, 0)
     playBtns[1].props.onClick()
+    assert.equal(audios[1].playCalls, 1)
+    assert.equal(firstPausedAtSecondPlay, true)
+    assert.equal(audios[1].paused, false)
+    assert.equal(audios[0].paused, true)
     assert.equal(audios[0].pauseCalls, 1, 'playing second VoiceBubble must pause first')
 
     sliders[0].props.onKeyDown({ key: 'ArrowRight', preventDefault() {} })

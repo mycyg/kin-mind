@@ -1,6 +1,6 @@
 /**
  * Inside the KIN preset: her tools for the owner's work (steward/work.ts) — hand it to a worker in
- * the owner's folder (one worker, or one that leads a team), see what she has going, have a word with a
+ * the owner's folder (one worker, or Kin Swarm), see what she has going, have a word with a
  * worker, stop one, answer a worker's approval for the owner on his own word — a few lines on when to use
  * them and when DSH's subagent (cordis.patch.yml), and the owner's 帮手的权限 put on each of her turns, so a
  * subagent she starts inherits it.
@@ -20,6 +20,7 @@ export const inject = ['kinSteward', 'tools', 'systemPrompt']
 const guideFor = (owner: string, owners: string) => '前台别连续多步查网页或反复起子代理拖慢聊天。'
   + '查资料、多网页核实、读桌面/工作文档出审阅批注或改稿（不动原稿）、算东西或整理长文这类耗时活，在 bubbles 里先回一句的同时用 kin_background 异步交给后台做事线在独立工作区完成，做好后自动送回。'
   + `要在${owner}指定本地文件夹里原地改文件或干活，先回一句并用 kin_delegate（需绝对路径，不确定就先问）；subagent 只用于必须立刻拿小段答案的极轻量协助。`
+  + '普通补话保留原会话和成果，等待授权时不要另开会话。'
   + `看进度用 kin_work，补话或续做用 kin_work_tell，叫停用 kin_work_stop。帮手提问时，用 kin_work_reply 转交${owners}的回答。帮手等${owners}批准时，听${owners}亲口答复后再用 kin_work_answer。`
 
 /** Only conclude early when the assistant spoke AND issued a single async handoff with no sibling tool failures. */
@@ -71,17 +72,14 @@ export function apply(ctx: Context) {
       task: { type: 'string', required: true, description: '交代给帮手的完整任务：要做什么、做到什么样、要注意什么' },
       seed_files: { type: 'array', items: { type: 'string' }, description: '蜂群开始前交给专家的只读材料，填写最多 16 个授权本机文件路径' },
       wechat_query: { type: 'string', description: `需要参考${owner()}的微信记录时，给出关联的项目名、文件名或关键词` },
-      swarm: { type: 'boolean', description: '启用蜂群时可由主调度按任务选择专家，填 false 使用经典帮手。与带队互斥。' },
-      team: { type: 'boolean', description: '这件活值得几个帮手分头并行做时填 true：这个帮手当队长，在同一个文件夹里叫队友、分工、汇总；一个帮手做得完的不用填' },
+      swarm: { type: 'boolean', description: '启用蜂群时可由主调度按任务选择专家，填 false 使用单人后台任务。' },
     },
     output: text,
     async execute(args, exec) {
-      const team = args.team === true
       const agent = exec.agent!
-      const work = await steward.delegate({ session: agent.session.id, sourceMessageId: sourceMessageId(agent), label: args.title, task: args.task, folder: args.folder, team, swarm: args.swarm, wechatQuery: args.wechat_query, seedFiles: args.seed_files })
+      const work = await steward.delegate({ session: agent.session.id, sourceMessageId: sourceMessageId(agent), label: args.title, task: args.task, folder: args.folder, swarm: args.swarm, wechatQuery: args.wechat_query, seedFiles: args.seed_files })
       if (spokeOnlyAsyncHandoff(agent)) exec.concludeTurn()
       return `交给帮手了（帮手 ${work.id}，在 ${work.folder}）。`
-        + (work.team ? '它带队，会自己叫队友分头做。' : team ? '这个 DSH 里帮手队没起来，这件活由它一个人做。' : '')
     },
   }))
 
@@ -93,14 +91,12 @@ export function apply(ctx: Context) {
       task: { type: 'string', required: true, description: '交代给后台帮手的完整任务（包括背景、对方原话要点和想要什么结果；它看不到对话历史）' },
       seed_files: { type: 'array', items: { type: 'string' }, description: '蜂群开始前交给专家的只读材料，填写最多 16 个授权本机文件路径' },
       wechat_query: { type: 'string', description: `需要参考${owner()}的微信记录时，给出关联的项目名、文件名或关键词` },
-      swarm: { type: 'boolean', description: '启用蜂群时可由主调度按任务选择专家，填 false 使用经典帮手。与带队互斥。' },
-      team: { type: 'boolean', description: '适合拆成多路并行查证或起草时填 true' },
+      swarm: { type: 'boolean', description: '启用蜂群时可由主调度按任务选择专家，填 false 使用单人后台任务。' },
     },
     output: text,
     async execute(args, exec) {
-      const team = args.team === true
       const agent = exec.agent!
-      const work = await steward.background({ session: agent.session.id, sourceMessageId: sourceMessageId(agent), label: args.title, task: args.task, team, swarm: args.swarm, wechatQuery: args.wechat_query, seedFiles: args.seed_files })
+      const work = await steward.background({ session: agent.session.id, sourceMessageId: sourceMessageId(agent), label: args.title, task: args.task, swarm: args.swarm, wechatQuery: args.wechat_query, seedFiles: args.seed_files })
       if (spokeOnlyAsyncHandoff(agent)) exec.concludeTurn()
       return `交给后台异步去查了（帮手 ${work.id}），做完会把结果送回这段对话。`
     },

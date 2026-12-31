@@ -91,8 +91,12 @@ def test_startup_recalculates_old_cross_conversation_deadlines_without_replaying
             conn.execute('INSERT INTO mind_appraisals(id,scope,state,available,data) VALUES(?,?,?,?,?)',
                          ('protected-' + state, mind.scope.key(), state, future, json.dumps(data)))
     config = {'root': str(mind.engine.db.root), 'scope': mind.scope.model_dump(), 'agent_version': 'synthetic-v1'}
-    assert dispatch(config, 'recover', {})['state'] == 'recovered'
+    before = set(enrichments(mind))
+    assert {'protected-pending', 'protected-running', 'protected-needs-repair'} <= before
+    recovered = dispatch(config, 'recover', {})
+    assert recovered['state'] == 'recovered' and recovered['enrichment_rescheduled'] > 0
     rows = enrichments(mind)
+    assert set(rows) == before
     for jid, (state, due, data) in rows.items():
         if jid.startswith('protected-'): assert due == future and state == jid.removeprefix('protected-')
         else: assert (due > time.time()) == (data['recipient_person_id'] == PEOPLE[0])

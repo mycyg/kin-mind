@@ -131,14 +131,29 @@ def test_a_compression_of_the_legacy_channel_is_used_and_not_kept(system):
 
     class Session:
         model = "synthetic"
+        receipt = NATIVE
 
         def structured(self, name, schema, system, payload, **kwargs):
             value = schema.model_validate({"entries": [{"item_ids": payload["allowed_item_ids"], "summary": "They walked the harbour."}],
                                            "omitted_ids": []})
-            return value, dict(NATIVE)
+            return value, dict(self.receipt)
 
-    packed = contexts.pack(items, "harbour walk", 600, provider=Session(), allow_model=True, persist=True)
+    session = Session()
+
+    def pack():
+        return contexts.pack_incremental(items, "harbour walk", 600, namespace="synthetic",
+                                         provider=session, allow_model=True, persist=True)
+
+    packed = pack()
+    assert not packed["omitted_ids"] and not packed["cache_hit"]
     assert packed["state"] == "compressed" and "They walked the harbour." in packed["text"]
     with engine.db.connect() as conn:
         assert conn.execute("SELECT COUNT(*) FROM mind_context_cache").fetchone()[0] == 0
     assert json.dumps(packed["receipt"]).count('"legacy"') >= 1
+    session.receipt = {**NATIVE, "channel": "fork", "tool_calls": []}
+    fresh = pack()
+    assert fresh["state"] == "compressed" and not fresh["cache_hit"] and fresh["model_requests"] > 0
+    with engine.db.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM mind_context_cache WHERE id LIKE 'checkpoint-segment:%'").fetchone()[0] == 1
+    reused = pack()
+    assert reused["cache_hit"] and reused["model_requests"] == 0 and reused["text"] == fresh["text"]

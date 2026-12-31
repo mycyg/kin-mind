@@ -70,7 +70,20 @@ export class WorkBudget {
 }
 
 export const seatOutcome = z.enum(['ok', 'failed', 'timeout', 'aborted'])
+export const weaveEvidenceSchema = z.strictObject({
+  specialistId: internalId, runId: internalId, seatSeq: z.number().int().positive(), quote: z.string().min(1).max(240),
+  start: z.number().int().nonnegative().optional(), end: z.number().int().positive().optional(),
+})
+export const weaveClaimSchema = z.strictObject({
+  id: z.string().regex(/^c[0-9]{1,3}$/), stance: z.enum(['agree', 'diverge', 'unique', 'open']),
+  summary: z.string().min(1).max(240), seats: z.array(internalId).min(1), ev: z.array(weaveEvidenceSchema).min(1).max(12),
+})
+export const weaveSchema = z.strictObject({
+  batchId: internalId, generatedAt: z.string(), consensus: z.string().min(1).max(600),
+  claims: z.array(weaveClaimSchema).min(1).max(16), unresolved: z.array(z.string().min(1).max(200)).max(8).optional(),
+})
 const eventSchema = z.strictObject({
+  sealed: z.literal(true).optional(), weave: weaveSchema.optional(),
   timestamp: z.string().optional(), seq: z.number().int().positive(), generation: z.number().int().positive(),
   batchId: internalId.optional(), seatIndex: z.number().int().nonnegative().optional(),
   seatTotal: z.number().int().positive().optional(), seatOutcome: seatOutcome.optional(), retracted: z.boolean().optional(),
@@ -110,11 +123,20 @@ export interface Relay {
 export class WorkRoom {
   private file: string
   constructor(readonly budget: WorkBudget, private generation: () => number,
-    private artifactGeneration: (id: string) => number | undefined, private sensitive = false) {
+    private artifactGeneration: (id: string) => number | undefined, private sensitive = false, private changed?: () => void) {
     mkdirSync(budget.dir, { recursive: true })
     this.file = join(budget.dir, 'room.jsonl')
   }
   watch(after = 0): RoomEvent[] {
+    return this.history().slice(after).map(e => e.sealed ? { ...e, message: '答卷已封存' } : e)
+  }
+  unseal(batchId: string) {
+    this.commit(history => {
+      if (history.some(e => e.batchId === batchId && e.sealed))
+        this.replace(history.map(e => e.batchId === batchId ? { ...e, sealed: undefined } : e), () => {})
+    })
+  }
+  private history(): RoomEvent[] {
     if (!lstatSync(this.file, { throwIfNoEntry: false })) return []
     const lines = readFileSync(this.file, 'utf8').split('\n')
     if (lines.pop() !== '') throw Error('room-corrupt')
@@ -122,7 +144,7 @@ export class WorkRoom {
       const e = eventSchema.parse(JSON.parse(line))
       if (e.seq !== i + 1 || (e.source_seq && e.source_seq >= e.seq)) throw Error('room-corrupt')
       return e
-    }).slice(after)
+    })
   }
   private check(actor: Participant, message: string, ids: string[]) {
     if (actor.generation !== this.generation() || actor.purpose === 'gate-audit') throw Error('room-unavailable')
@@ -138,7 +160,7 @@ export class WorkRoom {
   private commit<T>(write: (history: RoomEvent[]) => T): T {
     if (committing.has(this.file)) throw Error('room-commit-in-progress')
     committing.add(this.file)
-    try { return write(this.watch()) }
+    try { const result = write(this.history()); this.changed?.(); return result }
     finally { committing.delete(this.file) }
   }
   private replace(rows: RoomEvent[], assertValid: () => void) {
@@ -150,10 +172,10 @@ export class WorkRoom {
       renameSync(temp, this.file)
     } finally { rmSync(temp, { force: true }) }
   }
-  appendBatch(entries: readonly RoomBatchEntry[], assertValid: () => void): RoomEvent[] {
+  appendBatch(entries: readonly RoomBatchEntry[], assertValid: () => void, sealed = false): RoomEvent[] {
     return this.commit(history => {
       const first = entries[0]
-      if (!first?.batchId || !entries.some(e => e.seatOutcome === 'ok') ||
+      if (!first?.batchId || !sealed && !entries.some(e => e.seatOutcome === 'ok') ||
         new Set(entries.map(e => e.runId)).size !== entries.length ||
         new Set(entries.map(e => e.specialistId)).size !== entries.length) throw Error('invalid-room-batch')
       if (history.some(e => e.generation === first.generation && e.batchId === first.batchId))
@@ -165,7 +187,7 @@ export class WorkRoom {
         if (ok && !message?.trim()) throw Error('missing-seat-summary')
         if (ok && this.sensitive && !isKinRef(message)) throw Error('reference-required')
         return eventSchema.parse({ seq: history.length + i + 1, timestamp: new Date().toISOString(),
-          batchId, generation, seatIndex, seatTotal, seatOutcome, runId, specialistId,
+          batchId, generation, seatIndex, seatTotal, seatOutcome, runId, specialistId, ...(sealed && { sealed: true }),
           chain: [specialistId], artifact_ids: [], kind: ok ? 'speech' : 'status',
           message: ok ? message : '本席未提交答卷' })
       })
@@ -181,8 +203,11 @@ export class WorkRoom {
   retract(matches: (entry: RoomEvent) => boolean): number[] {
     return this.commit(history => {
       const removed = new Set<number>()
+      const batches = new Set<string>()
       const rows = history.map(e => {
-        if (e.retracted || (!matches(e) && !removed.has(e.source_seq ?? 0))) return e
+        if (e.retracted || (!matches(e) && !removed.has(e.source_seq ?? 0)
+          && !batches.has(e.weave?.batchId ?? ''))) return e
+        if (e.batchId) batches.add(e.batchId)
         removed.add(e.seq)
         const { timestamp, seq, generation, runId, specialistId, batchId, seatIndex, seatTotal, seatOutcome } = e
         return eventSchema.parse({ timestamp, seq, generation, runId, specialistId, batchId, seatIndex, seatTotal,
@@ -193,13 +218,13 @@ export class WorkRoom {
     })
   }
   speak(actor: Participant, message: string, artifact_ids: string[] = [], kind: 'speech' | 'status' = 'speech',
-    approval?: RoomEvent['approval']) {
+    approval?: RoomEvent['approval'], weave?: RoomEvent['weave']) {
     this.check(actor, message, artifact_ids)
     return this.commit(history => {
       const parent = history.findLast(e => e.runId === actor.runId && e.generation === actor.generation && e.kind === 'relay')
       if (parent && parent.target !== actor.specialistId) throw Error('invalid-participant')
       return this.append({ seq: history.length + 1, runId: actor.runId, specialistId: actor.specialistId,
-        generation: actor.generation, source_seq: parent?.seq, chain: parent?.chain ?? [actor.specialistId], kind, message, artifact_ids, ...(approval && { approval }) })
+        generation: actor.generation, source_seq: parent?.seq, chain: parent?.chain ?? [actor.specialistId], kind, message, artifact_ids, ...(approval && { approval }), ...(weave && { weave }) })
     })
   }
   /** Resolve participants from host run handles. The relay event belongs to the receiving run. */

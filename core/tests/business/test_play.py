@@ -358,7 +358,7 @@ def test_an_idle_review_is_shown_the_interests_and_may_choose_play(kin, tmp_path
 
     def exchange(request):
         frames.append(request)
-        return {'state': 'complete', 'receipt': RECEIPT, 'result': {
+        return {'state': 'complete', 'receipt': {**RECEIPT, 'verified_at': mind.clock()}, 'result': {
             'reason': '好闲，想出去逛逛。',
             'wishes': [{'content': '去看看别人折的纸艺作品', 'topic': '折纸', 'kind': 'explore', 'exploration_target': 'play',
                         'strength': 70, 'ttl_hours': 12, 'completion': '逛完写几句感受'}],
@@ -380,9 +380,8 @@ def test_an_idle_review_is_shown_the_interests_and_may_choose_play(kin, tmp_path
         return {"state": "complete", "partial": False, "attempt": 1, "result": {
             "summary": "看了好多纸鹤，很开心", "findings": ["有人用一张纸折出整条龙"], "sources": [], "open_questions": [],
             "suggested_share": None, "enjoyment": "fun", "new_interests": ["纸雕"]}}
-    # The synthetic native receipt is no verified decision; without a policy the wish runs as it is.
-    with mind.engine.db.connect(write=True) as conn:
-        conn.execute("UPDATE mind_state SET data=json_set(data,'$.action_policy',NULL)")
+    assert mind.read()["action_policy"]
+    assert actions.exploration_candidate()["desire"]["id"] == wish["id"]
     result = Explorations(mind).run("codex", str(tmp_path / "explore"), "v1", runner=runner)
     assert result["state"] == "complete"
     # A lighter run: the play guide, on the caller's own budget while the operator set none.

@@ -140,7 +140,8 @@ def test_revalidation_preserves_identity(setup):
     recent = recent_dialogue(mind)
     stored = SimpleNamespace(receipt={}, conflict={}, proposal={})
     request = _request(SimpleNamespace(mind=mind), {}, {"recent_dialogue": recent}, stored, [])
-    for expected, shown in zip(events, request["recent_dialogue"]):
+    assert len(request["recent_dialogue"]) == len(events) == 2
+    for expected, shown in zip(events, request["recent_dialogue"], strict=True):
         for field in ("speaker_person_id", "recipient_person_id", "actor", "audience_person_ids"):
             assert shown.get(field) == expected[field]
         assert "conversation_key" not in shown and "chat_id" not in shown

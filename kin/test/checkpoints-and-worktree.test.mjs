@@ -666,7 +666,12 @@ describe('checkBranchStatus', { concurrency: true }, () => {
       const root = await diverge(...args);
       const { status } = await checkBranchStatus(root, 'main', 'work');
       let merged = 'clean';
-      try { await git(root, 'merge', '-q', '--no-commit', '--no-ff', 'work'); } catch { merged = 'conflict'; }
+      try {
+        await git(root, 'merge', '-q', '--no-commit', '--no-ff', 'work');
+      } catch (error) {
+        if (error.code !== 1 || !(await git(root, 'ls-files', '-u')).trim()) throw error;
+        merged = 'conflict';
+      }
       assert.equal(status, merged, name);
     }));
   });

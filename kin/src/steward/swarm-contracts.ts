@@ -32,6 +32,7 @@ export interface QuotaResponse {
   quotas: SpecialistQuota[]
 }
 
+export type ActivityState = RunState | 'waiting-slot' | 'waiting-workspace' | 'waiting-permission' | 'waiting-input' | 'quiet' | 'stalled'
 export type RunState = 'preflight' | 'queued' | 'starting' | 'running' | 'parked' | 'ending' | 'ended'
 export type AskPayload = { idempotencyKey: string; waitId?: string } & (
   | { kind: 'ask_kin'; question: string; files?: string[]; wechat?: string[]; to?: never }
@@ -46,19 +47,21 @@ export interface SeatState { specialistId: string; mode: ApprovalMode; seatRev: 
 export type OpenWait = { waitId: string; requestId: string; askedAt: number; deadline: number } & (
   | { kind: 'needs'; questions: string[]; files: string[]; wechat: string[] }
   | { kind: 'peer'; to: string; question: string }
-  | { kind: 'permission'; approvalId: string }
+  | { kind: 'permission'; approvalId: string; attemptId: string; specialistId: string; runId: string
+      workId: string; generation: number; nativeSessionId: string; actionFingerprint: string; action: string
+      targetScope: string; plain: string; means: string; canAlwaysAllow: false; resumeKind: 'native-resume' }
 )
 export interface RunIdentity { runId: string; specialistId: string }
 export type RunEvent =
   | (RunIdentity & { kind: 'parked'; waits: [OpenWait, ...OpenWait[]]; needLoops: number })
-  | (RunIdentity & { kind: 'queued'; phase: 'waiting-slot' | 'running-detached'
+  | (RunIdentity & { kind: 'queued'; phase: 'waiting-slot' | 'waiting-workspace' | 'running-detached'
       blockedBy: string[]; parkedElsewhere: number })
   | { kind: 'completed'; result: SpecialistCallResult }
 export type AttachResult = RunEvent
   | (RunIdentity & { kind: 'in-flight'; owner: 'attached' | 'delivering' })
   | (RunIdentity & { kind: 'answered'; waitId: string; remainingWaitIds: string[] })
-export type OwnerQuestion = { askId: string; question: string; specialistId?: string; proposedMode?: ApprovalMode }
-export type OwnerReply = { id: string; expectedGeneration: number; askId: string; requestId: string; text: string }
+export type OwnerQuestion = { choices?: string[]; askId: string; question: string; specialistId?: string; proposedMode?: ApprovalMode }
+export type OwnerReply = { seat?: { specialistId: string; mode: ApprovalMode; configVersion?: number; expectedConfigVersion?: number; expectedSeatRev?: number }; id: string; expectedGeneration: number; askId: string; requestId: string; text: string }
 export type DeliveryEvent = RunEvent | { kind: 'owner-reply'; reply: OwnerReply }
 export type PrivateDispatch = { kind: 'blind'; batchId: string; seatIndex: number } | { kind: 'opinion'; requestId: string }
 export type OpinionSelection = { sessionId: string; seq: number; messageId: string } & (
@@ -104,6 +107,8 @@ export interface LiveRun {
   cancel(reason: unknown): void
 }
 export interface LiveRuns {
+  awaitAny(id: string, generation: number, batchId: string | undefined, signal: AbortSignal): Promise<DeliveryEvent | undefined>
+  steer(id: string, generation: number): void
   start(raw: WorkMasterBinding, args: SpecialistArgs,
     relay?: { runId: string; reservation: string; chainDepth: number }): LiveRun
   find(id: string, gen: number, handleOrRunId: string): LiveRun | undefined

@@ -2,12 +2,14 @@
 // the transports built straight from src/channels, then a short real headless DSH that starts her channels
 // module from saved accounts. Every id, key and secret here is made up.
 // Usage: node dev/e2e-channels.mjs        (run `npm run build` first for the DSH part)
+import assert from 'node:assert/strict'
 import { build } from 'esbuild'
+import sharp from 'sharp'
 import { createDecipheriv, randomBytes } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { bootDsh, kinDir, repo } from './env.mjs'
+import { finishChecks, bootDsh, kinDir, repo } from './env.mjs'
 import { fakeFeishu, fakeWeChat } from './fake-platforms.mjs'
 
 const root = join(repo, '.dev', 'channels-test')
@@ -163,22 +165,53 @@ checks['wechat: only an explicit unknown retry sends again, with the same client
   && ilink.state.sent.at(-1).client_id === ilink.state.sent.at(-2).client_id
   && afterRetry === beforeRetry + 1 && ilink.state.sent.length === afterRetry
 const pngPath = join(root, 'files', 'original.png')
-const original = Buffer.concat([Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64'), Buffer.alloc(65536)])
+const pixel = await sharp({ create: { width: 16, height: 16, channels: 3, background: '#345678' } }).png().toBuffer()
+const original = Buffer.concat([pixel, Buffer.alloc(65536)])
 writeFileSync(pngPath, original)
 ilink.state.refuseAbove = 32768
 const oldCount = ilink.state.sent.length
 const refusedOriginal = await wechat.send(me, { kind: 'image', file: pngPath, original: true }, 'wx-exact')
 checks['wechat: a request for original bytes reports the CDN refusal without a substitute'] = refusedOriginal.state === 'failed'
   && refusedOriginal.reason.includes('-5104001') && ilink.state.sent.length === oldCount
-if (process.platform === 'darwin') {
-  const preview = await wechat.send(me, { kind: 'image', file: pngPath }, 'wx-preview')
-  const media = ilink.state.sent.at(-1)?.item_list[0].image_item?.media
-  const recovered = media && decrypt(ilink.state.cdn.get(media.encrypt_query_param), media.aes_key)
-  checks['wechat: refused image becomes an explicitly receipted JPEG preview and leaves the original intact'] =
-    preview.state === 'accepted' && preview.preview && recovered?.subarray(0, 3).toString('hex') === 'ffd8ff'
-    && readFileSync(pngPath).equals(original) && ilink.state.sent.length === oldCount + 1
+let previewTransport = wechat
+if (process.platform !== 'darwin') {
+  // The native transport only converts on macOS. First verify the actual unsupported-platform receipt.
+  const refused = await wechat.send(me, { kind: 'image', file: pngPath }, 'wx-no-converter')
+  assert.equal(refused.state, 'failed')
+  assert.match(refused.reason, /-5104001/)
+  assert.ok(!refused.preview && ilink.state.sent.length === oldCount && readFileSync(pngPath).equals(original))
+  await wechat.close()
+
+  // Exercise the same fallback with a real JPEG encoder in place of sips, using the saved login.
+  log('testing the macOS preview path with sharp standing in for sips')
+  const converter = join(root, 'sips.mjs')
+  writeFileSync(converter, `import { createRequire } from 'node:module'
+export { spawn } from 'child_process'
+const sharp = createRequire(${JSON.stringify(import.meta.filename)})('sharp')
+export function execFile(command, args, options, done) {
+  if (command !== '/usr/bin/sips' || args[3] !== 'format' || args[4] !== 'jpeg' || args.at(-2) !== '--out') {
+    return done(new Error('unexpected preview command'))
+  }
+  const edge = Number(args[1])
+  sharp(args.at(-3)).resize(edge, edge, { fit: 'inside' }).jpeg({ quality: Number(args[7]) })
+    .toFile(args.at(-1)).then(() => done(null), done)
 }
-await wechat.close()
+`)
+  await build({
+    entryPoints: [join(kinDir, 'src/channels/wechat.ts')], outfile: join(root, 'lib/wechat-preview.js'),
+    bundle: true, format: 'esm', platform: 'node', target: 'node24',
+    define: { 'process.platform': '"darwin"' }, alias: { 'node:child_process': converter },
+  })
+  const { WeChat: PreviewTransport } = await lib('wechat-preview')
+  previewTransport = new PreviewTransport(account, join(root, 'data/channels/wechat'), () => {}, log)
+}
+const preview = await previewTransport.send(me, { kind: 'image', file: pngPath }, 'wx-preview')
+const media = ilink.state.sent.at(-1)?.item_list[0].image_item?.media
+const recovered = media && decrypt(ilink.state.cdn.get(media.encrypt_query_param), media.aes_key)
+checks['wechat: refused image becomes an explicitly receipted JPEG preview and leaves the original intact'] =
+  preview.state === 'accepted' && preview.preview === true && preview.platformId && recovered?.subarray(0, 3).toString('hex') === 'ffd8ff'
+  && readFileSync(pngPath).equals(original) && ilink.state.sent.length === oldCount + 1
+await previewTransport.close()
 ilink.close()
 
 // ── Her voice and stickers ─────────────────────────────────────────────────────────────────────────
@@ -272,4 +305,5 @@ try {
 
 console.log('')
 for (const [name, ok] of Object.entries(checks)) console.log(`${ok ? '✓' : '✗'} ${name}`)
+await finishChecks(import.meta.filename, checks)
 process.exit(Object.values(checks).every(Boolean) ? 0 : 1)

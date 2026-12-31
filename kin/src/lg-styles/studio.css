@@ -1,0 +1,980 @@
+/* 工作室: the list, the talk of one task, and what stands beside it. */
+
+/* Who is who: a ball of dark glass with a sign in it. The fine line around it is what is left of the allowance. At work the light inside is on. */
+.kin[data-shell="living-glass"] .who { --who: 26px; --ring: 1.75px; position: relative; flex: none; display: grid; place-items: center; width: var(--who); height: var(--who); border-radius: 50%; color: var(--ink); text-shadow: none; }
+.kin[data-shell="living-glass"] .who-ball {
+  position: absolute; inset: 0; display: grid; place-items: center; border-radius: 50%; transition: color var(--d-settle), box-shadow var(--d-settle);
+  background: radial-gradient(circle at 32% 22%, color-mix(in srgb, var(--spec) 34%, transparent), transparent 40%), radial-gradient(circle at 50% 54%, color-mix(in srgb, var(--void) 60%, transparent) 34%, transparent 72%), linear-gradient(var(--rim-a), color-mix(in srgb, var(--lum) 30%, transparent), color-mix(in srgb, var(--depth) 24%, transparent));
+}
+.kin[data-shell="living-glass"] .who-ball::before { content: ""; position: absolute; inset: 0; border-radius: 50%; opacity: 0; transform: scale(.3); background: radial-gradient(ellipse 45% 27% at 37% 17%, rgb(255 255 255 / .8), rgb(255 255 255 / .1) 70%, transparent), radial-gradient(circle at 50% 64%, color-mix(in srgb, var(--l) 70%, #fff), var(--l) 46%, color-mix(in srgb, var(--l) 76%, var(--void))); transition: opacity var(--d-settle), transform 620ms cubic-bezier(.22, 1.2, .36, 1); }
+.kin[data-shell="living-glass"] :is(.who-ball, .orb-ball) > .mark { position: relative; display: grid; place-items: center; fill: currentColor; font: 400 calc(var(--who) * .5)/1 var(--font-display); letter-spacing: 0; }
+.kin[data-shell="living-glass"] :is(.who-ball, .orb-ball) > svg.mark { width: 54%; height: 54%; }
+.kin[data-shell="living-glass"] .who:not([data-id="kin"], [data-id="all"])::before {
+  content: ""; position: absolute; z-index: 1; inset: 0; border-radius: 50%; background: conic-gradient(var(--c) calc(var(--quota, 1) * 100%), color-mix(in srgb, var(--spec) 20%, transparent) 0);
+  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - var(--ring) - .5px), #000 calc(100% - var(--ring))); mask: radial-gradient(farthest-side, transparent calc(100% - var(--ring) - .5px), #000 calc(100% - var(--ring)));
+}
+.kin[data-shell="living-glass"] .who[data-live] > .who-ball { color: color-mix(in srgb, var(--l) 14%, var(--void)); box-shadow: 0 0 4px color-mix(in srgb, var(--l) 22%, transparent); }
+.kin[data-shell="living-glass"] .who[data-live] > .who-ball::before { opacity: 1; transform: none; }
+.kin[data-shell="living-glass"] .who[data-off] > .who-ball { color: var(--ink-3); }
+.kin[data-shell="living-glass"] .who[data-off]::before { opacity: .4; }
+.kin[data-shell="living-glass"] .who[data-id="all"] { background: var(--wash-2); box-shadow: var(--key-edge); }
+.kin[data-shell="living-glass"] .who[data-id="kin"] { --l: var(--lum); box-shadow: 0 2px 9px -3px var(--void); }
+.kin[data-shell="living-glass"] .who[data-id="kin"] > .who-ball,
+.kin[data-shell="living-glass"] .orb[data-id="kin"] .orb-ball {
+  color: #fff;
+  background: radial-gradient(ellipse 52% 36% at 32% 14%, rgb(255 255 255 / .28), transparent),
+    linear-gradient(var(--rim-a), color-mix(in srgb, var(--depth) 58%, var(--plane)), var(--plane) 62%, color-mix(in srgb, var(--lum) 24%, var(--plane)));
+}
+.kin[data-shell="living-glass"] .who[data-id="kin"] > .who-ball { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--lum) 48%, transparent), inset 0 1px 1px rgb(255 255 255 / .36); }
+.kin[data-shell="living-glass"] .who[data-id="kin"][data-live] > .who-ball { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--lum) 78%, var(--spec)), 0 0 8px color-mix(in srgb, var(--lum) 34%, transparent); }
+.kin[data-shell="living-glass"] .who[data-id="kin"] > .who-ball::before { background: radial-gradient(closest-side, color-mix(in srgb, var(--lum) 32%, transparent), transparent); }
+.kin[data-shell="living-glass"] .who[data-id="kin"] svg.kin-bird-mark { width: 76%; height: 76%; }
+.kin[data-shell="living-glass"] :is(.seat b, .msg > header b, .worker > .says b, .weave-said b, .room-to, .orb > b) .kin-wordmark { height: 1.38em; vertical-align: middle; }
+.kin[data-shell="living-glass"] .msg > header b .kin-wordmark { vertical-align: -0.14em; }
+/* at work: it breathes */
+.kin[data-shell="living-glass"] .who[data-live]::after { content: ""; position: absolute; z-index: -1; inset: -4px; border-radius: 50%; background: radial-gradient(closest-side, color-mix(in srgb, var(--l, var(--lum)) 26%, transparent) 70%, transparent); animation: lg-breath 2.8s var(--ease-breathe) infinite; }
+/* Three panes: rail, room, what came out */
+.kin[data-shell="living-glass"] .studio {
+  /* words stand on this lens, so it is deeper glass with the light on its rim */
+  --lens-deep: linear-gradient(180deg, color-mix(in srgb, var(--lum) 21%, transparent), color-mix(in srgb, var(--lum) 8%, transparent)), color-mix(in srgb, var(--plane) 42%, transparent);
+  --rail: 288px; --room: 1010px; --panel: 0px; --side: 40px;
+  height: 100%; margin-inline: auto; padding: 26px var(--side) var(--chrome-bead); display: grid; gap: 0; justify-content: center; grid-template-columns: var(--rail) minmax(0, var(--room)) var(--panel); transition: grid-template-columns var(--d-sheet) var(--spring-sheet);
+}
+.kin[data-shell="living-glass"] .studio > * { grid-row: 1; }
+/* Rail: words on the place itself, one lens under the chosen one */
+.kin[data-shell="living-glass"] .rail { grid-column: 1; min-height: 0; display: flex; flex-direction: column; padding-right: 20px; }
+.kin[data-shell="living-glass"] .rail-head { display: flex; align-items: center; justify-content: space-between; padding: 7px 2px 10px 14px; }
+.kin[data-shell="living-glass"] .rail-head h1 { font-family: var(--font-display); font-weight: 400; font-size: 2.125rem; line-height: 1; }
+.kin[data-shell="living-glass"] .rail-head .btn { padding-left: 12px; }
+.kin[data-shell="living-glass"] .rail-head > .btn { background-image: linear-gradient(color-mix(in srgb, var(--plane) 20%, transparent) 0 0); } /* it stands on the place itself */
+.kin[data-shell="living-glass"] .tasks { position: relative; flex: 1; min-height: 0; margin: 0; padding: 0 2px 20px 0; overflow: hidden auto; overscroll-behavior: contain; scrollbar-width: none; -webkit-mask-image: linear-gradient(#000 calc(100% - 26px), transparent); mask-image: linear-gradient(#000 calc(100% - 26px), transparent); }
+.kin[data-shell="living-glass"] .task-rows { position: relative; }
+.kin[data-shell="living-glass"] :is(.task-wait, .task-again) { margin: 14px 14px 0; }
+.kin[data-shell="living-glass"] .task-wait > i { border-radius: 16px; opacity: .7; }
+.kin[data-shell="living-glass"] .task-group { padding: 17px 14px 7px; font: 500 var(--t-small)/1.3 var(--font-chrome); color: color-mix(in srgb, var(--ink) 80%, var(--ink-2)); text-shadow: var(--words-shade); }
+.kin[data-shell="living-glass"] .task { position: relative; display: block; width: 100%; padding: 0; border-radius: 18px; }
+.kin[data-shell="living-glass"] .task > .task-open { position: relative; }
+.kin[data-shell="living-glass"] .task + .task { margin-top: 2px; }
+.kin[data-shell="living-glass"] .task-open { width: 100%; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 14px; padding: 12px 14px 13px; border-radius: 18px; text-shadow: var(--words-shade); transition: background var(--d-quick), box-shadow var(--d-settle), transform var(--d-press) var(--ease-settle); }
+.kin[data-shell="living-glass"] .task-open:active { transform: scale(.985); }
+.kin[data-shell="living-glass"] .task-open:focus-visible { outline-offset: -2px; }
+.kin[data-shell="living-glass"] .task strong { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; font-weight: var(--w-medium); line-height: 1.35; }
+.kin[data-shell="living-glass"] :is(.task, .msg, .did) time { text-autospace: no-autospace; }
+.kin[data-shell="living-glass"] .task time { padding-top: 1px; font-size: var(--t-small); color: var(--ink-2); font-variant-numeric: tabular-nums; transition: opacity var(--d-quick); }
+.kin[data-shell="living-glass"] .task .state { grid-column: 1 / -1; align-items: baseline; color: var(--ink-2); line-height: 1.4; white-space: normal; }
+.kin[data-shell="living-glass"] .task .state > span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; text-wrap: balance; }
+.kin[data-shell="living-glass"] .task .state::before { translate: 0 -1px; }
+.kin[data-shell="living-glass"] .task .state[data-s="warn"] { color: var(--ink); }
+.kin[data-shell="living-glass"] .task .state[data-s="ok"]::before { background: var(--ink-3); } /* it needs nobody */
+.kin[data-shell="living-glass"] .task-trace { position: relative; grid-column: 1 / -1; height: 1.5px; margin: 7px 0 1px 14px; border-radius: 2px; background: color-mix(in srgb, var(--spec) 17%, transparent); }
+.kin[data-shell="living-glass"] :is(.task-trace, .room-light)::before,
+.kin[data-shell="living-glass"] :is(.task-trace, .room-light)::after { content: ""; position: absolute; transition: width var(--d-scene) var(--spring-sheet), left var(--d-scene) var(--spring-sheet), opacity var(--d-settle); }
+.kin[data-shell="living-glass"] .task-trace::before { inset: 0 auto 0 0; width: calc(var(--p) * 100%); border-radius: inherit; background: linear-gradient(90deg, color-mix(in srgb, var(--depth) 60%, transparent), var(--lum)); }
+.kin[data-shell="living-glass"] .task-trace::after { left: calc(var(--p) * 100%); top: 50%; width: 2.5px; height: 7px; margin: -3.5px 0 0 -1px; border-radius: 2px; background: var(--spec); box-shadow: 0 0 9px 1px var(--lum); }
+.kin[data-shell="living-glass"] .task[data-state="paused"] .task-trace::after,
+.kin[data-shell="living-glass"] .room[data-state="paused"] .room-light::after { box-shadow: none; opacity: .5; }
+.kin[data-shell="living-glass"] .task-more { position: absolute; top: 6px; right: 7px; width: 32px; height: 32px; opacity: 0; }
+.kin[data-shell="living-glass"] .task-more:is([data-menu-open], :focus-visible) { opacity: 1; }
+@media (hover: hover) and (pointer: fine) {
+  .kin[data-shell="living-glass"] .task:not([data-current]) > .task-open:hover { background: color-mix(in srgb, var(--spec) 7%, transparent); }
+  .kin[data-shell="living-glass"] .task:hover .task-more { opacity: 1; }
+  .kin[data-shell="living-glass"] .task:is(:hover, :has(.task-more[data-menu-open])) time { opacity: 0; }
+}
+.kin[data-shell="living-glass"] .task[data-lifted] { z-index: 2; }
+.kin[data-shell="living-glass"] .task[data-lifted] > .task-open { background: var(--sheet-lit), color-mix(in srgb, var(--plane) 58%, transparent); box-shadow: var(--key-edge), var(--sheet-shadow); -webkit-backdrop-filter: blur(16px) saturate(1.3); backdrop-filter: blur(16px) saturate(1.3); }
+.kin[data-shell="living-glass"] .task[data-held] { filter: none; }
+.kin[data-shell="living-glass"] .task[data-held] > .task-open { background: color-mix(in srgb, var(--spec) 12%, transparent); }
+.kin[data-shell="living-glass"] .task-lens { position: absolute; left: 0; right: 2px; top: 0; border-radius: 18px; pointer-events: none; opacity: 0; background: var(--lens-deep); box-shadow: var(--lens-edge); transition: transform var(--d-lens) var(--spring-lens), height var(--d-lens) var(--spring-lens), opacity var(--d-quick); }
+.kin[data-shell="living-glass"] .task-lens[data-on] { opacity: 1; }
+@container kin (max-width: 859.98px) { .kin[data-shell="living-glass"] .task-lens { display: none; } }
+.kin[data-shell="living-glass"] :is(.task-away, .task-undo) { display: flex; align-items: center; gap: 9px; width: 100%; min-height: 38px; padding: 0 14px; border-radius: 14px; font-size: var(--t-small); color: var(--ink-2); text-shadow: var(--words-shade); transition: background var(--d-quick), color var(--d-quick); }
+.kin[data-shell="living-glass"] .task-away { margin-top: 14px; }
+.kin[data-shell="living-glass"] .task-away > .task-away-more { margin-left: auto; color: var(--ink-3); opacity: 0; transition: rotate var(--d-settle) var(--spring-lens), opacity var(--d-quick); }
+.kin[data-shell="living-glass"] .task-away:is(:hover, :focus-visible, [aria-expanded="true"]) > .task-away-more { opacity: 1; }
+.kin[data-shell="living-glass"] .task-away[aria-expanded="true"] > .task-away-more { rotate: 180deg; }
+.kin[data-shell="living-glass"] .task-away span { color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.kin[data-shell="living-glass"] .task-earlier { justify-self: start; margin: 6px 0 0 2px; }
+.kin[data-shell="living-glass"] .task-away:is(:hover, [data-menu-open]) { background: color-mix(in srgb, var(--spec) 7%, transparent); color: var(--ink); }
+.kin[data-shell="living-glass"] .task-undo { justify-content: space-between; padding-right: 4px; background: var(--well); box-shadow: var(--well-edge); }
+.kin[data-shell="living-glass"] .task-undo > b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 400; color: var(--ink); }
+.kin[data-shell="living-glass"] .task-undo > span { flex: none; margin-right: auto; }
+.kin[data-shell="living-glass"] .task-undo .btn { min-height: 32px; color: var(--ink); }
+.kin[data-shell="living-glass"] .rename { display: block; width: calc(100% + 16px); min-width: 0; margin: -5px -8px; padding: 5px 8px; border: 0; border-radius: 11px; resize: none; overflow: hidden; field-sizing: content; font: inherit; line-height: inherit; letter-spacing: inherit; color: var(--ink); background: color-mix(in srgb, var(--plane) 62%, transparent); box-shadow: var(--well-edge), inset 0 0 0 1.5px color-mix(in srgb, var(--lum) 62%, transparent); outline: none; }
+.kin[data-shell="living-glass"] .task .rename { font-weight: var(--w-medium); line-height: 1.35; }
+.kin[data-shell="living-glass"] .room-name .rename { width: calc(100% + 2px); }
+.kin[data-shell="living-glass"] .seat { -webkit-user-select: none; user-select: none; }
+/* Room */
+.kin[data-shell="living-glass"] :is(.room, .launch) { position: relative; grid-area: 1 / 2; }
+/* The words of the room go while those of the new task come; one and the same sheet carries both. */
+.kin[data-shell="living-glass"] .room[data-fading] { background: none; box-shadow: none; -webkit-backdrop-filter: none; backdrop-filter: none; pointer-events: none; }
+.kin[data-shell="living-glass"] .room[data-fading]::before { content: none; }
+.kin[data-shell="living-glass"] .room[data-fading] > * { opacity: 0; transition: opacity 120ms ease-in; }
+.kin[data-shell="living-glass"] .room { min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.kin[data-shell="living-glass"] .room-head { position: relative; flex: none; display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 19px 18px 15px 32px; }
+.kin[data-shell="living-glass"] .room-top { display: flex; align-items: center; gap: 8px; }
+.kin[data-shell="living-glass"] .room-name { position: relative; flex: 1; min-width: 0; }
+.kin[data-shell="living-glass"] .room-top h2 { flex: 1; min-width: 0; padding: 0; font-family: var(--font-display); font-weight: 400; font-size: 1.6875rem; line-height: 1.16; letter-spacing: var(--track-title); text-wrap: balance; }
+.kin[data-shell="living-glass"] .room-top h2 { cursor: default; }
+.kin[data-shell="living-glass"] .room-top .btn { gap: 8px; padding-inline: 13px 15px; }
+.kin[data-shell="living-glass"] .room-crew { display: none; }
+.kin[data-shell="living-glass"] .room-more { margin-right: -4px; }
+.kin[data-shell="living-glass"] .room-private { display: flex; align-items: center; gap: 8px; min-height: 34px; font-size: var(--t-label); color: var(--ink-2); }
+.kin[data-shell="living-glass"] .room-private .i { color: var(--ink-3); }
+.kin[data-shell="living-glass"] .room-top .btn[aria-expanded="true"] { background: var(--lens-deep); box-shadow: var(--lens-edge); }
+.kin[data-shell="living-glass"] .tally-n { color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.kin[data-shell="living-glass"] .lineup { display: flex; flex-wrap: wrap; gap: 2px 4px; margin: 0 0 0 -8px; }
+.kin[data-shell="living-glass"] .seat { display: inline-flex; align-items: center; gap: 10px; padding: 5px 15px 5px 7px; border-radius: 22px; font-size: var(--t-label); color: var(--ink-2); transition: background var(--d-quick), box-shadow var(--d-quick), transform var(--d-press) var(--ease-settle); }
+.kin[data-shell="living-glass"] .seat:active { transform: scale(var(--press-scale)); }
+.kin[data-shell="living-glass"] .seat .who { --who: 30px; }
+.kin[data-shell="living-glass"] .seat b { display: block; font-weight: var(--w-medium); font-size: var(--t-label); line-height: 1.3; color: var(--ink); }
+.kin[data-shell="living-glass"] .seat small { display: block; font-size: .7188rem; line-height: 1.3; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.kin[data-shell="living-glass"] .seat small[data-low] { color: var(--ink-2); }
+@media (hover: hover) and (pointer: fine) {
+  .kin[data-shell="living-glass"] .seat:hover { background: var(--key); box-shadow: var(--key-edge); }
+}
+.kin[data-shell="living-glass"] .seat[data-menu-open] { background: var(--lens); box-shadow: var(--lens-edge); }
+/* how far it is: the line under the head carries the light as far as the work has come */
+.kin[data-shell="living-glass"] .room-light { position: absolute; left: 32px; right: 32px; bottom: 0; height: 1px; background: var(--hair); }
+.kin[data-shell="living-glass"] .room-light[data-none]::before,
+.kin[data-shell="living-glass"] .room-light[data-none]::after { display: none; }
+.kin[data-shell="living-glass"] .room-light::before { left: 0; top: 0; width: calc(var(--p, 0) * 100%); height: 1px; background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--lum) 60%, transparent) 60%, var(--lum)); }
+.kin[data-shell="living-glass"] .room-light::after { left: calc(var(--p, 0) * 100%); top: .5px; width: 2.5px; height: 9px; margin: -4.5px 0 0 -1px; border-radius: 2px; background: var(--spec); box-shadow: 0 0 12px 1.5px var(--lum); }
+.kin[data-shell="living-glass"] .room[data-state="done"] .room-light::after { opacity: 0; }
+/* Transcript */
+.kin[data-shell="living-glass"] .feed-wrap { position: relative; flex: 1; min-height: 0; display: flex; }
+.kin[data-shell="living-glass"] .feed { --above: 36px; flex: 1; min-height: 0; padding: 26px 32px 22px; overflow: hidden auto; overscroll-behavior: contain; scrollbar-width: none; outline-offset: -3px; -webkit-mask-image: linear-gradient(transparent, color-mix(in srgb, #000 24%, transparent) calc(var(--above) * .4), #000 var(--above), #000 calc(100% - 18px), transparent); mask-image: linear-gradient(transparent, color-mix(in srgb, #000 24%, transparent) calc(var(--above) * .4), #000 var(--above), #000 calc(100% - 18px), transparent); }
+@property --above { syntax: "<length>"; inherits: false; initial-value: 36px; }
+@supports (animation-timeline: scroll()) { /* nothing fades above the first line until something has gone up there */
+  @keyframes lg-above { from { --above: 0px; } to { --above: 36px; } }
+  .kin[data-shell="living-glass"] .feed { animation: lg-above linear both; animation-timeline: scroll(self); animation-range: 0 60px; }
+}
+.kin[data-shell="living-glass"] .feed-in { max-width: 880px; margin-inline: auto; display: flow-root; }
+.kin[data-shell="living-glass"] .msg { position: relative; isolation: isolate; display: grid; grid-template-columns: 26px minmax(0, 1fr); gap: 3px 14px; margin-bottom: 24px; }
+.kin[data-shell="living-glass"] .msg:focus { outline: none; }
+.kin[data-shell="living-glass"] .msg > .who { grid-row: 1 / span 2; }
+.kin[data-shell="living-glass"] .msg > header { grid-column: 2; display: flex; align-items: baseline; gap: 9px; min-height: 20px; font-size: var(--t-label); }
+.kin[data-shell="living-glass"] .msg > header b { font-weight: var(--w-medium); color: var(--ink); }
+.kin[data-shell="living-glass"] .msg > header time { color: var(--ink-3); font-size: var(--t-small); font-variant-numeric: tabular-nums; }
+.kin[data-shell="living-glass"] .msg > header small { color: var(--ink-2); font-size: var(--t-small); }
+/* what somebody says lies on the glass, without a box around it */
+.kin[data-shell="living-glass"] .room .says { grid-column: 2; min-width: 0; max-width: 41em; line-height: 1.6; overflow-wrap: anywhere; }
+.kin[data-shell="living-glass"] .msg[data-from="kin"] > .says { font-family: var(--font-voice); font-size: var(--t-voice-m); line-height: var(--lh-voice); }
+/* going on speaking: closer, without a face */
+.kin[data-shell="living-glass"] .msg[data-goes-on] { margin-top: -14px; }
+/* what can be done with a sentence stays out of sight until one is there; a finger holds the sentence instead */
+.kin[data-shell="living-glass"] .msg-more { width: 30px; height: 30px; margin: -8px 0 -8px -4px; align-self: center; opacity: 0; transition: opacity var(--d-quick), background var(--d-quick); }
+.kin[data-shell="living-glass"] .msg[data-goes-on] > .msg-more { position: absolute; right: 0; top: 0; margin: -3px 0 0; }
+.kin[data-shell="living-glass"] :is(.msg:hover, .msg:focus-within) .msg-more, .kin[data-shell="living-glass"] .msg-more[data-menu-open] { opacity: 1; }
+@media (pointer: coarse) { .kin[data-shell="living-glass"] .msg-more { display: none; } }
+/* the words that are answered here */
+.kin[data-shell="living-glass"] .msg-quote { position: relative; display: block; max-width: 100%; margin: 3px 0 5px; padding: 0 0 0 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; font: 400 var(--t-label)/1.5 var(--font-chrome); color: var(--ink-3); transition: color var(--d-quick); }
+.kin[data-shell="living-glass"] .msg-quote::before { content: ""; position: absolute; left: 0; top: 3px; bottom: 3px; width: 2px; border-radius: 1px; background: var(--c); }
+.kin[data-shell="living-glass"] .msg-quote b { margin-right: 8px; font-weight: var(--w-medium); color: var(--ink-2); }
+.kin[data-shell="living-glass"] .msg-quote:hover { color: var(--ink-2); }
+/* whoever thinks so too */
+.kin[data-shell="living-glass"] .nods { display: inline-flex; align-items: center; margin-top: 7px; font: 400 var(--t-small)/1.4 var(--font-chrome); color: var(--ink-3); }
+.kin[data-shell="living-glass"] .nods .who { --who: 20px; --ring: 1.5px; margin-right: 5px; animation: lg-nod 560ms cubic-bezier(.22, 1.3, .36, 1) backwards; animation-delay: var(--late, 0ms); }
+.kin[data-shell="living-glass"] .nods .who + .who { margin-left: -1px; animation-delay: calc(var(--late, 0ms) + 150ms); }
+.kin[data-shell="living-glass"] .nods .who + .who + .who { animation-delay: calc(var(--late, 0ms) + 300ms); }
+.kin[data-shell="living-glass"] .nods > span:last-child { margin-left: 3px; }
+@keyframes lg-nod { from { opacity: 0; transform: translateY(7px) scale(.3); } }
+.kin[data-shell="living-glass"] .msg-lost { display: flex; align-items: center; gap: 12px; padding-right: 6px; font-size: var(--t-small); color: var(--warn); }
+.kin[data-shell="living-glass"] .day { margin: 6px 0 22px; text-align: center; font-size: var(--t-small); color: var(--ink-3); }
+.kin[data-shell="living-glass"] .apart { margin-bottom: 26px; }
+.kin[data-shell="living-glass"] .msg[data-from="you"] { grid-template-columns: minmax(0, 1fr); justify-items: end; gap: 5px; margin: 4px 0 26px; }
+.kin[data-shell="living-glass"] .msg[data-from="you"][data-goes-on] { margin-top: -16px; }
+.kin[data-shell="living-glass"] .msg[data-from="you"] > * { grid-column: 1; }
+.kin[data-shell="living-glass"] .msg[data-from="you"] > time { padding-right: 6px; font-size: var(--t-small); color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.kin[data-shell="living-glass"] .room .said { display: block; max-width: min(34em, 82%); padding: 11px 18px 12px; border-radius: 20px 20px 7px 20px; text-align: left; font-family: var(--font-voice); font-size: var(--t-voice-m); line-height: 1.52; background: var(--key); box-shadow: var(--key-edge); overflow-wrap: anywhere; }
+.kin[data-shell="living-glass"] .said-to { display: block; margin-bottom: 1px; font: 500 var(--t-small)/1.4 var(--font-chrome); color: var(--ink-2); }
+.kin[data-shell="living-glass"] :is(.says, .room .said)[data-held] { filter: brightness(1.12); }
+.kin[data-shell="living-glass"] .receipt { margin: 0 0 22px 40px; font-size: var(--t-label); color: var(--ink-3); display: flex; align-items: center; gap: 9px; }
+/* what was done on the way: one quiet line, or several folded into one */
+.kin[data-shell="living-glass"] .did { margin: -4px 0 20px 40px; font-size: var(--t-label); color: var(--ink-2); }
+.kin[data-shell="living-glass"] .did ol { display: grid; gap: 7px; padding-left: 24px; }
+.kin[data-shell="living-glass"] .did li { position: relative; padding: 3px 0 3px 20px; display: grid; grid-template-columns: 3.4em minmax(0, 1fr); gap: 10px; }
+.kin[data-shell="living-glass"] .did li::before { content: ""; position: absolute; left: 6px; top: 0; bottom: 0; border-left: 1px solid var(--line-strong); }
+.kin[data-shell="living-glass"] .did li time { color: var(--ink-3); font-size: var(--t-small); line-height: 1.7; }
+/* something was made: a key that opens it */
+.kin[data-shell="living-glass"] .tile { display: inline-flex; align-items: center; gap: 13px; min-width: 262px; max-width: 100%; padding: 10px 14px 10px 10px; border-radius: 18px; background: var(--key); box-shadow: var(--key-edge); transition: background var(--d-quick), box-shadow var(--d-quick), transform var(--d-press) var(--ease-settle); }
+.kin[data-shell="living-glass"] .says > .tile { display: flex; width: fit-content; margin-top: 10px; font-family: var(--font-chrome); }
+.kin[data-shell="living-glass"] .says > .tile:first-child { margin-top: 4px; }
+.kin[data-shell="living-glass"] .tile:active { transform: scale(var(--press-scale)); }
+.kin[data-shell="living-glass"] .tile > span:nth-child(2) { flex: 1; min-width: 0; }
+.kin[data-shell="living-glass"] .tile b { display: block; font: 400 1.125rem/1.25 var(--font-display); }
+.kin[data-shell="living-glass"] .tile small { display: block; font-size: var(--t-small); color: var(--ink-3); }
+.kin[data-shell="living-glass"] .tile > .i { color: var(--ink-3); transition: transform var(--d-settle) var(--ease-settle); }
+.kin[data-shell="living-glass"] .tile-pic { flex: none; display: grid; place-items: center; width: 42px; height: 42px; border-radius: 12px; background: var(--well); box-shadow: var(--well-edge); color: var(--ink-2); }
+@media (hover: hover) and (pointer: fine) {
+  .kin[data-shell="living-glass"] .tile:hover { background: linear-gradient(180deg, color-mix(in srgb, var(--spec) 18%, transparent), color-mix(in srgb, var(--spec) 9%, transparent)); }
+  .kin[data-shell="living-glass"] .tile:hover > .i { transform: translateX(3px); }
+}
+/* what was decided: one line, never a box */
+.kin[data-shell="living-glass"] .decision { display: flex; align-items: center; gap: 10px; width: fit-content; max-width: 100%; min-height: 34px; margin: -4px 0 20px 34px; padding: 4px 12px 4px 6px; border-radius: 17px; font-size: var(--t-label); color: var(--ink-2); }
+.kin[data-shell="living-glass"] .decision > i { flex: none; display: grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; background: var(--key); box-shadow: var(--key-edge); color: var(--ink-2); }
+.kin[data-shell="living-glass"] .decision[data-ok] > i { background: var(--lens); box-shadow: var(--lens-edge); color: var(--ink); }
+.kin[data-shell="living-glass"] .decision[data-no] > i { color: var(--danger); }
+.kin[data-shell="living-glass"] .decision .btn { min-height: 28px; margin: -2px -8px -2px 0; color: var(--ink); text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--lum) 70%, transparent); text-underline-offset: 4px; }
+/* somebody at work: one line that changes in place, and three drops behind it */
+.kin[data-shell="living-glass"] .workers { margin: 0 0 6px; }
+.kin[data-shell="living-glass"] .worker { align-items: center; margin-bottom: 14px; }
+.kin[data-shell="living-glass"] .worker > .who { grid-row: 1; }
+.kin[data-shell="living-glass"] .worker > .says { grid-column: 2; display: flex; align-items: center; gap: 10px; min-height: 26px; font-family: inherit; font-size: var(--t-label); line-height: 1.5; color: var(--ink-2); }
+.kin[data-shell="living-glass"] .worker > .says b { font-weight: var(--w-medium); color: var(--ink); }
+.kin[data-shell="living-glass"] .worker .msg-more { margin-block: -6px; }
+.kin[data-shell="living-glass"] .hops { display: inline-flex; gap: 4px; margin-left: 11px; vertical-align: .16em; }
+.kin[data-shell="living-glass"] .hops i { width: 4px; height: 4px; border-radius: 50%; background: var(--l); animation: lg-hop 1.25s infinite; }
+.kin[data-shell="living-glass"] .hops i:nth-child(2) { animation-delay: .15s; }
+.kin[data-shell="living-glass"] .hops i:nth-child(3) { animation-delay: .3s; }
+@keyframes lg-hop { 0%, 60%, 100% { transform: none; opacity: .4; } 28% { transform: translateY(-3px); opacity: 1; } }
+.kin[data-shell="living-glass"] .tally { display: flex; align-items: baseline; gap: 9px; margin: 4px 0 24px 40px; color: var(--ink-2); }
+.kin[data-shell="living-glass"] .tally .numeral { font-size: 2.875rem; color: var(--ink); }
+/* a plan of their own */
+.kin[data-shell="living-glass"] .board { margin: 0 0 24px 40px; max-width: 460px; }
+.kin[data-shell="living-glass"] .board h3 { margin-bottom: 10px; font: 400 1.125rem/1.3 var(--font-display); }
+.kin[data-shell="living-glass"] .board li { display: grid; grid-template-columns: 18px minmax(0, 1fr) auto; align-items: center; gap: 10px; min-height: 34px; font-size: var(--t-label); color: var(--ink-2); }
+.kin[data-shell="living-glass"] .board li > i { display: grid; place-items: center; width: 18px; height: 18px; border-radius: 50%; box-shadow: inset 0 0 0 1.25px var(--ink-3); color: var(--ink); }
+.kin[data-shell="living-glass"] .board li[data-status="in_progress"] > i { box-shadow: inset 0 0 0 1.25px var(--lum), 0 0 10px color-mix(in srgb, var(--lum) 50%, transparent); }
+.kin[data-shell="living-glass"] .board li[data-status="completed"] > i { background: var(--lens); box-shadow: var(--lens-edge); }
+.kin[data-shell="living-glass"] .board li > span > small { margin-left: 8px; color: var(--ink-3); }
+.kin[data-shell="living-glass"] .board li > small { color: var(--ink-3); font-size: var(--t-small); }
+/* the way back to the newest stands in the gutter beside the text, where there is one; a count, like the one in the dock, says what came in meanwhile */
+.kin[data-shell="living-glass"] .newest { position: absolute; right: max(9px, calc((100% - 880px) / 2 - 51px)); bottom: 14px; z-index: 2; display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 38px; min-width: 38px; padding: 0; border-radius: 19px; font-size: var(--t-label); color: var(--ink); }
+.kin[data-shell="living-glass"] .newest span { position: absolute; top: -4px; right: -4px; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; font-size: 11px; font-weight: 600; line-height: 18px; text-align: center; font-variant-numeric: tabular-nums; background: var(--lum); color: var(--void); }
+.kin[data-shell="living-glass"] .newest.glass { --glass-fill: color-mix(in srgb, color-mix(in srgb, var(--plane) 76%, var(--lum)) 94%, transparent); --glass-filter: none; } /* glass inside glass cannot blur, so it is denser */
+.kin[data-shell="living-glass"] .newest { opacity: 0; visibility: hidden; translate: 0 10px; transition: opacity var(--d-quick), translate var(--d-settle) var(--spring-lens), visibility 0s var(--d-quick), transform var(--d-press); }
+.kin[data-shell="living-glass"] .newest[data-on] { opacity: 1; visibility: inherit; translate: none; transition: opacity var(--d-quick), translate var(--d-settle) var(--spring-lens), visibility 0s, transform var(--d-press); }
+.kin[data-shell="living-glass"] .newest:active { transform: scale(var(--press-scale)); }
+/* Sealed answers. Milk with the place's light in it; the shadow of writing behind it. */
+/* the frost is a canvas; until it melts nobody can read a word, not even with the eyes screwed up */
+/* one brought forward */
+/* Where they meet: threads from each pane, a knot for everyone who says it */
+/* where there is no room to stand under their panes the knots gather on the left, and the words stand beside them */
+/* What needs a word from you: the brightest glass on the page. It sits between the feed and the composer and never scrolls away. */
+.kin[data-shell="living-glass"] .asks { flex: none; padding: 0 32px; }
+.kin[data-shell="living-glass"] .asks:empty { display: none; }
+.kin[data-shell="living-glass"] .ask { position: relative; max-width: 904px; margin: 0 auto 12px; padding: 17px 18px 16px 20px; border-radius: 22px; overflow: hidden; background: linear-gradient(var(--rim-a), color-mix(in srgb, var(--lum) 30%, transparent), color-mix(in srgb, var(--lum) 13%, transparent) 58%), color-mix(in srgb, var(--plane) 40%, transparent); box-shadow: inset 0 1px 0 color-mix(in srgb, var(--spec) 42%, transparent), inset 0 0 0 1px color-mix(in srgb, var(--lum) 50%, transparent), 0 18px 50px -22px color-mix(in srgb, var(--lum) 70%, transparent); }
+.kin[data-shell="living-glass"] .ask > * { position: relative; z-index: 1; }
+.kin[data-shell="living-glass"] .ask-say { display: flex; gap: 14px; }
+.kin[data-shell="living-glass"] .ask-say .who { --who: 34px; margin-top: 2px; }
+.kin[data-shell="living-glass"] .ask-say > div { flex: 1; min-width: 0; }
+.kin[data-shell="living-glass"] .ask strong { display: block; font: 400 1.25rem/1.3 var(--font-voice); color: var(--ink); text-wrap: balance; }
+.kin[data-shell="living-glass"] .ask p { margin-top: 3px; font-size: var(--t-label); color: var(--ink-2); text-wrap: balance; }
+.kin[data-shell="living-glass"] .ask .ask-lost { color: var(--warn); }
+.kin[data-shell="living-glass"] .ask:focus { outline: none; }
+.kin[data-shell="living-glass"] .ask-rest { flex: none; align-self: flex-start; min-height: 32px; margin: -4px -6px 0 0; padding: 0 12px; border-radius: 16px; font-size: var(--t-small); color: var(--ink-2); transition: background var(--d-quick), color var(--d-quick); }
+.kin[data-shell="living-glass"] .ask-rest:hover { background: var(--wash-2); color: var(--ink); }
+.kin[data-shell="living-glass"] .ask-acts { display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin: 14px 0 0 44px; }
+.kin[data-shell="living-glass"] .ask-what { display: inline-flex; align-items: center; gap: 7px; min-height: 36px; margin-right: auto; padding: 0 12px 0 4px; border-radius: 12px; font-size: var(--t-label); color: var(--ink-2); transition: color var(--d-quick); }
+.kin[data-shell="living-glass"] .ask-what .i { transition: transform var(--d-settle) var(--ease-settle); }
+.kin[data-shell="living-glass"] .ask-what[aria-expanded="true"] .i { transform: rotate(90deg); }
+.kin[data-shell="living-glass"] .ask-what:hover { color: var(--ink); }
+.kin[data-shell="living-glass"] .ask .btn { min-height: 40px; padding-inline: 20px; }
+.kin[data-shell="living-glass"] .split { display: inline-flex; gap: 1.5px; }
+.kin[data-shell="living-glass"] .split .btn:first-child { border-radius: 20px 6px 6px 20px; padding-right: 17px; }
+.kin[data-shell="living-glass"] .split .btn:last-child { width: 40px; padding: 0; border-radius: 6px 20px 20px 6px; }
+.kin[data-shell="living-glass"] .split .btn:last-child .i { transition: transform var(--d-settle) var(--ease-settle); }
+.kin[data-shell="living-glass"] .split .btn[data-menu-open] .i { transform: rotate(180deg); }
+.kin[data-shell="living-glass"] .ask-picks { display: flex; flex-wrap: wrap; gap: 8px; margin: 15px 0 0 48px; }
+.kin[data-shell="living-glass"] .code { margin-top: 8px; padding: 13px 15px; border-radius: 14px; background: var(--well); box-shadow: var(--well-edge); color: var(--ink); font-family: var(--font-micro); font-size: 12.5px; line-height: 1.65; overflow: auto; white-space: pre; }
+.kin[data-shell="living-glass"] .ask .code { margin: 12px 0 0 48px; padding: 0; overflow: hidden; }
+.kin[data-shell="living-glass"] .ask .code > code { display: block; max-height: min(220px, 26cqh); padding: 13px 15px; font: inherit; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
+.kin[data-shell="living-glass"] .ask .code[data-short] > code { max-height: min(9.4em + 13px, 26cqh); } /* the sixth line is cut, so that one sees there is more */
+@supports (animation-timeline: scroll(self)) {
+  .kin[data-shell="living-glass"] .ask .code > code { -webkit-mask: linear-gradient(transparent, #000 var(--soft-top) calc(100% - var(--soft-end)), transparent); mask: linear-gradient(transparent, #000 var(--soft-top) calc(100% - var(--soft-end)), transparent); animation: lg-soft-top linear both, lg-soft-end linear both; animation-timeline: scroll(self); animation-range: 0px 36px, calc(100% - 36px) 100%; }
+}
+.kin[data-shell="living-glass"] .ask > .fold { min-width: 0; }
+.kin[data-shell="living-glass"] .ask .code span { display: block; padding-left: 2ch; text-indent: -2ch; white-space: pre-wrap; overflow-wrap: anywhere; } /* a long command wraps under itself */
+/* answered: the light goes out from the button that was pressed */
+.kin[data-shell="living-glass"] .ask::after { content: ""; position: absolute; left: var(--px, 80%); top: var(--py, 50%); width: 60px; height: 60px; margin: -30px 0 0 -30px; border-radius: 50%; opacity: 0; pointer-events: none; background: radial-gradient(closest-side, var(--spec), color-mix(in srgb, var(--lum) 70%, transparent) 40%, transparent); }
+.kin[data-shell="living-glass"] .ask[data-answered="yes"]::after { animation: lg-spread 460ms cubic-bezier(.2,.6,.3,1) var(--since, 0ms) forwards; }
+@keyframes lg-spread { 0% { transform: scale(.4); opacity: 0; } 25% { opacity: .75; } 100% { transform: scale(26); opacity: .1; } }
+.kin[data-shell="living-glass"] .ask[data-lifted] { position: absolute; z-index: 4; max-width: none; margin: 0; pointer-events: none; background: linear-gradient(var(--rim-a), color-mix(in srgb, var(--lum) 34%, transparent), color-mix(in srgb, var(--lum) 20%, transparent)), color-mix(in srgb, var(--plane) 90%, transparent); transition: background 160ms; }
+.kin[data-shell="living-glass"] .ask[data-lifted][data-answered="no"] { background: color-mix(in srgb, var(--plane) 92%, transparent); }
+.kin[data-shell="living-glass"] .ask-goal { position: absolute; border-radius: 17px; visibility: hidden; pointer-events: none; }
+.kin[data-shell="living-glass"] .ask[data-answered="no"] { background: color-mix(in srgb, var(--plane) 50%, transparent); box-shadow: var(--key-edge); transition: background 200ms, box-shadow 200ms; }
+/* Composer */
+.kin[data-shell="living-glass"] .room-composer { flex: none; padding: 0 32px 22px; }
+.kin[data-shell="living-glass"] .room-line { max-width: 904px; margin-inline: auto; display: flex; align-items: flex-end; gap: 4px; min-height: 52px; padding: 6px; border-radius: 26px; background: linear-gradient(var(--rim-a), color-mix(in srgb, var(--spec) 7%, transparent), transparent 60%), color-mix(in srgb, var(--void) 17%, transparent); box-shadow: var(--well-edge); transition: box-shadow var(--d-quick); }
+.kin[data-shell="living-glass"] .room-line:focus-within { box-shadow: var(--well-edge), inset 0 0 0 1.5px color-mix(in srgb, var(--lum) 62%, transparent); }
+.kin[data-shell="living-glass"] .room-composer textarea { display: block; flex: 1; width: 100%; min-width: 0; min-height: 40px; max-height: 120px; padding: 9px 10px; border: 0; background: none; outline: none; resize: none; field-sizing: content; line-height: 22px; font-size: var(--t-body); }
+.kin[data-shell="living-glass"] .room-to { flex: none; display: inline-flex; align-items: center; gap: 8px; height: 40px; padding: 0 11px 0 7px; border-radius: 20px; font-size: var(--t-label); background: var(--key); box-shadow: var(--key-edge); transition: background var(--d-quick), transform var(--d-press) var(--ease-settle); }
+.kin[data-shell="living-glass"] .room-to:active { transform: scale(var(--press-scale)); }
+.kin[data-shell="living-glass"] .room-to .i { color: var(--ink-3); }
+.kin[data-shell="living-glass"] .room-to .who .i { color: var(--ink); }
+.kin[data-shell="living-glass"] .room-to[data-menu-open] { background: var(--lens); box-shadow: var(--lens-edge); }
+.kin[data-shell="living-glass"] .room-line .send { flex: none; width: 40px; height: 40px; transition: background-color var(--d-quick), color var(--d-quick), opacity var(--d-quick), transform var(--d-press) var(--ease-settle); }
+.kin[data-shell="living-glass"] .room-to[data-still] { background: none; box-shadow: none; }
+/* why it cannot go as it is: one line, and what to do about it */
+.kin[data-shell="living-glass"] .room-note { display: flex; align-items: center; justify-content: space-between; gap: 14px; max-width: 904px; min-height: 40px; margin: 0 auto 8px; padding: 0 4px 0 16px; font-size: var(--t-label); color: var(--ink-2); }
+.kin[data-shell="living-glass"] .room-note .btn { min-height: 34px; color: var(--ink); }
+.kin[data-shell="living-glass"] .room-hush { flex: none; margin: 0; padding: 4px 32px 30px; text-align: center; font-size: var(--t-label); color: var(--ink-3); }
+.kin[data-shell="living-glass"] .room-leave { position: absolute; left: 8px; top: 8px; }
+.kin[data-shell="living-glass"] .room-wait { position: absolute; inset: 0 0 auto; width: min(880px, 100% - 64px); margin: 140px auto 0; } /* where the story will begin */
+.kin[data-shell="living-glass"] .room-again { width: auto; margin: 90px auto 0; }
+.kin[data-shell="living-glass"] .room > :is(.nothing, .fence) { margin: auto; }
+/* What came out: results, changes, points to go back to */
+/* checkpoints */
+/* a look at it, and what changed */
+/* A new task: you say what, Kin says how */
+.kin[data-shell="living-glass"] .launch { padding: 0; overflow: hidden; }
+/* Wide: what came out stands beside the room, and the room makes space for it. Its words are laid out at once for the width it comes to, not for every width on the way.
+   --breadth: the room; --story: what is told in it; --alone: the same with nothing beside it; --words: what fits either way */
+@property --story { syntax: "<length>"; inherits: true; initial-value: 0px; }
+@container kin (min-width: 1440px) {
+  .kin[data-shell="living-glass"] .studio { --alone: 880px; --breadth: min(var(--room), 100cqw - 2 * var(--side) - var(--rail) - var(--panel)); --story: min(var(--alone), var(--breadth) - 64px); --words: calc(min(var(--room), 100cqw - 2 * var(--side) - var(--rail) - 366px) - 104px); }
+  .kin[data-shell="living-glass"] .studio[data-inspect] { --panel: 366px; }
+  .kin[data-shell="living-glass"] .room-top:has(> #room-inspect) h2:not(:has(.rename)) { width: max-content; max-width: calc(var(--breadth) - 194px); }
+  .kin[data-shell="living-glass"] .room .says { max-width: min(41em, var(--words)); }
+  .kin[data-shell="living-glass"] .room .said { max-width: min(34em, (var(--words) + 40px) * .82); }
+  .kin[data-shell="living-glass"] .ask-say > div { position: relative; }
+  .kin[data-shell="living-glass"] .ask-say > div > * { --beside: 86px; width: max-content; max-width: calc(min(904px, var(--breadth) - 64px) - var(--beside)); }
+  .kin[data-shell="living-glass"] .ask-say:has(> .ask-rest) > div > * { --beside: 178px; }
+  /* the helpers move up a little before one of them would lose a letter */
+  .kin[data-shell="living-glass"] .lineup { flex-wrap: nowrap; }
+  .kin[data-shell="living-glass"] .seat { min-width: 0; padding-right: 9px; }
+  .kin[data-shell="living-glass"] .seat::after { content: ""; flex: 0 99999 auto; width: 6px; margin-left: -10px; }
+  .kin[data-shell="living-glass"] .seat > span:last-child { min-width: 0; }
+  .kin[data-shell="living-glass"] .seat :is(b, small) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+}
+/* Narrower: the panel floats over the room */
+@container kin (max-width: 1339.98px) {
+  .kin[data-shell="living-glass"] .studio.studio { --rail: 264px; --side: 28px; }
+}
+/* while the results float over the room, the room steps back: a sheet on a sheet at full sharpness is two texts at once */
+@container kin (min-width: 600px) and (max-width: 1439.98px) {
+  .kin[data-shell="living-glass"] .studio .room > * { transition: opacity var(--d-settle) var(--ease-settle), filter var(--d-settle) var(--ease-settle); }
+  .kin[data-shell="living-glass"] .studio[data-inspect] .room > * { opacity: .34; filter: blur(3px); pointer-events: none; } /* a tap on it puts the results away */
+}
+@container kin (max-width: 1099.98px) {
+  .kin[data-shell="living-glass"] .studio.studio { --rail: 236px; --side: 20px; }
+  .kin[data-shell="living-glass"] .rail { padding-right: 14px; }
+  .kin[data-shell="living-glass"] :is(.feed, .asks, .room-composer) { padding-inline: 22px; }
+  .kin[data-shell="living-glass"] .room-head { padding-left: 22px; }
+  .kin[data-shell="living-glass"] .room-light { left: 22px; right: 22px; }
+  .kin[data-shell="living-glass"] .seat { padding-right: 9px; }
+}
+/* they stand in one row however narrow it is; what goes first is what the ring around each tells as well */
+@container kin (max-width: 1099.98px) {
+  .kin[data-shell="living-glass"] .lineup { flex-wrap: nowrap; }
+  .kin[data-shell="living-glass"] .seat { min-width: 0; }
+  .kin[data-shell="living-glass"] .seat :is(b, small) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+}
+@container kin ((min-width: 860px) and (max-width: 999.98px)) or (max-width: 719.98px) {
+  .kin[data-shell="living-glass"] .seat small > span { display: none; }
+}
+@container kin ((min-width: 860px) and (max-width: 919.98px)) or (max-width: 649.98px) {
+  .kin[data-shell="living-glass"] .seat { gap: 8px; padding-right: 3px; }
+  .kin[data-shell="living-glass"] .seat small { display: none; }
+}
+@container kin (max-width: 859.98px) {
+  .kin[data-shell="living-glass"] .studio.studio { display: block; position: relative; padding: 0; overflow: hidden; }
+  .kin[data-shell="living-glass"] .studio :is(.rail, .room, .launch) { position: absolute; inset: calc(10px + var(--safe-t)) 10px calc(var(--chrome-bead) - 14px); }
+  .kin[data-shell="living-glass"] .studio .launch { z-index: 3; touch-action: pan-y; }
+  .kin[data-shell="living-glass"] .studio .room { z-index: 2; touch-action: pan-y; }
+  .kin[data-shell="living-glass"] .studio .rail { inset: var(--safe-t) 0 0; padding: 0 10px; transition: opacity var(--d-quick); }
+  .kin[data-shell="living-glass"] :is(.studio:not([data-list], [data-sliding]) .rail, .studio[data-list]:not([data-sliding]) .room) { visibility: hidden; }
+  .kin[data-shell="living-glass"] .studio[data-launch]:not(:has(> .launch[data-leaving])) .rail { opacity: 0; } /* the list is back before the new-task pane has quite gone */
+  .kin[data-shell="living-glass"] .studio[data-sliding] .rail { transition: none; }
+  .kin[data-shell="living-glass"] .tasks { padding-bottom: calc(var(--chrome-bead) + 24px); -webkit-mask-image: linear-gradient(#000 calc(100% - var(--chrome-bead) - 24px), transparent calc(100% - var(--chrome-bead) + 12px)); mask-image: linear-gradient(#000 calc(100% - var(--chrome-bead) - 24px), transparent calc(100% - var(--chrome-bead) + 12px)); } /* the dock lies over its end */
+}
+/* Phone: the list first, a task slides over it, everything that decides is within reach of the thumb */
+@container kin (max-width: 599.98px) {
+  .kin[data-shell="living-glass"] .studio :is(.room, .launch) { inset: calc(8px + var(--safe-t)) 8px calc(var(--chrome-bead) - 16px); border-radius: 30px; }
+  .kin[data-shell="living-glass"] .studio .rail { padding: 0 8px; }
+  .kin[data-shell="living-glass"] .rail-head { padding: 20px 8px 6px 14px; }
+  .kin[data-shell="living-glass"] .rail-head h1 { font-size: 2.375rem; }
+  .kin[data-shell="living-glass"] .tasks { padding: 0 0 calc(var(--chrome-bead) + 64px); -webkit-mask-image: linear-gradient(#000 calc(100% - 128px), transparent calc(100% - 74px)); mask-image: linear-gradient(#000 calc(100% - 128px), transparent calc(100% - 74px)); }
+  .kin[data-shell="living-glass"] .task-group { padding: 20px 14px 8px; font-size: var(--t-label); }
+  .kin[data-shell="living-glass"] .task { touch-action: pan-y; }
+  .kin[data-shell="living-glass"] .task-open { padding: 14px 14px 16px; font-size: 1rem; }
+  .kin[data-shell="living-glass"] .task :is(.state, time) { font-size: var(--t-label); }
+  .kin[data-shell="living-glass"] .task-trace { margin-top: 9px; }
+  .kin[data-shell="living-glass"] .task-more { display: none; }
+  .kin[data-shell="living-glass"] .task-open:active { background: color-mix(in srgb, var(--spec) 9%, transparent); }
+  .kin[data-shell="living-glass"] :is(.task-away, .task-undo) { min-height: 48px; font-size: var(--t-label); }
+  .kin[data-shell="living-glass"] .task-undo .btn { min-height: 44px; }
+  .kin[data-shell="living-glass"] .task[data-moved] { overflow: hidden; background: var(--well); box-shadow: var(--well-edge); }
+  .kin[data-shell="living-glass"] .task[data-moved] > .task-open { position: relative; z-index: 1; background: var(--sheet-lit), color-mix(in srgb, var(--plane) 72%, transparent); -webkit-backdrop-filter: blur(20px); backdrop-filter: blur(20px); box-shadow: var(--key-edge); }
+  .kin[data-shell="living-glass"] .task-under { position: absolute; inset: 0 18px 0 auto; display: inline-flex; align-items: center; gap: 9px; font-size: var(--t-label); color: var(--ink-3); transition: color var(--d-quick), transform var(--d-quick) var(--ease-settle); }
+  .kin[data-shell="living-glass"] .task-under[data-caught] { color: var(--ink); transform: scale(1.06); }
+  .kin[data-shell="living-glass"] #new-task { position: absolute; z-index: 2; right: 14px; bottom: calc(var(--chrome-bead) + 4px); min-height: 50px; padding: 0 22px 0 17px; border-radius: 25px; font-size: var(--t-body); background: var(--sheet-lit), color-mix(in srgb, var(--plane) 62%, transparent); box-shadow: var(--key-edge), var(--sheet-shadow); -webkit-backdrop-filter: var(--sheet-filter); backdrop-filter: var(--sheet-filter); }
+  .kin[data-shell="living-glass"] .room-head { padding: 7px 6px 11px 4px; gap: 0; }
+  .kin[data-shell="living-glass"] .room-top { gap: 2px; }
+  .kin[data-shell="living-glass"] .room-top h2 { font-size: 1.3125rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .kin[data-shell="living-glass"] .room-top { position: relative; min-height: 44px; }
+  .kin[data-shell="living-glass"] .room-top:has(> .room-crew) { padding-bottom: 28px; }
+  .kin[data-shell="living-glass"] :is(.tally, .board) { margin-left: 34px; }
+  .kin[data-shell="living-glass"] :is(.lineup, #room-inspect) { display: none; }
+  .kin[data-shell="living-glass"] :is(.receipt, .did) { margin-left: 0; }
+  .kin[data-shell="living-glass"] .room-crew { display: flex; position: absolute; left: 41px; bottom: -8px; align-items: center; height: 44px; padding: 0 12px 0 10px; border-radius: 22px; }
+  .kin[data-shell="living-glass"] .room-crew:focus-visible { outline-offset: -3px; }
+  .kin[data-shell="living-glass"] .room-crew .who { --who: 24px; --ring: 1.5px; margin-left: -5px; background-color: color-mix(in srgb, var(--plane) 86%, var(--lum)); box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--plane) 76%, transparent); }
+  .kin[data-shell="living-glass"] .room-light { left: 18px; right: 18px; }
+  .kin[data-shell="living-glass"] .feed { padding: 20px 16px 18px; }
+  .kin[data-shell="living-glass"] .room-wait { width: calc(100% - 32px); margin-top: 94px; }
+  .kin[data-shell="living-glass"] .msg { grid-template-columns: 24px minmax(0, 1fr); gap: 3px 10px; margin-bottom: 20px; }
+  .kin[data-shell="living-glass"] .msg > .who { --who: 24px; }
+  .kin[data-shell="living-glass"] .msg > .says { font-size: var(--t-body); }
+  .kin[data-shell="living-glass"] .msg[data-from="kin"] > .says { font-size: 1.0625rem; line-height: 1.52; }
+  .kin[data-shell="living-glass"] .worker > .says { font-size: var(--t-label); }
+  .kin[data-shell="living-glass"] .msg[data-from="you"] > .said { max-width: 88%; font-size: 1.0625rem; }
+  .kin[data-shell="living-glass"] .says > .tile { width: auto; min-width: 0; }
+  .kin[data-shell="living-glass"] .decision { margin-left: 0; font-size: var(--t-label); }
+  .kin[data-shell="living-glass"] .decision .btn { min-height: 44px; margin-block: -10px; }
+  .kin[data-shell="living-glass"] .tally .numeral { font-size: 2.5rem; }
+  .kin[data-shell="living-glass"] .newest { bottom: -7px; height: 44px; min-width: 44px; border-radius: 22px; } /* half over the rim of what stands below, clear of the last line */
+  .kin[data-shell="living-glass"] .room:has(> .asks:empty) .newest { bottom: 10px; }
+  .kin[data-shell="living-glass"] .feed:has(.answers[data-round="ready"]) ~ .newest { visibility: hidden; opacity: 0; } /* it would lie on what opens them */
+  .kin[data-shell="living-glass"] .asks { padding: 0 8px; }
+  .kin[data-shell="living-glass"] .ask { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.75fr); column-gap: 8px; margin-bottom: 8px; padding: 15px 14px 14px; border-radius: 24px; }
+  .kin[data-shell="living-glass"] .ask > * { grid-column: 1 / -1; }
+  .kin[data-shell="living-glass"] .ask-say { gap: 12px; }
+  .kin[data-shell="living-glass"] .ask-rest { min-height: 44px; margin-block: -10px; border-radius: 22px; }
+  .kin[data-shell="living-glass"] .ask-say .who { --who: 30px; }
+  .kin[data-shell="living-glass"] .ask strong { font-size: 1.125rem; line-height: 1.32; }
+  .kin[data-shell="living-glass"] .ask-acts { display: contents; }
+  .kin[data-shell="living-glass"] .ask-what { grid-column: 1 / -1; min-height: 44px; margin: 4px 0 -2px 38px; justify-self: start; }
+  .kin[data-shell="living-glass"] .ask > .fold { order: 1; }
+  .kin[data-shell="living-glass"] .ask-acts > :is(.btn, .split) { order: 2; margin-top: 10px; }
+  .kin[data-shell="living-glass"] .ask .btn { min-height: 50px; padding-inline: 12px; font-size: var(--t-body); border-radius: 25px; }
+  .kin[data-shell="living-glass"] .split { display: grid; grid-template-columns: minmax(0, 1fr) 50px; }
+  .kin[data-shell="living-glass"] .split .btn:first-child { border-radius: 25px 6px 6px 25px; }
+  .kin[data-shell="living-glass"] .split .btn:last-child { width: auto; border-radius: 6px 25px 25px 6px; }
+  .kin[data-shell="living-glass"] .ask .code { margin: 2px 0 0; font-size: 12px; }
+  .kin[data-shell="living-glass"] .ask-picks { display: grid; margin: 13px 0 0; }
+  .kin[data-shell="living-glass"] .room-composer { padding: 0 8px 8px; }
+  .kin[data-shell="living-glass"] .room-line { min-height: 56px; border-radius: 28px; }
+  .kin[data-shell="living-glass"] .room-composer textarea { min-height: 44px; padding: 11px 8px; font-size: 1rem; }
+  .kin[data-shell="living-glass"] .room-to { height: 44px; padding: 0 10px 0 9px; border-radius: 22px; }
+  .kin[data-shell="living-glass"] .room-to > span:not(.who) { display: none; }
+  .kin[data-shell="living-glass"] .room-line .send { width: 44px; height: 44px; }
+  .kin[data-shell="living-glass"] :is(.room, .launch) { transition: filter var(--d-settle); }
+  .kin[data-shell="living-glass"] .studio .room > * { transition: opacity var(--d-settle); }
+  .kin[data-shell="living-glass"] .studio[data-inspect] .room > * { opacity: .34; pointer-events: none; } /* a tap up there puts the sheet away */
+}
+/* the narrowest phones: the marks close up, so the name of the task stays whole */
+@container kin (max-width: 374.98px) {
+  .kin[data-shell="living-glass"] .room-top h2 { font-size: 1.25rem; }
+  .kin[data-shell="living-glass"] .room-crew { padding-left: 14px; }
+  .kin[data-shell="living-glass"] .room-crew .who { margin-left: -8px; }
+}
+/* On its side: little height, so the head, the question and the composer are one line each */
+.kin.kin[data-shell="living-glass"][data-form="flat"] .studio :is(.room, .launch) { inset: 8px max(10px, var(--safe-r)) calc(var(--chrome-bead) - 10px) max(10px, var(--safe-l)); border-radius: 24px; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .studio .rail { padding: 0 max(10px, var(--safe-r)) 0 max(10px, var(--safe-l)); }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .rail-head { padding: 12px 44px 4px 14px; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .rail-head h1 { font-size: 1.75rem; white-space: nowrap; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .task-group { padding-top: 10px; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .lineup { display: none; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .room-crew { display: flex; align-items: center; height: 44px; padding: 0 6px 0 14px; border-radius: 22px; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .room-crew .who { --who: 24px; margin-left: -5px; background-color: color-mix(in srgb, var(--plane) 86%, var(--lum)); }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .room-head { gap: 0; padding: 7px 8px 7px 6px; }
+@container kin (min-width: 860px) {
+  .kin.kin[data-shell="living-glass"][data-form="flat"] .rail-head { padding-right: 8px; }
+  .kin.kin[data-shell="living-glass"][data-form="flat"] .room-head { padding-left: 22px; }
+}
+.kin.kin[data-shell="living-glass"][data-form="flat"] .room-top h2 { font-size: 1.25rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .feed { padding-block: 18px 12px; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .newest { bottom: 6px; height: 44px; min-width: 44px; border-radius: 22px; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .feed:has(.answers[data-round="ready"]) ~ .newest { visibility: hidden; opacity: 0; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .asks { padding: 0; }
+/* what is asked stands beside the talk, so that one can read what led to it */
+.kin.kin[data-shell="living-glass"][data-form="flat"] .room:has(> .asks:not(:empty)) { display: grid; grid-template: auto minmax(0, 1fr) auto / minmax(0, 1fr) clamp(250px, 43%, 350px); }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .room:has(> .asks:not(:empty)) > .room-head { grid-column: 1 / -1; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .room:has(> .asks:not(:empty)) > .feed-wrap { grid-area: 2 / 1; min-width: 0; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .room:has(> .asks:not(:empty)) > .asks { grid-area: 2 / 2 / 4 / 3; display: grid; min-height: 0; padding: 10px 12px 12px 0; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .room:has(> .asks:not(:empty)) > :is(.room-composer, .room-hush) { grid-area: 3 / 1; min-width: 0; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .ask { display: grid; grid-template: auto auto auto auto / minmax(0, 1fr) minmax(0, 1.6fr); align-self: start; align-content: start; width: 100%; max-height: 100%; min-height: 0; column-gap: 8px; margin: 0; padding: 12px; border-radius: 20px; overflow: hidden auto; overscroll-behavior: contain; scrollbar-width: none; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .ask > * { grid-column: 1 / -1; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .ask-acts { display: contents; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .ask-say { gap: 11px; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .ask-say .who { --who: 28px; margin: 0; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .ask strong { font-size: 1.0625rem; line-height: 1.32; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .ask p { font-size: var(--t-small); }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .ask-say { flex-wrap: wrap; margin: -12px -12px 0; padding: 12px 12px 0; } /* as far as the rim, so that the light around the face is whole */
+.kin.kin[data-shell="living-glass"][data-form="flat"] .ask-say > div { flex-basis: calc(100% - 40px); }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .ask-rest { min-height: 44px; margin: -8px -8px -14px auto; border-radius: 22px; } /* in one line with what will run */
+.kin.kin[data-shell="living-glass"][data-form="flat"] .ask:has(.ask-rest) .ask-what { margin-top: -30px; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .ask-what { grid-column: 1 / -1; min-height: 44px; margin: 0 0 -4px 35px; justify-self: start; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .ask > .fold { order: 1; min-height: 0; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .ask .code { margin: 2px 0 0; font-size: 12px; line-height: 1.5; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .ask .code { overflow: visible; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .ask .code > code { max-height: none; padding: 8px 12px; overflow: visible; -webkit-mask: none; mask: none; animation: none; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .ask-acts > :is(.btn, .split) { order: 2; position: sticky; z-index: 2; bottom: 0; margin-top: 10px; } /* what will run goes by under them */
+.kin.kin[data-shell="living-glass"][data-form="flat"] .ask-acts > .btn { z-index: 3; }
+@supports (animation-timeline: view()) {
+  .kin.kin[data-shell="living-glass"][data-form="flat"] .ask > :is(.ask-say, .fold), .kin.kin[data-shell="living-glass"][data-form="flat"] .ask-what { -webkit-mask: linear-gradient(#000 calc(var(--cut) - 14px), transparent var(--cut)); mask: linear-gradient(#000 calc(var(--cut) - 14px), transparent var(--cut)); animation: lg-cut linear both; animation-timeline: view(block 0px 60px); animation-range: entry-crossing 0% entry-crossing 100%; }
+}
+@supports not (animation-timeline: view()) {
+  .kin.kin[data-shell="living-glass"][data-form="flat"] .ask:has(> .fold[data-open]) .split::before { content: ""; position: absolute; z-index: -1; inset: -8px -14px -14px -500px; background: linear-gradient(transparent, color-mix(in srgb, var(--plane) 90%, var(--lum)) 10px); pointer-events: none; }
+}
+.kin.kin[data-shell="living-glass"][data-form="flat"] .split { display: grid; grid-template-columns: minmax(0, 1fr) 44px; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .ask-picks { display: flex; flex-wrap: wrap; margin: 11px 0 0; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .ask-picks > .btn { flex: 1 1 auto; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .room:has(> .asks:not(:empty)) .answers[data-sealed][data-mode="together"] .answers-in { gap: 8px; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .room:has(> .asks:not(:empty)) .answers[data-sealed][data-mode="together"] .answer { height: 132px; min-height: 0; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .room:has(> .asks:not(:empty)) .answers[data-sealed][data-mode="together"] .answer > header { flex-direction: column; align-items: flex-start; gap: 6px; padding: 11px 8px 0 11px; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .room:has(> .asks:not(:empty)) .answers[data-sealed][data-mode="together"] .answer > header > span:not(.who) { flex: none; max-width: 100%; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .room:has(> .asks:not(:empty)) .answers[data-sealed][data-mode="together"] .answer > header b { font-size: var(--t-small); white-space: nowrap; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .room:has(> .asks:not(:empty)) .answers[data-sealed][data-mode="together"] .answer > header small { display: none; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .ask .btn { min-height: 44px; padding-inline: 12px; border-radius: 22px; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .split .btn:first-child { border-radius: 22px 6px 6px 22px; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .split .btn:last-child { width: auto; padding: 0; border-radius: 6px 22px 22px 6px; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .room-composer { padding: 0 14px 10px; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .room-line { min-height: 48px; padding: 2px; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] :is(.room-to, .room-line .send, .room-composer textarea) { min-height: 44px; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .room-composer textarea { padding-block: 11px; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .room-line .send { width: 44px; }
+/* Preferences */
+@media (prefers-reduced-motion: reduce) {
+  .kin.kin[data-shell="living-glass"] :is(.studio, .task-lens) { transition: none; }
+  .kin.kin[data-shell="living-glass"] .who[data-live]::after { animation: none; opacity: .7; }
+}
+@media (prefers-reduced-transparency: reduce) {
+  .kin[data-shell="living-glass"] .ask { background: color-mix(in srgb, var(--lum) 16%, var(--solid-sheet)); }
+  .kin.kin[data-shell="living-glass"] :is(.task[data-lifted] > .task-open, .task[data-moved] > .task-open, #new-task) { -webkit-backdrop-filter: none; backdrop-filter: none; background: var(--solid-sheet); }
+}
+@media (prefers-contrast: more) {
+  .kin[data-shell="living-glass"] .task-lens { box-shadow: inset 0 0 0 2px var(--ink); }
+}
+
+
+/* Answers given apart and where they meet, what came out, and a new task. */
+
+/* Answers given apart: a pane of glass for each */
+.kin[data-shell="living-glass"] .blind { margin: 0 0 30px; }
+.kin[data-shell="living-glass"] .blind-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 40px; margin-bottom: 10px; padding-left: 17px; }
+.kin[data-shell="living-glass"] .blind-head > p { position: relative; flex: 1; min-width: 0; font-size: var(--t-label); color: var(--ink-2); }
+.kin[data-shell="living-glass"] .lens-btn { background: var(--lens); box-shadow: var(--lens-edge); }
+.kin[data-shell="living-glass"] .lens-btn:hover:not(:disabled) { background: var(--lens); box-shadow: var(--lens-edge); filter: brightness(1.14); }
+.kin[data-shell="living-glass"] .answers { --window: 212px; position: relative; overflow: hidden; border-radius: 18px; touch-action: pan-y; }
+.kin[data-shell="living-glass"] .answers-in { display: flex; gap: 12px; height: 100%; }
+.kin[data-shell="living-glass"] .answer {
+  flex: 1 1 0; display: flex; flex-direction: column; min-width: 0; max-height: var(--window); border-radius: 18px; overflow: hidden; outline-offset: -3px; cursor: default;
+  background: linear-gradient(var(--rim-a), color-mix(in srgb, var(--spec) 11%, transparent), color-mix(in srgb, var(--spec) 4%, transparent) 60%); transition: background var(--d-settle);
+}
+.kin[data-shell="living-glass"] .answer::before {
+  content: ""; position: absolute; inset: 0; padding: 1px; z-index: 3; border-radius: inherit; pointer-events: none; background: linear-gradient(var(--rim-a), color-mix(in srgb, var(--spec) 46%, transparent), color-mix(in srgb, var(--spec) 14%, transparent) 40%, color-mix(in srgb, var(--spec) 8%, transparent));
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor; mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); mask-composite: exclude;
+}
+.kin[data-shell="living-glass"] .answer > header { position: relative; z-index: 2; flex: none; display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 11px 8px 0 16px; }
+.kin[data-shell="living-glass"] .answer > header > span:not(.who) { flex: 1; min-width: 0; line-height: 1.3; }
+.kin[data-shell="living-glass"] .answer > header b { display: block; font-weight: var(--w-medium); font-size: var(--t-body); }
+.kin[data-shell="living-glass"] .answer > header small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--t-small); color: var(--ink-2); }
+.kin[data-shell="living-glass"] .answer .more { opacity: 0; margin-block: -6px; transition: opacity var(--d-quick), background var(--d-quick), color var(--d-quick); }
+.kin[data-shell="living-glass"] .answer:is(:hover, :focus-within, [data-held]) .more, .kin[data-shell="living-glass"] .answer .more[aria-expanded="true"] { opacity: 1; }
+@property --above { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@property --below { syntax: "<length>"; inherits: false; initial-value: 0px; }
+.kin[data-shell="living-glass"] .answer-words {
+  position: relative; isolation: isolate; flex: 1; min-height: 0; padding: 8px 17px 17px; overflow: hidden; font-size: var(--t-label); line-height: 1.62; color: var(--ink); transition: color var(--d-settle), --above var(--d-quick), --below var(--d-quick);
+  --above: 0px; --below: 0px; -webkit-mask-image: linear-gradient(transparent, #000 var(--above), #000 calc(100% - var(--below)), transparent); mask-image: linear-gradient(transparent, #000 var(--above), #000 calc(100% - var(--below)), transparent);
+}
+.kin[data-shell="living-glass"] .answer-words[data-before] { --above: 22px; }
+.kin[data-shell="living-glass"] .answer-words[data-more] { --below: 44px; }
+.kin[data-shell="living-glass"] .answers:not([data-sealed]) .answer { cursor: pointer; }
+/* the words a knot rests on, and the rest of the answer stepping back */
+@supports selector(::highlight(lg-lit)) {
+  .kin.kin[data-shell="living-glass"] .answer-words[data-dim] > .kin-rt { color: var(--ink-2); }
+  .kin[data-shell="living-glass"] .answer-words ::highlight(lg-lit) { color: var(--ink); }
+}
+.kin[data-shell="living-glass"] .ev-light { position: absolute; z-index: -1; margin: -1px -4px; padding: 1px 4px; box-sizing: content-box; border-radius: 7px; opacity: 0; pointer-events: none; background: color-mix(in srgb, var(--lum) 20%, transparent); box-shadow: 0 0 14px 1px color-mix(in srgb, var(--lum) 30%, transparent); transition: opacity var(--d-settle); }
+.kin[data-shell="living-glass"] .ev-light[data-lit] { opacity: 1; }
+@starting-style { .kin[data-shell="living-glass"] :is(.ev-light[data-lit], .answer .more) { opacity: 0; } }
+
+/* whatever they have written with headings, lists and tables, here and in the documents among the results */
+.kin[data-shell="living-glass"] :is(.kin-rt-table, .table-wrap table) { width: 100%; border-collapse: collapse; font-size: var(--t-label); line-height: 1.4; }
+.kin[data-shell="living-glass"] :is(.kin-rt-table, .table-wrap table) :is(th, td) { padding: 6px 12px 6px 0; text-align: left; vertical-align: top; overflow-wrap: normal; }
+.kin[data-shell="living-glass"] :is(.kin-rt-table, .table-wrap table) th { font-weight: var(--w-medium); color: var(--ink-2); white-space: nowrap; }
+.kin[data-shell="living-glass"] :is(.kin-rt-table, .table-wrap table) tr:not(thead:first-child > tr:first-child, tbody:first-child > tr:first-child) > * { border-top: 1px solid var(--hair); }
+
+/* Frost: milk with the light of the place in it, and the shadow of writing */
+.kin[data-shell="living-glass"] .answers[data-sealed] .answer { min-height: 196px; }
+.kin[data-shell="living-glass"] .answers[data-sealed] .answer-words { transition: none; }
+.kin[data-shell="living-glass"] .answers[data-sealed] .answer-words > .kin-rt { opacity: 0; }
+.kin[data-shell="living-glass"] .answers[data-round="ready"] { touch-action: none; } /* on the frost a finger wipes, it does not scroll */
+.kin[data-shell="living-glass"] .answers[data-round="ready"] .answer { cursor: pointer; }
+.kin[data-shell="living-glass"] .frost { position: absolute; inset: 0; z-index: 1; width: 100%; height: 100%; pointer-events: none; }
+
+/* One brought forward, the next one looking in */
+.kin[data-shell="living-glass"] .answers[data-mode="forward"] { --l: 34px; --r: 34px; -webkit-mask-image: linear-gradient(90deg, transparent, #000 var(--l), #000 calc(100% - var(--r)), transparent); mask-image: linear-gradient(90deg, transparent, #000 var(--l), #000 calc(100% - var(--r)), transparent); }
+.kin[data-shell="living-glass"] .answers[data-mode="forward"][data-at="0"] { --l: 0px; }
+.kin[data-shell="living-glass"] .answers[data-mode="forward"][data-last] { --r: 0px; }
+.kin[data-shell="living-glass"] .answers[data-mode="forward"][data-held] .answer { cursor: grabbing; }
+.kin[data-shell="living-glass"] .answers[data-mode="forward"] .answer { flex: 0 0 var(--wide, 76%); --near: 1; }
+.kin[data-shell="living-glass"] .answers[data-mode="forward"] .answer > * { opacity: calc(.7 + .3 * var(--near)); }
+.kin[data-shell="living-glass"] .answers[data-mode="forward"] .answer[data-front] { background: linear-gradient(var(--rim-a), color-mix(in srgb, var(--spec) 17%, transparent), color-mix(in srgb, var(--spec) 7%, transparent) 70%); }
+.kin[data-shell="living-glass"] .answers[data-full] { transition: height var(--d-sheet) var(--spring-sheet); }
+.kin[data-shell="living-glass"] .answers[data-full] .answers-in { align-items: flex-start; height: auto; }
+.kin[data-shell="living-glass"] .answers[data-full] .answer { max-height: none; }
+.kin[data-shell="living-glass"] .answers[data-full] .answer > header { padding: 16px 12px 0 20px; }
+.kin[data-shell="living-glass"] .answers[data-full] .answer-words { padding: 10px 22px 24px; font-size: 1rem; line-height: 1.72; }
+
+/* Where they meet: a thread from each of them, tied where they say the same */
+.kin[data-shell="living-glass"] .weave { --gap: 12px; --step: calc((100% + var(--gap)) / var(--n)); --knot: 24px; --edge-in: 17px; position: relative; }
+.kin[data-shell="living-glass"] .weave > h3 { margin: 20px 0 16px; padding-left: 44px; font: 400 1.25rem/1.2 var(--font-display); }
+.kin[data-shell="living-glass"] .loom { position: relative; margin: 0; padding: 0; list-style: none; }
+.kin[data-shell="living-glass"] .tie { position: relative; }
+.kin[data-shell="living-glass"] .tie-press { position: relative; display: block; width: 100%; padding: 0 0 20px; border-radius: 14px; text-align: left; -webkit-touch-callout: none; user-select: none; -webkit-user-select: none; }
+.kin[data-shell="living-glass"] .tie-press:focus-visible { outline-offset: -2px; }
+.kin[data-shell="living-glass"] .warp { --c: var(--ink-2); --on: color-mix(in srgb, var(--c) 72%, transparent); --past: color-mix(in srgb, var(--ink) 18%, transparent); position: absolute; inset-block: 0; left: calc(var(--step) * var(--k) + var(--edge-in) + var(--knot) / 2 - .5px); width: 1px; background: var(--on); transform-origin: 50% 0; }
+.kin[data-shell="living-glass"] .loom :is(i, path)[data-id="claude"] { --c: var(--who-claude); }
+.kin[data-shell="living-glass"] .loom :is(i, path)[data-id="codex"] { --c: var(--who-codex); }
+.kin[data-shell="living-glass"] .loom :is(i, path)[data-id="agy"] { --c: var(--who-agy); }
+.kin[data-shell="living-glass"] .loom :is(i, path)[data-id="gemini"] { --c: var(--who-gemini); }
+.kin[data-shell="living-glass"] .warp[data-run="end"] { background: linear-gradient(var(--on) calc(var(--knot) / 2), var(--past) calc(var(--knot) / 2)); }
+.kin[data-shell="living-glass"] .warp[data-run="past"] { background: var(--past); }
+.kin[data-shell="living-glass"] .tie:last-child .warp { bottom: auto; height: calc(var(--knot) / 2); }
+/* the first ones hang from the panes themselves */
+.kin[data-shell="living-glass"] .tie:first-child .warp::before { content: ""; position: absolute; left: 0; bottom: 100%; width: 1px; height: 60px; background: linear-gradient(transparent, var(--on) 70%); }
+.kin[data-shell="living-glass"] .tie-line { position: relative; display: block; height: var(--knot); }
+.kin[data-shell="living-glass"] .thread { position: absolute; top: calc(var(--knot) / 2 - .75px); left: calc(var(--step) * var(--a) + var(--edge-in) + var(--knot) / 2); width: calc(var(--step) * (var(--b) - var(--a))); height: 1.5px; border-radius: 2px; background: linear-gradient(90deg, var(--lum), var(--spec) 50%, var(--lum)); opacity: .74; transition: opacity var(--d-settle), box-shadow var(--d-settle), height var(--d-settle), translate var(--d-settle); }
+.kin[data-shell="living-glass"] .tie:not([data-n="2"]) .thread { opacity: 1; box-shadow: 0 0 12px color-mix(in srgb, var(--lum) 80%, transparent); }
+.kin[data-shell="living-glass"] .parting { position: absolute; top: 0; left: calc(var(--step) * var(--a) + var(--edge-in) + var(--knot)); width: calc(var(--step) * (var(--b) - var(--a)) - var(--knot)); height: var(--knot); overflow: visible; fill: none; stroke-width: 1.5; stroke-linecap: round; opacity: .9; transition: opacity var(--d-settle), filter var(--d-settle); }
+.kin[data-shell="living-glass"] .parting path { stroke: var(--c, var(--ink-2)); vector-effect: non-scaling-stroke; }
+.kin[data-shell="living-glass"] .knot { position: absolute; top: 0; left: calc(var(--step) * var(--k) + var(--edge-in)); display: grid; place-items: center; width: var(--knot); height: var(--knot); transition: scale var(--d-settle) var(--spring-lens), filter var(--d-settle); }
+.kin[data-shell="living-glass"] .knot .who { --who: var(--knot); }
+.kin[data-shell="living-glass"] .knot[data-not]::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: color-mix(in srgb, var(--plane) 80%, var(--depth)); box-shadow: 0 0 0 1.25px color-mix(in srgb, var(--ink) 40%, transparent); }
+/* now and then a light runs along what they all say */
+.kin[data-shell="living-glass"] .tie[data-stance="agree"] .thread::after { content: ""; position: absolute; inset: -1.5px 0; border-radius: 3px; background: linear-gradient(90deg, transparent, var(--spec), transparent) 0 0 / 64px 100% no-repeat; opacity: 0; animation: lg-side-run 9s var(--ease-breathe) infinite; }
+.kin[data-shell="living-glass"]:is([data-motion="calm"], [data-motion="still"]) .thread::after { display: none; }
+@keyframes lg-side-run { 0%, 62% { background-position: 0 0; opacity: 0; } 70%, 92% { opacity: .9; } 100% { background-position: 100% 0; opacity: 0; } }
+/* only one of them saw it: it shines by itself */
+.kin[data-shell="living-glass"] .tie[data-stance="unique"] .knot:not([data-not])::after { content: ""; position: absolute; inset: -9px; z-index: -1; border-radius: 50%; background: radial-gradient(farthest-side, color-mix(in srgb, var(--lum) 62%, transparent), transparent); }
+.kin[data-shell="living-glass"] .tie-words { display: block; width: fit-content; max-width: calc(var(--step) - var(--gap) - 48px); margin: 6px 0 0 calc(var(--step) * var(--k) + var(--edge-in) + var(--knot) + 7px); font-size: var(--t-body); line-height: 1.42; }
+.kin[data-shell="living-glass"] :is(.tie-words b, .tie-words small, .tie-side, .tie-side b) { transition: color var(--d-settle); }
+.kin[data-shell="living-glass"] .tie-words b { display: block; font-weight: var(--w-medium); color: var(--ink); }
+.kin[data-shell="living-glass"] .tie-words small { display: block; margin-top: 1px; font-size: var(--t-label); color: var(--ink-2); }
+.kin[data-shell="living-glass"] .tie-words small > span { display: inline-block; }
+.kin[data-shell="living-glass"] .tie-sides { display: grid; grid-template-columns: repeat(var(--n), minmax(0, 1fr)); column-gap: var(--gap); margin-top: 7px; }
+.kin[data-shell="living-glass"] .tie-side { grid-column: calc(var(--k) + 1); grid-row: 1; padding: 0 12px 0 48px; font-size: var(--t-label); line-height: 1.5; color: var(--ink-2); }
+.kin[data-shell="living-glass"] .tie-side > :is(b, .knot) { display: none; }
+/* the others step back; their knots stay solid glass, or the threads behind would cross the letters */
+.kin[data-shell="living-glass"] .loom[data-lit] .tie:not([data-lit]) :is(.tie-words b, .tie-words small, .tie-side, .tie-side b) { color: color-mix(in srgb, var(--ink) 62%, transparent); }
+.kin[data-shell="living-glass"] .loom[data-lit] .tie:not([data-lit]) :is(.thread, .parting) { opacity: .5; }
+.kin[data-shell="living-glass"] .loom[data-lit] .tie:not([data-lit]) .knot { filter: brightness(.7); }
+.kin[data-shell="living-glass"] .tie[data-lit] .thread { height: 2.5px; translate: 0 -.5px; opacity: 1; box-shadow: 0 0 18px 1px var(--lum); }
+.kin[data-shell="living-glass"] .tie[data-lit] .parting { opacity: 1; filter: drop-shadow(0 0 5px color-mix(in srgb, var(--lum) 70%, transparent)); }
+.kin[data-shell="living-glass"] .tie[data-lit] .knot:not([data-not]) { scale: 1.16; }
+.kin[data-shell="living-glass"] .tie-press:active .knot:not([data-not]) { scale: 1.08; }
+.kin[data-shell="living-glass"] .weave-open { max-width: 46em; margin: 2px 0 0; padding-left: 17px; text-wrap: balance; font-size: var(--t-label); line-height: 1.6; color: var(--ink-2); }
+.kin[data-shell="living-glass"] .weave-open b { font-weight: var(--w-medium); color: var(--ink); }
+.kin[data-shell="living-glass"] .weave-said { display: grid; grid-template-columns: 26px minmax(0, 1fr); gap: 14px; margin-top: 26px; }
+.kin[data-shell="living-glass"] .weave-said p { max-width: 38em; font-family: var(--font-voice); font-size: var(--t-voice-m); line-height: 1.66; }
+.kin[data-shell="living-glass"] .weave-said b { display: block; margin-bottom: 2px; font: var(--w-medium) var(--t-label)/1.5 var(--font-chrome); }
+
+/* What came out: its own sheet of glass beside the room */
+.kin[data-shell="living-glass"] .inspector { outline: none; grid-column: 3; justify-self: start; width: 348px; min-height: 0; margin-left: 18px; display: flex; flex-direction: column; overflow: hidden; }
+.kin[data-shell="living-glass"] .inspector-grip { display: none; }
+.kin[data-shell="living-glass"] :is(.inspector, .inspector-body) { touch-action: pan-y; }
+.kin[data-shell="living-glass"] .inspector-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 56px; padding: 16px 12px 0 24px; }
+.kin[data-shell="living-glass"] .inspector-head h2 { font: 400 1.5rem/1.25 var(--font-display); }
+.kin[data-shell="living-glass"] .inspector-body { flex: 1; min-height: 0; overflow: hidden auto; padding: 12px 24px 28px; overscroll-behavior: contain; scrollbar-width: none; -webkit-mask-image: linear-gradient(transparent, #000 12px, #000 calc(100% - 26px), transparent); mask-image: linear-gradient(transparent, #000 12px, #000 calc(100% - 26px), transparent); }
+.kin[data-shell="living-glass"] .inspector h3 { margin: 28px 0 6px; font: 400 1.1875rem/1.25 var(--font-display); }
+.kin[data-shell="living-glass"] .inspector-body > .note { margin-bottom: 10px; }
+.kin[data-shell="living-glass"] .nothing-yet { padding: 14px 0 6px; font-size: var(--t-label); color: var(--ink-2); }
+
+/* Files, and what is in them */
+.kin[data-shell="living-glass"] :is(.results, .points, .runs, .allowed) { margin: 0; padding: 0; list-style: none; }
+.kin[data-shell="living-glass"] :is(.result-row + .result-row, .points > li + li, .runs > li + li) { border-top: 1px solid var(--hair); }
+.kin[data-shell="living-glass"] .result-head { position: relative; display: flex; align-items: center; }
+.kin[data-shell="living-glass"] .result { flex: 1; min-width: 0; display: flex; align-items: center; gap: 13px; min-height: 66px; text-align: left; }
+.kin[data-shell="living-glass"] :is(.result, .point, .run) > span:not(.result-sign, .who) { flex: 1; min-width: 0; }
+.kin[data-shell="living-glass"] .result-sign { flex: none; display: grid; place-items: center; width: 40px; height: 40px; border-radius: 12px; color: var(--ink-2); background: var(--well); box-shadow: var(--well-edge); transition: color var(--d-settle), background var(--d-settle); }
+.kin[data-shell="living-glass"] .result-row[data-open] .result-sign { color: var(--ink); background: var(--select); }
+.kin[data-shell="living-glass"] .result b { display: block; font: 400 1.125rem/1.3 var(--font-display); }
+.kin[data-shell="living-glass"] :is(.result, .point, .run) small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--t-small); color: var(--ink-2); }
+.kin[data-shell="living-glass"] :is(.result, .point, .run) > .i { flex: none; color: var(--ink-3); transition: rotate var(--d-settle) var(--spring-lens), opacity var(--d-quick), color var(--d-quick); }
+.kin[data-shell="living-glass"] :is(.result, .point, .run)[aria-expanded="true"] > .i { rotate: 90deg; }
+.kin[data-shell="living-glass"] :is(.result, .point, .run):hover > .i { color: var(--ink); }
+/* the three dots take the place of the arrow under the pointer */
+.kin[data-shell="living-glass"] .result-head .more { position: absolute; right: -11px; opacity: 0; transition: opacity var(--d-quick), background var(--d-quick), color var(--d-quick); }
+.kin[data-shell="living-glass"] .result-head .more:is(:focus-visible, [aria-expanded="true"]), .kin[data-shell="living-glass"] .result-head:hover .more { opacity: 1; }
+.kin[data-shell="living-glass"] .result-head:is(:hover, :has(.more:focus-visible, .more[aria-expanded="true"])) .result > .i { opacity: 0; }
+.kin[data-shell="living-glass"] .shown-file { padding: 2px 0 20px; font-size: var(--t-body); line-height: 1.6; }
+.kin[data-shell="living-glass"] .shown-file > .kin-rt, .kin[data-shell="living-glass"] .table-wrap { padding: 14px 16px 15px; border-radius: 16px; background: var(--well); box-shadow: var(--well-edge); }
+.kin[data-shell="living-glass"] .shown-file .kin-rt-h { font: 400 1.125rem/1.35 var(--font-display); }
+.kin[data-shell="living-glass"] :is(.shown-file, .whole) > .code { max-height: 46cqh; margin: 0; overflow: auto; white-space: pre-wrap; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
+.kin[data-shell="living-glass"] .shown-image { display: block; width: 100%; height: auto; border-radius: 16px; }
+.kin[data-shell="living-glass"] .shown-page { display: block; width: 100%; height: 52cqh; border: 0; border-radius: 16px; background: #fff; }
+.kin[data-shell="living-glass"] .table-wrap { padding: 6px 0; overflow-x: auto; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
+.kin[data-shell="living-glass"] .table-wrap table :is(th, td) { padding: 7px 14px; }
+.kin[data-shell="living-glass"] .shown-file > .quiet { margin-top: 8px; font-size: var(--t-small); color: var(--ink-2); }
+.kin[data-shell="living-glass"] .changed { margin: 0; }
+.kin[data-shell="living-glass"] .changed + .changed { margin-top: 14px; }
+.kin[data-shell="living-glass"] .changed figcaption { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; padding: 0 2px 7px; font-size: var(--t-label); line-height: 1.4; }
+.kin[data-shell="living-glass"] .changed figcaption b { font-weight: var(--w-medium); }
+.kin[data-shell="living-glass"] .changed figcaption small { color: var(--ink-2); font-size: var(--t-small); }
+.kin[data-shell="living-glass"] .diff { max-height: 46cqh; margin: 0; border-radius: 16px; background: var(--well); box-shadow: var(--well-edge); color: var(--ink-2); font: 400 12px/1.7 var(--font-code); overflow: auto; overscroll-behavior: contain auto; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
+.kin[data-shell="living-glass"] .diff code { display: block; font: inherit; }
+.kin[data-shell="living-glass"] .diff code + code { border-top: 1px dashed var(--hair); }
+.kin[data-shell="living-glass"] .diff code > :first-child { padding-top: 8px; }
+.kin[data-shell="living-glass"] .diff code > :last-child { padding-bottom: 8px; }
+.kin[data-shell="living-glass"] .diff code[data-where]::before { content: attr(data-where); display: block; padding: 8px 14px 2px; color: var(--ink-3); }
+.kin[data-shell="living-glass"] .diff :is(ins, del, span) { position: relative; display: block; padding-inline: 28px 14px; text-decoration: none; white-space: pre-wrap; overflow-wrap: anywhere; }
+.kin[data-shell="living-glass"] .diff :is(ins, del)::before { position: absolute; left: 12px; }
+.kin[data-shell="living-glass"] .diff ins { background: color-mix(in srgb, var(--ok) 15%, transparent); color: color-mix(in srgb, var(--ok) 52%, var(--ink)); }
+.kin[data-shell="living-glass"] .diff del { background: color-mix(in srgb, var(--danger) 13%, transparent); color: color-mix(in srgb, var(--danger) 52%, var(--ink)); }
+.kin[data-shell="living-glass"] .diff ins::before { content: "+"; }
+.kin[data-shell="living-glass"] .diff del::before { content: "−"; }
+
+/* The way they have come */
+.kin[data-shell="living-glass"] .points { position: relative; }
+.kin[data-shell="living-glass"] :is(.point, .run) { display: flex; align-items: center; gap: 13px; width: 100%; min-height: 58px; text-align: left; }
+.kin[data-shell="living-glass"] .points > li { position: relative; border: 0; padding-left: 24px; }
+.kin[data-shell="living-glass"] .points > li::before { content: ""; position: absolute; left: 3px; top: 25px; width: 9px; height: 9px; border-radius: 50%; background: color-mix(in srgb, var(--plane) 70%, var(--ink)); box-shadow: 0 0 0 1.25px color-mix(in srgb, var(--ink) 40%, transparent); transition: background var(--d-settle), box-shadow var(--d-settle); }
+.kin[data-shell="living-glass"] .points > li + li::after { content: ""; position: absolute; left: 7px; bottom: calc(100% - 19px); width: 1px; height: calc(100% - 22px); background: var(--hair); }
+.kin[data-shell="living-glass"] .points > li:is([data-open], [data-here])::before { background: var(--lum); box-shadow: 0 0 12px var(--lum); }
+.kin[data-shell="living-glass"] :is(.point, .run) b { display: block; font-weight: var(--w-medium); line-height: 1.4; }
+.kin[data-shell="living-glass"] .point-open { padding: 0 0 18px; font-size: var(--t-label); line-height: 1.6; color: var(--ink-2); }
+.kin[data-shell="living-glass"] .point-open .changed { margin-top: 12px; }
+.kin[data-shell="living-glass"] .point-act { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: 12px; }
+.kin[data-shell="living-glass"] :is(.point-act, .rare-acts) small { font-size: var(--t-small); color: var(--ink-2); }
+
+/* What is rare, each behind one row */
+.kin[data-shell="living-glass"] .rare { display: grid; margin-top: 24px; padding-top: 12px; border-top: 1px solid var(--hair); }
+.kin[data-shell="living-glass"] .rare .fold-head { font-size: var(--t-body); }
+.kin[data-shell="living-glass"] .rare-where { margin-top: 10px; padding-left: 34px; font-size: var(--t-label); color: var(--ink-3); overflow-wrap: anywhere; }
+.kin[data-shell="living-glass"] .rare .fold-body { padding-left: 34px; }
+.kin[data-shell="living-glass"] .rare-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
+.kin[data-shell="living-glass"] .goal-words { font-family: var(--font-voice); font-size: 1.0625rem; line-height: 1.6; }
+.kin[data-shell="living-glass"] .goal-words + .quiet { margin-top: 4px; font-size: var(--t-label); color: var(--ink-2); }
+.kin[data-shell="living-glass"] .rare .fold-body > .quiet { font-size: var(--t-label); line-height: 1.6; color: var(--ink-2); }
+.kin[data-shell="living-glass"] .goal-turns { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 12px; font-size: var(--t-label); }
+.kin[data-shell="living-glass"] .allowed > li { padding: 5px 0; font-size: var(--t-label); line-height: 1.5; }
+.kin[data-shell="living-glass"] .allowed small { display: block; color: var(--ink-2); font-size: var(--t-small); }
+.kin[data-shell="living-glass"] .runs .whole { padding: 0 0 16px; }
+.kin[data-shell="living-glass"] .recipe { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 8px 0; }
+.kin[data-shell="living-glass"] .recipe p { min-width: 0; font-size: var(--t-label); line-height: 1.5; }
+.kin[data-shell="living-glass"] .recipe b { display: block; font-weight: var(--w-medium); font-size: var(--t-body); }
+.kin[data-shell="living-glass"] .recipe small { color: var(--ink-2); font-size: var(--t-small); }
+
+/* A new task: a short talk */
+.kin[data-shell="living-glass"] .launch-in { position: relative; display: flex; flex-direction: column; align-items: center; width: 100%; height: 100%; padding: clamp(48px, 14cqh, 150px) 32px 28px; overflow: hidden auto; scrollbar-width: none; }
+.kin[data-shell="living-glass"] .launch-in > * { flex: none; }
+.kin[data-shell="living-glass"] .launch-in > h2 { font-family: var(--font-display); font-weight: 400; font-size: 2.5rem; line-height: var(--lh-title); text-align: center; text-wrap: balance; }
+.kin[data-shell="living-glass"] .launch-in > h2 { padding-left: .5em; } /* half of its last mark is empty, and the words shall stand over Kin */
+.kin[data-shell="living-glass"] .launch-back { position: absolute; z-index: 1; top: 16px; right: 16px; }
+/* the balls. A clear one has the place in it, upside down and far away; a lit one has a light of its own, and the mist around takes some of it. */
+.kin[data-shell="living-glass"] .beads { isolation: isolate; display: flex; flex-wrap: wrap; justify-content: center; row-gap: 26px; width: 100%; margin-top: clamp(30px, 9cqh, 92px); }
+.kin[data-shell="living-glass"] .orb { --orb: 90px; --who: 76px; position: relative; display: grid; justify-items: center; align-content: start; width: min(142px, 100% / var(--count)); min-width: 0; padding: 0 0 4px; -webkit-tap-highlight-color: transparent; }
+.kin[data-shell="living-glass"] .orb:focus-visible { outline: none; }
+.kin[data-shell="living-glass"] .orb:focus-visible .orb-ball { outline: 2px solid var(--spec); outline-offset: 11px; }
+.kin[data-shell="living-glass"] .orb-glass { position: relative; width: var(--orb); height: var(--orb); margin-bottom: 13px; transition: transform var(--d-settle) var(--spring-lens); }
+.kin[data-shell="living-glass"] .orb-ball {
+  position: absolute; inset: 7px; display: grid; place-items: center; border-radius: 50%; color: color-mix(in srgb, var(--ink) 74%, transparent);
+  background: radial-gradient(circle at 50% 116%, color-mix(in srgb, var(--spec) 24%, transparent), transparent 54%), linear-gradient(color-mix(in srgb, var(--plane) 62%, transparent), color-mix(in srgb, var(--plane) 76%, transparent)), var(--bead, none) center / 170%, color-mix(in srgb, var(--void) 24%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--spec) 24%, transparent), inset 0 -11px 18px color-mix(in srgb, var(--spec) 8%, transparent), 0 12px 24px -4px color-mix(in srgb, var(--void) 34%, transparent);
+  transition: color 280ms, box-shadow 480ms;
+}
+.kin[data-shell="living-glass"] .orb-ball::before { content: ""; position: absolute; inset: .5px; border-radius: 50%; opacity: 0; transform: scale(.2); background: radial-gradient(circle at 50% 63%, color-mix(in srgb, var(--l) 64%, #fff), var(--l) 44%, color-mix(in srgb, var(--l) 74%, var(--void))); transition: opacity 260ms, transform 620ms cubic-bezier(.22, 1.28, .36, 1); }
+.kin[data-shell="living-glass"] .orb-ball::after { content: ""; position: absolute; inset: 0; border-radius: 50%; opacity: .5; background: radial-gradient(ellipse 44% 26% at 37% 16%, rgb(255 255 255 / .84), rgb(255 255 255 / .1) 70%, transparent), radial-gradient(circle, transparent 62%, rgb(255 255 255 / .15) 98%); transition: opacity 400ms; }
+.kin[data-shell="living-glass"] .orb .mark { position: relative; z-index: 1; }
+.kin[data-shell="living-glass"] .orb svg.mark { width: 44%; height: 44%; }
+.kin[data-shell="living-glass"] .orb[data-on] .orb-ball { color: color-mix(in srgb, var(--l) 14%, var(--void)); box-shadow: inset 0 0 0 1px rgb(255 255 255 / .6), 0 0 22px color-mix(in srgb, var(--l) 52%, transparent), 0 0 62px color-mix(in srgb, var(--l) 32%, transparent), 0 12px 26px -4px color-mix(in srgb, var(--void) 34%, transparent); }
+.kin[data-shell="living-glass"] .orb[data-on] .orb-ball::before { opacity: 1; transform: none; }
+.kin[data-shell="living-glass"] .orb[data-on] .orb-ball::after { opacity: 1; }
+.kin[data-shell="living-glass"] .orb[data-id="kin"] .orb-ball { inset: 1px; color: #fff; }
+.kin[data-shell="living-glass"] .orb[data-id="kin"] .orb-ball svg.kin-bird-mark { width: 68%; height: 68%; color: #fff; filter: drop-shadow(0 0 5px var(--depth)); }
+.kin[data-shell="living-glass"] .orb[data-id="kin"] .orb-ball::before { display: none; }
+.kin[data-shell="living-glass"] .orb-ring { position: absolute; inset: 0; width: 100%; height: 100%; transform: rotate(-90deg); fill: none; stroke-width: 1.5; stroke: color-mix(in srgb, var(--spec) 15%, transparent); overflow: visible; }
+.kin[data-shell="living-glass"] .orb-ring circle + circle { stroke: var(--l); stroke-linecap: round; opacity: .5; transition: opacity 400ms, stroke-width 400ms; }
+.kin[data-shell="living-glass"] .orb[data-on] .orb-ring circle + circle { opacity: 1; stroke-width: 2; }
+.kin[data-shell="living-glass"] .orb-mist { position: absolute; z-index: -1; left: 50%; top: 50%; width: 440px; height: 440px; margin: -220px; border-radius: 50%; background: radial-gradient(circle, color-mix(in srgb, var(--l) 36%, transparent), color-mix(in srgb, var(--l) 11%, transparent) 38%, transparent 68%); opacity: 0; transform: scale(.5); transition: opacity 480ms, transform 900ms var(--ease-settle); pointer-events: none; }
+.kin[data-shell="living-glass"] .orb[data-on]:not([data-id="kin"]) .orb-mist { opacity: .8; transform: none; }
+.kin[data-shell="living-glass"] .orb-wave { position: absolute; inset: 7px; border-radius: 50%; box-shadow: 0 0 0 1.5px var(--l); opacity: 0; pointer-events: none; animation: lg-wave 850ms var(--ease-settle); }
+@keyframes lg-wave { from { opacity: .85; } to { opacity: 0; transform: scale(2.1); } }
+.kin[data-shell="living-glass"] .orb:active .orb-glass { transform: scale(.94); }
+@media (hover: hover) and (pointer: fine) {
+  .kin[data-shell="living-glass"] .orb:not(:disabled, :active):hover .orb-glass { transform: translateY(-3px); }
+  .kin[data-shell="living-glass"] .orb:not([data-on]):hover .orb-ball { color: var(--ink); }
+}
+.kin[data-shell="living-glass"] .orb > b { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--t-label); line-height: 1.4; font-weight: var(--w-medium); color: var(--ink-2); transition: color var(--d-settle); }
+.kin[data-shell="living-glass"] .orb[data-on] > b { color: var(--ink); }
+/* what is left turns over and says that it is lit */
+.kin[data-shell="living-glass"] .orb > small { height: 18px; overflow: hidden; font-size: var(--t-small); line-height: 18px; text-align: center; white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--ink-3); }
+.kin[data-shell="living-glass"] .orb > small > span { display: block; min-height: 18px; transition: transform 460ms cubic-bezier(.22, 1.28, .36, 1), opacity 260ms; }
+.kin[data-shell="living-glass"] .orb > small > span + span { color: color-mix(in srgb, var(--l) 62%, var(--ink)); opacity: 0; }
+.kin[data-shell="living-glass"] .orb[data-on] > small > span:not(:only-child) { transform: translateY(-18px); }
+.kin[data-shell="living-glass"] .orb[data-on] > small > span:first-child:not(:only-child) { opacity: 0; }
+.kin[data-shell="living-glass"] .orb[data-on] > small > span + span { opacity: 1; }
+.kin[data-shell="living-glass"] .orb:disabled:not([data-id="kin"]) { opacity: .42; }
+.kin[data-shell="living-glass"]  form[aria-busy="true"] .orb:disabled { opacity: 1; }
+/* the field, with the place it happens in above it */
+.kin[data-shell="living-glass"] .launch-foot { width: 100%; max-width: 744px; margin-top: auto; padding-top: 34px; }
+.kin[data-shell="living-glass"] .launch-strip { display: flex; align-items: center; justify-content: space-between; gap: 14px; min-height: 40px; margin-bottom: 11px; }
+.kin[data-shell="living-glass"] .workplace { flex: none; max-width: 62%; border-radius: 20px; }
+.kin[data-shell="living-glass"] .workplace.workplace > button { display: inline-flex; align-items: center; gap: 6px; min-width: 0; border-radius: 17px; padding-inline: 15px; }
+.kin[data-shell="living-glass"] .workplace > button > span { overflow: hidden; text-overflow: ellipsis; }
+.kin[data-shell="living-glass"] .workplace > button .i { flex: none; color: var(--ink-3); }
+.kin[data-shell="living-glass"] .workplace .seg-lens { border-radius: 17px; }
+.kin[data-shell="living-glass"] .launch-who { min-width: 0; padding-right: 6px; font-size: var(--t-label); line-height: 1.4; text-align: right; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.kin[data-shell="living-glass"] .launch-who[data-tone="bad"] { color: var(--danger); }
+.kin[data-shell="living-glass"] .launch-who .link { margin-left: 8px; }
+.kin[data-shell="living-glass"] .launch-say { display: grid; padding: 9px; border-radius: 28px; background: linear-gradient(var(--rim-a), color-mix(in srgb, var(--spec) 7%, transparent), transparent 60%), color-mix(in srgb, var(--void) 30%, transparent); box-shadow: var(--well-edge), 0 18px 44px -14px color-mix(in srgb, var(--void) 44%, transparent); transition: box-shadow var(--d-settle); cursor: text; }
+.kin[data-shell="living-glass"] .launch-say:has(> textarea:focus) { box-shadow: var(--well-edge), inset 0 0 0 1.25px color-mix(in srgb, var(--lum) 54%, transparent), 0 18px 44px -14px color-mix(in srgb, var(--void) 44%, transparent), 0 0 44px -8px color-mix(in srgb, var(--lum) 20%, transparent); }
+.kin[data-shell="living-glass"] .launch-say > textarea { width: 100%; min-height: 54px; max-height: 30cqh; padding: 9px 13px 8px; border: 0; background: none; outline: none; resize: none; field-sizing: content; font-size: 1.0625rem; line-height: 1.6; scrollbar-width: none; }
+.kin[data-shell="living-glass"] .launch-row { display: flex; align-items: center; gap: 2px; min-height: 42px; }
+.kin[data-shell="living-glass"] :is(.launch-more, .launch-rule) { flex: none; display: flex; align-items: center; justify-content: center; gap: 6px; height: 40px; border-radius: 20px; font-size: var(--t-label); color: var(--ink-2); transition: background var(--d-quick), color var(--d-quick), transform var(--d-press); }
+.kin[data-shell="living-glass"] .launch-more { width: 40px; }
+.kin[data-shell="living-glass"] .launch-rule { padding: 0 12px; }
+.kin[data-shell="living-glass"] .launch-rule .i { color: var(--ink-3); }
+.kin[data-shell="living-glass"] :is(.launch-more, .launch-rule):is(:hover, :focus-visible, [data-menu-open]) { color: var(--ink); background: var(--wash-2); }
+.kin[data-shell="living-glass"] :is(.launch-more, .launch-rule):active { transform: scale(var(--press-scale)); }
+.kin[data-shell="living-glass"] .launch-go { flex: none; display: grid; place-items: center; width: 42px; height: 42px; margin-left: auto; border-radius: 50%; }
+.kin[data-shell="living-glass"] .launch-go:active { transform: scale(.93); }
+.kin[data-shell="living-glass"] .launch-go[data-busy] { animation: lg-side-wait 1.4s var(--ease-breathe) infinite; }
+@keyframes lg-side-wait { 50% { opacity: .5; } }
+/* it has been sent: what is not needed in the room goes, the lit balls stay and are taken over by it */
+.kin[data-shell="living-glass"] .launch[data-going] :is(.launch-in > h2, .launch-back, .launch-foot, .orb:not([data-on]), .orb > :is(b, small), .orb-ring, .orb-mist, .orb-wave) { opacity: 0; transition: opacity 140ms; }
+.kin[data-shell="living-glass"] .with { display: flex; align-items: center; gap: 10px; min-height: 42px; padding: 0 3px 0 14px; color: var(--ink-2); }
+.kin[data-shell="living-glass"] .with > .i { flex: none; }
+.kin[data-shell="living-glass"] .with .input { flex: 1; min-width: 0; background: none; box-shadow: none; padding: 0; color: var(--ink); }
+.kin[data-shell="living-glass"] .with .input:focus { box-shadow: none; }
+.kin[data-shell="living-glass"] .with:focus-within > .i { color: var(--lum); }
+.kin[data-shell="living-glass"] .with-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); font-size: var(--t-body); }
+
+/* Wide: the words of the answers and of the knots keep the lines they will have */
+@container kin (min-width: 1440px) {
+  .kin[data-shell="living-glass"] .answers:not([data-mode="forward"]) .kin-rt { width: calc((var(--story) - 12px * (var(--n) - 1)) / var(--n) - 34px); }
+  /* a name has its line to itself, and what can be done with the answer comes over the end of it */
+  .kin[data-shell="living-glass"] .answer > header b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .kin[data-shell="living-glass"] .answer > header > span:not(.who) { -webkit-mask: linear-gradient(90deg, #000 calc(100% - 18px), transparent) 0 0 / calc(100% + 18px) 100% no-repeat; mask: linear-gradient(90deg, #000 calc(100% - 18px), transparent) 0 0 / calc(100% + 18px) 100% no-repeat; transition: -webkit-mask-size var(--d-quick), mask-size var(--d-quick); }
+  .kin[data-shell="living-glass"] .answer:is(:hover, :focus-within, [data-held], :has(.more[aria-expanded="true"])) > header > span:has(+ .more) { -webkit-mask-size: calc(100% - 26px) 100%; mask-size: calc(100% - 26px) 100%; }
+  .kin[data-shell="living-glass"] .answer .more { margin-left: -46px; }
+  .kin[data-shell="living-glass"] .blind:not([data-tight]) .weave { --own: calc((var(--story) + var(--gap)) / var(--n) - var(--gap)); }
+  .kin[data-shell="living-glass"] .blind:not([data-tight]) .tie-words { max-width: calc(var(--own) - 48px); }
+  .kin[data-shell="living-glass"] .blind:not([data-tight]) .tie-side { width: var(--own); }
+  .kin[data-shell="living-glass"] .blind:not([data-tight]) .tie-sides { width: 100%; }
+}
+/* Narrower: the results lie over the room */
+@container kin (max-width: 1439.98px) {
+  .kin[data-shell="living-glass"] .studio .inspector { position: absolute; z-index: 5; top: 26px; left: auto; right: max(var(--side), (100% - var(--rail) - var(--room)) / 2); bottom: var(--chrome-bead); width: min(372px, calc(100% - 56px)); margin: 0; --sheet: color-mix(in srgb, var(--plane) max(74%, var(--sheet-tint)), transparent); box-shadow: var(--sheet-shadow); }
+  .kin[data-shell="living-glass"][data-surface="solid"] .studio .inspector { --sheet: var(--solid-sheet); }
+}
+/* where they cannot stand below their panes the threads gather on the left, and the words stand beside them */
+.kin[data-shell="living-glass"] .blind[data-tight] .weave { --step: 32px; --edge-in: 4px; }
+.kin[data-shell="living-glass"] .blind[data-tight] .weave > h3 { padding-left: 0; }
+.kin[data-shell="living-glass"] .blind[data-tight] .tie:first-child .warp::before { height: 14px; }
+.kin[data-shell="living-glass"] .blind[data-tight] .tie:last-child .warp { bottom: 20px; height: auto; background: linear-gradient(var(--on) calc(var(--knot) / 2), var(--past) calc(var(--knot) / 2), transparent); }
+.kin[data-shell="living-glass"] .blind[data-tight] .tie:last-child .warp[data-run="past"] { background: linear-gradient(var(--past), transparent); }
+.kin[data-shell="living-glass"] .blind[data-tight] .tie-press { min-height: 60px; padding-bottom: 22px; }
+.kin[data-shell="living-glass"] .blind[data-tight] .tie-line { position: absolute; inset: 0 0 auto; }
+.kin[data-shell="living-glass"] .blind[data-tight] .tie-words { max-width: none; margin: 0 0 0 calc(var(--step) * var(--n) + 12px); padding-top: 1px; }
+.kin[data-shell="living-glass"] .blind[data-tight] .tie-sides { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; margin: 10px 0 0 calc(var(--step) * var(--n) + 12px); }
+.kin[data-shell="living-glass"] .blind[data-tight] .tie-side { position: relative; grid-column: 1; grid-row: auto; padding: 0; }
+.kin[data-shell="living-glass"] .blind[data-tight] .tie-side b { display: block; font-weight: var(--w-medium); line-height: var(--knot); color: var(--ink); }
+/* here the threads part downwards: each side is tied where its own words stand */
+.kin[data-shell="living-glass"] .blind[data-tight] .tie-side > .knot { display: grid; left: calc(var(--step) * (var(--k) - var(--n)) + var(--edge-in) - 12px); }
+.kin[data-shell="living-glass"] .blind[data-tight] .tie[data-stance="diverge"] :is(.parting, .tie-line > .knot:not([data-not])) { display: none; }
+.kin[data-shell="living-glass"] .blind[data-tight] .tie[data-stance="diverge"]:not(:last-child) .warp[data-run="end"] { background: linear-gradient(var(--on) 70%, var(--past)); }
+.kin[data-shell="living-glass"] .blind[data-tight] .weave-open { padding-left: 0; }
+
+/* Phone */
+@container kin (max-width: 599.98px) {
+  .kin[data-shell="living-glass"] .blind { display: flex; flex-direction: column; }
+  .kin[data-shell="living-glass"] .blind-head { display: contents; }
+  .kin[data-shell="living-glass"] .blind-head > :is(p, .note) { flex: none; order: 0; padding-bottom: 11px; }
+  .kin[data-shell="living-glass"] .blind-head > p { padding-left: 2px; }
+  .kin[data-shell="living-glass"] .answers { --window: 226px; order: 1; }
+  .kin[data-shell="living-glass"] .blind-acts { order: 2; }
+  .kin[data-shell="living-glass"] .blind-acts .btn { width: 100%; min-height: 50px; margin-top: 12px; border-radius: 25px; font-size: var(--t-body); }
+  .kin[data-shell="living-glass"] .weave { order: 3; }
+  .kin[data-shell="living-glass"] :is(.weave-open, .weave-said) { order: 4; }
+  .kin[data-shell="living-glass"] .weave > h3 { margin: 24px 0 16px; font-size: 1.375rem; }
+  .kin[data-shell="living-glass"] .answer .more { opacity: 1; }
+  .kin[data-shell="living-glass"] .answer > header { min-height: 46px; padding: 8px 4px 0 16px; }
+  .kin[data-shell="living-glass"] .answer-words { font-size: 1rem; line-height: 1.66; padding: 4px 17px 18px; }
+  .kin[data-shell="living-glass"] .answers[data-sealed][data-mode="together"] .answers-in { gap: 8px; }
+  .kin[data-shell="living-glass"] .answers[data-sealed][data-mode="together"] .answer { height: 184px; min-height: 0; }
+  .kin[data-shell="living-glass"] .answers[data-sealed][data-mode="together"] .answer > header { flex-direction: column; align-items: flex-start; gap: 7px; padding: 13px 10px 0 12px; }
+  .kin[data-shell="living-glass"] .answers[data-sealed][data-mode="together"] .answer > header > span:not(.who) { flex: none; max-width: 100%; }
+  .kin[data-shell="living-glass"] .answers[data-sealed][data-mode="together"] .answer > header small { display: none; }
+  .kin[data-shell="living-glass"] .answers[data-sealed][data-mode="together"] .answer-words { padding: 13px 12px 0; font-size: var(--t-label); }
+  .kin[data-shell="living-glass"] .answers[data-full] .answer > header { padding: 12px 6px 0 18px; }
+  .kin[data-shell="living-glass"] .answers[data-full] .answer-words { padding: 6px 18px 22px; }
+  .kin[data-shell="living-glass"] .answers[data-mode="forward"]:not([data-at="0"]) { --l: 16px; }
+  .kin[data-shell="living-glass"] .answers[data-mode="forward"]:not([data-last]) { --r: 16px; }
+  .kin[data-shell="living-glass"] .tie-words { font-size: 1rem; }
+  .kin[data-shell="living-glass"] .studio .inspector { justify-self: stretch; min-width: 0; top: calc(74px + var(--safe-t)); left: 8px; right: 8px; bottom: calc(var(--chrome-bead) - 16px); width: auto; border-radius: 30px; }
+  .kin[data-shell="living-glass"] .inspector-grip { display: grid; place-items: center; flex: none; height: 20px; }
+  .kin[data-shell="living-glass"] .inspector-grip::after { content: ""; width: 38px; height: 4px; border-radius: 4px; background: color-mix(in srgb, var(--ink) 32%, transparent); }
+  .kin[data-shell="living-glass"] .inspector-head { min-height: 44px; padding: 0 8px 0 22px; touch-action: none; }
+  .kin[data-shell="living-glass"] .inspector-body { padding: 10px 22px 34px; touch-action: pan-y; }
+  .kin[data-shell="living-glass"] .result-row:not([data-open]) .more { display: none; } /* until it is open, holding the row says the same */
+  .kin[data-shell="living-glass"] .result-row[data-open] .more { opacity: 1; }
+  .kin[data-shell="living-glass"] .result-row[data-open] .result > .i { opacity: 0; }
+  .kin[data-shell="living-glass"] .launch-in { padding: clamp(58px, 13cqh, 118px) 12px 12px; }
+  .kin[data-shell="living-glass"] .launch-in > h2 { font-size: 1.875rem; }
+  .kin[data-shell="living-glass"] .launch-back { top: 8px; right: 8px; }
+  .kin[data-shell="living-glass"] .beads { margin-top: clamp(24px, 8cqh, 70px); row-gap: 22px; }
+  .kin[data-shell="living-glass"] .beads[data-many] .orb { width: calc(100% / var(--half)); }
+  .kin[data-shell="living-glass"] .orb { --orb: clamp(56px, 17.4cqi, 74px); --who: 60px; }
+  .kin[data-shell="living-glass"] .orb-ball { inset: 5.5px; }
+  .kin[data-shell="living-glass"] .orb-glass { margin-bottom: 10px; }
+  .kin[data-shell="living-glass"] .orb > b { max-width: calc(100% + 14px); font-size: .75rem; letter-spacing: -.01em; }
+  .kin[data-shell="living-glass"] .orb > small { font-size: .7188rem; }
+  .kin[data-shell="living-glass"] .orb-mist { width: 320px; height: 320px; margin: -160px; }
+  .kin[data-shell="living-glass"] .launch-strip { margin-bottom: 9px; padding-inline: 4px 2px; }
+  .kin[data-shell="living-glass"] .launch-say { padding: 7px; border-radius: 26px; }
+  .kin[data-shell="living-glass"] .launch-say > textarea { min-height: 50px; padding: 9px 12px 6px; }
+  .kin[data-shell="living-glass"] :is(.launch-more, .launch-rule, .launch-go) { height: 44px; }
+  .kin[data-shell="living-glass"] :is(.launch-more, .launch-go) { width: 44px; }
+  .kin[data-shell="living-glass"] .with { min-height: 46px; padding-left: 10px; }
+}
+
+/* While one writes on a phone the question steps back, the field takes what the keyboard has left, and its key stays in reach. */
+/* the keyboard, a long sentence and a card on a small phone: the card gives way and can be moved, the keys of the field stay whole */
+.kin.kin[data-shell="living-glass"][data-form="phone"][data-keys] .room > .asks { flex: 0 1 auto; min-height: 0; overflow: hidden auto; overscroll-behavior: contain; scrollbar-width: none; border-radius: 24px; }
+.kin.kin[data-shell="living-glass"][data-form="phone"][data-keys] .room > .room-composer { flex: none; }
+.kin[data-shell="living-glass"][data-form="phone"] .launch-in > h2 { max-height: 2.8em; transition: max-height 240ms var(--ease-settle), opacity 140ms; }
+.kin.kin[data-shell="living-glass"][data-form="phone"][data-keys] .launch-in { padding-top: clamp(18px, 100cqh - var(--keys) - 420px, 46px); transition: padding-top 240ms var(--ease-settle); }
+.kin.kin[data-shell="living-glass"][data-form="phone"][data-keys] .launch-back { top: min(8px, 100cqh - var(--keys) - 460px); } /* with a small screen it waits until the keyboard is gone */
+.kin.kin[data-shell="living-glass"][data-form="phone"][data-keys] .launch-in > h2 { max-height: 0; opacity: 0; }
+.kin.kin[data-shell="living-glass"][data-form="phone"][data-keys] .beads { margin-top: 0; }
+.kin.kin[data-shell="living-glass"][data-form="phone"][data-keys] .launch-foot { flex: 1 1 0; min-height: 178px; display: flex; flex-direction: column; justify-content: flex-end; margin-top: 0; padding-top: 12px; }
+.kin.kin[data-shell="living-glass"][data-form="phone"][data-keys] .launch-strip { flex: none; }
+.kin.kin[data-shell="living-glass"][data-form="phone"][data-keys] .launch-say { display: flex; flex-direction: column; min-height: 0; }
+.kin.kin[data-shell="living-glass"][data-form="phone"][data-keys] .launch-say > * { flex: none; }
+.kin.kin[data-shell="living-glass"][data-form="phone"][data-keys] .launch-say > textarea { flex: 0 1 auto; min-height: 50px; max-height: none; }
+
+/* For a finger, however wide the glass is. Where it rests on something a menu comes, not the handles for picking words; the menu copies. */
+@media (pointer: coarse) {
+  .kin[data-shell="living-glass"] :is(.answer, .result-head) { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+}
+
+/* A phone lying on its side */
+.kin.kin[data-shell="living-glass"][data-form="flat"] .studio .inspector { top: 8px; right: max(10px, var(--safe-r)); bottom: calc(var(--chrome-bead) - 10px); border-radius: 24px; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .launch-in { padding: 12px 20px 10px; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .launch-in > h2 { display: none; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .beads { margin-top: 2px; padding-inline: 56px; flex-wrap: nowrap; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .launch-back { top: 12px; right: 12px; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] :is(.launch-more, .launch-rule, .launch-go) { height: 44px; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] :is(.launch-more, .launch-go) { width: 44px; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .orb { --orb: 62px; --who: 50px; width: min(118px, 100% / var(--count)); }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .orb-ball { inset: 5px; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .orb-glass { margin-bottom: 6px; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .orb-mist { width: 260px; height: 260px; margin: -130px; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .launch-foot { padding-top: 8px; max-width: 700px; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .launch-strip { margin-bottom: 6px; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .launch-say { grid-template-columns: auto auto minmax(0, 1fr) auto; align-items: center; padding: 5px; border-radius: 27px; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .launch-row { display: contents; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .launch-say > textarea { grid-row: 1; grid-column: 3; min-height: 44px; max-height: 88px; padding: 9px 10px; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .launch-more { grid-area: 1 / 1; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .launch-rule { grid-area: 1 / 2; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .launch-go { grid-area: 1 / 4; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .with { grid-column: 1 / -1; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] :is(.answer, .result-row[data-open]) .more { opacity: 1; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .result-row:not([data-open]) .more { display: none; }
+.kin.kin[data-shell="living-glass"][data-form="flat"] .result-row[data-open] .result > .i { opacity: 0; }
+
+/* What a person has set in the system */
+@media (prefers-reduced-transparency: reduce) {
+  .kin[data-shell="living-glass"] .answer { background: var(--lifted); }
+}
+@media (prefers-contrast: more) {
+  .kin[data-shell="living-glass"] :is(.answer, .launch-say, .diff, .table-wrap, .shown-file > .kin-rt) { box-shadow: inset 0 0 0 1px var(--line-strong); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .kin[data-shell="living-glass"] :is(.knot, .thread, .answers[data-full]) { transition: none; }
+  .kin[data-shell="living-glass"] .thread::after { display: none; }
+}

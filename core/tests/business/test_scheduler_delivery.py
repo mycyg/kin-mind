@@ -107,6 +107,7 @@ def test_a_reminder_never_sent_within_its_window_is_given_up_on_and_says_so(worl
     rows = outbox(engine, sid)
     assert rows[0]["state"] == "canceled" and rows[0]["data"]["gave_up"]["reason"] == "past-deadline"
     # Nothing went out after this occurrence's deadline, its due time plus 30 minutes.
+    assert len(channel.times) == rows[0]["attempts"] == 6
     assert all(at <= START.timestamp() + DELIVERY_WINDOW for at in channel.times)
     assert schedule(engine, sid)["state"] == "queued"
     calls = len(channel.calls)

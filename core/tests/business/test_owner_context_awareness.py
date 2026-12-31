@@ -352,7 +352,9 @@ def test_execution_brief_adds_deduped_owners_recent_dialogue_and_tracks_erasure_
     engine.delete(erased_sid)
     shown_after = []
     brief_after = execution_brief(mind, question="整理近期话题", evidence_ids=[], shown=shown_after)
-    assert all(t["source_id"] != erased_sid for t in brief_after.get("owners_recent_dialogue", []))
+    remaining = {turn["source_id"] for turn in brief_after["owners_recent_dialogue"]}
+    assert remaining and erased_sid not in remaining
+    assert extra_sids - {erased_sid} <= remaining
+    assert set(owner_a_sources[:-1] + co_owner_sources[-3:]) <= remaining
     assert "小光超长背景" not in str(brief_after)
-    # Deleting one turn of owner_a frees a slot so family_sources or remaining turns stay cleanly tracked.
-    assert family_sources[-1] or co_owner_sources[-1]
+    assert remaining <= {ref.get("source_id") for ref in shown_after if isinstance(ref, dict)}

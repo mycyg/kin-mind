@@ -46,16 +46,43 @@ def without_intimacy(value):
     """A state read for anyone but 用户甲: no adult-intimacy dimension, its style, or what lingers of it."""
     if not isinstance(value, dict):
         return value
-    value = {k: v for k, v in value.items() if k not in {"interaction_style", "intimacy_context"}}
-    if isinstance(value.get("dimensions"), dict):
-        value["dimensions"] = {k: v for k, v in value["dimensions"].items() if k != "flirtation"}
+    value = {k: v for k, v in value.items() if k not in {"interaction_style", "intimacy_context", "intimacy"}}
+    for key in ("state", "drives", "snapshot", "profile", "request"):
+        if isinstance(value.get(key), dict):
+            value[key] = without_intimacy(value[key])
+    if isinstance(value.get("history"), list):
+        value["history"] = [without_intimacy(entry) for entry in value["history"]]
+    if "dimension_groups" in value:
+        value["dimension_groups"] = [
+            {**group, "members": [key for key in group["members"] if key != "flirtation"]}
+            for group in value["dimension_groups"]
+        ]
+    for key in ("dimensions", "values"):
+        if isinstance(value.get(key), dict) and "flirtation" in value[key]:
+            value[key] = {k: v for k, v in value[key].items() if k != "flirtation"}
     layers = value.get("affect_layers")
     if isinstance(layers, dict):
-        tone, lingering = layers.get("undertone"), layers.get("lingering")
-        value["affect_layers"] = {**layers,
-            **({"undertone": {**tone, "leaning": {k: v for k, v in tone["leaning"].items() if k != "flirtation"}}}
-               if isinstance(tone, dict) and isinstance(tone.get("leaning"), dict) else {}),
-            **({"lingering": None} if isinstance(lingering, dict) and lingering.get("dimension") == "flirtation" else {})}
+        from .affect_layers import CALM
+        layers = value["affect_layers"] = dict(layers)
+        layers.pop("flirtation", None)
+        if isinstance(layers.get("echo"), dict):
+            echo = layers["echo"]
+            layers["echo"] = {**echo, "moves": [m for m in echo["moves"] if m[0] != "flirtation"]}
+        for key in ("undertone", "feeling"):
+            part = layers.get(key)
+            if not isinstance(part, dict):
+                continue
+            part = layers[key] = dict(part)
+            if "leaning" in part:
+                part["leaning"] = {k: v for k, v in part["leaning"].items() if k != "flirtation"}
+            if "flirtation" in part.get("dimensions", ()):
+                # words() emits one label per dimension, in order.
+                index = part["dimensions"].index("flirtation")
+                part["dimensions"] = [d for d in part["dimensions"] if d != "flirtation"]
+                part["text"] = "、".join(w for i, w in enumerate(part["text"].split("、")) if i != index) or CALM
+        lingering = layers.get("lingering")
+        if isinstance(lingering, dict) and lingering.get("dimension") == "flirtation":
+            layers["lingering"] = None
     return value
 
 

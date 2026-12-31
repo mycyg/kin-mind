@@ -99,9 +99,11 @@ def test_runtime_event_strips_bulky_provenance_from_source_text_and_keeps_erasur
         parsed = json.loads(source_text)
         assert "input_source_ids" not in parsed
         assert "shown_sources" not in parsed
-        if isinstance(parsed.get("artifact"), dict):
-            assert "source_ids" not in parsed["artifact"]
-            assert "evaluated_sources" not in parsed["artifact"]
+        assert isinstance(parsed.get("artifact"), dict)
+        assert "source_ids" not in parsed["artifact"]
+        assert "evaluated_sources" not in parsed["artifact"]
+        if rec == art_receipt:
+            assert parsed["artifact"]["artifact_id"] == "art_1"
         root_rec = engine.get(rec["record_id"])
         assert "input_source_ids" not in root_rec["content"]
         assert "shown_sources" not in root_rec["content"]
@@ -293,7 +295,9 @@ def test_adaptive_recall_stops_at_round1_defers_record_item_and_drops_source_ids
     assert len(record_item_calls) <= 40
     # Reranker candidate facts must never include source_ids.
     assert ranker.payloads
-    for cand in ranker.payloads[0]["candidates"]:
+    candidates = ranker.payloads[0]["candidates"]
+    assert {"c1", "c2"} <= {candidate["id"] for candidate in candidates}
+    for cand in candidates:
         assert "source_ids" not in cand["facts"]
 
     # Round 2 STILL runs when round 1 returns follow-up queries.
@@ -443,20 +447,22 @@ def test_revision_keyed_vector_cache_for_graph_and_work_nodes_and_erasure(tmp_pa
 
 
 def test_sources_composite_index_exists_and_used(tmp_path):
-    engine = Engine(tmp_path / "db")
+    engine, mind, *_ = _make_world(tmp_path)
+    statements = []
     with engine.db.connect() as conn:
         idx = conn.execute(
             "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_sources_scope_ns_del_occ'"
         ).fetchone()
         assert idx is not None
-        plan = " | ".join(
-            str(r["detail"])
-            for r in conn.execute(
-                "EXPLAIN QUERY PLAN SELECT id, occurred_at FROM sources "
-                "WHERE scope=? AND namespace=? AND deleted=0 ORDER BY occurred_at DESC LIMIT 1",
-                (SCOPE.key(), "kin-owner-input"),
-            ).fetchall()
-        )
+        conn.set_trace_callback(statements.append)
+    try:
+        mind.read()
+    finally:
+        with engine.db.connect() as conn:
+            conn.set_trace_callback(None)
+    query, = [s for s in statements if "FROM sources" in s and "kin-owner-input" in s and "ORDER BY occurred_at DESC LIMIT" in s]
+    with engine.db.connect() as conn:
+        plan = " | ".join(r["detail"] for r in conn.execute("EXPLAIN QUERY PLAN " + query))
         assert "idx_sources_scope_ns_del_occ" in plan
 
 

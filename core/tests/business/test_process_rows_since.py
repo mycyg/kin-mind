@@ -246,7 +246,7 @@ def test_what_a_value_names_is_read_string_by_string_by_the_commit_and_by_the_wr
         with mind.engine.db.connect() as conn:
             assert erasure.shown_ids(conn, value) == ([sid] if named else []), text
             looked.clear()
-            erasure.drop_deleted(conn, value, since=erasure.tombstone_mark(conn))
+            assert erasure.drop_deleted(conn, value, since=erasure.tombstone_mark(conn)) == value
             assert looked == [[sid] if named else []], text
     line = {"text": "第一行\n" + sid}
     assert NAMED.findall(dumps(line)) == [], "in its JSON the id stands right after a letter"
@@ -255,3 +255,7 @@ def test_what_a_value_names_is_read_string_by_string_by_the_commit_and_by_the_wr
     mind.engine.delete(sid)
     with mind.engine.db.connect() as conn:
         assert erasure.shown_ids(conn, line, since=mark) == [sid], "deleted since the mark, and named all the same"
+        # A structured citation ties the words to the deleted source.
+        row = {**line, "source_id": sid, "state": "complete"}
+        cleaned = erasure.drop_deleted(conn, row, since=mark)
+        assert cleaned == {"text": ERASED, "source_id": sid, "state": "complete"}

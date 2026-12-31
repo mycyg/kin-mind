@@ -21,7 +21,7 @@ import { Deliveries, PART_WORDS, type Delivery } from './deliveries.js'
 import { look } from './look.js'
 import { EMPTY, isGroup, isOwner, mutateCallnames, nameOf, OWNER, ownersPhraseOf, revise, type CallnameMutation, type People } from './people.js'
 import { Reaching, type Place } from './proactive.js'
-import { asked, corePolicy, DEFAULT_RULES, quiet, quietEnds, reached, reviseRules, type Activity, type Rules } from './rules.js'
+import { asked, budget, corePolicy, DEFAULT_RULES, quiet, quietEnds, reached, reviseRules, type Activity, type Rules } from './rules.js'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -280,7 +280,8 @@ export function serveMedia(request: Request, dataDir: string): Response {
 }
 
 export function contact(host: Host) {
-  let people = host.load<People>('people.json', EMPTY)
+  let people = host.load<People & { configVersion?: number }>('people.json', EMPTY)
+  const peopleVersion = () => people.configVersion ?? 1
   host.introduce(people)
   let rules: Rules = { ...DEFAULT_RULES, ...host.load<Partial<Rules>>('contact.json', {}) }
   const activities = host.load<Record<string, Activity>>('activity.json', {})
@@ -799,7 +800,7 @@ export function contact(host: Host) {
     names: () => everyone().map(nameOf),
     updateCallnames(input) {
       const { people: next, summary } = mutateCallnames(people, input)
-      people = next
+      people = { ...next, configVersion: peopleVersion() + 1 }
       host.save('people.json', people)
       host.introduce(people)
       return summary
@@ -826,9 +827,12 @@ export function contact(host: Host) {
   })
 
   host.route('/api/kin/people', {
-    GET: async () => ({ ...people, strangers: conversations.strangers }),
+    GET: async () => ({ ...people, configVersion: peopleVersion(), strangers: conversations.strangers }),
     POST: async (request) => {
-      const next = revise(await host.body<People>(request))
+      const input = await host.body<People & { expectedConfigVersion?: number }>(request)
+      if (input?.expectedConfigVersion !== undefined && input.expectedConfigVersion !== peopleVersion())
+        return Response.json({ code: 'config-version-conflict', error: 'config-version-conflict', configVersion: peopleVersion() }, { status: 409 })
+      const next = { ...revise(input), configVersion: peopleVersion() + 1 }
       retire(people, next)
       people = next
       conversations.pruneStrangers(people)
@@ -849,12 +853,30 @@ export function contact(host: Host) {
     },
   })
 
+  const publicDelivery = ({
+    parts,
+    sourceIds: _sourceIds,
+    sensitiveSourceIds: _sensitiveSourceIds,
+    pendingCore: _pendingCore,
+    written: _written,
+    references: _references,
+    requiredFiles: _requiredFiles,
+    directDesktop: _directDesktop,
+    ...delivery
+  }: Delivery) => ({
+    ...delivery,
+    partCount: parts.length,
+    name: nameOf(everyone().find((e) => e.id === delivery.recipient)),
+  })
+
   host.route('/api/kin/contact', {
     GET: async () => {
       const liveness = await host.mind.call('liveness-facts')
       return {
-        rules, status: reaching.status, activity: activities, alerts: alerts(liveness.last ?? {}),
-        deliveries: deliveries.list().slice(0, 30).map(({ parts, ...delivery }) => ({ ...delivery, partCount: parts.length, name: nameOf(everyone().find((e) => e.id === delivery.recipient)) })),
+        rules, status: reaching.status, activity: activities,
+        remaining: Object.fromEntries(everyone().map(({ id }) => [id, budget(rules, activities[id]).remaining])),
+        alerts: alerts(liveness.last ?? {}),
+        deliveries: deliveries.list().slice(0, 30).map(publicDelivery),
         people: Object.fromEntries(everyone().map((entry) => [entry.id, { name: nameOf(entry), group: isGroup(entry.id) }])),
       }
     },
@@ -892,17 +914,17 @@ export function contact(host: Host) {
           } else if (delivery.state === 'unknown') {
             void deliveries.tick((item) => reaching.may(item), (key, work) => conversations.queue(key, work)).catch(() => {})
           }
-          return { ok: true, delivery: deliveries.get(id) ?? delivery }
+          return { ok: true, delivery: publicDelivery(deliveries.get(id) ?? delivery) }
         }
         if (body.action === 'cancel') {
           const delivery = await deliveries.cancel(id)
           if (!delivery) return mediaError('找不到这条投递记录', 404)
-          return { ok: true, delivery }
+          return { ok: true, delivery: publicDelivery(delivery) }
         }
         if (body.action === 'confirm-delivered' || body.action === 'confirm-not-delivered') {
           const delivery = await deliveries.resolveReview(id, body.action === 'confirm-delivered')
           if (!delivery) return mediaError('找不到这条投递记录', 404)
-          return { ok: true, delivery }
+          return { ok: true, delivery: publicDelivery(delivery) }
         }
         if (body.action === 'dismiss') {
           const existing = deliveries.get(id)

@@ -1,0 +1,244 @@
+/* Colours, type, sizes and curves. Every other file takes them from here.
+
+   Load order: tokens, material, menu, shell, presence, dialogue, almanac, studio, settings.
+   Every rule lives under the pane that carries data-shell="living-glass". Where the class of the pane is written twice, the rule
+   has to win over the host page, or over the parts inside the pane (form, view, posture, voice). */
+
+/* 1. Colours: thirteen roles. These values only stand in until the place is there; from then on they are written live on the pane,
+      from the season, the hour, the weather, or one's own choice. */
+.kin.kin[data-shell="living-glass"] {
+  --void: #08050b;      /* the deepest shade, only ever mixed in, never a surface */
+  --canvas: #14101b;    /* ground */
+  --plane: #1a1522;     /* the tint of a sheet one reads on */
+  --raised: #231c2d;    /* your own words, selected rows */
+  --lifted: #2e2639;    /* what floats, what is pressed */
+
+  --depth: #7b6d9e;     /* twilight midtone: light and shape only, never small text */
+  --lum: #f09bb0;       /* light: waves, what is chosen, live marks */
+  --spec: #fff0f3;      /* the brightest edge: numerals, crests, the one solid action */
+
+  --ink: #f6ecf0;
+  --ink-2: #c3b6c9;
+  --ink-3: #9c90aa;
+  --accent: #f4a9bc;    /* focus rings, links, the selected word */
+  --on-solid: #14101b;  /* words on the solid action */
+}
+
+/* 2. What a colour is for */
+.kin[data-shell="living-glass"] {
+  --dial-ink: var(--spec); /* words inside the bead and the dials */
+  --dial-ink-2: color-mix(in srgb, var(--spec) 95%, transparent);
+
+  /* one solid action per screen: a key with the light of the place in it, not paper */
+  --solid: linear-gradient(180deg, color-mix(in srgb, var(--lum) 62%, var(--spec)), color-mix(in srgb, var(--lum) 90%, var(--depth)));
+
+  --line: color-mix(in srgb, var(--ink) 11%, transparent);
+  --line-strong: color-mix(in srgb, var(--ink) 22%, transparent);
+  --wash: color-mix(in srgb, var(--ink) 5%, transparent);
+  --wash-2: color-mix(in srgb, var(--ink) 9%, transparent);
+  --select: color-mix(in srgb, var(--lum) 14%, transparent);
+  --rule: color-mix(in srgb, var(--depth) 26%, transparent); /* ruled paper */
+  --caustic: color-mix(in srgb, var(--lum) 40%, transparent);
+  --focus: var(--accent);
+
+  /* a state is always a colour and a word */
+  --ok: #8fe0bc;
+  --warn: #f7c987;
+  --danger: #ff9fa8;
+  --info: #a9c8ff;
+  --ok-wash: color-mix(in srgb, var(--ok) 13%, transparent);
+  --warn-wash: color-mix(in srgb, var(--warn) 13%, transparent);
+  --danger-wash: color-mix(in srgb, var(--danger) 13%, transparent);
+
+  /* sealing wax */
+  --wax-1: #b24a3e;
+  --wax-2: #74211f;
+  --wax-ink: #ffe6dc;
+
+  /* the helpers: the fine line that is theirs, on their glass, on a thread, beside their words */
+  --who-claude: #d97757;
+  --who-codex: var(--ink);
+  --who-agy: #6fb7a8;
+  --who-gemini: #8a9bf5;
+  --who-deepseek: #6bb8dc;
+  --who-other-1: #d8b56c;
+  --who-other-2: #c08fd6;
+  --who-other-3: #9cc56f;
+  /* and the light inside it, once it is on: mostly theirs, and a little of the light of the moment, so that it belongs into every season */
+  --lit-claude: color-mix(in srgb, #f2a07f 70%, var(--lum));
+  --lit-codex: color-mix(in srgb, #e6eef0 70%, var(--lum));
+  --lit-agy: color-mix(in srgb, #8bdcc6 70%, var(--lum));
+  --lit-gemini: color-mix(in srgb, #9db4fb 70%, var(--lum));
+  --lit-deepseek: color-mix(in srgb, #7fd0e8 70%, var(--lum));
+  --lit-other-1: color-mix(in srgb, #e9c98a 70%, var(--lum));
+  --lit-other-2: color-mix(in srgb, #d6a8e6 70%, var(--lum));
+  --lit-other-3: color-mix(in srgb, #b9dc8f 70%, var(--lum));
+}
+
+/* 3. Type. Handwriting for titles and reading, separate faces for controls and numbers. */
+.kin[data-shell="living-glass"] {
+  --font-hand-fallback: "Kin-wenkai", "LXGW WenKai Lite", "LXGW WenKai", "Kaiti SC", "STKaiti", "KaiTi", var(--font-chrome);
+  --font-display: "Kin-zcool-kuaile", "ZCOOL KuaiLe", var(--font-hand-fallback);
+  --font-voice: var(--font-hand-fallback);
+  --font-numeral: "SF Pro Display", "Segoe UI", Roboto, system-ui, sans-serif;
+  --font-poetic: var(--font-voice);
+  --font-chrome: "Avenir Next", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Noto Sans SC", system-ui, sans-serif;
+  --font-micro: var(--font-chrome);
+  --font-code: "SF Mono", ui-monospace, "Cascadia Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+
+  --t-numeral-l: 2.875rem;
+  --t-title-1: 2.3625rem;   /* the name of a page */
+  --t-title-2: 1.6875rem;   /* a feeling, the title of a letter */
+  --t-title-3: 1.375rem;    /* a card, a date */
+  --t-voice-l: 1.25rem;     /* letters, diary, the latest thought */
+  --t-voice-m: 1.0938rem;   /* what she says */
+  --t-body: 0.9063rem;
+  --t-label: 0.8125rem;
+  --t-small: 0.75rem;       /* nothing is smaller, except a word under a sign */
+  --t-micro: 0.75rem;
+
+  --lh-numeral: .92;
+  --lh-title: 1.25;
+  --lh-voice: 1.72;
+  --lh-body: 1.55;
+  --lh-label: 1.4;
+
+  --track-numeral: -.018em;
+  --track-title: 0;
+  --track-voice: .015em;
+  --track-chrome: .006em;
+  --track-micro: .04em;
+
+  --w-light: 300;
+  --w-regular: 400;
+  --w-medium: 500;
+  --w-strong: 600;
+
+  --feat-numeral: "lnum" 1, "tnum" 1, "kern" 1;
+  --feat-voice: "liga" 1, "kern" 1, "lnum" 1;
+  --feat-chrome: "kern" 1, "liga" 1, "calt" 1;
+}
+.kin[data-shell="living-glass"][data-font-pack="muyao"] {
+  --font-display: "Kin-muyao-softbrush", "Muyao-Softbrush", var(--font-hand-fallback);
+  --font-voice: var(--font-hand-fallback);
+  --font-poetic: var(--font-voice);
+}
+.kin[data-shell="living-glass"][data-font-pack="suixin"] {
+  --font-display: "Kin-muyao-suixin", "Muyao-Suixin", var(--font-hand-fallback);
+  --font-voice: "Kin-muyao-suixin", "Muyao-Suixin", var(--font-hand-fallback);
+  --font-poetic: var(--font-voice);
+}
+.kin[data-shell="living-glass"][data-font-pack="sunny"] {
+  --font-display: "Kin-zcool-kuaile", "ZCOOL KuaiLe", var(--font-hand-fallback);
+  --font-voice: var(--font-hand-fallback);
+  --font-poetic: var(--font-voice);
+}
+.kin[data-shell="living-glass"][data-font-pack="wenkai"] {
+  --font-display: var(--font-hand-fallback);
+  --font-voice: var(--font-hand-fallback);
+  --font-poetic: var(--font-voice);
+}
+.kin[data-shell="living-glass"][data-font-pack="clean"] {
+  --font-display: var(--font-chrome);
+  --font-voice: var(--font-chrome);
+  --font-poetic: var(--font-chrome);
+}
+
+/* A little air between 汉字 and Latin, no opening mark that hangs into a line, numbers that keep their width,
+   and no last line of one character. */
+.kin.kin[data-shell="living-glass"] {
+  text-wrap: pretty; text-autospace: normal; text-spacing-trim: trim-start; line-break: strict; overflow-wrap: anywhere;
+  font-variant-numeric: lining-nums tabular-nums;
+}
+.kin[data-shell="living-glass"] :where(h1, h2, h3, h4, h5, h6, strong, b, small, figcaption, label, dt, button, [role="status"], .micro) { text-wrap: balance; }
+.kin[data-shell="living-glass"] :is(pre, code, samp, .code, .diff) { --font-micro: var(--font-code); text-autospace: no-autospace; text-wrap: inherit; }
+/* 汉字 have no italics: what leans in Latin is written by hand here */
+.kin[data-shell="living-glass"] :is(em, i, cite, dfn, address, .whisper, .letter, .reader-text) { font-style: normal; font-family: var(--font-poetic); }
+
+
+/* 4. Space, radius, layers. The measures of dock and field are in shell.css, where they change with the form of the pane. */
+.kin[data-shell="living-glass"] {
+  --s-1: 4px;  --s-2: 8px;  --s-3: 12px; --s-4: 16px; --s-5: 24px;
+  --s-6: 32px; --s-7: 48px; --s-8: 72px;
+
+  /* concentric: each step in equals the gap between the two edges. sheet 32 -(8)-> plane 24 -(8)-> block 16 -(6)-> control 10 -(4)-> mark 6 */
+  --r-sheet: 32px;
+  --r-inst: 26px;
+  --r-plane: 24px;
+  --r-block: 16px;
+  --r-control: 10px;
+  --r-mark: 6px;
+  --r-pill: 999px;
+
+  --hit: 44px;          /* the least a finger can hit */
+  --control-h: 38px;
+
+  --z-view: 1; --z-scrim: 20; --z-sheet: 30; --z-dock: 40; --z-tray: 45;
+  --z-unfold: 60; --z-pop: 70; --z-toast: 80;
+}
+
+/* 5. Depth: a step of light and a bright upper edge. Only what floats over something that moves casts a shadow. */
+.kin[data-shell="living-glass"] {
+  --shadow-float: 0 24px 60px -28px color-mix(in srgb, var(--void) 78%, transparent), 0 2px 10px -4px color-mix(in srgb, var(--void) 44%, transparent);
+  --shadow-inst: 0 30px 60px -42px color-mix(in srgb, var(--void) 84%, transparent);
+  --shadow-well: inset 0 2px 10px color-mix(in srgb, var(--void) 58%, transparent), inset 0 0 0 1px color-mix(in srgb, var(--spec) 9%, transparent);
+  --glow-live: 0 0 14px color-mix(in srgb, var(--lum) 60%, transparent);
+}
+.kin[data-shell="living-glass"][data-surface="solid"] { --shadow-inst: none; }
+
+/* 6. Motion. The linear() curves are samples of the springs in ui/motion.ts: sheet response .38s, damping .86; lens .39s, .74. */
+.kin[data-shell="living-glass"] {
+  --ease-settle: cubic-bezier(.22, 1, .36, 1);
+  --ease-tactile: cubic-bezier(.34, 1.45, .64, 1);
+  --ease-leave: cubic-bezier(.4, 0, .8, .4);
+  --ease-breathe: cubic-bezier(.45, .05, .55, .95);
+  --spring-sheet: cubic-bezier(.24, 1.02, .38, 1);
+  --spring-lens: cubic-bezier(.3, 1.22, .42, 1);
+
+  --d-press: 110ms;
+  --d-quick: 170ms;
+  --d-settle: 280ms;
+  --d-sheet: 450ms;
+  --d-lens: 500ms;
+  --d-scene: 620ms;
+  --d-breath: 5600ms;
+  --stagger: 46ms;
+  --press-scale: .97;
+}
+@supports (transition-timing-function: linear(0, 1)) {
+  .kin[data-shell="living-glass"] {
+    --spring-sheet: linear(0, .181 10%, .476 20%, .714 30%, .866 40%, .948 50%, .986 60%, 1.001 70%, 1.005 80%, 1.004 90%, 1);
+    --spring-lens: linear(0, .215 10%, .562 20%, .823 30%, .965 40%, 1.021 50%, 1.03 60%, 1.022 70%, 1.012 80%, 1.004 90%, 1);
+  }
+}
+
+/* 7. What a person has set in the system wins over everything above */
+@media (prefers-reduced-motion: reduce) {
+  .kin[data-shell="living-glass"] {
+    --d-press: 0ms;
+    --d-settle: 160ms;
+    --d-sheet: 160ms;
+    --d-lens: 0ms;
+    --d-scene: 180ms;
+    --stagger: 0ms;
+    --press-scale: 1;
+    --ease-tactile: linear;
+    --ease-settle: linear;
+    --spring-sheet: linear;
+    --spring-lens: linear;
+  }
+}
+@media (prefers-reduced-transparency: reduce) {
+  .kin[data-shell="living-glass"] { --caustic: transparent; }
+}
+@media (prefers-contrast: more) {
+  /* important: the roles are written live on the pane, and this has to outlast that */
+  .kin.kin[data-shell="living-glass"] {
+    --ink-2: var(--ink) !important;
+    --ink-3: var(--ink) !important;
+  }
+  .kin[data-shell="living-glass"] {
+    --line: color-mix(in srgb, var(--ink) 46%, transparent);
+    --line-strong: var(--ink);
+  }
+}

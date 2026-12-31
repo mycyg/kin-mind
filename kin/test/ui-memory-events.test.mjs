@@ -1,6 +1,6 @@
 import { describe, it, before, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { loadUi, installEnv, ok, findOne, findAll, findButton, field, textOf } from './ui-wechat-archive.test.mjs'
+import { loadUi, installEnv, ok, findOne, findAll, findButton, field, textOf } from './helpers/ui-wechat-loader.mjs'
 
 const root = 'api/kin/memories'
 const list = root + '/events?query=&limit=30'

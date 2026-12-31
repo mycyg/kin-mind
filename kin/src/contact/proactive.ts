@@ -7,6 +7,7 @@
  */
 import { existsSync, realpathSync, statSync } from 'node:fs'
 import { basename, extname, join, sep } from 'node:path'
+import { ambientExternalSnapshot } from '../ambient.js'
 import type { Part } from '../channels/transport.js'
 import type { Answer } from '../heartbeat.js'
 import type { Host } from '../index.js'
@@ -516,7 +517,7 @@ export class Reaching {
         if (due.action !== true) continue
         const bridges = this.host.ctx?.get?.('kinMcpBridges')
         const external = await Promise.resolve()
-          .then(() => bridges?.backgroundSnapshot?.() ?? null)
+          .then(() => this.host.ctx ? ambientExternalSnapshot(this.host.ctx, true) : (bridges?.backgroundSnapshot?.() ?? null))
           .catch(() => null)
         const externalToolsEnabled = Boolean(bridges?.hasBackgroundBridges?.())
         const rawArchive = this.host.ctx?.get?.('kinWechatArchive')

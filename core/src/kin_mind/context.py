@@ -351,6 +351,8 @@ class Contexts:
         if node:
             try:
                 current = self.memory._get(conn, node["id"])
+                if current.get("state") in {"deleted", "archived"}:
+                    return False
                 if subjective and not self._references_available(conn, current.get('evidence', []),
                         source_ids=current.get('source_ids', []), record_ids=current.get('record_ids', [])):
                     return False
@@ -1136,6 +1138,11 @@ class Contexts:
         """Small current-state view; provenance is expanded through record tools.
         No full exploration result or appraisal queue is repeated on chat reads."""
         view = self.mind.read(query=query)
+        if self.companion_view:
+            from . import drives
+            # compact() turns lingering into plain text, losing its dimension.
+            if not drives.owner_private():
+                view = drives.without_intimacy(view)
         result = {k: view[k] for k in ("scope", "revision", "agent_version", "as_of", "profile_version", "persona_contract") if k in view}
         result["dimensions"] = {k: {"value": round(d["value"], 2), "basis": d.get("basis"), "needs_review": bool(d.get("needs_review")),
                                     **({"undertone": d["undertone"]["value"]} if isinstance(d.get("undertone"), dict) else {})}
@@ -1492,6 +1499,14 @@ class Contexts:
             else:
                 unique.setdefault(item["id"], item)
         items = list(unique.values())
+        if not history:
+            from .memory_sleep import archived_ids as sleep_archived_ids
+            with self.engine.db.connect() as conn:
+                sleep_excluded = sleep_archived_ids(conn, self.mind.scope.key())
+            if sleep_excluded:
+                items = [i for i in items if i["id"] in state_ids or i["id"] not in sleep_excluded]
+                if gate:
+                    pool = {k: v for k, v in pool.items() if k in state_ids or k not in sleep_excluded}
         excluded_sources = {s for s in (exclude_source_ids or ()) if isinstance(s, str) and s} | wechat_obs_ids
         if excluded_sources:
             def _from_excluded_only(item):
@@ -1765,6 +1780,15 @@ class Contexts:
                         if (node.get("state") != "active"
                                 or (policy.enabled and not self.memory.graph.visible(conn, [node], policy))
                                 or not self.memory.graph.fresh(conn, node)):
+                            return False
+                    except Missing:
+                        return False
+                elif identifier.startswith(("work_", "share_", "artifact_", "topic_")):
+                    try:
+                        node = self.memory._get(conn, identifier)
+                        if (node.get("state") in {"deleted", "archived"}
+                                or (entry.get("revision") is not None and node.get("revision") != entry["revision"])
+                                or not self.memory._fresh(conn, node)):
                             return False
                     except Missing:
                         return False

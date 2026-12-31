@@ -5,6 +5,7 @@
  * Nothing outside the closed waypoint vocabulary is ever stored. Session and
  * work ids live in a separate `local` object that no public export reads.
  */
+import type { TokenUsage } from '@deepseek-ai/dsh-llm';
 import { randomBytes } from 'node:crypto';
 import {
   appendFileSync,
@@ -63,6 +64,7 @@ export interface RearviewEntry {
   receipt: ReceiptMark;
   /** Local-only; `{}` when there is nothing to correlate. */
   local: RearviewLocal;
+  tokenUsage?: TokenUsage;
 }
 
 export interface RearviewStats {
@@ -168,7 +170,7 @@ export class RearviewLedger {
    * Closes a chain and persists it. The recorded receipt is never better than
    * the chain's worst step. Returns `null` if the chain is not open.
    */
-  finish(chainId: string, receipt: Receipt): RearviewEntry | null {
+  finish(chainId: string, receipt: Receipt, usage?: TokenUsage): RearviewEntry | null {
     const chain = this.#open.get(chainId);
     if (!chain) return null;
     chain.worst = degradeReceipt(chain.worst, receipt);
@@ -178,6 +180,7 @@ export class RearviewLedger {
       chain: chain.steps.join('>'),
       receipt: MARKS[chain.worst],
       local: { ...chain.local },
+      ...pickUsage(usage),
     };
     // Persist before forgetting: if the write throws, the chain is still open to retry.
     this.#append(entry);
@@ -331,6 +334,18 @@ function clearRefs(local: RearviewLocal, erased: ReadonlySet<string>): boolean {
   return cleared;
 }
 
+function pickUsage(raw: unknown): { tokenUsage?: TokenUsage } {
+  if (!raw || typeof raw !== 'object') return {};
+  const usage = raw as TokenUsage;
+  const count = (n?: number): n is number => Number.isSafeInteger(n) && n! >= 0;
+  if (!count(usage.inputTokens) || !count(usage.outputTokens)) return {};
+  const tokenUsage: TokenUsage = { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens };
+  for (const key of ['totalTokens', 'reasoningTokens', 'cacheReadTokens', 'cacheWriteTokens'] as const) {
+    if (count(usage[key])) tokenUsage[key] = usage[key];
+  }
+  return { tokenUsage };
+}
+
 function toLine(entry: RearviewEntry): string {
   return `${JSON.stringify(entry)}\n`;
 }
@@ -348,7 +363,7 @@ function parseEntry(line: string): RearviewEntry | null {
   if (typeof id !== 'string' || !ID.test(id)) return null;
   if (typeof chain !== 'string' || !waypointNames(chain).every(isWaypoint)) return null;
   if (receipt !== '✓' && receipt !== '?' && receipt !== '!') return null;
-  return { at, id, chain, receipt, local: pickLocal(local) };
+  return { at, id, chain, receipt, local: pickLocal(local), ...pickUsage(raw?.tokenUsage) };
 }
 
 function readLines(file: string): string[] {

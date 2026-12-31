@@ -232,9 +232,10 @@ describe('P0-13 & P0-14 Conversations group backlog images, flush lock, and guar
 
     const fake = makeFakeSession('sess-group')
     const savedCalls = []
+    const savedLengths = []
     const attachments = {
       saveImages: async (list) => {
-        assert.equal(list.length, 1, 'picturesOf should save images individually for per-image fault isolation')
+        savedLengths.push(list.length)
         const buf = list[0].data
         if (buf.toString().includes('not-a-valid-image')) throw new Error('corrupt image rejected')
         const id = `att-${savedCalls.length}`
@@ -279,6 +280,8 @@ describe('P0-13 & P0-14 Conversations group backlog images, flush lock, and guar
       }, Date.now())
 
       await conv.flush(key)
+      // Six valid files and one corrupt file reach the store. The missing file fails on read.
+      assert.deepEqual(savedLengths, [1, 1, 1, 1, 1, 1, 1], 'picturesOf should save images individually for per-image fault isolation')
       assert.equal(fake.steered.length, 1)
       const content = fake.steered[0].content
       const textBlock = content.find((b) => b.type === 'text')
@@ -711,7 +714,7 @@ describe('P0-16 WeChat store.fresh(id) ordering', () => {
 })
 
 describe('P0-18 /api/kin/speak local MLX parity & DeepSeek fallback', () => {
-  it('respects provider=local, falls back to local when DeepSeek errors, and returns 400/503 JSON cleanly when unusable', async () => {
+  it('respects provider=local, falls back to local when DeepSeek errors, and returns 400/503 JSON cleanly when unusable', async (t) => {
     const dir = mkdtempSync(join(tempRoot, 'speak-parity-'))
     const coreSource = join(dir, 'core', 'src')
     const scriptsDir = join(dir, 'core', 'scripts')
@@ -758,7 +761,6 @@ for await (const line of createInterface({ input: process.stdin })) {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
     })
 
-    const cleanupsAll = []
     try {
       // Case 1: Neither DeepSeek key nor local voice -> 503 JSON { error } (and empty text -> 400)
       delete process.env.DEEPSEEK_API_KEY
@@ -766,7 +768,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         const env = makeHost({ dataDir: join(dir, 'd1'), files: { 'channels.json': {} } })
         env.host.config.coreSource = coreSource
         channelsIndexMod.channels(env.host)
-        cleanupsAll.push(...env.cleanups)
+        for (const setup of env.cleanups) t.after(setup())
         const speak = env.routes.get('/api/kin/speak').POST
         const emptyRes = await speak(makeSpeakReq({ text: '   ' }))
         assert.equal(emptyRes.status, 400)
@@ -792,7 +794,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         })
         env.host.config.coreSource = coreSource
         channelsIndexMod.channels(env.host)
-        cleanupsAll.push(...env.cleanups)
+        for (const setup of env.cleanups) t.after(setup())
         const speak = env.routes.get('/api/kin/speak').POST
         const res = await speak(makeSpeakReq({ text: '本地语音测试', voiceId: 'stella' }))
         assert.equal(res.status, 200)
@@ -818,7 +820,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         })
         env.host.config.coreSource = coreSource
         channelsIndexMod.channels(env.host)
-        cleanupsAll.push(...env.cleanups)
+        for (const setup of env.cleanups) t.after(setup())
         const speak = env.routes.get('/api/kin/speak').POST
 
         dsStatus = 200
@@ -851,7 +853,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         })
         env.host.config.coreSource = coreSource
         channelsIndexMod.channels(env.host)
-        cleanupsAll.push(...env.cleanups)
+        for (const setup of env.cleanups) t.after(setup())
         const speak = env.routes.get('/api/kin/speak').POST
         const res = await speak(makeSpeakReq({ text: '无密钥用本地' }))
         assert.equal(res.status, 200)
@@ -859,9 +861,6 @@ for await (const line of createInterface({ input: process.stdin })) {
         assert.deepEqual(Buffer.from(await res.arrayBuffer()), FAKE_OGG)
       }
     } finally {
-      for (const fn of cleanupsAll) {
-        try { fn()() } catch {}
-      }
       dsServer.close()
       if (prevBaseUrl === undefined) delete process.env.KIN_DEEPSEEK_AUDIO_BASE_URL
       else process.env.KIN_DEEPSEEK_AUDIO_BASE_URL = prevBaseUrl

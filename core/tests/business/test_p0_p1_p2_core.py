@@ -206,10 +206,8 @@ def test_p0_1_report_private_moment_exposed_and_enforced_through_chat_tools(tmp_
 # ---------------------------------------------------------------------------
 
 
-def _fake_runner(executable, brief, workdir, **kwargs):
-    canceled = kwargs.get("canceled")
-    if canceled:
-        assert not canceled(), "valid non-owner exploration must not be canceled by _stop_when"
+def _fake_runner(checks, executable, brief, workdir, **kwargs):
+    checks.append(kwargs["canceled"]())
     return {
         "state": "complete",
         "executor": "dsh-helper",
@@ -240,12 +238,14 @@ def test_p0_2_non_owner_standalone_explore_executes_and_preserves_recipient(tmp_
     assert prep["desire"]["id"] == desire_id
     assert prep["desire"]["recipient_person_id"] == OTHER
 
+    checks = []
     run = Explorations(mind).run(
         "dsh-helper",
         tmp_path / "explorations",
         "synthetic-v1",
-        runner=_fake_runner,
+        runner=lambda *a, **kw: _fake_runner(checks, *a, **kw),
     )
+    assert checks == [False], "valid non-owner exploration must not be canceled by _stop_when"
     assert run["state"] == "complete", run
     with mind.engine.db.connect() as conn:
         saved = mind._load(conn)["desires"][desire_id]
@@ -317,12 +317,14 @@ def test_p0_2_non_owner_plan_linked_explore_executes_and_settles_plan(tmp_path):
     assert candidate["desire"]["recipient_person_id"] == OTHER
     assert candidate["desire"]["plan_id"] == plan_id
 
+    checks = []
     run = Explorations(mind).run(
         "dsh-helper",
         tmp_path / "explorations",
         "synthetic-v1",
-        runner=_fake_runner,
+        runner=lambda *a, **kw: _fake_runner(checks, *a, **kw),
     )
+    assert checks == [False], "valid non-owner exploration must not be canceled by _stop_when"
     assert run["state"] == "complete", run
     with recipient.target_scope(mind, OTHER):
         settled_plan = plans.read(plan_id)["plans"][0]
@@ -517,6 +519,12 @@ def test_p2_calendar_change_schema_and_validation():
     now_iso = "2026-09-20T18:30:00+00:00"  # 2026-09-21 02:30 Asia/Singapore
     allowed = {OWNER, OTHER, GROUP}
 
+    for purpose in ("period", "other"):
+        cycle = CalendarChange(kind="cycle", action="add", text="Tracker", purpose=purpose)
+        assert validate_calendar_change(cycle, now_iso=now_iso)["purpose"] == purpose
+    undo = {"kind": "cycle", "action": "unlog", "id": "cy-1", "day": "2026-09-20"}
+    assert validate_calendar_change(undo, now_iso=now_iso) == undo
+
     # daily_plan add defaults day to Asia/Singapore today and recipient to "own"
     dp = validate_calendar_change(
         CalendarChange(kind="daily_plan", action="add", text="Sketch a small watercolor", time="15:00", remind_before_minutes=15),
@@ -582,6 +590,8 @@ def test_p2_calendar_change_schema_and_validation():
 
     # Rejections
     bad_cases = [
+        CalendarChange(kind="reminder", action="unlog", id="rem-1", day="2026-09-20"),
+        CalendarChange(kind="cycle", action="unlog", id="cy-1"),
         CalendarChange(kind="reminder", action="complete", id="rem-1"),
         CalendarChange(kind="daily_plan", action="remove", id=None),
         CalendarChange(kind="daily_plan", action="add", text="   "),

@@ -91,11 +91,17 @@ RECIPIENT_ACTIONS = frozenset({"ingest", "observe", "memory-context", "read", "r
 
 
 def _sleep_items(conn, config):
+    from . import memory_sleep
     from .erasure import ERASED
     from .memory import search_text
 
     scope = Scope.model_validate(config.get("scope", {})).key()
     tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    archived = memory_sleep.archived_ids(conn, scope) if "mind_sleep_archive" in tables else set()
+    # Engine.revise(archive) cancels pending deliveries, which restore cannot re-arm.
+    scheduled = {row[0] for row in conn.execute(
+        "SELECT record_id FROM schedules WHERE state IN ('scheduled','queued','paused')"
+    )} if "schedules" in tables else set()
     items = {}
     for table in ("mind_memory_nodes", "records"):
         if table not in tables:
@@ -104,8 +110,10 @@ def _sleep_items(conn, config):
         for identifier, raw in conn.execute(
             f"SELECT id,data FROM {table} WHERE scope=? AND json_valid(data){active}", (scope,)
         ):
+            if identifier in archived or identifier in scheduled:
+                continue
             data = json.loads(raw)
-            if not isinstance(data, dict) or data.get("state") == "deleted":
+            if not isinstance(data, dict) or data.get("state") in {"deleted", "archived"}:
                 continue
             content = data.get("content") or search_text(data).strip()
             if not isinstance(content, str) or not content.strip() or content == ERASED:
@@ -120,6 +128,8 @@ def _sleep_items(conn, config):
                 "expires_at": data.get("valid_until") or data.get("expires_at"),
                 "importance": data.get("importance"), "access_count": data.get("access_count"),
                 "revision": data.get("revision"), "embedding": data.get("embedding"),
+                "source_table": table, "scope": scope,
+                "original_status": data.get("status", "active") if table == "records" else (data.get("state") or "active"),
             }
     if items and {"mind_recall_vectors", "settings"} <= tables:
         _sleep_vectors(conn, scope, items)
@@ -151,6 +161,7 @@ def _sleep_vectors(conn, scope, items):
 
 _MEMORY_ACTIONS = frozenset({
     "memory-sleep-preview", "memory-sleep-run", "memory-sleep-restore",
+    "memory-sleep-last", "memory-sleep-archive",
     "embed-status", "temporal-facts-query", "temporal-facts-upsert",
 })
 
@@ -161,14 +172,25 @@ def run_action(config, action, request):
     if action not in _MEMORY_ACTIONS:
         raise ValueError("Unknown memory action")
     root = Path(config["root"])
-    if action == "memory-sleep-preview":
+    scope = Scope.model_validate(config.get("scope", {})).key()
+    if action in {"memory-sleep-preview", "memory-sleep-last", "memory-sleep-archive"}:
         import sqlite3
         from contextlib import closing
 
         from eventmem.core.repair import ReadOnlyStore
 
-        # Even opening Engine initializes a store. Keep preview's schema off disk.
+        # Even opening Engine initializes a store. Keep read-only sleep queries off disk.
         db = ReadOnlyStore(root / "memory.sqlite3", immutable_if_idle=True)
+        if action == "memory-sleep-last":
+            if not db.path.exists():
+                return {"run": None}
+            with db.connect() as conn:
+                return {"run": memory_sleep.last_sleep_run(conn, scope=scope)}
+        if action == "memory-sleep-archive":
+            if not db.path.exists():
+                return {"items": [], "total": 0}
+            with db.connect() as conn:
+                return memory_sleep.list_sleep_archive(conn, scope=scope, **request)
         items = []
         if db.path.exists():
             with db.connect() as conn:
@@ -177,7 +199,8 @@ def run_action(config, action, request):
             memory_sleep.ensure_sleep_schema(conn)
             return memory_sleep.preview_sleep_cycle(conn, items, **request)
 
-    db = Engine(root).db
+    engine = Engine(root)
+    db = engine.db
     if action == "embed-status":
         from .operational_status import embedding_service
 
@@ -196,9 +219,22 @@ def run_action(config, action, request):
         if action in {"memory-sleep-run", "memory-sleep-restore"}:
             memory_sleep.ensure_sleep_schema(conn)
             if action == "memory-sleep-restore":
-                return {"restored": memory_sleep.restore_archived(conn, request["archive_id"])}
+                archive_id = request.get("archive_id")
+                if not isinstance(archive_id, str) or not archive_id.strip():
+                    raise ValueError("archive_id must be a non-empty string")
+                restore_opts = {k: v for k, v in request.items() if k == "now_iso"}
+                return {
+                    "restored": memory_sleep.restore_sleep_archive(
+                        conn,
+                        archive_id.strip(),
+                        scope=scope,
+                        engine=engine,
+                        require_source=True,
+                        **restore_opts,
+                    )
+                }
             items = _sleep_items(conn, config)
-            return memory_sleep.run_sleep_cycle(conn, items, **request)
+            return memory_sleep.run_sleep_cycle(conn, items, scope=scope, engine=engine, **request)
         chronology.ensure_temporal_schema(conn)
         if action == "temporal-facts-query":
             return chronology.query_temporal_facts(conn, **request)
@@ -225,6 +261,24 @@ def _dispatch(config, action, request):
     if registry and Path(registry).exists():
         binding = json.loads(Path(registry).read_text())["binding"]
         config = {**config, "session_id": binding["threadId"]}
+    if action in {"day-timeline", "provenance-resolve"}:
+        from eventmem.core.repair import ReadOnlyStore
+        db = ReadOnlyStore(Path(config["root"]) / "memory.sqlite3")
+        scope = Scope.model_validate(config["scope"]).key()
+        if action == "provenance-resolve":
+            from .provenance import resolve
+            with db.connect() as conn:
+                return resolve(conn, scope, request["ids"])
+        from . import drives
+        from .companion_view import ACTIVE_VIEW
+        from .day_timeline import build_day_timeline
+        recipient_id = request.get("recipient_person_id")
+        private = (recipient_id == drives.OWNER and request.get("owner_private") is True
+                   and request.get("conversation_kind") in ("private", "p2p")
+                   and (not ACTIVE_VIEW.get() or drives.owner_private()))
+        return build_day_timeline(db, scope, request["date"], request.get("timezone"),
+                                  request.get("bucket_minutes", 60),
+                                  include_private=private and request.get("include_private", False))
     if action == "cleanup-status":
         from eventmem.core.repair import ReadOnlyStore
         from .erasure import cleanup_status
@@ -310,6 +364,9 @@ def _dispatch(config, action, request):
         with companion_scope(view):
             return _dispatch(config, action, request)
     mind = Mind(engine, Scope.model_validate(config["scope"]))
+    if action == "owner-state":
+        from .owner_state import handle_owner_state
+        return handle_owner_state(mind, request)
     mind.unified_targets = request.get("unified_targets") or {}
     mind.workspace_activity = request.get("workspace_activity") if isinstance(request.get("workspace_activity"), dict) else None
     mind.external_context = request.get("external_context") if isinstance(request.get("external_context"), dict) else None
@@ -812,7 +869,7 @@ def _dispatch(config, action, request):
         # override the configured rule for this run only.
         from .desire_archive import archive
         return archive(mind, apply=bool(request.get("apply")), days=request.get("days"),
-                       keep=request.get("keep"), limit=request.get("limit"))
+                       keep=request.get("keep"), limit=request.get("limit"), desire_ids=request.get("desire_ids"))
     if action == "concern-archive":
         from .concern_archive import archive
         return archive(mind, apply=bool(request.get("apply")), days=request.get("days"),
@@ -1093,6 +1150,10 @@ def _dispatch(config, action, request):
         return result
     if action == "ingest":
         # Only an authenticated host calls this. Internal results have another origin.
+        speaker = request.get("speaker_person_id")
+        conversation = {key: request[key] for key in ("speaker_person_id", "recipient_person_id", "conversation_kind")
+                        if request.get(key)}
+        conversation.update(_conversation(request, speaker))
         source = engine.receive(
             SourceInput(
                 namespace="kin-owner-input",
@@ -1107,7 +1168,7 @@ def _dispatch(config, action, request):
                     "host_event": "message",
                     "role": "user",
                     "channel": request["channel"],
-                    **_conversation(request, request.get("speaker_person_id")),
+                    **conversation,
                 },
             )
         )
@@ -1116,9 +1177,8 @@ def _dispatch(config, action, request):
         job = None if request.get("conversation_kind") == "group" else jobs.enqueue([source["id"]], config["agent_version"])
         # Who said it acts in the event graph: without an actor every message would be the owner's (graph.runtime),
         # and one owner entity would join everyone's messages to each other.
-        speaker = request.get("speaker_person_id")
         actor = {"actor": speaker} if speaker and speaker != "person:person_a" else {}
-        memory.ingest({**request, **_conversation(request, speaker), **actor, "kind": "owner-message", "source_id": source["id"], "session": request.get("session") or config["session_id"]})
+        memory.ingest({**request, **conversation, **actor, "kind": "owner-message", "source_id": source["id"], "session": request.get("session") or config["session_id"]})
         from . import person_impressions
         from .companions import is_person, person_a as _owner_person
         _dirty_person = speaker if is_person(speaker) else _owner_person
@@ -1131,7 +1191,9 @@ def _dispatch(config, action, request):
                 )
                 person_impressions.mark_mentioned_dirty(
                     conn, mind.scope.key(), request.get("text") or "",
-                    exclude_person_id=_dirty_person, now=_imp_now,
+                    exclude_person_id=_dirty_person, speaker_person_id=speaker or _owner_person, now=_imp_now,
+                    recipient_person_id=conversation.get("recipient_person_id"),
+                    conversation_kind=conversation.get("conversation_kind"),
                 )
         # A resident action only stores (CR4-MM-05): whatever the request asks, `ingest` prepares no
         # context. A context that may call a model -- a deep recall, an embedding -- is prepared by
@@ -1225,8 +1287,12 @@ def _dispatch(config, action, request):
             item_id = request.get("id") or request.get("item_id") or request.get("itemId")
             if op == "delete":
                 return person_impressions.delete_item(mind, person_id=pid, item_id=item_id, name=request.get("name"))
+            if op == "accept_suggestion":
+                return person_impressions.accept_suggestion(mind, person_id=pid, item_id=item_id, name=request.get("name"))
+            if op == "dismiss_suggestion":
+                return person_impressions.dismiss_suggestion(mind, person_id=pid, item_id=item_id, name=request.get("name"))
             if op != "upsert":
-                raise ValueError("person-impressions-edit action must be upsert or delete")
+                raise ValueError("person-impressions-edit action must be upsert, delete, accept_suggestion, or dismiss_suggestion")
             return person_impressions.edit_item(
                 mind,
                 person_id=pid,
@@ -1245,12 +1311,19 @@ def _dispatch(config, action, request):
             else DeepSeek.from_engine(engine, role="memoryMaintenance")
         )
         with declared("user-work", "person-impressions-refresh"):
+            import sys
+
+            def progress(pid, batches, remaining):
+                print("impressions-progress", pid, batches, remaining, file=sys.stderr, flush=True)
+
+            person_id = request.get("person_id") or request.get("personId")
+            people = request.get("people")
+
             return person_impressions.run(
-                mind,
-                provider,
-                person_id=request.get("person_id") or request.get("personId"),
-                people=request.get("people"),
-                force=bool(request.get("force", True)),
+                mind, provider, person_id=person_id, people=people, dirty_only=bool(request.get("dirty_only")),
+                force=bool(request.get("force", True)), max_batches=request.get("max_batches"),
+                budget_ms=request.get("budget_ms", 240_000),
+                on_progress=progress if request.get("live_progress") else None,
             )
     if action in {"traits", "trait-revoke", "traits-migrate", "traits-consolidate"}:
         from .traits import Traits
@@ -1654,6 +1727,7 @@ UNDO_ACTIONS = (MIGRATION_ACTION, "slim-evidence-refs")
 # request that may take a native review keep their own process, executor and lease.
 RESIDENT_ACTIONS = frozenset({
     *_MEMORY_ACTIONS,
+    "day-timeline", "owner-state", "provenance-resolve", "desire-archive",
     "private-note-save", "private-notes",
     "reply-status", "reply-choices", "ingest", "runtime-event", "observe", "read", "candidate", "contact-gate", "reconsider", "claim",
     "check", "settle", "energy-configure", "energy-activity", "plan-started", "plan-claim", "plan-renew", "plan-interrupt", "plan-deferral", "model-lease",
@@ -1787,7 +1861,8 @@ def main():
         if args.action in APPLY_ACTIONS:
             if args.apply and args.dry_run:
                 raise ValueError("Choose either a dry run or an apply")
-            request["apply"] = args.apply
+            manual = args.action == "desire-archive" and request.get("desire_ids") is not None
+            request["apply"] = args.apply or (manual and not args.dry_run and request.get("apply") is True)
         if args.action == "compact-db":
             if args.vacuum:
                 request["vacuum"] = True

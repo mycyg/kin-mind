@@ -44,7 +44,7 @@ export function apply(ctx, config) {
   setTimeout(() => run(ctx, config, chat).then(report => writeFileSync(config.out, JSON.stringify(report, null, 2)), error => writeFileSync(config.out, JSON.stringify({ error: error.stack }, null, 2))), 300)
 }
 async function run(ctx, config, chat) {
-  const sent = [], listeners = new Set(), transient = []
+  const sent = [], listeners = new Set(), transient = new Map()
   const transport = { id: 'wechat', start() {}, close() {}, status: () => ({ state: 'connected' }), async typing() {}, async send(to, part, id) {
     const notes = await ctx.kin.mind.call('private-notes', { limit: 20 })
     sent.push({ text: part.text, id, noteAlreadyStored: notes.notes.some(n => n.text === note) })
@@ -53,7 +53,10 @@ async function run(ctx, config, chat) {
   const fake = { get: id => id === 'wechat' ? transport : undefined, onInbound: fn => (listeners.add(fn), () => listeners.delete(fn)), stickers: () => [], usedSticker() {} }
   const impl = ctx.reflect._getImpl('kinTransports', true); impl.check = () => false; ctx.reflect.notify(['kinTransports']); impl.value = fake; impl.check = undefined; ctx.reflect.notify(['kinTransports'])
   await new Promise(r => setTimeout(r, 100))
-  ctx.on('agent/assistant-stream', ({ frame }) => { if (frame.type === 'chunk' && frame.chunk.type === 'text-delta') transient.push(frame.chunk.text) })
+  ctx.on('agent/assistant-stream', ({ frame }) => {
+    if (frame.type !== 'chunk' || frame.chunk.type !== 'text-delta') return
+    transient.set(frame.attemptId, (transient.get(frame.attemptId) ?? '') + frame.chunk.text)
+  })
   const call = ctx.kin.mind.call.bind(ctx.kin.mind); let coreInvalidCalls = 0
   ctx.kin.mind.call = (action, args, ...rest) => {
     if (action === 'private-note-save' && args.text === 'synthetic-store-failure') return Promise.reject(Error('synthetic storage unavailable'))
@@ -81,7 +84,7 @@ async function run(ctx, config, chat) {
   const deliveryRows = Object.values(JSON.parse(readFileSync(join(config.dataDir, 'deliveries.json'), 'utf8')))
   report.deliveryAccepted = deliveryRows.filter(d => d.state === 'accepted' && !d.id.startsWith('notice:')).length
   report.coreInvalidCalls = coreInvalidCalls
-  report.transient = transient
+  report.transient = [...transient.values()]
   report.assistantText = agent.session.snapshotEvents().filter(e => e.type === 'assistant/message').flatMap(e => e.data.message.content.filter(b => b.type === 'text').map(b => b.text))
   report.noteContexts = chat.requests.map(r => r.messages.filter(m => m.source?.noteIds).map(m => ({ ids: m.source.noteIds, text: m.content.map(b => b.text ?? '').join('') })))
   report.requestContract = chat.requests.every(r => r.messages.some(m => m.role === 'system' && JSON.stringify(m.content).includes('private_note')))

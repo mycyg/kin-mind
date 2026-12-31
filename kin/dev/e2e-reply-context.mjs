@@ -1,4 +1,5 @@
 // Durable note context, restart and deletion using native synthetic Sessions.
+import { finishSuite } from './env.mjs'
 import assert from 'node:assert/strict'
 import { build } from 'esbuild'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -9,8 +10,9 @@ import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 const dir = mkdtempSync(resolve('.note-context-'))
 await build({ stdin: { contents: "export * from './reply-context.ts'; export * from './models.ts'", resolveDir: resolve('src') }, outfile: join(dir, 'bundle.mjs'), bundle: true, packages: 'external', platform: 'node', format: 'esm' })
 const { replyNoteContext, toolNoteId, KinModel } = await import(join(dir, 'bundle.mjs'))
+let passed = 0
 let failures = 0
-const check = async (name, fn) => { try { await fn(); console.log('✓ ' + name) } catch (error) { failures++; console.error('✗ ' + name + '\n' + error.stack) } }
+const check = async (name, fn) => { try { await fn(); passed++; console.log('✓ ' + name) } catch (error) { failures++; console.error('✗ ' + name + '\n' + error.stack) } }
 const session = createTestSession(SessionId('synthetic-notes'))
 const appendStep = (turn, step = 1) => { session.append('turn/start', { turn }); session.append('step/start', { turn, step }) }
 const note = (id, text = '我刚才有点不舍，现在轻松些了。') => ({ id, at: '2026-01-01T00:00:00.000Z', text, evidence_ids: ['src_synthetic'] })
@@ -64,3 +66,4 @@ try {
   })
 } finally { rmSync(dir, { recursive: true, force: true }) }
 if (failures) process.exitCode = 1
+await finishSuite(import.meta.filename, passed, failures)

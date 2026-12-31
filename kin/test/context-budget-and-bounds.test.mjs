@@ -926,7 +926,12 @@ describe('4. Preset-scoped filter hides host-global non-chat tools & CUA prompt 
         output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
         execute: async () => 'ok',
       })
+      const experimental = ['terminal_open', 'terminal_send', 'terminal_read', 'terminal_signal', 'terminal_close',
+        'terminal_list', 'user_terminal_list', 'user_terminal_read', 'enter_worktree', 'exit_worktree']
+      assert.equal(presetMod.KIN_REPLY_ENVELOPE_ORDER, 9900)
+      for (const name of experimental) assert.ok(presetMod.HIDDEN_HOST_TOOLS.has(name))
       for (const toolName of [
+        ...experimental,
         'chatgpt_connectors_search',
         'chatgpt_connectors_describe',
         'chatgpt_connectors_call',
@@ -994,6 +999,7 @@ describe('4. Preset-scoped filter hides host-global non-chat tools & CUA prompt 
       const standardToolNames = new Set(rootCtx.tools.getAll(standardAgentKey).map((t) => t.name))
       for (const kept of [
         'cua_run_code',
+        ...experimental,
         'chatgpt_connectors_search',
         'codex_subscription_preferences',
         'load_workspace_dependencies',

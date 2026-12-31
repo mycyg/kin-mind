@@ -134,8 +134,9 @@ def test_every_technical_cancel_leaves_the_semantic_wish_unchanged(setup):
     mind, source, _clock = setup
     for reason in ("draft-failed", "draft-not-started", "contact-review-failed", "draft-source-changed",
                    "contact-source-changed", "repeats-unconfirmed-send", "draft-sources-deleted", "draft-empty"):
-        wish(mind, source, "wish-" + reason, content="A wish for " + reason)
+        did = wish(mind, source, "wish-" + reason, content="A wish for " + reason)["desire_id"]
         attempt = mind.claim_contact(owner_epoch="owner-1")
+        assert did in attempt["desire_ids"]
         before = {identifier: raw_wish(mind, identifier) for identifier in attempt["desire_ids"]}
         mind.settle_contact(attempt_id=attempt["id"], state="canceled", reason=reason)
         for identifier, value in before.items():

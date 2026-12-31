@@ -24,9 +24,12 @@ import { applySwarmPermission, cordisService, preExecuteWorkCommand, withToolsSe
 import { canonicalPath, filterSystemPromptSections, guardedPath, validateReadImagePath, interactiveSearch, type ExecutionBoundary } from './workspace.js'
 import type { Permit } from './permission.js'
 import { expandRootPath, isSafeReadablePath } from './workspace-watch.js'
+import { attachStructuredOutput, resolveArtifactBounds } from './structured-output.js'
+import { EXPERIMENTAL_BLOCKED_TOOLS, isExperimentalBlockedTool, filterToolRoot, filterVisibleTools } from './tool-visibility.js'
+import { retainHeadTailText } from './output-retention.js'
 
-/** The DSH preset of the owner's own coding sessions — shell, files, web — which every worker of hers runs. */
-export const WORKER_PRESET = 'standard'
+export const BACKGROUND_PRESET = 'kin-crew'
+export const WORKER_PRESET = BACKGROUND_PRESET
 
 const READ_ONLY_WORKSPACE_TOOLS = new Set(['read', 'read_image', 'glob', 'grep', 'web_search', 'web_fetch', 'structured_output'])
 const READ_WRITE_WORKSPACE_TOOLS = new Set([...READ_ONLY_WORKSPACE_TOOLS, 'write', 'edit'])
@@ -73,20 +76,19 @@ export function checkSafeBashCommand(
   const dataRoot = norm(opts.dataDir)
   const writableResolved = opts.writableDirs.map(norm)
   const readOnlyResolved = opts.readOnlyRoots.map(norm)
-  const exemptReadOnlyResolved = (opts.exemptReadOnlyRoots ?? []).map(norm)
   const noOverwriteResolved = (opts.noOverwriteRoots ?? []).map(norm)
   const home = norm(homedir())
   const paths = extractBashPaths(command)
   const isInside = (target: string, base: string) => target === base || target.startsWith(base + sep)
+  const dataExemptions = [...writableResolved, ...(opts.exemptReadOnlyRoots ?? []).map(norm)]
+    .filter(root => root !== dataRoot && isInside(root, dataRoot))
 
   for (const raw of paths) {
     const abs = norm(raw)
     if (abs.toLowerCase().split(sep).includes('.kin-sensitive')) {
       return { ok: false, reason: 'protected-runtime-directory-blocked' }
     }
-    if (isInside(abs, dataRoot)
-      && !writableResolved.some((w) => isInside(abs, w))
-      && !exemptReadOnlyResolved.some((r) => isInside(abs, r))) {
+    if (isInside(abs, dataRoot) && !dataExemptions.some(root => isInside(abs, root))) {
       return { ok: false, reason: 'protected-runtime-directory-blocked' }
     }
   }
@@ -343,7 +345,7 @@ export function createExternalStatusAccess(host: Host, ownerId: string): Externa
             bridges: list,
           }, null, 2)
         : '当前没有开启后台只读感知的外部桥接。'
-      record({ op: 'list', text: text.slice(0, 4000) })
+      record({ op: 'list', text: retainHeadTailText(text, { headBytes: 3000, tailBytes: 1000 }).text })
       return text
     },
     async snapshot(signal?: AbortSignal) {
@@ -363,7 +365,7 @@ export function createExternalStatusAccess(host: Host, ownerId: string): Externa
         sections.push(`【近期状态变化】\n${snap.changes.map(line => `- ${line}`).join('\n')}`)
       }
       const text = sections.join('\n\n')
-      record({ op: 'snapshot', text: text.slice(0, 8000) })
+      record({ op: 'snapshot', text: retainHeadTailText(text, { headBytes: 6000, tailBytes: 2000 }).text })
       return text
     },
     async call(bridgeId: string, toolName: string, args?: unknown, signal?: AbortSignal) {
@@ -377,7 +379,7 @@ export function createExternalStatusAccess(host: Host, ownerId: string): Externa
         bridge: bridgeId.trim(),
         tool: toolName.trim(),
         ...(res.endpoint ? { endpoint: res.endpoint } : {}),
-        text: res.text.slice(0, 8000),
+        text: retainHeadTailText(res.text, { headBytes: 6000, tailBytes: 2000 }).text,
       })
       return res.text
     },
@@ -468,15 +470,6 @@ export async function runWithExternalStatus(host: Host, run: Helpers, task: Help
   }
 }
 
-// DSH rc.2 rejects array bounds at activation. Enforce them in pre-execute before
-// structured_output captures the result, and pass only the native schema subset to DSH.
-function nativeOutputSchema(schema: ObjectJsonSchema) {
-  const artifacts = schema.properties?.artifacts
-  if (!artifacts || !('minItems' in artifacts || 'maxItems' in artifacts)) return schema
-  const { minItems, maxItems, ...items } = artifacts as typeof artifacts & { minItems?: number; maxItems?: number }
-  return { ...schema, properties: { ...schema.properties, artifacts: items } }
-}
-
 export function helpers(host: Host, permit: Permit): Helpers {
   const { ctx } = host
   const reads = new Map<string, Read[]>()
@@ -527,7 +520,18 @@ export function helpers(host: Host, permit: Permit): Helpers {
     externalStatusTools.get(id)?.()
     externalStatusTools.delete(id)
   }
+  const structuredOutputs = new Map<string, ReturnType<typeof attachStructuredOutput>>()
+  const toolRoots = new Map<string, () => void>()
+  function unbindOutput(id: string) {
+    structuredOutputs.get(id)?.dispose()
+    structuredOutputs.delete(id)
+    toolRoots.get(id)?.()
+    toolRoots.delete(id)
+  }
   ctx.on('agent/disposed', ({ agent }) => {
+    // RC2 disposes the child before activation.result settles. The owner's finally
+    // releases its handle after reading the confirmed submission.
+    if (!tasks.has(agent.session.id)) unbindOutput(agent.session.id)
     unbindWechat(agent.session.id)
     unbindExternalStatus(agent.session.id)
     ownParents.delete(agent.session.id)
@@ -539,6 +543,16 @@ export function helpers(host: Host, permit: Permit): Helpers {
     const task = tasks.get(id)
     const agentPresets = cordisService(ctx, 'agentPresets')
     const agentTools = cordisService(agent.ctx, 'tools')
+    if (task?.outputSchema) {
+      task.signal.throwIfAborted()
+      structuredOutputs.set(id, attachStructuredOutput(agent, { schema: task.outputSchema, artifactBounds: task.artifactBounds,
+        cwd: task.cwd, checkFiles: true, signal: task.signal }))
+    }
+    if (agentTools && (task || (header.parentSession && ownParents.has(header.parentSession)))) {
+      const disposeRoot = filterToolRoot(agentTools, name => !isExperimentalBlockedTool(name), error => host.log('helper tool root: ' + String(error)))
+      if (disposeRoot) toolRoots.set(id, disposeRoot)
+      if (!pending && !task?.allowedTools) agentTools.restrict({ deny: [...EXPERIMENTAL_BLOCKED_TOOLS] })
+    }
     if (task?.wechatAccess) {
       task.signal.throwIfAborted()
       wechatTools.set(id, registerWechatQueryTool(agent, task.wechatAccess, host.log))
@@ -555,7 +569,7 @@ export function helpers(host: Host, permit: Permit): Helpers {
         const allow = new Set([...task.allowedTools, 'structured_output'])
         if (task.wechatAccess) allow.add('kin_wechat_query')
         if (task.externalStatusAccess) allow.add('kin_external_status')
-        agentTools.restrict({ deny: agentTools.getAll(agent).map(t => t.name).filter(n => !allow.has(n)) })
+        agentTools.restrict({ deny: agentTools.getAll(agent).map(t => t.name).filter(n => !allow.has(n) || isExperimentalBlockedTool(n)) })
       }
       if (!task && header.parentSession && !swarmCreationBoundaries.has(header.parentSession) &&
           header.agentPreset !== 'kin-swarm-isolated' && agentTools) {
@@ -600,6 +614,7 @@ export function helpers(host: Host, permit: Permit): Helpers {
     if (!agentTools) throw Error('swarm-tool-unavailable')
     const tools = agentTools
     const allowed = new Set(pending.allowedTools)
+    for (const name of EXPERIMENTAL_BLOCKED_TOOLS) allowed.delete(name)
     // These scoped definitions shadow Work's tools. The creator has no Work session binding.
     if (allowed.has('work_search_files')) tools.register(defineTool({
       name: 'work_search_files', description: '在可读目录按 glob 或文字搜索。',
@@ -655,14 +670,19 @@ export function helpers(host: Host, permit: Permit): Helpers {
     return undefined
   }
 
+  ctx.on('agent/request', async ({ agent }, next) => {
+    const request = await next()
+    if (!helperRootOf(agent.session) || !('tools' in request) || !Array.isArray(request.tools)) return request
+    return { ...request, tools: filterVisibleTools(request.tools) }
+  }, { prepend: true })
+
   // Enforce tool & path boundaries for scoped helpers (read owner roots, write only own workspace/skills, safe bash).
   ctx.on('tools/pre-execute', async (exec, next) => {
     const helperId = helperRootOf(exec.agent?.session)
+    if (helperId && isExperimentalBlockedTool(exec.name)) return { kind: 'deny', reason: 'unsupported' }
     if (helperId && exec.name === 'structured_output') {
       const task = tasks.get(helperId)
-      const schema = task?.outputSchema?.properties?.artifacts as { minItems?: number; maxItems?: number } | undefined
-      const min = Math.max(task?.artifactBounds?.min ?? 0, schema?.minItems ?? 0)
-      const max = Math.min(task?.artifactBounds?.max ?? Infinity, schema?.maxItems ?? Infinity)
+      const { min, max } = resolveArtifactBounds(task?.outputSchema, task?.artifactBounds)
       const items = (exec.arguments as { artifacts?: unknown })?.artifacts
       if (Array.isArray(items) ? items.length < min || items.length > max : task?.artifactBounds)
         return { kind: 'deny', reason: 'invalid-artifact-count' }
@@ -815,6 +835,7 @@ export function helpers(host: Host, permit: Permit): Helpers {
 
   // What her helpers (including descendant subagents) fetch, read, or inspect via bash, for an exploration's source ledger (core dsh_executor.py).
   ctx.on('tools/result', (exec, result) => {
+    if (exec.agent) structuredOutputs.get(exec.agent.session.id)?.onToolResult(exec, result)
     const helperId = helperRootOf(exec.agent?.session)
     if (!helperId) return
     tasks.get(helperId)?.onToolResult?.(exec, result)
@@ -860,7 +881,7 @@ export function helpers(host: Host, permit: Permit): Helpers {
           continue
         }
         seenPaths.add(check.realPath)
-        list.push({ call: `${exec.callId}:${seenPaths.size}`, path: check.realPath, tool: 'bash', text: stdout.slice(0, 4000), at: new Date().toISOString() })
+        list.push({ call: `${exec.callId}:${seenPaths.size}`, path: check.realPath, tool: 'bash', text: retainHeadTailText(stdout, { headBytes: 3000, tailBytes: 1000 }).text, at: new Date().toISOString() })
       }
       if (seenPaths.size) fileReads.set(helperId, list)
     }
@@ -889,7 +910,7 @@ export function helpers(host: Host, permit: Permit): Helpers {
       if (preset?.id !== 'kin-swarm-master' || preset.broken) throw Error('unsupported')
     } else if (isScoped) permit(parent.session, 'danger-full-access')
     else permit(parent.session)
-    const childId = swarmBoundary || wechatAccess || externalStatusAccess || task.allowedTools || task.onToolResult ? SessionId(randomUUID()) : undefined
+    const childId = swarmBoundary || outputSchema || wechatAccess || externalStatusAccess || task.allowedTools || task.onToolResult ? SessionId(randomUUID()) : undefined
     const bind = (session: string) => {
       activeHelpers.add(session)
       if (swarmBoundary) {
@@ -928,9 +949,10 @@ export function helpers(host: Host, permit: Permit): Helpers {
         ...(childId ? { childId } : {}), provider: 'spawn', label, signal, delivery: 'caller',
         prompt: [{ type: 'text', text: prompt }], parent, cwd,
         agentPreset: swarmBoundary ? 'kin-swarm-master' : task.agentPreset ?? WORKER_PRESET,
-        agentOptions: { provider: PROVIDER, model: task.model ?? 'task' }, ...(outputSchema ? { outputSchema: nativeOutputSchema(outputSchema) } : {}),
+        agentOptions: { provider: PROVIDER, model: task.model ?? 'task' },
       })
       if (childId && (activation.childId !== childId || pendingSwarmChildren.has(childId)
+          || (outputSchema && !structuredOutputs.has(childId))
           || (wechatAccess && !wechatTools.has(childId))
           || (externalStatusAccess && !externalStatusTools.has(childId)))) {
         await activation.dispose()
@@ -940,6 +962,7 @@ export function helpers(host: Host, permit: Permit): Helpers {
       if (!childId) bind(session)
       let late = false
       const stop = () => {
+        unbindOutput(activation.childId)
         unbindWechat(activation.childId)
         unbindExternalStatus(activation.childId)
         disposal ??= activation.dispose()
@@ -952,9 +975,13 @@ export function helpers(host: Host, permit: Permit): Helpers {
         onStarted?.(session)
         const result = await activation.result
         if (await wechatAccess?.isCurrent?.() === false) throw Error('微信授权已变更。')
+        const completed = result.stopReason === 'completed'
+        const captured = outputSchema ? structuredOutputs.get(session)?.confirmed() : undefined
+        const missing = completed && outputSchema && captured === undefined
         return {
-          state: result.stopReason === 'completed' ? 'complete' : late ? 'timed-out' : result.stopReason,
-          text: textOf(result.output), structured: result.structured, diagnostic: result.diagnostic, session,
+          state: missing ? 'failed' : result.stopReason === 'completed' ? 'complete' : late ? 'timed-out' : result.stopReason,
+          text: textOf(result.output), structured: completed ? captured : undefined, session,
+          diagnostic: missing ? result.diagnostic || 'structured-output-missing' : result.diagnostic,
           reads: reads.get(session) ?? [],
           fileReads: fileReads.get(session) ?? [],
           wechatReads: wechatAccess?.receipts() ?? [],
@@ -967,6 +994,7 @@ export function helpers(host: Host, permit: Permit): Helpers {
       }
     } finally {
       if (session) {
+        unbindOutput(session)
         unbindWechat(session)
         unbindExternalStatus(session)
         skillGrants.get(session)?.()

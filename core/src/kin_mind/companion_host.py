@@ -118,7 +118,12 @@ def dispatch_companion(engine, config, action, request):
         if _is_person(speaker):
             with engine.db.connect(write=True) as conn:
                 if person_impressions.is_enabled(conn, scope.key()):
-                    person_impressions.mark_dirty(conn, scope.key(), speaker, immediate=False, now=person_impressions._now(mind))
+                    now = person_impressions._now(mind)
+                    person_impressions.mark_dirty(conn, scope.key(), speaker, immediate=False, now=now)
+                    person_impressions.mark_mentioned_dirty(
+                        conn, scope.key(), request["text"], exclude_person_id=speaker, speaker_person_id=speaker, now=now,
+                        recipient_person_id=identity["route"].get("person_id"), conversation_kind=identity.get("chat_type"),
+                    )
         if identity.get('chat_type','p2p')=='p2p':
             from .appraisal import Appraisals
             from .companion_view import CompanionView, companion_scope

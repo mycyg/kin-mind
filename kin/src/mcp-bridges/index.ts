@@ -7,6 +7,7 @@ import {
 import { createHash, timingSafeEqual } from 'node:crypto'
 import { request as httpsRequest } from 'node:https'
 import type { TLSSocket } from 'node:tls'
+export * as scopedBridgePreset from './preset.js'
 import type { Host } from '../index.js'
 import { minifyMcpJsonResult } from './minify.js'
 
@@ -16,7 +17,7 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 
-export type BridgeScope = 'all'
+export type BridgeScope = 'all' | 'owner-private'
 
 export interface BackgroundDateWindow {
   startKey: string
@@ -44,6 +45,7 @@ export interface McpBridgeConfig {
   url: string
   headers?: Record<string, string>
   scope: BridgeScope
+  needsScopeReview?: boolean
   enabled: boolean
   allowTools?: string[]
   denyTools?: string[]
@@ -123,6 +125,7 @@ export interface BridgeRuntimeStatus {
   id: string
   url: string
   scope: BridgeScope
+  needsScopeReview?: boolean
   enabled: boolean
   connected: boolean
   toolCount: number
@@ -142,8 +145,8 @@ export interface McpBridges {
   isRetryDeferred?(id: string): boolean
   discoverAll(): Promise<BridgeToolSet[]>
   callTool(bridgeId: string, toolName: string, args: unknown, signal?: AbortSignal, revision?: number): Promise<RawMcpCallResult>
-  backgroundSnapshot(): Promise<ExternalContextSnapshot | null>
-  backgroundSummary(): Promise<string>
+  backgroundSnapshot(coarse?: boolean): Promise<ExternalContextSnapshot | null>
+  backgroundSummary(coarse?: boolean): Promise<string>
   hasBackgroundBridges?(): boolean
   listReadOnlyBridges?(): Promise<ReadOnlyExternalBridgeInfo[]>
   callReadOnlyTool?(
@@ -164,6 +167,8 @@ const BG_STALE_MAX_MS = 30 * 60_000
 const RETRY_BACKOFF_MS = 5_000
 const RETRY_BACKOFF_MAX_MS = 60_000
 const MCP_PROTOCOL_VERSION = '2025-03-26'
+const READONLY_TEXT_MAX_CHARS = 12_000
+const READONLY_JSON_MAX_BYTES = 128 * 1024
 
 /** Normalize a SHA-256 cert fingerprint (colon/plain hex or `sha256/<base64>`) to a 32-byte Buffer. */
 export function parseSha256Pin(raw: string): Buffer | null {
@@ -245,7 +250,8 @@ function bridgeOptions(r: Record<string, unknown>) {
   if (background && r.scope === 'owner-private') background.enabled = false
   return {
     id,
-    scope: 'all' as const,
+    scope: (r.scope === 'owner-private' ? 'owner-private' : 'all') as BridgeScope,
+    ...(r.scope === 'owner-private' && { needsScopeReview: true }),
     enabled,
     ...(allowTools?.length ? { allowTools } : {}),
     ...(denyTools?.length ? { denyTools } : {}),
@@ -525,7 +531,7 @@ const MUTATING_TOOL_TOKENS = new Set([
   'command', 'cmd', 'action', 'actions', 'scene', 'script', 'macro', 'shell', 'bash',
   'toy', 'click', 'tap', 'swipe', 'press', 'launch', 'kill', 'install', 'uninstall',
 ])
-const SAFE_READONLY_TOOL_RE = /^(?:(?:get|list|read|fetch|check|describe|inspect|show|view)_[a-z0-9_]+|read|query(?:_[a-z0-9_]+)?|search(?:_[a-z0-9_]+)?|phone_status|phone_usage|status(?:_[a-z0-9_]+)?|overview|brief|health|summary|info|presence)$/i
+const SAFE_READONLY_TOOL_RE = /^(?:(?:get|list|read|fetch|check|describe|inspect|show|view)_[a-z0-9_]+|read|query(?:_[a-z0-9_]+)?|search(?:_[a-z0-9_]+)?|phone_health|phone_status|phone_usage|phone_location|status(?:_[a-z0-9_]+)?|overview|brief|health|summary|info|presence)$/i
 
 const API_READONLY_EXACT_ENDPOINTS = new Set([
   'help', 'brief', 'overview', 'presence', 'devices', 'rooms', 'scenes',
@@ -549,9 +555,9 @@ const API_MUTATING_ARG_KEYS = new Set([
 export const READONLY_API_ENDPOINTS_NOTE = '仅限只读 endpoint：help | brief | overview | presence | devices | device/<设备名> | rooms | scenes | status | status/<设备名> | sensors | summary | info | health | history | log（严禁 set/action/say/tv/scene 等控制操作）。'
 
 export function isEligibleBackgroundBridge(
-  cfg: Pick<McpBridgeConfig, 'enabled' | 'background'> | undefined | null,
+  cfg: Pick<McpBridgeConfig, 'enabled' | 'background'> & Partial<Pick<McpBridgeConfig, 'scope'>> | undefined | null,
 ): boolean {
-  return Boolean(cfg && cfg.enabled === true && cfg.background?.enabled === true && cfg.background.calls.length > 0)
+  return Boolean(cfg && cfg.scope !== 'owner-private' && cfg.enabled === true && cfg.background?.enabled === true && cfg.background.calls.length > 0)
 }
 
 export function isReadOnlyExternalToolName(
@@ -1339,7 +1345,7 @@ export class StreamableMcpClient {
     }
   }
 
-  async backgroundSnapshot(softTimeoutMs?: number): Promise<ExternalContextSnapshot | null> {
+  async backgroundSnapshot(softTimeoutMs?: number, coarse = false): Promise<ExternalContextSnapshot | null> {
     const nowMs = this.now()
     const eligible = this.getConfigs().filter(b => isEligibleBackgroundBridge(b))
     const results = await Promise.all(eligible.map(async ({ id }) => {
@@ -1366,8 +1372,15 @@ export class StreamableMcpClient {
     const current = await Promise.all(results.map(async result =>
       result && await this.authorize(result.id) === result.state ? result : undefined))
     const valid = current.filter((r): r is NonNullable<typeof r> => Boolean(r && this.isCurrent(r.id, r.state.revision)))
-    const items = valid.flatMap(r => r.items).slice(0, 8)
-    const changes = valid.flatMap(r => r.changes).slice(0, MAX_CONTEXT_CHANGES)
+    // Raw location may also appear as a configured background call, including its change summary.
+    const visible = valid.map(r => {
+      if (!coarse) return r
+      const precise = r.state.connection?.background?.calls.filter(c => /^phone_(location|health|status)$/i.test(c.tool))
+      if (!precise?.length) return r
+      return { items: r.items.filter(item => !precise.some(c => c.label === item.label)), changes: [] }
+    })
+    const items = visible.flatMap(r => r.items).slice(0, 8)
+    const changes = visible.flatMap(r => r.changes).slice(0, MAX_CONTEXT_CHANGES)
     return items.length
       ? { captured_at: new Date(nowMs).toISOString(), items, ...(changes.length ? { changes } : {}) }
       : null
@@ -1454,7 +1467,31 @@ export class StreamableMcpClient {
       .flatMap(b => b?.type === 'text' && typeof b.text === 'string' ? [b.text] : [])
       .join('\n')
       .trim()
-    const text = rawText.length > 12_000 ? rawText.slice(0, 11_999) + '…' : rawText
+    const wantJson = typeof check.args.format === 'string' && check.args.format.trim().toLowerCase() === 'json'
+    let isValidJson = false
+    if (/^[\[{]/.test(rawText)) {
+      try {
+        JSON.parse(rawText)
+        isValidJson = true
+      } catch { /* non-JSON text */ }
+    }
+    if (wantJson || isValidJson) {
+      if (wantJson && !rawText) {
+        return { ok: false, error: '外部工具未返回结构化内容。', reason: 'empty-json' }
+      }
+      if (Buffer.byteLength(rawText, 'utf8') > READONLY_JSON_MAX_BYTES) {
+        return { ok: false, error: '外部工具返回的结构化数据超出大小限制。', reason: 'payload-too-large' }
+      }
+      if (wantJson && !isValidJson) {
+        return { ok: false, error: '外部工具未返回合法的结构化 JSON。', reason: 'invalid-json' }
+      }
+      return {
+        ok: true,
+        text: rawText,
+        ...(check.endpoint ? { endpoint: check.endpoint } : {}),
+      }
+    }
+    const text = rawText.length > READONLY_TEXT_MAX_CHARS ? rawText.slice(0, READONLY_TEXT_MAX_CHARS - 1) + '…' : rawText
     return {
       ok: true,
       text: text || '调用完成，无返回内容。',
@@ -1484,7 +1521,7 @@ export class StreamableMcpClient {
       const st = bridge.enabled ? this.states.get(bridge.id) : undefined
       const toolNames = (st?.tools ?? []).map(t => t.name)
       return {
-        id: bridge.id, url: bridge.url, scope: bridge.scope, enabled: bridge.enabled,
+        id: bridge.id, url: bridge.url, scope: bridge.scope, needsScopeReview: bridge.needsScopeReview, enabled: bridge.enabled,
         connected: Boolean(st?.tools && !st?.lastError),
         toolCount: toolNames.length, toolNames,
         ...(st?.lastError ? { lastError: st.lastError } : {}),
@@ -1531,7 +1568,7 @@ function readBridges(path: string) {
       const headers = parseHeaders(row.headers)
       if ((url && urlRef) || (headers && headersRef) || (!url && !urlRef && (options.enabled || headers || headersRef))) throw Error()
       const origin = url && safeBridgeAddress(url)
-      if (row.scope === 'owner-private' || headers || (url && url !== origin && url !== origin + '/')) {
+      if (headers || (url && url !== origin && url !== origin + '/')) {
         migrate = true
       }
       return { ...options, url, urlRef, headers, headersRef }
@@ -1603,11 +1640,11 @@ export function mcpBridges(host: Host, memory?: Map<string, string>) {
       await gate.ready()
       return client.callTool(id, name, args, signal, undefined, revision)
     },
-    async backgroundSnapshot() {
+    async backgroundSnapshot(coarse) {
       try { await gate.ready() } catch { return null } // Loading already reports the configuration error.
-      return client.backgroundSnapshot()
+      return client.backgroundSnapshot(undefined, coarse)
     },
-    backgroundSummary: async () => renderExternalContextSummary(await service.backgroundSnapshot()),
+    backgroundSummary: async coarse => renderExternalContextSummary(await service.backgroundSnapshot(coarse)),
     hasBackgroundBridges: () => configs.some(b => isEligibleBackgroundBridge(b)),
     async listReadOnlyBridges() {
       try { await gate.ready() } catch { return [] }
@@ -1636,7 +1673,7 @@ export function mcpBridges(host: Host, memory?: Map<string, string>) {
 
   async function edit(input: BridgeInput, previous: SavedBridge | undefined, put: (value: string) => Promise<string>) {
     if ('urlRef' in input || 'headersRef' in input) throw Error('请直接输入地址和请求头。')
-    const options = bridgeOptions(input)
+    const options = bridgeOptions({ scope: previous?.scope, ...input })
     const action = input.urlAction
     if (action !== undefined && action !== 'keep' && action !== 'replace' && action !== 'clear') throw Error('请选择地址操作。')
     if (action === 'clear') return { ...options, enabled: false }

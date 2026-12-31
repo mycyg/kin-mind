@@ -46,6 +46,7 @@ eventmem = "eventmem.cli:main"
 packages = ["src/eventmem", "src/kin_mind"]
 
 [tool.pytest.ini_options]
+pythonpath = ["."]
 testpaths = ["tests"]
 
 [tool.hatch.build.targets.sdist]

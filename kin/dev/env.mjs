@@ -3,7 +3,7 @@ import { replyEnvelope } from './reply-fixture.mjs'
 // Nothing here touches ~/.dsh: DSH_HOME and HOME both point inside .dev/.
 import { spawn } from 'node:child_process'
 import { mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { startMockLlmServer } from '@deepseek-ai/dsh-llm-mock-server'
 
@@ -11,6 +11,18 @@ export const kinDir = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 export const repo = resolve(kinDir, '..')
 /** How fast her waits pass in a suite (the plugin's `pace`): a minute is three seconds. KIN_PACE=1 runs at her real pace. */
 export const PACE = Number(process.env.KIN_PACE || 0.05)
+
+// Wait for the final line to drain before suites that explicitly exit close their stdout pipe.
+export function finishSuite(filename, passed, failed = 0) {
+  const line = `E2E_DONE ${basename(filename, '.mjs')} passed=${passed} failed=${failed}\n`
+  return new Promise((resolve, reject) => process.stdout.write(line, error => error ? reject(error) : resolve()))
+}
+
+export function finishChecks(filename, checks) {
+  const results = Object.values(checks)
+  const passed = results.filter(Boolean).length
+  return finishSuite(filename, passed, results.length - passed)
+}
 
 export async function bootDsh({ name, extraRows = '', mockText = '嗯嗯，我在呢。', fresh = true, kinFiles = {}, pace = PACE, manualSwarmSmoke = false }) {
   const root = join(repo, '.dev', name)

@@ -169,9 +169,13 @@ def test_trait_dependents_and_intent_survive_establishment_then_follow_real_chan
     with mind.engine.db.connect() as conn:
         assert trait_refs.links_fresh(conn, mind, {'trait_revisions': refs})
         assert _traits_current(conn, mind, [{'trait_id': first['id'], 'revision': 1}])
-        assert all(r[0] == 'valid' for r in conn.execute('SELECT state FROM mind_trait_dependents'))
+        rows = conn.execute('SELECT state FROM mind_trait_dependents').fetchall()
+        assert len(rows) == 3
+        assert all(r[0] == 'valid' for r in rows)
     decide('third', action=action, trait_id=second['id'], expected_revision=2, text=new_text)
     with mind.engine.db.connect() as conn:
         assert not trait_refs.links_fresh(conn, mind, {'trait_revisions': refs})
         assert not _traits_current(conn, mind, [{'trait_id': first['id'], 'revision': 1}])
-        assert all(r[0] == 'needs_review' for r in conn.execute('SELECT state FROM mind_trait_dependents'))
+        rows = conn.execute('SELECT state FROM mind_trait_dependents').fetchall()
+        assert len(rows) == 3
+        assert all(r[0] == 'needs_review' for r in rows)

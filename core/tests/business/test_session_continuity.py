@@ -20,23 +20,32 @@ def test_shared_session_background_checkpoint_can_compress_but_dispatch_cannot(s
               'agent_version': 'synthetic-v1', 'session_id': 'same-main',
               'companion': {'shared_session': True}}
     calls, providers = [], []
-    compressor = object()
+
+    class Compressor:
+        def structured(self, name, schema, system, payload, **kwargs):
+            calls.append(payload)
+            return schema.model_validate({"entries": [{"item_ids": payload["allowed_item_ids"],
+                "summary": "Synthetic checkpoint summary."}], "omitted_ids": []}), {"model": "synthetic"}
+
+    compressor = Compressor()
     def configured_compressor(engine, *, role):
         assert role == 'memoryCompression'
         providers.append(engine)
         return compressor
     monkeypatch.setattr(host.DeepSeek, 'from_engine', configured_compressor)
-    def build(self, snapshot, binding, **kwargs):
-        calls.append(kwargs)
-        return {'complete': True}
-    monkeypatch.setattr(SessionCheckpoint, 'build', build)
-    request = {'snapshot': {}, 'binding': {'conversationId': 'one-kin', 'generation': 5}}
-    host.dispatch(config, 'session-checkpoint', dict(request))
-    host.dispatch(config, 'session-checkpoint', {**request, 'allow_model': False})
-    host.dispatch(config, 'session-checkpoint', {**request, 'allow_model': False, 'shadow': True})
-    assert len(providers) == 1
-    assert [c['allow_model'] for c in calls] == [True, False, False]
-    assert [c['provider'] for c in calls] == [compressor, None, None]
+    snapshot = SessionCheckpoint(mind, agent_version="synthetic-v1").snapshot()
+    snapshot["items"] = [dict(id=f"item-{i}", revision=1, role="user" if i % 2 == 0 else "assistant",
+                              text="Synthetic long note. " * 320,
+                              at=f"2026-10-22T01:{i:02}:00Z", basis="explicit") for i in range(16)]
+    request = {'snapshot': snapshot, 'binding': {'conversationId': 'one-kin', 'generation': 5}}
+    for shadow in (False, True):
+        waiting = host.dispatch(config, 'session-checkpoint', {**request, 'allow_model': False, 'shadow': shadow})
+        assert not waiting["complete"] and waiting["coverage"]["omitted_ids"]
+        assert not providers and not calls
+    restored = host.dispatch(config, 'session-checkpoint', request)
+    assert len(providers) == 1 and calls
+    assert restored["complete"] and not restored["coverage"]["omitted_ids"]
+    assert restored["coverage"]["state"] == "compressed"
 
 
 @pytest.mark.parametrize('metadata_heavy,capacity', [(False,None),(True,None),(True,20000)])
@@ -285,13 +294,30 @@ def test_the_injected_state_keeps_items_awaiting_review_marked_within_the_new_bo
                                       "vitals": {"heart_rate_bpm": 75, "breaths_per_min": 16, "basis": "derived", "status": "current"}}
     shadow = affect_projection({**view, "continuity": {"activation": "shadow"}})
     assert shadow["concerns"] == [] and shadow["understanding"] is None and "affect_layers" not in shadow
-    # And it is what a built context injects.
-    mind, _, _ = setup
+    assert shown["concerns"][-1]["id"] == "c5"
+    # Build from persisted state through the lightweight read.
+    from unittest.mock import patch
+    from kin_mind.continuity import ConcernChange, ContinuityConfig
+    mind, source, _ = setup
     MemoryContinuity(mind).configure({'context': True})
-    mind.read = lambda **_: view
-    built = Contexts(mind).build('', purpose='chat')
-    assert "待复核" in built["text"] and "missing" in built["text"] and "c5" in built["text"]
-    assert "有点酸" in built["text"] and "那点小醋意还没散" in built["text"]
+    mind.configure_continuity(ContinuityConfig(command_id="enable", agent_version="synthetic-v1",
+        expected_revision=mind.read()["revision"], evidence_ids=[source("config")], features={"concerns": True}, reason="test"))
+    concern = mind.manage_concern(ConcernChange(command_id="care", agent_version="synthetic-v1",
+        expected_revision=mind.read()["revision"], evidence_ids=[source("garden")], action="create", key="garden",
+        kind="care", content="Water seedlings", topic="garden", intensity=60, basis="explicit", confidence=0.9, reason="test"))
+    with mind.engine.db.connect(write=True) as conn:
+        state = mind._load(conn)
+        state["dimensions"]["mood"]["interpretation_unverified"] = True
+        mind._save(conn, state)
+    expected = affect_projection(mind.read_affect_light(query="garden"))
+    assert expected["dimensions"]["mood"]["review"] == REVIEW_MARK
+    assert expected["concerns"][0]["id"] == concern["concern_id"] and expected["affect_layers"]
+    with patch.object(mind, "read_affect_light", wraps=mind.read_affect_light) as read_light:
+        built = Contexts(mind).build("garden", purpose="chat")
+    read_light.assert_called_once_with(query="garden")
+    affect, = [item for item in map(json.loads, built["text"].splitlines()) if item["id"] == "affect"]
+    assert "待复核" in built["text"]
+    assert json.loads(affect["text"]) == expected
 
 
 def test_each_review_attempt_is_its_own_job_and_its_answer_names_it(setup):

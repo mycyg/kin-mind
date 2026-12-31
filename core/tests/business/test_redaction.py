@@ -36,12 +36,18 @@ def test_ordinary_text_is_left_alone():
 
 def test_a_tool_event_is_stored_without_its_secrets(tmp_path):
     engine = Engine(tmp_path / "db")
-    handle(engine, "tool", {"session": "s1", "tool_name": "shell", "tool_use_id": "t1",
+    res = handle(engine, "tool", {"session": "s1", "tool_name": "shell", "tool_use_id": "t1",
                             "tool_input": {"command": "curl -H 'Authorization: Bearer abcdefghijklmnop' x"},
                             "tool_response": '{"token": "tok-value-1", "ok": true}',
                             "memory_context_managed": True})
+    assert res["status"] == "received"
+    source_id = res["id"]
+    assert source_id
     with engine.db.connect() as conn:
+        row = conn.execute("SELECT data FROM sources WHERE id=?", (source_id,)).fetchone()
+        assert row and "curl -H" in row[0]
         stored = [json.loads(row[0]) for row in conn.execute("SELECT data FROM sources")]
+    assert "curl -H" in engine.source(source_id, content=True).read_text()
     text = json.dumps(stored, ensure_ascii=False)
     assert "abcdefghijklmnop" not in text and "tok-value-1" not in text
     blobs = "".join(path.read_text(errors="ignore") for path in (tmp_path / "db" / "blobs").iterdir())

@@ -167,11 +167,14 @@ test('room rename alone reveals a complete batch, including on a previously open
     [[0, 'ok', 8003, '0.txt', ['A']], [1, 'timeout', 0, undefined, []], [2, 'ok', 11, '2.txt', ['C']]])
   assert.equal(read(join(root, '0.txt')), body)
   for (const runId of ['a', 'b', 'c']) assert.throws(() => store.readRunOutput({ scope, runId }))
+  let validated = 0
   const posted = room.appendBatch(rows, () => {
+    validated++
     assert.ok(readdirSync(room.budget.dir).some(f => f.endsWith('.tmp')))
     assert.deepEqual(room.watch(), [])
     assert.throws(() => reader.readRunOutput({ scope, runId: 'a' }), /not-revealed/)
   })
+  assert.equal(validated, 1)
   assert.deepEqual(posted.map(e => e.kind), ['speech', 'status', 'speech'])
   assert.equal(posted[0].message, prefix)
   assert.equal(posted[1].message, '本席未提交答卷')

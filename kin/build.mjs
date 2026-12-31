@@ -1,6 +1,6 @@
 // Build both halves of dsh-kin into a staging dir and swap atomically into lib/.
-import { build } from 'esbuild'
-import { existsSync, mkdirSync, renameSync, rmSync } from 'node:fs'
+import { build, transform } from 'esbuild'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 
 // Modules the DSH page shares with every client plugin (its seed module table).
 const SHARED = [
@@ -15,6 +15,21 @@ const backup = `.lib-old-${tag}`
 mkdirSync(stage, { recursive: true })
 
 try {
+  const styles = ['tokens.css', 'material.css', 'menu.css', 'shell.css', 'presence.css',
+    'dialogue.css', 'almanac.css', 'studio.css', 'settings.css']
+  const css = await Promise.all(styles.map(async name => {
+    const sourcefile = 'src/lg-styles/' + name
+    const source = readFileSync(sourcefile, 'utf8')
+    const { code, warnings } = await transform(source, { loader: 'css', sourcefile })
+    if (warnings.length) throw new Error(sourcefile + ': ' + warnings.map(w => w.text).join('\n'))
+    return code
+  }))
+  writeFileSync(`${stage}/lg-styles.js`, [
+    `export const LIVING_GLASS_STYLE_FILES = ${JSON.stringify(styles)}`,
+    `export const LIVING_GLASS_CSS = ${JSON.stringify(css.join('\n'))}`,
+    '',
+  ].join('\n'))
+
   // Host half: ESM for Node. Packages stay external so DSH resolves its own copies (peers).
   await build({
     entryPoints: ['src/index.ts', 'src/preset.ts', 'src/compaction.ts'],

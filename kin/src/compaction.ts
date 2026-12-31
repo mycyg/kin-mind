@@ -2,8 +2,10 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { SessionSeq, type Session } from '@deepseek-ai/dsh-session'
 import { BasicCompactionEngine, type BasicCompactionConfig } from '@deepseek-ai/dsh-compaction-basic'
-import { assistantStreamHasVisibleText, assistantStreamChunks, BlockAssembler, createSystemMessage, createUserMessage, LlmError } from '@deepseek-ai/dsh-llm'
-import type { Message, ToolSchema } from '@deepseek-ai/dsh-llm'
+import { BlockAssembler, createSystemMessage, createUserMessage, LlmError } from '@deepseek-ai/dsh-llm'
+import { guardRequestFinish } from './dsh/request-finish.js'
+import { compactionSummaryContext, type CompactionSummaryContext } from './models.js'
+import type { Message, RequestMessage, ToolSchema } from '@deepseek-ai/dsh-llm'
 import {
   ManualCompactionError, toolPairingBalancedAfter, toolPairingBalancedBefore,
   type CompactionTrigger,
@@ -22,6 +24,12 @@ import { extractKinRefIds } from './sensitive-refs.js'
 import { IDLE_COMPACT_MS, IDLE_COMPACT_TOKENS } from './model-budget.js'
 
 const SMALL_OLDER_OVERFLOW_TOKENS = 4096
+
+export interface KinSummarizationInput {
+  readonly messages: readonly RequestMessage[]
+  readonly tools?: readonly ToolSchema[]
+  readonly inputTokens?: number
+}
 
 export interface KinCompactionConfig extends BasicCompactionConfig {
   idleCompactTokens?: number
@@ -119,7 +127,7 @@ function hasCompactableIdleHistory(session: Session): boolean {
 }
 
 /** Render one transcript message cleanly without JSON.stringify double-escaping overhead. */
-export function formatCompactionMessage(message: Message): string {
+export function formatCompactionMessage(message: RequestMessage): string {
   const header = message.role === 'tool'
     ? `[tool${'toolName' in message && message.toolName ? `: ${message.toolName}` : ''}${'isError' in message && message.isError ? ' (error)' : ''}]`
     : `[${message.role}]`
@@ -196,18 +204,7 @@ export default class KinCompactionEngine extends BasicCompactionEngine {
     }
     // LlmRuntime converts adapter exceptions back into terminal chunks. Stop recovery at the
     // agent boundary too: text handed to a channel may still be in flight when this error arrives.
-    ctx.on('agent/request-error', async ({ agent, turn, step }, next) => {
-      for (let seq = Number(agent.session.seq) - 1; seq >= 0; seq--) {
-        const event = agent.session.eventAt(SessionSeq(seq))
-        if (event?.type === 'step/start') break
-        if (event?.type !== 'assistant/attempt' || event.data.turn !== turn || event.data.step !== step) continue
-        const visible = assistantStreamHasVisibleText(event.data.stream)
-          || assistantStreamChunks(event.data.stream, 'block-end').some(chunk => chunk.block.type === 'tool-call')
-        if (visible) return undefined
-        break
-      }
-      return next()
-    }, { prepend: true })
+    guardRequestFinish(ctx, { blockReplyNoteSaveFailure: true, guardMaxTokensNoProgress: true })
 
     if (basicConfig.auto !== false && idleCompactTokens > 0 && idleCompactMs > 0) {
       const timers = new Map<string, NodeJS.Timeout>()
@@ -351,12 +348,13 @@ export default class KinCompactionEngine extends BasicCompactionEngine {
     }
   }
 
-  protected override async summarize(input: { messages: readonly Message[]; tools?: readonly ToolSchema[] }, agent: Agent, signal?: AbortSignal) {
+  protected override async summarize(input: KinSummarizationInput, agent: Agent, signal?: AbortSignal) {
     const ledger = this.ctx.get?.('kin')?.rearview
     const chain = ledger?.startChain('compaction', { sessionId: agent.session.id })
+    const context: CompactionSummaryContext = { sources: [] }
     let receipt: 'ok' | 'unknown' | 'fail' = 'fail'
     try {
-      const result = await this.checkpoint(input.messages, agent, signal)
+      const result = await this.checkpoint(input.messages, agent, context, signal)
       if (chain) {
         if (this.ctx.get('kin')?.compactionArchives) ledger?.step(chain, 'archive')
         ledger?.step(chain, 'model')
@@ -364,11 +362,11 @@ export default class KinCompactionEngine extends BasicCompactionEngine {
       receipt = 'ok'
       return result
     } finally {
-      if (chain) ledger?.finish(chain, signal?.aborted ? 'unknown' : receipt)
+      if (chain) ledger?.finish(chain, signal?.aborted ? 'unknown' : receipt, context.usage)
     }
   }
 
-  private async checkpoint(input: readonly Message[], agent: Agent, signal?: AbortSignal) {
+  private async checkpoint(input: readonly RequestMessage[], agent: Agent, context: CompactionSummaryContext, signal?: AbortSignal) {
     // DSH appends the owning start event immediately before calling summarize.
     const start = agent.session.seq && agent.session.eventAt(SessionSeq(Number(agent.session.seq) - 1))
     const compactionId = start && start.type === 'compaction/start' ? start.data.compactionId : randomUUID()
@@ -389,14 +387,13 @@ export default class KinCompactionEngine extends BasicCompactionEngine {
     const store = kin?.sensitiveRefs
     const sources = new Set<string>()
     const originals = new Map<string, Message>()
-    if (store) {
-      const wanted = new Set(transcript.map(message => message.id))
-      for (const seq of agent.session.surface.nodes) {
-        const event = agent.session.eventAt(seq)
-        const original = event?.type === 'user/message' ? event.data
-          : event?.type === 'assistant/message' || event?.type === 'tool/result' ? event.data.message : undefined
-        if (original && wanted.has(original.id)) originals.set(original.id, original)
-      }
+    const wanted = new Set(transcript.flatMap(message => message.id ? [message.id] : []))
+    for (const seq of agent.session.surface.nodes) {
+      const event = agent.session.eventAt(seq)
+      const original = event?.type === 'user/message' ? event.data
+        : event?.type === 'assistant/message' || event?.type === 'tool/result' || event?.type === 'developer/message'
+          ? event.data.message : undefined
+      if (original && wanted.has(original.id)) originals.set(original.id, original)
     }
     const sensitive = new Set<string>()
     const collect = (ids: string[], protectedIds: string[]) => {
@@ -406,7 +403,16 @@ export default class KinCompactionEngine extends BasicCompactionEngine {
     const priorRefs: CompactionArchiveRef[] = []
     const previous: string[] = []
     const archived: ArchiveMessageInput[] = []
-    const archive = transcript.flatMap(message => {
+    const note = (text: string) => createUserMessage({
+      source: { kind: 'kin-compaction' }, content: [{ type: 'text', text }],
+    })
+    const withdrawn = '（这段内容已经撤下。）'
+    const archive = transcript.map(message => {
+      if (typeof message.id !== 'string' || !message.id) {
+        const ids = store?.sourceIdsIn(message.content) ?? []
+        return note(ids.some(id => kin?.erased?.has(id)) || store?.isErased(ids)
+          ? withdrawn : formatCompactionMessage(message))
+      }
       const original = originals.get(message.id) ?? message
       if (kin) {
         const source = original.source
@@ -415,38 +421,45 @@ export default class KinCompactionEngine extends BasicCompactionEngine {
           ...(source?.kind === 'kin-context' ? source.rests ?? [] : []),
           ...summary?.rests ?? [], ...store?.sourceIdsIn(original.content) ?? [],
         ]
-        const deps = [...new Set([...ids, ...store?.sourceIdsIn(message.content) ?? []])]
+        const deps = [...new Set([...ids, ...original.role === 'tool' ? [original.id] : [], ...kin.messageSources?.(message) ?? [],
+          ...store?.sourceIdsIn(original.content) ?? [], ...store?.sourceIdsIn(message.content) ?? []])]
         // An old checkpoint may shadow withdrawn nodes even when its own text was written later.
         const included = deps.filter(id => !summary || (kin.erased?.get(id) ?? Infinity) >= summary.at)
         if (included.some(id => kin.erased?.has(id)) || store?.isErased(included) ||
-            extractKinRefIds(JSON.stringify(original.content)).some(id => !store?.get(id))) {
-          return [createUserMessage({ source: { kind: 'kin-compaction' }, content: [{ type: 'text', text: '（这段内容已经撤下。）' }] })]
+            [original, message].some(item => extractKinRefIds(JSON.stringify(item.content)).some(id => !store?.get(id)))) {
+          return note(withdrawn)
         }
         collect(included, included.filter(id => store?.isSensitive([id])))
-        if (store) message = store.resolveAllRefsInObject(message, collect)
       }
-      const formatted = formatCompactionMessage(message)
-      const text = stripArchivePointerBlock(formatted)
+      // RC2 may shorten tool results for this request. Archive the full surface instead.
+      const archiveFormatted = formatCompactionMessage(store ? store.resolveAllRefsInObject(original, collect) : original)
+      const archiveText = stripArchivePointerBlock(archiveFormatted)
       if (original.source?.kind === 'compact-checkpoint') {
-        priorRefs.push(...parseArchivePointerBlock(formatted))
-        previous.push(text)
+        priorRefs.push(...parseArchivePointerBlock(archiveFormatted))
+        previous.push(archiveText)
       }
-      archived.push({ id: original.id, role: original.role, text })
-      return [createUserMessage({
+      archived.push({ id: original.id, role: original.role, text: archiveText })
+      const resolved = store ? store.resolveAllRefsInObject(message, collect) : message
+      const text = stripArchivePointerBlock(formatCompactionMessage(resolved))
+      return createUserMessage({
         source: original.role === 'user' && original.source ? original.source : { kind: 'kin-compaction' as const },
         content: [
           { type: 'text' as const, text },
-          ...message.content.filter(block => block.type === 'image' || block.type === 'file'),
+          ...resolved.content.filter(block => block.type === 'image' || block.type === 'file'),
         ],
-      })]
+      })
     })
     const joinedTranscript = archived.map(message => message.text).join('\n\n')
     const messages = [createSystemMessage(INSTRUCTION), ...archive, createUserMessage({ source: { kind: 'kin-compaction' },
       content: [{ type: 'text', text: '现在请按要求的五个标题写出这份累积式上下文摘要，不要回复对话里的任何人。'
-        + identifierChecklist(joinedTranscript) }] })]
+        + identifierChecklist(archive.map(message => formatCompactionMessage(message)).join('\n')) }] })]
     const assembler = new BlockAssembler()
-    for await (const chunk of this.ctx.llm.stream({ provider, model, maxTokens, messages,
-      sessionId: agent.session.id, purpose: 'compaction', ...(signal ? { signal } : {}) })) assembler.push(chunk)
+    context.sources = [...sources]
+    await compactionSummaryContext.run(context, async () => {
+      for await (const chunk of this.ctx.llm.stream({ provider, model, maxTokens, messages,
+        sessionId: agent.session.id, purpose: 'compaction', ...(signal ? { signal } : {}) })) assembler.push(chunk)
+    })
+    context.usage ??= assembler.usage
     const finish = assembler.finish
     if (finish.kind === 'error' || finish.kind === 'aborted') throw LlmError.fromFailure(finish.failure)
     if (finish.kind !== 'stop') throw new Error(`compaction did not finish a checkpoint: ${finish.kind}`)
@@ -458,7 +471,8 @@ export default class KinCompactionEngine extends BasicCompactionEngine {
       previousCheckpoint: previous.join('\n'), transcript: joinedTranscript, nextCheckpoint: stripArchivePointerBlock(summaryText),
     })
     if (kin && sources.size) {
-      await kin.verifySources?.([...sources])
+      const deleted = await kin.verifySources?.([...sources])
+      if (deleted?.length) throw new Error('压缩期间来源已撤回')
       signal?.throwIfAborted()
       if ([...sources].some(id => kin.erased?.has(id)) || store?.isErased([...sources])) throw new Error('压缩期间来源已撤回')
     }

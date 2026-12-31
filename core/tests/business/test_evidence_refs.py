@@ -15,7 +15,7 @@ from datetime import timedelta
 
 import pytest
 from test_erasure import texts_everywhere
-from test_exploration_decision_archive import decided
+from test_exploration_decision_archive import decide_again, decided
 
 from eventmem.core.db import dumps
 from eventmem.core.models import RevisionInput, SourceInput
@@ -195,12 +195,18 @@ def test_a_wish_and_a_decision_that_move_to_their_archives_move_slim(setup):
         decided(mind, clock, f"explore_move{index:02d}")
     clock[0] += timedelta(days=10)
     create(mind, clock, "late", [rich(mind, clock, "late")])
+    before = json.loads(stored(mind)[1])
     assert desire_archive.archive(mind, apply=True, keep=1)["moved_count"] == 1
     assert decisions.archive(mind, apply=True)["moved_count"] >= 1
-    for name in ("mind_desire_archive", "mind_exploration_decision_archive"):
+    for name, section in (("mind_desire_archive", "desires"),
+                          ("mind_exploration_decision_archive", "exploration_decisions")):
         rows = table(mind, name)
         assert rows and not any(carrying(json.loads(data)) for data in rows.values()), name
-        assert all(refs_in(json.loads(data)) for data in rows.values())
+        for identifier, data in rows.items():
+            refs = list(refs_in(json.loads(data)))
+            assert refs
+            assert {(path, ref["source_id"], ref["record_id"]) for path, ref in refs} == {
+                (path, ref["source_id"], ref["record_id"]) for path, ref in refs_in(before[section][identifier])}
 
 
 # --- shown slim, marked or not -----------------------------------------------------------------------
@@ -322,18 +328,20 @@ def test_freshness_and_the_conflict_checks_read_a_slim_reference_as_they_read_a_
     assert next(d for d in mind.read()["desires"] if d["id"] == other_wish)["needs_review"]
 
 
-def test_a_decision_reconsidered_on_slim_references_still_needs_new_evidence(setup):
-    """The exploration decision's reconsideration compares (source, hash) of what it rested on with
-    what a new proposal cites: on slim references exactly as on full ones."""
+def test_a_decision_can_be_reconsidered_on_the_same_slim_references(setup):
     from kin_mind.exploration_decisions import require_share
     mind, _, clock = setup
     evidence_refs.run(mind, apply=True)
-    decided(mind, clock, "explore_share", "share")
+    result, _ = decided(mind, clock, "explore_share", "share")
     state = json.loads(stored(mind)[1])
     kept = state["exploration_decisions"]["explore_share"]
     assert not carrying(kept) and kept["evidence"]
     with mind.engine.db.connect() as conn:
         assert require_share(mind, conn, state, "explore_share")["revision"] == 1
+    decide_again(mind, "explore_share", "keep", [result], "delivery", "reconsider")
+    updated = json.loads(stored(mind)[1])["exploration_decisions"]["explore_share"]
+    assert (updated["revision"], updated["decision"]) == (2, "keep")
+    assert not carrying(updated) and result in {ref["source_id"] for ref in updated["evidence"]}
 
 
 # --- erasure -----------------------------------------------------------------------------------------
@@ -351,12 +359,17 @@ def test_an_erase_still_takes_everything_derived_from_a_deleted_source(setup):
     create(mind, clock, "newest", [rich(mind, clock, "newest")])
     desire_archive.archive(mind, apply=True, days=30, keep=2)
     assert moved in table(mind, "mind_desire_archive")
+    expected = {(secret, rid) for rid in mind.engine.source(secret)["record_ids"]}
+    assert expected
     mind.engine.delete(secret)
     state = json.loads(stored(mind)[1])
     wish = state["desires"][kept_wish]
     assert wish["content"] == ERASED and all(ref.get("erased") for ref in wish["evidence"])
     archived = json.loads(table(mind, "mind_desire_archive")[moved])
-    assert all(ref.get("erased") for ref in archived["evidence"] if ref["source_id"] == secret)
+    for item in (wish, archived):
+        refs = [ref for ref in item["evidence"] if ref["source_id"] == secret]
+        assert {(ref["source_id"], ref["record_id"]) for ref in refs} == expected
+        assert all(ref.get("erased") is True for ref in refs)
     assert archived["reason"] == ERASED
     # Found by its id alone, in the document and in the archive: no copy of its words is left there.
     assert f"{MARKER}-secret" not in stored(mind)[1] and f"{MARKER}-secret" not in dumps(archived)

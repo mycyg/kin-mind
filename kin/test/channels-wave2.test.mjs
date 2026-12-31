@@ -597,7 +597,7 @@ describe('Wave 2 Feishu: encodeURIComponent, 1h uuid dedup, protobuf headers, ca
 })
 
 describe('Wave 2 Voice: oggDuration -1 guard, WAV fmt scan, sweepVoice keep & local voice clear', () => {
-  it('guards oggDuration against -1 granule, scans WAV fmt past JUNK, and protects Desktop-kept voice clips', async () => {
+  it('guards oggDuration against -1 granule, scans WAV fmt past JUNK, and protects Desktop-kept voice clips', async (t) => {
     const opusHead = makeOpusHead(312)
     // Normal 2s Ogg followed by a trailing page with unset granule -1 (0xFFFFFFFFFFFFFFFFn)
     const oggWithUnsetTail = Buffer.concat([
@@ -645,19 +645,16 @@ describe('Wave 2 Voice: oggDuration -1 guard, WAV fmt scan, sweepVoice keep & lo
     })
     mkdirSync(join(dir, 'ch-data'), { recursive: true })
     channelsIndexMod.channels(env.host)
-    try {
-      const handler = env.routes.get('/api/kin/channels/voice').POST
-      const updated = await handler(new Request('http://127.0.0.1/api/kin/channels/voice', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ provider: 'local', python: '/p', model: '/m', ffmpeg: '/f', voice: '' }),
-      }))
-      assert.equal(updated.voice.voice, undefined)
-      const savedDisk = JSON.parse(readFileSync(join(dir, 'ch-data', 'channels.json'), 'utf8'))
-      assert.equal(savedDisk.voice.voice, undefined)
-    } finally {
-      for (const fn of env.cleanups) { try { fn()() } catch {} }
-    }
+    for (const setup of env.cleanups) t.after(setup())
+    const handler = env.routes.get('/api/kin/channels/voice').POST
+    const updated = await handler(new Request('http://127.0.0.1/api/kin/channels/voice', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ provider: 'local', python: '/p', model: '/m', ffmpeg: '/f', voice: '' }),
+    }))
+    assert.equal(updated.voice.voice, undefined)
+    const savedDisk = JSON.parse(readFileSync(join(dir, 'ch-data', 'channels.json'), 'utf8'))
+    assert.equal(savedDisk.voice.voice, undefined)
   })
 })
 

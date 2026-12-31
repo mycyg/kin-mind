@@ -338,6 +338,22 @@ describe('Reaching.othersReview() awareness forwarding', () => {
     }
   }
 
+  it('keeps precise ambient out of a contact review before sending it to Core', async () => {
+    const reviews = []
+    const host = makeReachingHost({
+      kinAmbient: {
+        backgroundItem: async () => ({ text: 'private-street' }),
+        snapshot: async () => ({ location: { city: 'City', street: 'private-street' }, warnings: [], bucketedAt: 'now' }),
+      },
+      kinMcpBridges: { backgroundSnapshot: async () => SAMPLE_EXTERNAL },
+    }, reviews)
+    const reaching = new proactiveMod.Reaching(host, () => ({ people: [{ id: 'person:person_b', accounts: { feishu: 'co_b' } }], groups: [] }),
+      () => ({}), () => ({ via: 'feishu:co_b' }), () => {}, {}, {})
+    await reaching.othersReview()
+    assert.equal(reviews[0].external_context.items[0].text, 'City')
+    assert.doesNotMatch(JSON.stringify(reviews), /private-street/)
+  })
+
   it('forwards external_context, wechat_events_pulse, wechat_recent_chats, and wechat_archive_enabled safely', async () => {
     const reviews = []
     const host = makeReachingHost({

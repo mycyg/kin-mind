@@ -1,3 +1,4 @@
+import { homedir } from 'node:os'
 /**
  * Regression & integration tests for Kin Swarm & Creation fixes:
  * - Creation prompt compaction (preventing 2.3M-char prompt blowup while preserving @kin-ref erasure)
@@ -132,10 +133,13 @@ function makeHostFixture(t, { config = {}, mindCall, workOverrides = {} } = {}) 
   mkdirSync(ws, { recursive: true })
   t.after(() => rmSync(dir, { recursive: true, force: true }))
 
+  const externalWorkRoot = join(homedir(), 'Library', 'Caches', 'kin-swarm-test-' + crypto.randomUUID())
+  t.after(() => rmSync(externalWorkRoot, { recursive: true, force: true }))
   const files = {
     'orchestrator.json': {
       swarmEnabled: true,
       configVersion: 1,
+      externalWorkRoot,
       applyToCreation: true,
       wechatBrokerMode: 'brokered',
       specialists: [
@@ -436,13 +440,10 @@ describe('2. Audit prompts, checkAudit, projectResult, prefix caching, condition
     f.services.set('tools', services.tools)
 
     const orch = orchMod.createOrchestrator(f.host, {
-      quotaProbes: {
-        now: () => nowMs,
-        isExternalExecDisabled: () => false,
-        probeCodex: async () => ({
-          group: 'codex',
-          windows: [{ window: 'weekly', windowMinutes: 10080, remainingPercent: curPct, resetAt: curReset, observedAt: new Date(nowMs).toISOString(), source: 'live-probe' }],
-        }),
+      quotaProbes: { now: () => nowMs, isExternalExecDisabled: () => false },
+      synthetic: async req => {
+        req.onCliEvent({ rate_limits: { primary: { used_percent: 100 - curPct, window_minutes: 10080, resets_at: curReset } } })
+        return { health: 'completed', code: 0, stdout: 'ok', stderr: '' }
       },
     })
 
@@ -490,7 +491,12 @@ describe('2. Audit prompts, checkAudit, projectResult, prefix caching, condition
     // kin-swarm-quota band cache: 1% tick inside 80-89% band & small reset jitter reuse exact text; crossing band refreshes!
     const quotaProvider = f.promptContexts.find(c => c.name === 'kin-swarm-quota')
     assert.ok(quotaProvider)
-    await orch.refreshQuota({ force: true })
+    const binding = { ...fakeBinding, room: orch.createRoom('w_alpha', 1), sourceIds: () => [], signal: new AbortController().signal }
+    const observe = async () => {
+      const result = await orch.runSpecialistTool(binding, { specialistId: 'astra', prompt: 'Inspect sample' })
+      assert.equal(result.health, 'completed')
+    }
+    await observe()
     await until(() => quotaProvider.text({ session: { id: 'w_alpha' } }).includes('astra'))
     const firstText = quotaProvider.text({ session: { id: 'w_alpha' } })
     assert.match(firstText, /84%/)
@@ -498,14 +504,14 @@ describe('2. Audit prompts, checkAudit, projectResult, prefix caching, condition
     curPct = 82
     curReset = '2026-12-28T10:05:00Z'
     nowMs += 60_000
-    await orch.refreshQuota({ force: true })
+    await observe()
     await until(() => orch.quotaSnapshot().quotas.find(q => q.specialistId === 'astra')?.remainingPercent === 82)
     const sameBandText = quotaProvider.text({ session: { id: 'w_alpha' } })
     assert.equal(sameBandText, firstText, '1% tick in same 10% band must not churn prompt context')
 
     curPct = 78
     nowMs += 60_000
-    await orch.refreshQuota({ force: true })
+    await observe()
     await until(() => orch.quotaSnapshot().quotas.find(q => q.specialistId === 'astra')?.remainingPercent === 78)
     const crossedBandText = quotaProvider.text({ session: { id: 'w_alpha' } })
     assert.notEqual(crossedBandText, firstText)
@@ -526,16 +532,15 @@ describe('3. directGate heavy-dir skipping, audit prompt reason schema, and useW
     const orch = orchMod.createOrchestrator(f.host, {
       synthetic: async req => {
         if (req.purpose === 'gate-audit') {
-          seenStages.push(req.boundary.workspaceRoot)
+          const stage = req.boundary.workspaceRoot
+          const big = join(stage, 'node_modules/pkg/big.js')
+          seenStages.push({
+            root: stage, candidates: req.candidatePaths,
+            app: readFileSync(join(stage, 'app.md'), 'utf8'),
+            big: existsSync(big) ? readFileSync(big, 'utf8') : undefined,
+            dirs: ['node_modules', '.venv', '__pycache__'].filter(dir => existsSync(join(stage, dir))),
+          })
           seenAuditPrompts.push({ id: req.profile.id, prompt: req.prompt })
-          assert.equal(existsSync(join(req.boundary.workspaceRoot, 'app.md')), true)
-          if (req.candidatePaths?.includes('app.md')) {
-            assert.equal(existsSync(join(req.boundary.workspaceRoot, 'node_modules')), false)
-            assert.equal(existsSync(join(req.boundary.workspaceRoot, '.venv')), false)
-            assert.equal(existsSync(join(req.boundary.workspaceRoot, '__pycache__')), false)
-          } else {
-            assert.equal(existsSync(join(req.boundary.workspaceRoot, 'node_modules/pkg/big.js')), true)
-          }
           return { health: 'completed', code: 0, stdout: '', stderr: '', response: '{"verdict":"passed"}' }
         }
         return { health: 'completed', code: 0, stdout: '', stderr: '', response: 'ok' }
@@ -556,6 +561,11 @@ describe('3. directGate heavy-dir skipping, audit prompt reason schema, and useW
       assert.equal(res.verdict, 'passed', res.reason)
     }
     assert.equal(seenStages.length, 3)
+    for (const stage of seenStages) {
+      assert.deepEqual(stage.candidates, ['app.md'])
+      assert.equal(stage.app, 'hello')
+      assert.deepEqual(stage.dirs, [])
+    }
     for (const { prompt } of seenAuditPrompts) {
       assert.match(prompt, /"verdict":"failed","reason":/)
     }
@@ -565,6 +575,13 @@ describe('3. directGate heavy-dir skipping, audit prompt reason schema, and useW
       ...baseInput, candidatePaths: ['node_modules/pkg/big.js'], auditSpecialistId: 'astra',
     })
     assert.equal(targeted.verdict, 'passed', targeted.reason)
+    assert.equal(seenStages.length, 4)
+    const stage = seenStages[3]
+    assert.notEqual(stage.root, f.ws)
+    assert.deepEqual(stage.candidates, ['node_modules/pkg/big.js'])
+    assert.deepEqual(stage.dirs, ['node_modules'])
+    assert.equal(stage.app, 'hello')
+    assert.equal(stage.big, 'module.exports = 1')
   })
 
   it('allows specialist fallback on useWorktree=true when failed worktree is cleanly discarded without touching main workspace', async t => {
@@ -1115,7 +1132,7 @@ describe('5. Swarm CLI 5-min silence timeout, Kin approval routing, and clean au
   })
 
   it('reports auth-required clearly without permission-denied confusion or wasted retries', async t => {
-    const f = makeHostFixture(t, { config: { claudeCnDesensitize: false } })
+    const f = makeHostFixture(t, { config: { claudeCnDesensitize: true } })
     let attempts = 0
     const orch = orchMod.createOrchestrator(f.host, {
       synthetic: async () => {

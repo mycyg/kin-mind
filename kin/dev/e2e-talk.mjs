@@ -4,7 +4,7 @@
 // Usage: node dev/e2e-talk.mjs        (run `npm run build` first; takes about eight minutes)
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { bootDsh, kinDir, repo } from './env.mjs'
+import { finishChecks, bootDsh, kinDir, repo } from './env.mjs'
 
 const out = join(repo, '.dev', 'e2e-talk', 'report.json')
 const dataDir = join(repo, '.dev', 'e2e-talk', 'kin-data')
@@ -104,4 +104,5 @@ for (const [name, ok] of Object.entries(checks)) console.log(`${ok ? '✓' : '�
 console.log(`\nKIN tools: ${toolsOf(measured).join(', ')}`)
 console.log(`broken route: ${JSON.stringify(pages.broken)} · working: ${JSON.stringify(pages.working)}`)
 console.log(`report: ${out} · measured request: ${join(root, 'kin-request.json')}`)
+await finishChecks(import.meta.filename, checks)
 process.exit(Object.values(checks).every(Boolean) ? 0 : 1)

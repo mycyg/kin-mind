@@ -1,0 +1,47 @@
+{
+  "fov": 40,
+  "pitch": 0.6,
+  "seedFocus": [
+    0.62,
+    0.0014
+  ],
+  "look": {
+    "uFogK": 0.0026,
+    "uHor": [
+      0.93,
+      0.66,
+      0.56
+    ],
+    "uZen": [
+      0.085,
+      0.34,
+      0.87
+    ],
+    "uGrad": 5,
+    "uGlow": [
+      0.8,
+      0.51,
+      0.215
+    ],
+    "uSunC": [
+      3.44,
+      2.13,
+      1.33
+    ],
+    "expo": 0.8,
+    "sat": 1.42,
+    "rays": [
+      0.88,
+      0.98,
+      0.38,
+      0.28
+    ]
+  },
+  "shader": {
+    "sun": 2.55,
+    "sky": 4.7,
+    "clear": 9,
+    "grade": "float fg = 1.-exp(-max(d-9.,0.)*uFogK), az = atan(rd.x,-rd.z)-atan(uSun.x,-uSun.z), fr = smoothstep(.985,1.,D.r), hi = smoothstep(.20,.34,uSun.y)*(1.-uNight), dull = clamp(uCloud*1.15,0.,1.); float mx = max(c.r,max(c.g,c.b)), mn = min(c.r,min(c.g,c.b)); c *= 1.+hi*(1.-dull)*mix(-.20,1.15,smoothstep(.50,.82,mn/max(mx,1e-4)))*(1.-fr)*smoothstep(.97,.90,D.r); vec3 hz = skyIn(normalize(vec3(rd.x,.03,rd.z))), sk = skyIn(normalize(vec3(rd.x,max(rd.y,.03),rd.z))); vec3 tn = mix(mix(vec3(.74,.90,1.16),vec3(1.,.99,.96),exp(-az*az/.09)),vec3(.95,1.,1.02),max(dull,.75*hi)), tg = mix(hz,sk,.8)*tn; c = mix(c,tg*mix(mix(vec3(.62,.74,.94),vec3(.9),exp(-az*az/.05)),vec3(.88),dull),fr*mix(.62,.34,smoothstep(.03,.15,rd.y))); float mi = smoothstep(75.,190.,d)*exp(-max(rd.y-.066,0.)/.034)*smoothstep(.34,.10,uSun.y)*(.62+.76*vn(vec2(az*7.+uT*.01,rd.y*38.))); c = mix(c,hz*mix(vec3(.96,1.,1.06),vec3(1.06,1.02,.97),exp(-az*az/.12))*1.12,clamp(mi,0.,.92)*(1.-uNight*.6)); c += (tg-hz)*fg/max(1.-fg,.05);"
+  },
+  "seeds": "shared/seeds.webp"
+}

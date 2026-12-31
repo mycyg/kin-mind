@@ -4,7 +4,7 @@
 import { isDeepStrictEqual } from 'node:util'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { bootDsh, kinDir, repo, signIn } from './env.mjs'
+import { finishChecks, bootDsh, kinDir, repo, signIn } from './env.mjs'
 
 const out = join(repo, '.dev', 'e2e', 'report.json')
 const dataDir = join(repo, '.dev', 'e2e', 'kin-data')
@@ -73,6 +73,7 @@ if (report.error) {
 
 // What the model was actually sent: KIN's requests carry the persona and recall; the coding session's do not.
 const bodies = mock.requests.map((request) => JSON.stringify(request.body))
+const codingBodies = bodies.filter(b => b.includes('帮我看看这个目录'))
 const kinRequests = bodies.filter((body) => body.includes('你是 KIN'))
 const firstKin = mock.requests.find(request => JSON.stringify(request.body.system ?? '').includes('你是 KIN'))
 const kinTools = (firstKin?.body?.tools ?? [])
@@ -90,7 +91,7 @@ const checks = {
   'coding session runs its own preset': report.workPreset === 'standard',
   'coding session gets no KIN context': !report.workTurn.events.some((e) => e.source === 'kin-context'),
   'coding session not recorded': report.workRecorded === null && report.workInMemory === false,
-  'coding session requests carry no KIN persona': bodies.filter((b) => b.includes('帮我看看这个目录')).every((b) => !b.includes('你是 KIN')),
+  'coding session requests carry no KIN persona': codingBodies.length > 0 && codingBodies.every((b) => !b.includes('你是 KIN')),
   'KIN speaks on her chat lane, coding on DSH\'s model': report.kinRoute === 'kin/chat' && report.workRoute === 'deepseek-official/deepseek-flash',
   'chat lane fell over from the dead route': (() => {
     const last = pages.settings?.body?.models?.lanes?.chat?.last
@@ -105,10 +106,10 @@ const checks = {
     const effort = (request) => request.body?.output_config?.effort
     const kin = mock.requests.filter((r) => JSON.stringify(r.body).includes('你是 KIN'))
     const work = mock.requests.filter((r) => JSON.stringify(r.body).includes('帮我看看这个目录') && r.body?.tools?.length)
-    return kin.length > 0 && kin.every((r) => effort(r) === 'low') && work.every((r) => effort(r) !== 'low')
+    return kin.length > 0 && work.length > 0 && kin.every((r) => effort(r) === 'low') && work.every((r) => effort(r) !== 'low')
   })(),
   'KIN carries no coding/job/todo/terminal/schedule bloat': kinTools.length > 0 && isDeepStrictEqual(
-    kinTools.filter(name => /^(?:bash|pwsh|write|edit|apply_patch|glob|grep|todo_|job_|schedule_|terminal_|user_terminal_|.*_goal|exit_plan_mode|ask_user_question|cordis_inspect|present|plugin_manager|workflow|subagent_fork|list_subagent_models|skill)$/.test(name)).sort(), []),
+    kinTools.filter(name => /^(?:bash|pwsh|write|edit|apply_patch|glob|grep|(?:todo_|job_|schedule_|terminal_|user_terminal_).+|.*_goal|exit_plan_mode|ask_user_question|cordis_inspect|present|plugin_manager|workflow|subagent_fork|list_subagent_models|skill)$/.test(name)).sort(), []),
   'mood said once while unchanged': kinEvents.filter((e) => e.source === 'kin-context' && e.text.includes('你此刻的感受')).length === 1,
   // Her heartbeat: Core's own review reaches the task lane through the bridge, with her persona, and commits.
   // A round completed (`done`); the latest one may already be waiting again, the minute being short at the dev pace.
@@ -121,4 +122,5 @@ console.log(`\nKIN tools: ${kinTools.join(', ')}`)
 console.log(`heartbeat: ${JSON.stringify(pages.home?.body?.heartbeat ?? null)}`)
 console.log(`review transaction: ${JSON.stringify({ moodBefore: report.moodBefore, moodAfter: report.moodAfter, outcomes: report.reviewOutcomes, commit: report.reviewCommit, attempts: report.reviewAttempts })}`)
 console.log(`model requests: ${bodies.length} (KIN ${kinRequests.length}) · report: ${out}`)
+await finishChecks(import.meta.filename, checks)
 process.exit(Object.values(checks).every(Boolean) ? 0 : 1)

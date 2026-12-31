@@ -3,6 +3,7 @@
  * her heart at a glance; what she last made of things, in her own words, and when she means to
  * think again; what is left of today on her calendar; what is on her mind and what she wants.
  */
+import { KinWordmark } from './lg/art/index.js'
 import { useState } from 'react'
 import { activeWish, openConcern, useNowTick, useSensitiveRefs, type Beat, type Dimension, type Home, type WorkSummaryCounts } from './api.js'
 import { Today } from './Calendar.js'
@@ -18,7 +19,7 @@ import { SpecialistLogo, specialistLabel } from './steward/brand-icons.js'
 type LiveSummaryEntry =
   | { key: string; kind: 'blind'; label: string; since: string }
   | { key: string; kind: 'specialist'; specialistId: string; name: string; step: string; since: string }
-  | { key: string; kind: 'lead'; name: string; step: string; since: string }
+  | { key: string; kind: 'lead'; name: React.ReactNode; step: string; since: string }
 
 export function Now({ home, error, retry, go, talk, openHealth, workSummary, onOpenSwarm }: {
   workSummary?: { items: WorkItem[]; summary: WorkSummaryCounts }
@@ -59,7 +60,7 @@ export function Now({ home, error, retry, go, talk, openHealth, workSummary, onO
       return [{
         key: item.id,
         kind: 'lead',
-        name: item.swarm ? 'Kin · 总指挥' : '帮手',
+        name: item.swarm ? <><KinWordmark /> · 总指挥</> : '帮手',
         step: formatWorkProgress(item.progress) || (item.swarm ? '正在统筹安排' : '正在处理'),
         since: item.still?.since ?? item.started,
       }]

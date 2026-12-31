@@ -1,0 +1,68 @@
+{
+  "fov": 50,
+  "pitch": -1.2,
+  "look": {
+    "uFogK": 0.0012,
+    "uGrad": 7.6,
+    "uZen": [
+      0.044,
+      0.142,
+      0.4
+    ],
+    "uHor": [
+      0.45,
+      0.375,
+      0.4
+    ],
+    "uSunC": [
+      0.875,
+      0.55,
+      0.38
+    ],
+    "uAmb": [
+      0.08,
+      0.128,
+      0.218
+    ],
+    "uGlow": [
+      0.9,
+      0.85,
+      0.3
+    ],
+    "expo": 1.05,
+    "halo": 0.17
+  },
+  "night": {
+    "uFogK": 0.0011,
+    "uSunC": [
+      0.144,
+      0.2376,
+      0.3816
+    ],
+    "uAmb": [
+      0.0175,
+      0.0305,
+      0.061
+    ],
+    "expo": 1.95,
+    "uGlow": [
+      0.3,
+      0.16,
+      0.034
+    ],
+    "halo": 0.085
+  },
+  "shader": {
+    "mirror": true,
+    "lamp": 1,
+    "clear": 9,
+    "sun": 1.3,
+    "mist": [
+      1.25,
+      0.66,
+      0.55,
+      16
+    ],
+    "grade": "vec3 l=(sq(texture(uPA,q).rgb)*3.*uPW.x+sq(texture(uPB,q).rgb)*2.*uPW.y+sq(texture(uPC,q).rgb)*3.*uPW.z)/max(D.b,.06); float mo=mix(.16,min(1.,.75+.5*cos(abs(uMoonPh-.5)*6.2832)),uMoonOn); c+=l*uSunC*1.3*(mix(vec3(3.900),vec3(10.890,7.600,6.102)*mo,uNight)-1.); { float mi=texture(uPM,q).r; mi*=mi; float az=atan(rd.x,-rd.z)-atan(uSun.x,-uSun.z), el=asin(clamp(-rd.y,0.,1.))-asin(clamp(uSun.y,0.,1.)), w=.0016+.0040*smoothstep(-.05,.25,-el); float st=.62+.55*vn(vec2(az*95.,el*5.))+.35*vn(vec2(az*260.,el*9.)+7.); c+=uSunC*mi*(st*exp(-az*az/w)*exp(-pow(abs(el)/.20,1.4))*mix(.55,1.5,uNight)+mix(.8,3.2,uNight)*exp(-(az*az*1.6+el*el*.35)/.00055))*step(0.,uSun.y); }"
+  }
+}

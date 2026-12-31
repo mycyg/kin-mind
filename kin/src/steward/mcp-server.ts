@@ -312,7 +312,7 @@ export class SwarmMcpServer {
         try {
           return ok(await this.handlers.onReadOutput(call, { runId: target, offset }))
         } catch (error) {
-          if (error instanceof Error && error.message === 'forbidden') return forbidden
+          if (error instanceof Error && ['forbidden', 'sanitized-output-unavailable'].includes(error.message)) return forbidden
           throw error
         }
       }

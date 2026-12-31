@@ -84,12 +84,14 @@ def test_behind_an_expression_no_dimension_reason_is_shown_and_none_of_its_evide
     expression = {"version": "v", "guidance": [{"text": f"g{i}"} for i in range(5)], "concern_ids": [], "fingerprint": "f"}
     shown = {**view, "expression": expression, "continuity": {**view["continuity"], "activation": "active"}}
     projection = interaction_projection(shown)
+    assert view["dimensions"] and projection["dimensions"].keys() == view["dimensions"].keys()
     assert all("reason_evidence_ids" not in d for d in projection["dimensions"].values())
     assert not named(projection["dimensions"])
     assert len(projection["expression"]["guidance"]) == INTERACTION_LIMITS["guidance"]
     # In shadow the expression is not shown, and the reasons and their sources are again.
     shadow = {**shown, "continuity": {**shown["continuity"], "activation": "shadow"}}
     projected = interaction_projection(shadow)
+    assert projected["dimensions"].keys() == view["dimensions"].keys()
     assert all("reason_evidence_ids" in d for d in projected["dimensions"].values())
 
 

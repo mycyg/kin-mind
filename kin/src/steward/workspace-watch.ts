@@ -183,13 +183,11 @@ export function isSafeReadablePath(
     const resolved = resolveNearestRealpath(expandRootPath(d))
     if (resolved) realExempts.push(resolved)
   }
-  if (!realExempts.some((ex) => insideRoot(realTarget, ex))) {
-    for (const d of options.blockedDirs ?? []) {
-      const resolved = resolveNearestRealpath(expandRootPath(d))
-      if (resolved && insideRoot(realTarget, resolved)) {
-        return { ok: false, reason: 'protected-runtime-directory-blocked' }
-      }
-    }
+  for (const d of options.blockedDirs ?? []) {
+    const realBlocked = resolveNearestRealpath(expandRootPath(d))
+    if (!realBlocked || !insideRoot(realTarget, realBlocked)) continue
+    const exempted = realExempts.some((ex) => ex !== realBlocked && insideRoot(ex, realBlocked) && insideRoot(realTarget, ex))
+    if (!exempted) return { ok: false, reason: 'protected-runtime-directory-blocked' }
   }
   if (isSensitiveFilename(basename(realTarget))) {
     return { ok: false, reason: 'sensitive-file-blocked' }

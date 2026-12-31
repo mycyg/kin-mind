@@ -4,7 +4,7 @@
 // Usage: node dev/e2e-steward.mjs        (run `npm run build` first; takes several minutes)
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { bootDsh, kinDir, repo } from './env.mjs'
+import { finishChecks, bootDsh, kinDir, repo } from './env.mjs'
 
 const root = join(repo, '.dev', 'e2e-steward')
 const out = join(root, 'report.json')
@@ -109,6 +109,7 @@ console.log(`\nseeded: ${JSON.stringify(report.seeded)} · worker's write: ${rep
 console.log(`Auto reviews: ${report.reviews?.length ?? 0}, largest ${Math.max(0, ...(report.reviews ?? []).map((review) => review.chars))} chars`)
 console.log(`outing: ${JSON.stringify(pages.outing?.body ?? null)}`)
 console.log(`report: ${out}`)
+await finishChecks(import.meta.filename, checks)
 process.exit(Object.values(checks).every(Boolean) ? 0 : 1)
 
 

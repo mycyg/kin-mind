@@ -1,3 +1,5 @@
+import type { ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
+import { resolveArtifactBounds, validateStructuredOutput, normalizeStructuredToolSchema } from './structured-output.js'
 import { mkdirSync, readdirSync, readFileSync, lstatSync, writeFileSync } from 'node:fs'
 import { basename, extname, join } from 'node:path'
 import { Ajv } from 'ajv'
@@ -18,7 +20,7 @@ export interface EphemeralRequest {
   signal: AbortSignal
   boundary: ExecutionBoundary
   verifyWorkspace?: () => void
-  creation?: { directory: string; planKey: string; stepKey: string; schema: Record<string, unknown> }
+  creation?: { directory: string; planKey: string; stepKey: string; schema: ObjectJsonSchema }
   readWechat?: (query: string, signal: AbortSignal) => Promise<{ text: string; sourceIds: string[] }>
 }
 function tool(name: string, description: string, fields: string[], required = fields): ToolSchema {
@@ -83,7 +85,7 @@ export class EphemeralSwarmRunner {
         tool('edit', '替换本轮产物中唯一匹配的文字', ['path', 'old', 'replacement']),
         tool('work_search_files', '在授权目录按 glob 或原文搜索', ['path', 'glob', 'grep'], [])]
       if (req.readWechat) tools.push(tool('work_read_wechat_context', '读取相关微信上下文', ['query']))
-      if (creation) tools.push({ name: 'structured_output', description: '提交已写入的创作产物', parameters: creation.schema })
+      if (creation) tools.push({ name: 'structured_output', description: '提交已写入的创作产物', parameters: { ...normalizeStructuredToolSchema(creation.schema) } })
       const ajv = new Ajv({ strict: false })
       const validators = new Map(tools.map(t => [t.name, ajv.compile(t.parameters)]))
       const model = req.model ?? 'task'
@@ -184,11 +186,11 @@ export class EphemeralSwarmRunner {
             }
             case 'structured_output': {
               const artifacts = args.artifacts
-              const schemaMax = (creation?.schema as { properties?: { artifacts?: { maxItems?: unknown } } } | undefined)
-                ?.properties?.artifacts?.maxItems
-              const maxArtifacts = typeof schemaMax === 'number' && Number.isInteger(schemaMax) && schemaMax > 0 ? schemaMax : 48
-              if (!creation || !Array.isArray(artifacts) || !artifacts.length || artifacts.length > maxArtifacts ||
-                new Set(artifacts).size !== artifacts.length || call !== calls.at(-1)) throw Error('invalid-artifacts')
+              if (!creation || !Array.isArray(artifacts) || call !== calls.at(-1)) throw Error('invalid-artifacts')
+              const schema = creation.schema
+              const { max } = resolveArtifactBounds(schema)
+              const checked = validateStructuredOutput(args, { schema, artifactBounds: { min: 1, max: Number.isFinite(max) ? max : 48 } })
+              if (!checked.ok) throw Error(checked.code === 'invalid-tool-call' ? checked.code : 'invalid-artifacts')
               const structured = { ...args, artifacts: artifacts.map((name: string) => {
                 const entry = files.get(name)
                 if (!entry || !managed(entry).length) throw Error('invalid-artifact')

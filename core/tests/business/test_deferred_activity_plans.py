@@ -30,6 +30,7 @@ def test_future_activity_plan_reviews_reschedules_and_rebinds_current_choice(env
             "completion": "Actual delivery confirmed", "activity_ref": ref, "not_before": due.isoformat()}
     plan = create(env, steps=[step], next_review_at=due.isoformat())
     # Dream content is a pointer, not the evidence that authorizes the plan.
+    assert {r["source_id"] for r in plan["evidence"]} == {initial}
     assert all(r['source_id'] != ref['source_id'] for r in plan['evidence'])
     assert plans.tick(ActionEvents(mind)) == [] and plans.sync_wishes() == []
     clock[0] = due

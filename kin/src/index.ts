@@ -1,8 +1,9 @@
 /** dsh-kin host plugin: KIN's mind, persona, model routes and page routes. The KIN preset (cordis.patch.yml) does the per-session work. */
 import type { Context } from '@deepseek-ai/cordis'
+import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import type {} from '@deepseek-ai/dsh-api-session-controller'
-import { SessionSeq, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { SessionSeq, type Session, type SessionEvent, type SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-workspace'
 import z from '@deepseek-ai/schemastery'
 import { z as schema } from 'zod'
@@ -11,9 +12,16 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSyn
 import { homedir } from 'node:os'
 import { extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { ambientExternalSnapshot, registerAmbientService, timelineWeather } from './ambient.js'
+import { registerSceneRoutes } from './scenes.js'
 import { registerAppearanceRoutes } from './appearance.js'
 import { startBridge, writeModelFile, type Bridge } from './bridge.js'
-import { calendar } from './calendar.js'
+import { ephemeralChat } from './ephemeral-chat.js'
+import { ChatExclusionStore, provenance, type ResolvedMemory } from './provenance.js'
+import { operations, type Progress } from './operations.js'
+import { phoneRelay } from './phone-relay/index.js'
+import { calendar, dayKey, timeOf } from './calendar.js'
+import type { ImpressionBucket, ImpressionRefreshDetail, ImpressionSuggestion, OwnerStateData } from './client/api.js'
 import { channels } from './channels/index.js'
 import { CompactionArchiveStore } from './compaction-archive.js'
 import type { Address } from './channels/transport.js'
@@ -28,8 +36,9 @@ import { createRotatingLog } from './log.js'
 import { mcpBridges } from './mcp-bridges/index.js'
 import { Mind, MindError } from './mind.js'
 import { CONTEXT_WINDOW, IDLE_COMPACT_MS, IDLE_COMPACT_TOKENS, PRESSURE_RATIO, HEADROOM_TOKENS, OUTPUT_BUDGET } from './model-budget.js'
-import { KinModel, LANES, PROVIDER, type Lane, type MessageLink, type Route } from './models.js'
-import { KIN, memoriesOf, RECALL, type Dimension } from './render.js'
+import { KinModel, registerKinTitles, LANES, PROVIDER, type Lane, type MessageLink, type Route } from './models.js'
+import { KIN, memoriesOf, RECALL, type Dimension, type Names } from './render.js'
+import { isNoiseMemoryText } from './recall-clean.js'
 import { DEFAULT_PERSONA, personaText } from './persona.js'
 import { steward } from './steward/index.js'
 import { canonicalPath } from './steward/workspace.js'
@@ -47,6 +56,7 @@ declare module '@deepseek-ai/cordis' {
 
 /** What the KIN preset's per-session plugin uses. */
 export interface Kin extends CompactionServices {
+  excludedSourcesOf(sessionId: string): string[]
   readonly replyTargets: KinModel['replyTargets']
   readonly messageLinks?: ReadonlyMap<string, MessageLink>
   messageSources: KinModel['messageSources']
@@ -72,6 +82,8 @@ export interface Kin extends CompactionServices {
    * its channel, its person or group, and its key. Sessions KIN did not open are the owner's desktop chats.
    */
   scopeOf(sessionId: string): Scope
+  phoneHealth?(): string
+  ownerPrivate?(sessionId: string): boolean
   /** First session log position not yet written to memory. */
   recorded(sessionId: string): number
   markRecorded(sessionId: string, seq: number): void
@@ -136,8 +148,12 @@ interface CompactionServices {
 }
 
 export interface Host extends CompactionServices {
+  taskCompleted?(id: string, tainted: boolean, label: string): void
+  dispatchRoute(request: Request): Promise<Response>
+  excludedSourcesOf(sessionId: string): string[]
   readonly sensitiveRefs: SensitiveRefStore
   forgot(ids: readonly string[]): Promise<void>
+  onSessionDeleted?(handler: (sessionIds: readonly string[]) => Promise<void> | void): () => void
   onForgot(handler: (ids: string[]) => Promise<void> | void): () => void
   setSwarmRecoveryReady(recovery: Promise<void> | (() => Promise<void>)): void
   swarmRecoveryReady(): Promise<void>
@@ -205,6 +221,15 @@ export interface Conversation {
   address?: Address
 }
 
+export function ownerPrivateConversation(entry: Conversation | undefined) {
+  return !!entry && entry.address?.kind !== 'group' && entry.channel !== 'own' &&
+    (entry.recipient === OWNER || (entry.recipient == null && entry.channel === 'app'))
+}
+
+export function ownerAppSession(entry: Conversation | undefined) {
+  return entry?.channel === 'app' && ownerPrivateConversation(entry) ? entry.sessionId : undefined
+}
+
 /** The conversation a mind call belongs to (Core's RECIPIENT_ACTIONS). */
 export interface Scope {
   channel: string
@@ -212,10 +237,11 @@ export interface Scope {
   conversation_key: string
 }
 
-type Handler = (request: Request) => Promise<unknown>
+type Handler = (request: Request, progress?: Progress) => Promise<unknown>
 
 /** Her feature modules, each applied once with the host. */
-const MODULES = [channels, health, talk, wechatArchive, steward, contact, calendar, mcpBridges, registerFsPickerRoutes, registerAppearanceRoutes]
+const MODULES = [channels, health, talk, wechatArchive, steward, contact, calendar, mcpBridges, registerFsPickerRoutes, registerAppearanceRoutes,
+  registerSceneRoutes, registerAmbientService]
 
 export interface Config {
   dataDir: string
@@ -244,6 +270,56 @@ export const inject = ['connection', 'llm', 'workspaceRegistry']
 const FEATURES = ['dreams', 'diary_replies', 'sealed_entries', 'anniversaries', 'window_notes', 'recall_admission', 'person_impressions'] as const
 /** Diagnostic and emergency-control routes that must stay reachable even when startup fails. */
 const READY_EXEMPT_ROUTES = new Set(['/api/kin/health', '/api/kin/health/freeze'])
+
+export function registerSessionDeletion(ctx: Context, state: {
+  sessions: Record<string, Conversation>
+  recorded: Record<string, number>
+  opening: Map<string, Promise<Conversation>>
+  replying: Set<string>
+  pendingCompactionResume: Map<string, string>
+  model: KinModel
+  rearview: RearviewLedger
+  compactionArchives: CompactionArchiveStore
+  exclusions: ChatExclusionStore
+  save: Host['save']
+  logWarn: (message: string) => void
+}): NonNullable<Host['onSessionDeleted']> {
+  const sessionDeletedHandlers = new Set<(sessionIds: readonly string[]) => Promise<void> | void>()
+  ctx.on('workspace/session-deleted', async ({ sessionIds }) => {
+    const gone = [...new Set(sessionIds.map(String).filter(Boolean))]
+    if (!gone.length) return
+    const goneSet = new Set(gone)
+    const { sessions, recorded, exclusions } = state
+    let changed = false
+    for (const [key, conversation] of Object.entries(sessions)) {
+      if (!goneSet.has(conversation.sessionId)) continue
+      delete sessions[key]
+      state.opening.delete(key)
+      changed = true
+    }
+    if (changed) state.save('sessions.json', sessions)
+    let recordedChanged = false
+    for (const id of gone) {
+      if (Object.hasOwn(recorded, id)) {
+        delete recorded[id]
+        recordedChanged = true
+      }
+      state.replying.delete(id)
+      state.pendingCompactionResume.delete(id)
+      for (const source of exclusions.excludedSourcesOf(id)) exclusions.update(id, source, false)
+    }
+    if (recordedChanged) state.save('recorded.json', recorded)
+    state.model.forgetSessions(gone)
+    state.rearview.redactLocalRefs(gone)
+    state.compactionArchives.purgeBySessions(gone)
+    const results = await Promise.allSettled([...sessionDeletedHandlers].map(async handler => handler(gone)))
+    for (const result of results) if (result.status === 'rejected') state.logWarn('会话删除通知失败：' + String(result.reason))
+  })
+  return handler => {
+    sessionDeletedHandlers.add(handler)
+    return () => sessionDeletedHandlers.delete(handler)
+  }
+}
 
 /** Parse a JSON state file defensively: back up non-empty corrupt content and return `empty` instead of crashing boot. */
 export function loadJsonFile<T>(path: string, empty: T, onError?: (message: string) => void): T {
@@ -679,6 +755,94 @@ export function scanExploreWorkspace(watch: WorkspaceWatchConfig, dataDir: strin
   return exploreWorkspace(watch, dataDir).activity
 }
 
+type RefreshRequest = { personId?: string; mode?: 'dirty' | 'all'; all?: boolean }
+
+function impressionChanges(data: Record<string, unknown>) {
+  return {
+    updatedOwnerEdited: data.updated_owner_edited ?? data.updatedOwnerEdited,
+    retiredOwnerEdited: data.retired_owner_edited ?? data.retiredOwnerEdited,
+    rejectedUpserts: data.rejected_upserts ?? data.rejectedUpserts,
+  }
+}
+
+export async function refreshImpressions(mind: Pick<Mind, 'run'>, people: object[], personId: string | undefined,
+  payload: RefreshRequest, progress?: Progress) {
+  const all = payload.all === true || payload.mode === 'all'
+  const processed = new Set<string>()
+  const deadline = Date.now() + 240_000
+  let doneBatches = 0
+  let answer: Record<string, unknown> = {}
+  for (let round = 0; round < 4; round++) {
+    const budget_ms = round ? deadline - Date.now() : 240_000
+    if (budget_ms < 30_000) break
+    const batch = await mind.run<Record<string, unknown>>('person-impressions-refresh', {
+      ...(personId ? { person_id: personId } : { dirty_only: !all || round > 0 }),
+      people, force: true, budget_ms, live_progress: !!progress,
+    }, budget_ms + 60_000, undefined, progress && ((id, count, remainingPeople) => {
+      processed.add(id)
+      progress({ doneBatches: doneBatches + count, processedPeople: processed.size,
+        remainingPeople, remainingDirty: remainingPeople > 0 })
+    }))
+    const count = Number(batch.processed_batches ?? batch.batches_run ?? 0)
+    doneBatches += count
+    if (Array.isArray(batch.details)) for (const d of batch.details) processed.add(d.person_id)
+    progress?.({ doneBatches, processedPeople: processed.size, remainingDirty: !!batch.remaining_dirty,
+      remainingPeople: Number(batch.remaining_people ?? 0) })
+    if (round > 0) {
+      const changes = ['updated_owner_edited', 'retired_owner_edited', 'rejected_upserts']
+      for (const key of ['refreshed', 'skipped', 'failed', ...changes]) {
+        const previous = answer[key]
+        const current = batch[key]
+        if (Array.isArray(previous)) batch[key] = [...new Set([...previous, ...(Array.isArray(current) ? current : [])])]
+      }
+      if (Array.isArray(answer.details) && Array.isArray(batch.details)) {
+        const details = new Map(answer.details.map(d => [d.person_id, d]))
+        for (const d of batch.details) {
+          const prior = details.get(d.person_id)
+          if (prior) {
+            for (const key of ['batches_run', 'accepted_upserts', 'retired', 'suggestions_added', 'model_calls', 'expired_retired'])
+              d[key] = (prior[key] ?? 0) + (d[key] ?? 0)
+            for (const key of changes) d[key] = [...(prior[key] ?? []), ...(d[key] ?? [])]
+            if (prior.outcome === 'refreshed' && d.outcome === 'skipped') d.outcome = 'refreshed'
+          }
+          details.set(d.person_id, d)
+        }
+        batch.details = [...details.values()]
+      }
+      const updated = new Set(Array.isArray(batch.refreshed) ? batch.refreshed : [])
+      if (Array.isArray(batch.skipped)) batch.skipped = batch.skipped.filter(id => !updated.has(id))
+      batch.batches_run = batch.processed_batches = doneBatches
+    }
+    answer = batch
+    if (!progress || batch.state !== 'partial' || !batch.remaining_dirty || !count || batch.progress === false || batch.ok === false) break
+  }
+  return answer
+}
+
+/** Keep a Kin-owned session on the `kin` preset even if DSH's blank-session landing flow switches it to `standard`. */
+export async function ensureKinPreset(ctx: Context, sessionId: string): Promise<'ok' | 'locked-other' | 'transient-error'> {
+  try {
+    const presets = ctx.get('agentPresets')
+    const controller = ctx.get('sessionController')
+    if (!presets || !controller?.resolveAgent) return 'transient-error'
+    const resolved = await controller.resolveAgent(sessionId as SessionId)
+    if (!('agent' in resolved)) return 'transient-error'
+    const preset = () => presets.presetForSession(resolved.agent.session) ?? presets.composedPreset(resolved.agent.ctx)
+    if (preset() === 'kin') return 'ok'
+    try {
+      await presets.select(resolved.agent, 'kin')
+      return 'ok'
+    } catch (error) {
+      const e = error as { code?: string; message?: string }
+      if (e?.code !== 'agent-preset/locked' && e?.message !== 'agent-preset/locked') return 'transient-error'
+      const locked = preset()
+      return locked === 'kin' ? 'ok' : locked ? 'locked-other' : 'transient-error'
+    }
+  } catch {
+    return 'transient-error'
+  }
+}
+
 export function apply(ctx: Context, config: Config) {
   mkdirSync(config.dataDir, { recursive: true, mode: 0o700 })
   try { chmodSync(config.dataDir, 0o700) } catch {}
@@ -701,7 +865,9 @@ export function apply(ctx: Context, config: Config) {
 
   const COMPACT_FILES = new Set(['message-sources.json', 'erased.json'])
   const load = <T>(name: string, empty: T): T => loadJsonFile(file(name), empty, logError)
+  let relay: ReturnType<typeof phoneRelay> | undefined
   const save = (name: string, value: unknown) => {
+    if (name === 'work.json' || name === 'calendar.json') relay?.changed()
     writeAtomic(file(name), (COMPACT_FILES.has(name) ? JSON.stringify(value) : JSON.stringify(value, null, 2)) + '\n')
   }
 
@@ -759,7 +925,7 @@ export function apply(ctx: Context, config: Config) {
       const activity = scanExploreWorkspace(watchCfg, config.dataDir)
       return activity?.roots.length ? (activity as unknown as Record<string, unknown>) : null
     },
-    async () => ((await ctx.get('kinMcpBridges')?.backgroundSnapshot()) ?? null) as unknown as Record<string, unknown> | null,
+    () => ambientExternalSnapshot(ctx),
     () => ctx.get('kinWechatArchive')?.pulseSnapshot() ?? null, swarmRecoveryReady,
     () => {
       const archive = ctx.get('kinWechatArchive')
@@ -853,16 +1019,18 @@ export function apply(ctx: Context, config: Config) {
   // Each conversation has a long-lived DSH session in her KIN workspace.
   const opening = new Map<string, Promise<Conversation>>()
   const conversation: Host['conversation'] = (key, { title, ...entry }) => {
-    if (sessions[key]) {
-      // Whose chat it is follows the owner's directory, which may change; a chat that was left is one again once someone it knows speaks there.
-      if (entry.recipient !== sessions[key].recipient || (entry.address && !sessions[key].address)) {
-        sessions[key] = { ...sessions[key], ...entry }
-        save('sessions.json', sessions)
-      }
-      return Promise.resolve(sessions[key])
-    }
     if (!opening.has(key)) {
       opening.set(key, (async () => {
+        if (sessions[key]) {
+          if (await ensureKinPreset(ctx, sessions[key].sessionId) !== 'locked-other') {
+            // Whose chat it is follows the owner's directory, which may change; a chat that was left is one again once someone it knows speaks there.
+            if (entry.recipient !== sessions[key].recipient || (entry.address && !sessions[key].address)) {
+              sessions[key] = { ...sessions[key], ...entry }
+              save('sessions.json', sessions)
+            }
+            return sessions[key]
+          }
+        }
         const controller = ctx.get('sessionController')
         if (!controller) throw new Error('this DSH composition has no session controller')
         const home = file('KIN')
@@ -878,6 +1046,12 @@ export function apply(ctx: Context, config: Config) {
     }
     return opening.get(key)!
   }
+
+  ctx.on('agent-preset/selected', (sessionId, agentPreset) => {
+    if (agentPreset === 'kin') return
+    if (!Object.values(sessions).some((entry) => entry.sessionId === sessionId)) return
+    void ensureKinPreset(ctx, sessionId)
+  })
 
   const { getCatalog, refreshCatalog, getCachedCatalog } = createModelCatalog(ctx)
 
@@ -999,7 +1173,19 @@ export function apply(ctx: Context, config: Config) {
     }
   }
 
+  const exclusions = new ChatExclusionStore({ load, save, onForgot })
+  const onSessionDeleted = registerSessionDeletion(ctx, {
+    sessions, recorded, opening, replying, pendingCompactionResume, model, rearview, compactionArchives, exclusions, save, logWarn,
+  })
+  const { excludedSourcesOf } = exclusions
+  let healthContext: () => string = () => ''
   ctx.provide('kin', {
+    phoneHealth: () => healthContext(),
+    ownerPrivate(id) {
+      const entry = Object.values(sessions).find(s => s.sessionId === id)
+      return ownerPrivateConversation(entry)
+    },
+    excludedSourcesOf,
     compactionArchives, rearview, pendingCompactionResume,
     mind,
     persona: knowing,
@@ -1039,26 +1225,36 @@ export function apply(ctx: Context, config: Config) {
     stepNotes: model.stepNotes,
     lastSilentNote: model.lastSilentNote,
   } satisfies Kin)
+  ctx.inject(['sessionTitle', 'auxiliaryModel', 'sessions'], child => registerKinTitles(child, model))
 
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
     status, headers: { 'content-type': 'application/json; charset=utf-8' },
   })
-  const route = (path: string, handlers: Partial<Record<'GET' | 'POST', Handler>>, options?: { allowBeforeReady?: boolean; requestBody?: 'buffered' | 'streaming' }) =>
+  const routeTable = new Map<string, { handlers: Parameters<Host['route']>[1]; options: Parameters<Host['route']>[2] }>()
+  const dispatchRoute = async (request: Request) => {
+    const path = new URL(request.url).pathname
+    const entry = routeTable.get(path)
+    if (!entry) return json({ error: '没有这个接口' }, 404)
+    const handler = entry.handlers[request.method as 'GET' | 'POST']
+    if (!handler) return json({ error: '不支持的请求方式' }, 405)
+    try {
+      if (!entry.options?.allowBeforeReady && !READY_EXEMPT_ROUTES.has(path)) await ensureReady()
+      const answer = await handleOperation(path, request, handler)
+      return answer instanceof Response ? answer : json(answer)
+    } catch (error) {
+      const status = typeof (error as { status?: unknown })?.status === 'number' ? (error as { status: number }).status : 500
+      return json({ error: (error as Error).message }, status)
+    }
+  }
+  const route: Host['route'] = (path, handlers, options) => {
+    routeTable.set(path, { handlers, options })
     ctx.effect(() => ctx.connection.fetch.register({
       path, methods: Object.keys(handlers) as ('GET' | 'POST')[], requestBody: options?.requestBody ?? 'buffered',
-      async fetch(request) {
-        try {
-          if (!options?.allowBeforeReady && !READY_EXEMPT_ROUTES.has(path)) await ensureReady()
-          const answer = await handlers[request.method as 'GET' | 'POST']!(request)
-          return answer instanceof Response ? answer : json(answer)
-        } catch (error) {
-          const status = typeof (error as { status?: unknown })?.status === 'number'
-            ? (error as { status: number }).status
-            : 500
-          return json({ error: (error as Error).message }, status)
-        }
-      },
+      fetch: dispatchRoute,
     }), 'kin route ' + path)
+  }
+  const handleOperation = operations({ load, save, route, log, onForgot })
+  onForgot(() => mind.invalidateSleepPreview())
   const body = async <T>(request: Request) => {
     let parsed: unknown
     try {
@@ -1089,7 +1285,7 @@ export function apply(ctx: Context, config: Config) {
       // Her page asks only while it is open and in front (client/api.ts), so asking is the owner being there.
       seen = Date.now()
       const [overview, read, liveness, plans] = await Promise.all([
-        mind.call('state-overview', { query: '' }), mind.call('read', { projection: 'page' }), mind.call('liveness-facts'), mind.call('autonomous-plans', { status: 'active' }),
+        mind.call('state-overview', { query: '' }), mind.call('read', { projection: 'page', recipient_person_id: OWNER, conversation_key: 'app' }), mind.call('liveness-facts'), mind.call('autonomous-plans', { status: 'active' }),
       ])
       return {
         overview, state: read.state, drives: read.drives, liveness, plans: plans.plans,
@@ -1101,7 +1297,7 @@ export function apply(ctx: Context, config: Config) {
 
   // The desktop conversation with KIN, talked to in KIN's own chat box (decoupled from slow home state reads).
   route('/api/kin/chat', {
-    GET: () => (sessions['app'] ? Promise.resolve(sessions['app']) : conversation('app', { channel: 'app', title: '和 KIN 的聊天' })),
+    GET: () => conversation('app', { channel: 'app', title: '和 KIN 的聊天' }),
     POST: () => conversation('app', { channel: 'app', title: '和 KIN 的聊天' }),
   })
 
@@ -1121,8 +1317,25 @@ export function apply(ctx: Context, config: Config) {
     },
   })
   route('/api/kin/dreams', { GET: () => mind.call('dreams', { limit: 30 }) })
-  route('/api/kin/memory/sleep/preview', { GET: () => mind.call('memory-sleep-preview', {}) })
-  route('/api/kin/memory/sleep/run', { POST: () => mind.call('memory-sleep-run', {}) })
+  route('/api/kin/memory/sleep/preview', { GET: () => mind.previewSleep() })
+  route('/api/kin/memory/sleep/run', { POST: () => {
+    mind.invalidateSleepPreview()
+    return mind.run('memory-sleep-run', {}).finally(() => mind.invalidateSleepPreview())
+  } })
+  route('/api/kin/memory/sleep/last', { GET: () => mind.call('memory-sleep-last', {}) })
+  route('/api/kin/memory/sleep/archive', {
+    GET: request => {
+      const url = new URL(request.url, 'http://localhost')
+      const limit = Number(url.searchParams.get('limit'))
+      const offset = Number(url.searchParams.get('offset'))
+      const include_expired = url.searchParams.get('include_expired') === '1' || url.searchParams.get('include_expired') === 'true'
+      const include_restored = url.searchParams.get('include_restored') === '1' || url.searchParams.get('include_restored') === 'true'
+      const args: Record<string, unknown> = { include_expired, include_restored }
+      if (Number.isInteger(limit) && limit > 0) args.limit = Math.min(limit, 200)
+      if (Number.isInteger(offset) && offset >= 0) args.offset = offset
+      return mind.call('memory-sleep-archive', args)
+    },
+  })
   route('/api/kin/memory/sleep/restore', {
     POST: async request => {
       const { archive_id } = await body<{ archive_id: string }>(request)
@@ -1145,11 +1358,6 @@ export function apply(ctx: Context, config: Config) {
       return mind.call('letter-read', { id })
     },
   })
-  const isUnknownAction = (error: unknown) => {
-    const msg = error instanceof Error ? error.message : String(error)
-    const detail = (error as { detail?: { error?: string; code?: string } })?.detail
-    return /unknown host action/i.test(msg) || detail?.error === 'ValueError'
-  }
   const countMemes = () => {
     const raw = loadJsonFile<unknown>(join(config.dataDir, 'memes', 'index.json'), null)
     if (Array.isArray(raw)) return raw.length
@@ -1232,11 +1440,6 @@ export function apply(ctx: Context, config: Config) {
       interests,
     }
   }
-  const parseChatToolJson = (answer: { content?: { type?: string; text?: string }[] } | undefined): unknown => {
-    const text = answer?.content?.find((b) => b.type === 'text' && b.text)?.text
-    if (!text) return null
-    try { return JSON.parse(text) } catch { return null }
-  }
 
   const IMPRESSION_BUCKETS = new Set(['fact', 'preference', 'dated_cue', 'recent'])
   const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
@@ -1247,8 +1450,23 @@ export function apply(ctx: Context, config: Config) {
     return date.getUTCFullYear() === year && date.getUTCMonth() === month! - 1 && date.getUTCDate() === day
   }
   const impressionPeopleArg = () => people.people.map((person) => ({ id: person.id, name: personNameOf(person) }))
+  const nonempty = (value: unknown) => typeof value === 'string' ? value.trim() || undefined : undefined
+  const normalizeSuggestion = (raw: unknown): ImpressionSuggestion | undefined => {
+    if (!raw || typeof raw !== 'object') return
+    const s = raw as Record<string, unknown>
+    if (s.action !== 'update' && s.action !== 'retire') return
+    const bucket = nonempty(s.suggested_bucket ?? s.suggestedBucket)
+    return {
+      action: s.action,
+      suggestedText: nonempty(s.suggested_text ?? s.suggestedText) ?? '',
+      suggestedBucket: bucket && IMPRESSION_BUCKETS.has(bucket) ? bucket as ImpressionBucket : null,
+      reason: nonempty(s.reason) ?? null,
+      createdAt: nonempty(s.created_at ?? s.createdAt) ?? null,
+    }
+  }
   const normalizeImpressionItem = (raw: unknown, fallbackPersonId: string) => {
     const item = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
+    const pendingSuggestion = normalizeSuggestion(item.pending_suggestion ?? item.pendingSuggestion)
     const rawBucket = typeof item.bucket === 'string' ? item.bucket : ''
     const bucket = IMPRESSION_BUCKETS.has(rawBucket) ? rawBucket as 'fact' | 'preference' | 'dated_cue' | 'recent' : 'fact'
     const asOf = typeof item.as_of === 'string' && item.as_of.trim()
@@ -1275,6 +1493,7 @@ export function apply(ctx: Context, config: Config) {
       expiresAt,
       recallHint,
       basis: typeof item.basis === 'string' && item.basis ? item.basis : 'observed',
+      ...(pendingSuggestion ? { pendingSuggestion } : {}),
       updatedAt: typeof item.updated_at === 'string'
         ? item.updated_at
         : typeof item.updatedAt === 'string'
@@ -1411,7 +1630,7 @@ export function apply(ctx: Context, config: Config) {
   route('/api/kin/impressions/edit', {
     POST: async (request) => {
       const payload = await body<{
-        action?: 'upsert' | 'delete'
+        action?: 'upsert' | 'delete' | 'accept_suggestion' | 'dismiss_suggestion'
         personId?: string
         id?: string
         bucket?: 'fact' | 'preference' | 'dated_cue' | 'recent'
@@ -1421,7 +1640,7 @@ export function apply(ctx: Context, config: Config) {
         recallHint?: string | null
       }>(request)
       const action = payload.action
-      if (action !== 'upsert' && action !== 'delete') {
+      if (action !== 'upsert' && action !== 'delete' && action !== 'accept_suggestion' && action !== 'dismiss_suggestion') {
         throw new BadRequestError('不支持的印象操作')
       }
       const personId = typeof payload.personId === 'string' ? payload.personId.trim() : ''
@@ -1434,15 +1653,16 @@ export function apply(ctx: Context, config: Config) {
         }
         throw error
       })
-      if (action === 'delete') {
+      if (action !== 'upsert') {
         const cleanId = typeof payload.id === 'string' ? payload.id.trim() : ''
-        if (!cleanId) throw new BadRequestError('缺少要删除的印象编号')
+        if (!cleanId) throw new BadRequestError(action === 'delete' ? '缺少要删除的印象编号' : '缺少印象编号')
         const answer = await runEdit({
-          action: 'delete',
+          action,
           person_id: personId,
           id: cleanId,
           name: callOf(people, personId),
         })
+        if (answer?.ok === false) throw new BadRequestError(nonempty(answer.error) ?? '印象操作失败')
         const rawPerson = answer && typeof answer === 'object' && 'person' in answer && (answer as { person?: unknown }).person
           ? (answer as { person: unknown }).person
           : answer
@@ -1512,16 +1732,16 @@ export function apply(ctx: Context, config: Config) {
     },
   })
   route('/api/kin/impressions/refresh', {
-    POST: async (request) => {
+    POST: async (request, progress) => {
       const raw = await request.text()
-      let payload: Partial<{ personId?: string }> = {}
+      let payload: RefreshRequest = {}
       if (raw.trim()) {
         let parsed: unknown
         try { parsed = JSON.parse(raw) } catch { throw new BadRequestError('请求体不是合法的 JSON') }
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
           throw new BadRequestError('请求体需要是一个 JSON 对象')
         }
-        payload = parsed as Partial<{ personId?: string }>
+        payload = parsed as RefreshRequest
       }
       let personId: string | undefined
       if (payload.personId !== undefined && payload.personId !== null && payload.personId !== '') {
@@ -1530,14 +1750,58 @@ export function apply(ctx: Context, config: Config) {
         }
         personId = payload.personId.trim()
       }
-      const answer = await mind.run<{ refreshed?: unknown; skipped?: unknown }>('person-impressions-refresh', {
-        ...(personId ? { person_id: personId } : {}),
-        people: impressionPeopleArg(),
-        force: true,
-      })
+      const answer = await refreshImpressions(mind, impressionPeopleArg(), personId, payload, progress)
       const refreshed = Array.isArray(answer?.refreshed) ? answer.refreshed.map(String) : []
       const skipped = Array.isArray(answer?.skipped) ? answer.skipped.map(String) : []
-      return { ok: true, refreshed, skipped }
+      const details: ImpressionRefreshDetail[] = []
+      const rawDetails = answer?.details
+      const count = (n: unknown) => typeof n === 'number' && Number.isFinite(n) ? n : undefined
+      const flag = (v: unknown) => typeof v === 'boolean' ? v : undefined
+      for (const [key, value] of Object.entries(rawDetails && typeof rawDetails === 'object' ? rawDetails : {})) {
+        if (!value || typeof value !== 'object') continue
+        const d = value as Record<string, unknown>
+        const id = nonempty(d.person_id ?? d.personId) ?? (Array.isArray(rawDetails) ? undefined : key)
+        if (!id) continue
+        details.push({
+          personId: id,
+          outcome: nonempty(d.outcome),
+          error: nonempty(d.error) ?? null,
+          batchesRun: count(d.batches_run ?? d.batchesRun),
+          hasMore: flag(d.has_more ?? d.hasMore),
+          remainingDirty: flag(d.remaining_dirty ?? d.remainingDirty),
+          acceptedUpserts: count(d.accepted_upserts ?? d.acceptedUpserts),
+          retired: count(d.retired),
+          suggestionsAdded: count(d.suggestions_added ?? d.suggestionsAdded),
+          ...impressionChanges(d),
+          ...('reason' in d ? { reason: d.reason } : {}),
+        })
+      }
+      const failed: string[] = []
+      const unassigned: string[] = []
+      for (const failure of Array.isArray(answer?.failed) ? answer.failed : []) {
+        const id = nonempty(typeof failure === 'string' ? failure : failure?.person_id ?? failure?.personId) ?? personId
+        const error = nonempty(failure?.error)
+        if (!id) {
+          unassigned.push(error ?? '有联系人整理失败')
+          continue
+        }
+        failed.push(id)
+        if (!error) continue
+        const detail = details.find(d => d.personId === id)
+        if (!detail) details.push({ personId: id, error })
+        else if (detail.error !== error) detail.error = detail.error ? detail.error + '；' + error : error
+      }
+      for (const detail of details) {
+        if ((detail.outcome === 'failed' || detail.error) && !failed.includes(detail.personId)) failed.push(detail.personId)
+      }
+      const hasMore = flag(answer?.has_more ?? answer?.hasMore) ?? details.some(d => d.hasMore)
+      const batchesRun = count(answer?.batches_run ?? answer?.batchesRun) ?? details.reduce((sum, d) => sum + (d.batchesRun ?? 0), 0)
+      const remainingDirty = flag(answer?.remaining_dirty ?? answer?.remainingDirty) ?? details.some(d => d.remainingDirty)
+      const error = [nonempty(answer?.error), ...unassigned].filter(Boolean).join('；') || details.find(d => d.error)?.error
+      const ok = answer?.ok !== false && !error && failed.length === 0
+      return { ok, refreshed, skipped, failed, hasMore, batchesRun, remainingDirty, details,
+        state: answer.state, processedBatches: answer.processed_batches, remainingPeople: answer.remaining_people,
+        ...impressionChanges(answer), ...(error ? { error } : {}) }
     },
   })
   route('/api/kin/window-notes', {
@@ -1724,40 +1988,7 @@ export function apply(ctx: Context, config: Config) {
         if (answer?.isError) throw new BadRequestError(answer.content?.[0]?.text ?? '标记失败')
         return { ok: true, action, id: cleanId }
       }
-      // action === 'delete': delete in Core (reaching all derived layers) and immediately mark erased in host sessions.
-      let erasedResult: ErasureReceipt | undefined
-      const erase = async (): Promise<ErasureReceipt | undefined> => {
-        try {
-          return await mind.call<ErasureReceipt>('erase-memory', {
-            id: cleanId,
-            ...(typeof kind === 'string' && kind.trim() ? { kind: kind.trim() } : {}),
-            ...(note ? { reason: note } : {}),
-          })
-        } catch (error) {
-          if (!isUnknownAction(error)) throw error
-          const answer = await mind.call<ErasureReceipt & { isError?: boolean; content?: { type?: string; text?: string }[] }>('chat-tool', {
-            name: 'delete_memory',
-            arguments: { object_id: cleanId },
-            ...scope,
-          })
-          if (answer?.isError) throw new BadRequestError(answer.content?.[0]?.text ?? '删除失败')
-          const parsed = parseChatToolJson(answer)
-          const { record_ids, source_ids, job_ids, cleanup } = answer
-          const detail = parsed && typeof parsed === 'object' ? parsed as ErasureReceipt : {}
-          return { ...detail, cleanup: detail.cleanup ?? cleanup, job_ids: detail.job_ids ?? job_ids,
-            record_ids: [...new Set([...strings(record_ids), ...strings(detail.record_ids)])],
-            source_ids: [...new Set([...strings(source_ids), ...strings(detail.source_ids)])] }
-        }
-      }
-      try { erasedResult = await erase() }
-      catch (error) {
-        try { await sources.recover() }
-        catch (cleanup) { throw new AggregateError([error, cleanup], String(error) + '，清理未完成，' + String(cleanup)) }
-        throw error
-      }
-      const receipt = await sources.deleted(cleanId, erasedResult)
-      heartbeat.nudge()
-      return receipt
+      return eraseMemory(mind, sources, heartbeat, cleanId, note, kind)
     }),
   })
   route('/api/kin/explore', {
@@ -1891,7 +2122,9 @@ export function apply(ctx: Context, config: Config) {
     '.md': 'text/markdown; charset=utf-8', '.txt': 'text/plain; charset=utf-8', '.json': 'application/json; charset=utf-8',
     '.csv': 'text/csv; charset=utf-8', '.html': 'text/html; charset=utf-8', '.htm': 'text/html; charset=utf-8',
     '.svg': 'image/svg+xml; charset=utf-8', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
-    '.webp': 'image/webp', '.gif': 'image/gif', '.pdf': 'application/pdf', '.py': 'text/plain; charset=utf-8', '.js': 'text/plain; charset=utf-8',
+    '.webp': 'image/webp', '.gif': 'image/gif', '.pdf': 'application/pdf', '.py': 'text/plain; charset=utf-8',
+    '.css': 'text/css; charset=utf-8', '.js': 'application/javascript; charset=utf-8', '.mjs': 'application/javascript; charset=utf-8',
+    '.woff2': 'font/woff2', '.woff': 'font/woff',
   }
   route('/api/kin/creations/file', {
     GET: async (request) => {
@@ -1934,9 +2167,8 @@ export function apply(ctx: Context, config: Config) {
   const forOwner = (id: string) => (id === OWNER ? '你' : id === KIN ? '她' : callOf(people, id))
   route('/api/kin/recall', {
     POST: async (request) => {
-      const { query } = await body<{ query: string }>(request)
-      if (!query?.trim()) return { memories: [] }
-      return { memories: memoriesOf(await mind.call('memory-context', { query, ...RECALL }), forOwner) }
+      const { query } = await body<{ query?: string }>(request)
+      return { memories: await recallMemories(mind, typeof query === 'string' ? query : '', forOwner, new Set(model.erased.keys())) }
     },
   })
   // The owner's 记错了 on one of them: what the owner wrote joins her memory as the owner's own words, and the
@@ -2114,8 +2346,10 @@ export function apply(ctx: Context, config: Config) {
   })
 
   const host: Host = {
+    taskCompleted: (id, tainted, label) => relay?.taskCompleted(id, tainted, label),
+    dispatchRoute, excludedSourcesOf,
     compactionArchives, rearview, pendingCompactionResume,
-    sensitiveRefs, forgot, onForgot, swarmRecoveryReady,
+    sensitiveRefs, forgot, onForgot, onSessionDeleted, swarmRecoveryReady,
     setSwarmRecoveryReady(task) {
       if (typeof task === 'function') {
         const retryable = createRetryable(task, error => logWarn('swarm recovery failed: ' + String(error)))
@@ -2159,8 +2393,523 @@ export function apply(ctx: Context, config: Config) {
     else if (module === contact) businesses.push(contact(host))
     else module(host)
   }
+  ephemeralChat(host)
+  provenance(host, exclusions, forOwner)
+  healthContext = registerLivingRoutes(host, sources).cached
+  relay = phoneRelay(host)
   const talkService = ctx.get('kinTalk')
   if (talkService) businesses.push(talkService)
 
   log(`KIN is home at ${config.dataDir}`)
+}
+
+async function eraseMemory(mind: Host['mind'], sources: Pick<ReturnType<typeof sourceIndex>, 'recover' | 'deleted'>, heartbeat: Host['heartbeat'],
+  cleanId: string, note: string, kind?: string, sourceId?: string) {
+  const scope = { channel: 'app', recipient_person_id: OWNER, conversation_key: 'app' }
+  let erasedResult: ErasureReceipt | undefined
+  const erase = async (): Promise<ErasureReceipt | undefined> => {
+    try {
+      return await mind.call<ErasureReceipt>('erase-memory', {
+        id: cleanId,
+        ...(typeof kind === 'string' && kind.trim() ? { kind: kind.trim() } : {}),
+        ...(note ? { reason: note } : {}),
+      })
+    } catch (error) {
+      if (!isUnknownAction(error)) throw error
+      const answer = await mind.call<ErasureReceipt & { isError?: boolean; content?: { type?: string; text?: string }[] }>('chat-tool', {
+        name: 'delete_memory',
+        arguments: { object_id: cleanId },
+        ...scope,
+      })
+      if (answer?.isError) throw new BadRequestError(answer.content?.[0]?.text ?? '删除失败')
+      const parsed = parseChatToolJson(answer)
+      const { record_ids, source_ids, job_ids, cleanup } = answer
+      const detail = parsed && typeof parsed === 'object' ? parsed as ErasureReceipt : {}
+      return { ...detail, cleanup: detail.cleanup ?? cleanup, job_ids: detail.job_ids ?? job_ids,
+        record_ids: [...new Set([...strings(record_ids), ...strings(detail.record_ids)])],
+        source_ids: [...new Set([...strings(source_ids), ...strings(detail.source_ids)])] }
+    }
+  }
+  try { erasedResult = await erase() }
+  catch (error) {
+    try { await sources.recover() }
+    catch (cleanup) { throw new AggregateError([error, cleanup], String(error) + '，清理未完成，' + String(cleanup)) }
+    throw error
+  }
+  const receipt = await sources.deleted(sourceId ?? cleanId, erasedResult && sourceId ? { ...erasedResult,
+    record_ids: [...new Set([cleanId, ...strings(erasedResult.record_ids)])] } : erasedResult)
+  heartbeat.nudge()
+  return receipt
+}
+
+const axis = schema.enum(['energy', 'company', 'load'])
+const ownerAction = schema.discriminatedUnion('action', [
+  schema.strictObject({ action: schema.literal('opt-out-today'), enabled: schema.boolean() }),
+  schema.strictObject({ action: schema.literal('correct'), axis, band: schema.enum(['low', 'steady', 'high']),
+    note: schema.string().trim().max(300).optional() }),
+  schema.strictObject({ action: schema.literal('clear-correction'), axis: axis.optional() }),
+])
+const identifier = schema.string().trim().min(1)
+const reason = schema.string().trim().max(600).optional()
+const retention = schema.number().int().nonnegative().optional()
+const archiveInput = schema.union([
+  schema.strictObject({ id: identifier, reason }),
+  schema.strictObject({ mode: schema.literal('retention'), apply: schema.boolean().default(false),
+    days: retention, keep: retention, limit: schema.number().int().positive().optional() }),
+])
+const messageAction = schema.strictObject({ sessionId: identifier, messageId: identifier, reason,
+  action: schema.enum(['memorable', 'quiet', 'unquiet', 'delete', 'correct']), correction: identifier.max(2000).optional() })
+
+const RECENT_RECALL_LIMIT = 16
+const INACTIVE_MEMORY_STATES = new Set(['merged', 'deleted', 'retracted', 'archived'])
+type RecallGraphNode = MemoryEventNode & { basis?: string; needs_review?: boolean; source_ids?: string[] }
+
+export async function recallMemories(
+  mind: Pick<Host['mind'], 'call'>,
+  query: string,
+  forOwner: Names,
+  erased: ReadonlySet<string> = new Set(),
+) {
+  const trimmed = query.trim()
+  if (trimmed) {
+    return memoriesOf(await mind.call('memory-context', { query: trimmed, ...RECALL }), forOwner, erased)
+  }
+  const [contextRes, graphRes] = await Promise.allSettled([
+    mind.call('memory-context', { query: '', ...RECALL }),
+    mind.call<{ nodes?: RecallGraphNode[] }>('graph', { limit: 24, hops: 0 }),
+  ])
+  if (contextRes.status === 'rejected' && graphRes.status === 'rejected') throw contextRes.reason
+  const combined = contextRes.status === 'fulfilled'
+    ? memoriesOf(contextRes.value, forOwner, erased, { filterNoise: true })
+    : []
+  const seen = new Set(combined.map(item => item.id ?? item.text))
+  const nodes = graphRes.status === 'fulfilled' && Array.isArray(graphRes.value?.nodes) ? graphRes.value.nodes : []
+  for (const node of nodes) {
+    if (!node || typeof node !== 'object' || !node.id) continue
+    if ((node.state && INACTIVE_MEMORY_STATES.has(node.state)) || node.needs_review) continue
+    if (erased.has(node.id)) continue
+    if (Array.isArray(node.source_ids) && node.source_ids.length && node.source_ids.every(id => erased.has(id))) continue
+    const title = typeof node.title === 'string' ? node.title.trim() : ''
+    const bodyText = typeof node.text === 'string' ? node.text.trim() : ''
+    const rawText = title && bodyText && !bodyText.includes(title) ? `${title}：${bodyText}` : (bodyText || title)
+    const text = rawText.replace(/\s*\r?\n+\s*/g, ' / ').trim()
+    if (!text || isNoiseMemoryText(text)) continue
+    if (seen.has(node.id)) continue
+    seen.add(node.id)
+    combined.push({
+      id: node.id,
+      revision: node.revision ?? null,
+      text,
+      at: node.occurred_at ?? node.updated_at ?? null,
+      who: '',
+      basis: typeof node.basis === 'string' ? node.basis : null,
+    })
+  }
+  const timeMs = (at: string | null) => {
+    const parsed = at ? Date.parse(at) : Number.NaN
+    return Number.isFinite(parsed) ? parsed : -Infinity
+  }
+  return combined.sort((a, b) => timeMs(b.at) - timeMs(a.at)).slice(0, RECENT_RECALL_LIMIT)
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  Boolean(value && typeof value === 'object' && !Array.isArray(value))
+const isNonNegNumber = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isFinite(value) && value >= 0
+const PHONE_STALE_SEC = 12 * 3600
+const LEGACY_DEVICE_KEYS = ['battery_pct', 'charging', 'charge_type', 'screen_on', 'locked', 'dnd_active', 'ringer_mode', 'network_type', 'bt_audio_connected', 'online']
+const USAGE_KEYS = ['date', 'usage_permission_granted', 'total_screen_time_min', 'unlock_count_today', 'late_night_minutes', 'top_apps_today', 'recent_2h']
+const OVERRIDE_TTL_MS = 6 * 3_600_000
+
+async function phoneSignals(host: Host, signal: AbortSignal, current: () => boolean, healthOnly = false) {
+  const bridges = host.ctx.get('kinMcpBridges')
+  if (!bridges?.callReadOnlyTool) return
+  const connected = bridges.statuses?.().filter(b => b.connected) ?? []
+  const log = (message: string) => host.log?.(message)
+  const signals: Record<string, unknown> = {}
+  let loggedStale = false
+  for (const name of ['phone_status', 'phone_usage', 'phone_health'] as const) {
+    if (!current()) return
+    if (healthOnly && name !== 'phone_health') continue
+    const bridge = connected.find(b => b.toolNames.includes(name))
+    if (!bridge) continue
+    try {
+      const result = await bridges.callReadOnlyTool(bridge.id, name, { format: 'json' }, signal)
+      if (!result.ok) {
+        log(`owner-state: ${name} 读取失败（${result.reason || 'unknown'}）`)
+        continue
+      }
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(result.text)
+      } catch {
+        log(`owner-state: ${name} 返回非 JSON 格式`)
+        continue
+      }
+      if (!isRecord(parsed)) {
+        log(`owner-state: ${name} 结构无效（非对象）`)
+        continue
+      }
+      if (parsed.ok === false) {
+        const reason = typeof parsed.reason === 'string' && parsed.reason.trim() ? parsed.reason.trim() : 'unavailable'
+        log(`owner-state: ${name} 暂无可用数据（${reason}）`)
+        continue
+      }
+      let age: number | undefined
+      if (parsed.telemetry_age_sec !== undefined && parsed.telemetry_age_sec !== null) {
+        if (!isNonNegNumber(parsed.telemetry_age_sec)) {
+          log(`owner-state: ${name} telemetry_age_sec 字段无效`)
+          continue
+        }
+        age = parsed.telemetry_age_sec
+        if (age > PHONE_STALE_SEC && !loggedStale) {
+          loggedStale = true
+          log(`owner-state: ${name} 手机数据已过期（${Math.round(age)}s）`)
+        }
+      }
+      if (name === 'phone_health') {
+        if (parsed.stale === true || (age !== undefined && age > PHONE_STALE_SEC) || !isRecord(parsed.payload)) continue
+        const payload = parsed.payload
+        const metrics = Object.fromEntries(['steps', 'sleep', 'heartRate', 'restingHeartRate', 'oxygenSaturation', 'stress', 'activity']
+          .filter(k => payload[k] != null).map(k => [k, payload[k]]))
+        if (Object.keys(metrics).length) signals.health = metrics
+      } else if (name === 'phone_status') {
+        let statusObj: Record<string, unknown> | undefined
+        let legacyFlat = false
+        if (parsed.status !== undefined && parsed.status !== null) {
+          if (!isRecord(parsed.status)) {
+            log('owner-state: phone_status status 结构无效')
+            continue
+          }
+          if (parsed.status.device !== undefined && parsed.status.device !== null && !isRecord(parsed.status.device)) {
+            log('owner-state: phone_status status.device 结构无效')
+            continue
+          }
+          statusObj = parsed.status
+        } else if (parsed.device !== undefined && parsed.device !== null) {
+          if (!isRecord(parsed.device)) {
+            log('owner-state: phone_status device 结构无效')
+            continue
+          }
+          statusObj = { device: parsed.device }
+        } else if (LEGACY_DEVICE_KEYS.some(key => key in parsed)) {
+          statusObj = parsed
+          legacyFlat = true
+        }
+        let liveHr: { bpm: number; age_sec: number } | null | undefined
+        if (parsed.live_hr === null) {
+          liveHr = null
+        } else if (parsed.live_hr !== undefined) {
+          if (isRecord(parsed.live_hr) && isNonNegNumber(parsed.live_hr.bpm) && isNonNegNumber(parsed.live_hr.age_sec)) {
+            liveHr = { bpm: parsed.live_hr.bpm, age_sec: parsed.live_hr.age_sec }
+          } else {
+            log('owner-state: phone_status live_hr 结构无效')
+          }
+        }
+        const tag = parsed.context_tag ?? statusObj?.context_tag ?? (isRecord(statusObj?.device) ? statusObj.device.context_tag : undefined)
+        if (!parsed.stale && typeof tag === 'string' && ['home', 'office', 'commute', 'sleep-prep', 'busy', 'available'].includes(tag))
+          signals.context_tag = tag
+        if (!statusObj && !signals.context_tag && liveHr === undefined && age === undefined) {
+          log(Object.keys(parsed).length ? 'owner-state: phone_status 缺少 status.device 结构' : 'owner-state: phone_status 无样本数据')
+          continue
+        }
+        if (legacyFlat) Object.assign(signals, parsed)
+        if (statusObj) signals.status = statusObj
+        if (age !== undefined) signals.telemetry_age_sec = age
+        if (typeof parsed.captured_at === 'string') signals.captured_at = parsed.captured_at
+        if (typeof parsed.received_at === 'string') signals.received_at = parsed.received_at
+        if (liveHr !== undefined) signals.live_hr = liveHr
+      } else {
+        let usageObj: Record<string, unknown> | undefined
+        if (parsed.usage === null) {
+          log('owner-state: phone_usage 无用机样本')
+          continue
+        }
+        if (parsed.usage !== undefined) {
+          if (!isRecord(parsed.usage)) {
+            log('owner-state: phone_usage usage 结构无效')
+            continue
+          }
+          usageObj = parsed.usage
+        } else if (USAGE_KEYS.some(key => key in parsed)) {
+          usageObj = parsed
+        } else {
+          log(Object.keys(parsed).length ? 'owner-state: phone_usage 缺少 usage 结构' : 'owner-state: phone_usage 无用机样本')
+          continue
+        }
+        if (usageObj.usage_permission_granted === false) {
+          log('owner-state: phone_usage 未授予使用情况权限')
+          signals.usage = {
+            usage_permission_granted: false,
+            ...(typeof usageObj.date === 'string' ? { date: usageObj.date } : {}),
+          }
+        } else {
+          signals.usage = usageObj
+        }
+        if (signals.telemetry_age_sec === undefined && age !== undefined) {
+          signals.telemetry_age_sec = age
+        }
+        if (!signals.captured_at && typeof parsed.captured_at === 'string') signals.captured_at = parsed.captured_at
+      }
+    } catch {
+      log(`owner-state: ${name} 读取异常`)
+    }
+  }
+  return Object.keys(signals).length ? signals : undefined
+}
+
+type DayCalendarItem = {
+  id: string
+  at?: string
+  title: string
+  kind: string
+  done?: boolean
+  until?: string
+  cycleId?: string
+  purpose?: string
+  predictedFor?: string
+  noteCode?: string
+}
+
+export function registerLivingRoutes(host: Host, sources: Pick<ReturnType<typeof sourceIndex>, 'verify' | 'deleted' | 'cleanup' | 'recover'>) {
+  const { mind, ctx, heartbeat, model, route } = host
+  const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone
+  const dayEnd = (start: Date) => new Date(start.getFullYear(), start.getMonth(), start.getDate() + 1)
+  route('/api/kin/day-timeline', { GET: async request => {
+    const date = new URL(request.url).searchParams.get('date') ?? dayKey(new Date())
+    if (!schema.iso.date().safeParse(date).success) throw new BadRequestError('日期应为有效的 YYYY-MM-DD')
+    const start = new Date(date + 'T00:00:00'), end = dayEnd(start)
+    const params = new URL(request.url).searchParams
+    const sessions = host.conversations()
+    const id = params.get('sessionId') ?? params.get('session') ?? sessions.app?.sessionId
+    const entry = id ? Object.values(sessions).find(s => s.sessionId === id) : undefined
+    const recipient = entry ? entry.recipient ?? OWNER : undefined
+    const group = entry?.address?.kind === 'group' || recipient?.startsWith('group:') || params.get('conversation_kind') === 'group'
+    const privateView = ownerPrivateConversation(entry) && !group
+    const [day, calendar] = await Promise.all([
+      mind.call('day-timeline', { date, timezone, include_private: privateView, recipient_person_id: recipient,
+        owner_private: privateView, conversation_kind: group ? 'group' : 'p2p' }),
+      ctx.get('kinCalendar')?.items(start, end) ?? [],
+    ])
+    const ambient = day.is_today ? await ctx.get('kinAmbient')?.snapshot?.() : undefined
+    const moments = day.moments.map(({ local_hour, source_id, ...rest }: Record<string, unknown>) =>
+      ({ ...rest, localHour: local_hour, sourceId: source_id }))
+    for (const item of calendar as DayCalendarItem[]) {
+      if (!item.at || !['reminder', 'routine', 'daily', 'work', 'period', 'review', 'cycle'].includes(item.kind)) continue
+      const at = new Date(timeOf(item))
+      if (at >= end || (at < start && !item.until) || moments.some((m: { id: string }) => m.id === item.id)) continue
+      moments.push({
+        id: item.id, at: item.at, title: item.title, kind: item.kind, done: item.done,
+        localHour: item.at.length === 10 ? null : at.getHours() + at.getMinutes() / 60, until: item.until,
+        ...(typeof item.cycleId === 'string' && item.cycleId ? { cycleId: item.cycleId } : {}),
+        ...(typeof item.purpose === 'string' && item.purpose ? { purpose: item.purpose } : {}),
+        ...(typeof item.predictedFor === 'string' && item.predictedFor ? { predictedFor: item.predictedFor } : {}),
+        ...(typeof item.noteCode === 'string' && item.noteCode ? { noteCode: item.noteCode } : {}),
+      })
+    }
+    return { date: day.date, tz: day.tz, isToday: day.is_today, asOf: day.as_of,
+      snapshots: day.snapshots.map(({ local_hour, rhythm_phase, vitals, ...rest }: Record<string, any>) =>
+        ({ ...rest, localHour: local_hour, rhythmPhase: rhythm_phase,
+          vitals: vitals && { heartRate: vitals.heart_rate ?? vitals.heartRate, breathRate: vitals.breath_rate ?? vitals.breathRate } })),
+      moments: moments.sort((a: { at: string }, b: { at: string }) => timeOf(a) - timeOf(b)),
+      astronomy: ambient?.astronomy ?? null, hourlyWeather: timelineWeather(ambient, date) }
+  } })
+  const healthLine = (metrics: unknown) => metrics ? '手机健康记录：' + JSON.stringify(metrics) : ''
+  let ownerOptOutCache: { day: number; health?: string; checked?: number; refreshing?: boolean; optedOut?: boolean; probe?: Promise<OwnerStateData> } | undefined
+  const overrideExpiries = new Map<string, string>()
+  const normalizeOwnerState = (
+    raw: OwnerStateData & Record<string, unknown>,
+    action?: { action: 'read' | 'opt-out-today' | 'correct' | 'clear-correction'; axis?: string },
+  ) => {
+    if (!isRecord(raw)) return raw
+    if (action?.action === 'clear-correction') {
+      if (action.axis) overrideExpiries.delete(action.axis)
+      else overrideExpiries.clear()
+    }
+    const updatedAtMs = typeof raw.updatedAt === 'string' ? Date.parse(raw.updatedAt) : Number.NaN
+    const nowMs = Number.isFinite(updatedAtMs) ? updatedAtMs : Date.now()
+    let out: OwnerStateData & Record<string, unknown> = raw
+    if ('overridden_until' in raw && !('overriddenUntil' in raw)) {
+      const { overridden_until, ...rest } = raw
+      out = { ...rest, overriddenUntil: typeof overridden_until === 'string' ? overridden_until : null } as OwnerStateData & Record<string, unknown>
+    }
+    if (!isRecord(raw.axes)) return out
+    let axesChanged = false
+    const nextAxes: Record<string, unknown> = {}
+    for (const [key, entry] of Object.entries(raw.axes)) {
+      if (!isRecord(entry)) {
+        nextAxes[key] = entry
+        continue
+      }
+      const explicitRaw = entry.overriddenUntil ?? entry.overridden_until ?? entry.expiresAt ?? entry.expires_at
+      const hasExplicit = 'overriddenUntil' in entry || 'overridden_until' in entry || 'expiresAt' in entry || 'expires_at' in entry
+      const isFullReading = hasExplicit || 'value' in entry || 'confidence' in entry || 'signals' in entry
+      let until: string | null | undefined = typeof explicitRaw === 'string' && explicitRaw.trim()
+        ? explicitRaw.trim()
+        : explicitRaw === null ? null : undefined
+      if (entry.overriddenByOwner === false) {
+        if (!raw.doNotReadToday) overrideExpiries.delete(key)
+        if (isFullReading && until === undefined) until = null
+      } else if (entry.overriddenByOwner === true) {
+        if (until) {
+          overrideExpiries.set(key, until)
+        } else if (isFullReading) {
+          if (action?.action === 'correct' && action.axis === key && Number.isFinite(updatedAtMs)) {
+            until = new Date(updatedAtMs + OVERRIDE_TTL_MS).toISOString()
+            overrideExpiries.set(key, until)
+          } else {
+            const cached = overrideExpiries.get(key)
+            if (cached && Date.parse(cached) > nowMs) until = cached
+            else {
+              overrideExpiries.delete(key)
+              until = null
+            }
+          }
+        }
+      }
+      if ('overridden_until' in entry || 'expires_at' in entry || 'expiresAt' in entry || (until !== undefined && entry.overriddenUntil !== until)) {
+        const { overridden_until: _ou, expires_at: _ea, expiresAt: _ex, ...rest } = entry
+        nextAxes[key] = { ...rest, overriddenUntil: until ?? null }
+        axesChanged = true
+      } else {
+        nextAxes[key] = entry
+      }
+    }
+    if (!axesChanged) return out
+    return { ...out, axes: nextAxes } as OwnerStateData
+  }
+  const ownerState = async (request: Request) => {
+    const parsed = request.method === 'POST' ? ownerAction.safeParse(await host.body(request)) : undefined
+    if (parsed && !parsed.success) throw new BadRequestError('请检查状态调整内容')
+    const input = parsed?.data ?? { action: 'read' as const }
+    let start: Date, end: Date, optedOut: boolean
+    for (;;) {
+      start = new Date()
+      const day = start.setHours(0, 0, 0, 0)
+      end = dayEnd(start)
+      if (input.action === 'opt-out-today') {
+        // Invalidate any older probe immediately. Only resume other reads after Core confirms.
+        ownerOptOutCache = { day, optedOut: true }
+        optedOut = input.enabled
+        break
+      }
+      if (ownerOptOutCache?.day !== day) ownerOptOutCache = { day }
+      const cache = ownerOptOutCache
+      if (cache.optedOut === undefined) {
+        cache.probe ??= mind.call<OwnerStateData>('owner-state', { action: 'read', timezone })
+          .finally(() => { cache.probe = undefined })
+        const probe = await cache.probe
+        if (cache !== ownerOptOutCache || Date.now() >= end.getTime()) continue
+        cache.optedOut = probe.doNotReadToday
+        if (cache.optedOut && input.action === 'read') return normalizeOwnerState(probe as OwnerStateData & Record<string, unknown>, input)
+      }
+      optedOut = cache.optedOut
+      break
+    }
+    const cache = ownerOptOutCache
+    const current = () => cache === ownerOptOutCache && Date.now() < end.getTime()
+    let [phone, calendar] = optedOut ? [undefined, []] : await Promise.all([
+      phoneSignals(host, request.signal, current), ctx.get('kinCalendar')?.items(start, end, true) ?? [],
+    ])
+    if (!current()) {
+      // A slower resume must not undo a later pause or carry yesterday's signals into today.
+      if (input.action === 'opt-out-today' || input.action === 'read') {
+        const latest = await mind.call<OwnerStateData & Record<string, unknown>>('owner-state', { action: 'read', timezone })
+        return normalizeOwnerState(latest, { action: 'read' })
+      }
+      phone = undefined
+      calendar = []
+    }
+    const pending = calendar.filter(i => !i.done && i.at && ['daily', 'reminder', 'period'].includes(i.kind) && timeOf(i) < end.getTime()).length
+    const active = Object.values(host.load<Record<string, { state: string }>>('work.json', {})).filter(w => w.state === 'running').length
+    const result = await mind.call<OwnerStateData & Record<string, unknown>>('owner-state', { ...input, timezone, phone, calendar_load: { pending_items: pending, active_work: active } })
+    cache.optedOut = result.doNotReadToday
+    if (current() && !cache.optedOut) {
+      cache.health = healthLine(phone?.health)
+      cache.checked = Date.now()
+    }
+    if (input.action === 'correct' && input.note) {
+      await mind.call('ingest', { id: 'owner-state:' + randomUUID(), text: input.note, at: new Date().toISOString(),
+        session: host.conversations().app?.sessionId, channel: 'app', speaker_person_id: OWNER,
+        recipient_person_id: OWNER, conversation_key: 'app' })
+      heartbeat.nudge()
+    }
+    const normalized = normalizeOwnerState(result, input)
+    return phone?.health && !result.doNotReadToday ? { ...normalized, phone_health: phone.health } : normalized
+  }
+  route('/api/kin/owner-state', { GET: ownerState, POST: ownerState })
+  route('/api/kin/desires/archive', { POST: async request => {
+    const parsed = archiveInput.safeParse(await host.body(request))
+    if (!parsed.success) throw new BadRequestError('请检查心愿编号或归档条件')
+    const value = parsed.data
+    const result = await mind.call('desire-archive', 'id' in value ? { apply: true, desire_ids: [value.id] }
+      : { apply: value.apply, days: value.days, keep: value.keep, limit: value.limit })
+    const { state, moved, moved_count: movedCount, holding, archived_total: archivedTotal } = result
+    if ('id' in value && holding[value.id]?.length) {
+      const reasons = holding[value.id].map((r: string) => /contact/.test(r) ? '联系尚未结束' : /plan/.test(r) ? '计划仍在进行'
+        : /explor|outing/.test(r) ? '探索仍在进行' : '还有相关事项在进行')
+      return Response.json({ error: '暂时不能放下这条心愿，' + reasons.join('、'), holding }, { status: 409 })
+    }
+    return { ok: true, state, moved, movedCount, holding, archivedTotal }
+  } })
+  route('/api/kin/chat/message-memory', { POST: async request => {
+    const parsed = messageAction.safeParse(await host.body(request))
+    if (!parsed.success || (parsed.data.action === 'correct' && !parsed.data.correction)) throw new BadRequestError('请检查消息编号、操作和更正内容')
+    const { messageId, action, reason, correction } = parsed.data
+    const missing = () => Response.json({ error: '这条消息还没有进入长期记忆，暂无需操作' }, { status: 404 })
+    if (!model.messageLinks.get(messageId)?.sourceId) await sources.verify([messageId])
+    const sourceId = model.messageLinks.get(messageId)?.sourceId
+    if (!sourceId || model.erased.has(messageId) || model.erased.has(sourceId)) return missing()
+    const result = await mind.call<{ items: ResolvedMemory[] }>('provenance-resolve', { ids: [sourceId] })
+    const root = result.items.find(row => row.id === sourceId)
+    if (!root?.record_id || model.erased.has(root.record_id)) return missing()
+    const id = root.record_id
+    if (action === 'delete') return eraseMemory(mind, sources, heartbeat, id, reason ?? '', undefined, sourceId)
+    const correcting = action === 'correct'
+    const response = await host.dispatchRoute(new Request(new URL('/api/kin/' + (correcting ? 'correct' : 'memories/action'), request.url),
+      { method: 'POST', body: JSON.stringify(correcting ? { id, text: correction, memory: root.text } : { action, id, reason }) }))
+    return correcting && response.ok ? { ok: true, action, id, corrected: true } : response
+  } })
+  async function refreshHealth() {
+    if (!ctx.get('kinMcpBridges')?.statuses?.().some(b => b.connected && b.toolNames.includes('phone_health'))) return ''
+    const day = new Date().setHours(0, 0, 0, 0)
+    if (ownerOptOutCache?.day !== day) ownerOptOutCache = { day }
+    const cache = ownerOptOutCache
+    if (cache.optedOut === undefined) {
+      cache.probe ??= mind.call<OwnerStateData>('owner-state', { action: 'read', timezone })
+        .finally(() => { cache.probe = undefined })
+      cache.optedOut = (await cache.probe).doNotReadToday
+    }
+    const current = () => cache === ownerOptOutCache && cache.optedOut === false && new Date().setHours(0, 0, 0, 0) === day
+    if (!current()) return ''
+    const phone = await phoneSignals(host, AbortSignal.timeout(5000), current, true)
+    return current() ? healthLine(phone?.health) : ''
+  }
+  return Object.assign(refreshHealth, { cached() {
+    const day = new Date().setHours(0, 0, 0, 0)
+    if (ownerOptOutCache?.day !== day) ownerOptOutCache = { day }
+    const cache = ownerOptOutCache
+    if (cache.optedOut) return ''
+    if (!cache.refreshing && Date.now() - (cache.checked ?? -Infinity) >= 180_000) {
+      cache.refreshing = true
+      cache.checked = Date.now()
+      const started = cache.checked
+      void Promise.resolve().then(refreshHealth).then(line => {
+        if (cache.checked === started) cache.health = line
+      }).catch(() => host.log('手机健康记录刷新失败。')).finally(() => { cache.refreshing = false })
+    }
+    return cache.health ?? ''
+  } })
+}
+
+const isUnknownAction = (error: unknown) => {
+  const msg = error instanceof Error ? error.message : String(error)
+  const detail = (error as { detail?: { error?: string; code?: string } })?.detail
+  return /unknown host action/i.test(msg) || detail?.error === 'ValueError'
+}
+
+const parseChatToolJson = (answer: { content?: { type?: string; text?: string }[] } | undefined): unknown => {
+  const text = answer?.content?.find((b) => b.type === 'text' && b.text)?.text
+  if (!text) return null
+  try { return JSON.parse(text) } catch { return null }
 }

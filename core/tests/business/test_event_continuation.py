@@ -71,7 +71,7 @@ def organised(memory, source_id, decide):
     assert action.continuation == [False], "the action lane organises no memory"
     organizer = Organizer(decide)
     result = jobs.run_one(organizer, lane="enrichment")
-    assert result["state"] == "complete" and not result.get("rejected_sections"), result
+    assert result["state"] == "complete" and not result["result"].get("rejected_sections"), result
     return organizer
 
 
@@ -254,8 +254,19 @@ def test_without_event_lifecycle_the_switch_alone_does_nothing(setup):
     (event, prior), _ = two_sunrises(memory, source, clock)
     memory.configure({"event_lifecycle": False})
     later = said(memory, clock, "owner-2", "七月那次回来以后小明还感冒了两天")
-    organizer = organised(memory, later, lambda context: [])
+
+    def saved_routes():
+        with mind.engine.db.connect() as conn:
+            return conn.execute("SELECT * FROM mind_event_routes ORDER BY rowid").fetchall()
+
+    before = saved_routes()
+    assert len(before) == 2
+    organizer = organised(memory, later, continuing("later", event, root(mind, later), "还感冒了两天",
+                                                    prior=lambda node: [prior]))
     assert organizer.continuation == [False]
+    assert candidate(organizer.contexts[0], event)["id"] == event
+    assert saved_routes() == before
+    assert members(memory, event) == {prior}
     assert all("identity_evidence" not in node for node in organizer.contexts[0]["memory_context"]["graph_candidates"])
 
 

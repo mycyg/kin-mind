@@ -181,6 +181,25 @@ describe('render.ts: line-level delta deduplication for moment & standing', () =
   })
 })
 
+it('replays request header, route context and tool history independently for detached sessions', () => {
+  const session = makeSession('s-request-state')
+  const config = { provider: 'test', model: 'model-a' }
+  const tools = [{ name: 'probe', description: 'Probe', parameters: { type: 'object', properties: {} } }]
+  const context = { ...config, contextWindow: 4096 }
+  assert.deepEqual(session.toolHistory(), { tools: [], updates: [] })
+  session.append('request/header', { header: { config, tools }, reason: 'initial' })
+  session.append('request/context', context)
+  const replay = makeSession(session.id, session.snapshotEvents())
+  for (const current of [session, replay]) {
+    assert.deepEqual(current.requestHeader(), { config, tools })
+    assert.deepEqual(current.requestContext(), context)
+    assert.deepEqual(current.toolHistory(), { tools, updates: [] })
+  }
+  session.append('request/context', { ...context, contextWindow: 8192 })
+  assert.equal(session.requestContext().contextWindow, 8192)
+  assert.equal(replay.requestContext().contextWindow, 4096)
+})
+
 describe('preset.ts: filterElsewhere, cold-restart full hydration & legacy session compatibility', () => {
   it('filterElsewhere enforces 72h cutoff, drops revocation echoes, and deduplicates identical bubbles without resurrection', () => {
     const now = Date.parse('2026-12-02T12:00:00Z')
@@ -494,6 +513,12 @@ describe('talk/preset.ts & talk/index.ts: silent reply-choice recording & scoped
       at: '2026-12-03T00:00:00Z',
       due: '2026-12-03T00:05:00Z',
     }
+    const scopeIds = []
+    const resolvedIds = []
+    const routes = new Map([
+      ['sess-friend-2', { recipient: 'friend_a', messages: [] }],
+      ['sess-friend-1', { recipient: 'friend_b', messages: followups }],
+    ])
     const dir = mkdtempSync(join(tempRoot, 'talk-friend-'))
     const handlers = new Set()
     const fakeHost = {
@@ -504,8 +529,16 @@ describe('talk/preset.ts & talk/index.ts: silent reply-choice recording & scoped
       ctx: {
         provide() {},
         get: (name) => {
-          if (name === 'kin') return { scopeOf: () => ({ channel: 'feishu', recipient_person_id: 'person:friend_b', conversation_key: 'feishu:friend_b' }) }
-          if (name === 'sessionController') return { resolveAgent: async () => ({ agent: { session: {}, followup: (m) => followups.push(m) } }) }
+          if (name === 'kin') return { scopeOf(sessionId) {
+            scopeIds.push(sessionId)
+            const { recipient } = routes.get(sessionId)
+            return { channel: 'feishu', recipient_person_id: 'person:' + recipient, conversation_key: 'feishu:' + recipient }
+          } }
+          if (name === 'sessionController') return { async resolveAgent(sessionId) {
+            resolvedIds.push(sessionId)
+            const { messages } = routes.get(sessionId)
+            return { agent: { session: { id: sessionId }, followup: m => messages.push(m) } }
+          } }
           if (name === 'sessions') return { flush: async () => {} }
           return undefined
         },
@@ -534,6 +567,9 @@ describe('talk/preset.ts & talk/index.ts: silent reply-choice recording & scoped
     }
     talkIndexMod.talk(fakeHost)
     const outcome = await repliesTick()
+    assert.deepEqual(scopeIds, ['sess-friend-1'])
+    assert.deepEqual(resolvedIds, ['sess-friend-1'])
+    assert.deepEqual(routes.get('sess-friend-2').messages, [])
     assert.equal(outcome?.state, 'complete')
     assert.equal(followups.length, 1)
     const text = followups[0].content[0].text
@@ -541,10 +577,16 @@ describe('talk/preset.ts & talk/index.ts: silent reply-choice recording & scoped
     assert.equal(followups[0].source.sections[0].text, text)
     assert.deepEqual(followups[0].source.rests, ['src_f1', 'feishu:m1'])
     assert.ok(text.includes(heldReply.text))
-    assert.equal(readCalls[0]?.recipient_person_id, 'person:friend_b')
-    assert.equal(readCalls[0]?.conversation_key, 'feishu:friend_b')
-    assert.equal(toolCalls[0]?.recipient_person_id, 'person:friend_b')
-    assert.equal(toolCalls[0]?.conversation_key, 'feishu:friend_b')
+    const scope = { recipient_person_id: 'person:friend_b', conversation_key: 'feishu:friend_b' }
+    assert.deepEqual(readCalls, [{ projection: 'page', ...scope }])
+    assert.deepEqual(toolCalls, [{
+      name: 'manage_desire',
+      arguments: { request: {
+        command_id: 'reply-later:feishu:m1', agent_version: 'v1', expected_revision: 7,
+        action: 'complete', desire_id: 'desire_friend_1', evidence_ids: ['src_f1'], reason: '回到原来的对话里接着回',
+      } },
+      ...scope,
+    }])
   })
 
   it('deduplicates already-recalled memories across turns and cold restarts, stamps cached concern dates, and hides standing-only omitted_ids', async () => {

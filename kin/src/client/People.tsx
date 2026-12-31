@@ -26,6 +26,7 @@ interface Person {
 interface Group { id?: string; name: string; chime: boolean; chats: Record<string, string> }
 interface Stranger { transport: string; chat: string; kind: 'direct' | 'group'; sender: string; senderName?: string; at: string }
 interface Directory {
+  configVersion?: number
   people: Person[]
   groups: Group[]
   strangers: Stranger[]
@@ -36,7 +37,7 @@ export interface Rules {
 
 type LocalRow = { rowKey?: string }
 type PersonDraft = Person & LocalRow & { nicknameText?: string }
-type DirectoryDraft = { people: PersonDraft[]; groups: (Group & LocalRow)[] }
+type DirectoryDraft = { configVersion?: number; people: PersonDraft[]; groups: (Group & LocalRow)[] }
 const splitNicknames = (text: string) => text.split(/[、,，\n]+/).map((s) => s.trim()).filter(Boolean).slice(0, 8)
 
 export function People() {
@@ -48,7 +49,7 @@ export function People() {
   const dirty = useRef(0)
   useEffect(() => {
     if (data && !dirty.current) {
-      setDraft({ people: data.people, groups: data.groups })
+      setDraft({ people: data.people, groups: data.groups, configVersion: data.configVersion })
     }
   }, [data])
   if (!data || !draft) {
@@ -99,7 +100,7 @@ export function People() {
       return { ...entry, nicknames: nicknames.length ? nicknames : undefined }
     })
     const groups = draft.groups.map(({ rowKey, ...entry }) => entry)
-    void api<Pick<Directory, 'people' | 'groups'>>('api/kin/people', { people, groups })
+    void api<Pick<Directory, 'people' | 'groups' | 'configVersion'>>('api/kin/people', { people, groups, expectedConfigVersion: draft.configVersion })
       .then(saved => {
         // Host preserves submission order. Match those positions only against the submitted snapshot.
         const ids = new Map<string, string>()
@@ -110,7 +111,7 @@ export function People() {
         }
         const assignId = <T extends LocalRow,>(entry: T) =>
           entry.rowKey && ids.has(entry.rowKey) ? { ...entry, id: ids.get(entry.rowKey) } : entry
-        if (ids.size) setDraft(now => now && { people: now.people.map(assignId), groups: now.groups.map(assignId) })
+        setDraft(now => now && { people: now.people.map(assignId), groups: now.groups.map(assignId), configVersion: saved.configVersion })
         if (dirty.current === submitted) {
           dirty.current = 0
           setState('saved')
@@ -123,7 +124,7 @@ export function People() {
         void reload()
         void impressions.reload()
       })
-      .catch((reason: Error) => setState(reason.message))
+      .catch((reason: Error) => setState((reason as { status?: number }).status === 409 ? '名单刚有变化，请刷新后再保存。' : reason.message))
       .finally(() => setSaving(false))
   }
   const isError = Boolean(state && state !== 'saved')

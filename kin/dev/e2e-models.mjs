@@ -1,3 +1,4 @@
+import { finishSuite } from './env.mjs'
 import { replyEnvelope } from './reply-fixture.mjs'
 // Request-boundary regressions through KIN, then real DSH adapters over a local provider. No live credentials or user data.
 import assert from 'node:assert/strict'
@@ -15,9 +16,10 @@ const kin = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const output = mkdtempSync(join(kin, '.model-regression-'))
 await build({ entryPoints: [process.env.KIN_MODEL_SOURCE || join(kin, 'src/models.ts')], outfile: join(output, 'models.js'), format: 'esm', platform: 'node', bundle: true, packages: 'external' })
 const { KinModel, probe } = await import(join(output, 'models.js'))
+let passed = 0
 let failures = 0
 async function check(name, run) {
-  try { await run(); console.log('✓ ' + name) } catch (error) { failures++; console.error('✗ ' + name + '\n' + error.stack) }
+  try { await run(); passed++; console.log('✓ ' + name) } catch (error) { failures++; console.error('✗ ' + name + '\n' + error.stack) }
 }
 const route = (model, provider = 'kin-relay') => ({ provider, model, effort: model.startsWith('deepseek') ? 'max' : 'medium' })
 const user = (text = 'Continue the task.') => createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } })
@@ -132,16 +134,17 @@ try {
         assert.equal(model.last.chat.answered.model, 'selected')
       }
       const stop = new AbortController()
-      let calls = 0
+      let streamCalls = 0, sawAborted = false
       const model = new KinModel({ llm: { async *stream(request) {
-        calls++
+        streamCalls++
         assert.equal([...scheduled.values()][0].ms, 300000)
         stop.abort()
-        assert.equal(request.signal.aborted, true)
+        sawAborted = request.signal.aborted
         throw Error('cancelled')
       } } }, () => [{ ...route('selected'), longInputWaitMs: 300000 }, route('fallback')])
       for await (const _ of model.stream({ provider: 'kin', model: 'chat', messages: [user('漢'.repeat(80000))], signal: stop.signal })) {}
-      assert.equal(calls, 1, 'user cancellation must not start fallback')
+      assert.equal(streamCalls, 1, 'user cancellation must not start fallback')
+      assert.equal(sawAborted, true, 'cancellation must reach the provider signal')
       assert.equal(scheduled.size, 0)
     } finally { globalThis.setTimeout = set; globalThis.clearTimeout = clear }
   })
@@ -416,3 +419,4 @@ try {
   }
 } finally { rmSync(output, { recursive: true, force: true }) }
 if (failures) process.exitCode = 1
+await finishSuite(import.meta.filename, passed, failures)

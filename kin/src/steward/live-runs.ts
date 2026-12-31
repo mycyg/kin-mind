@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import type { SpecialistArgs, SpecialistCallResult, WorkMasterBinding } from './orchestrator.js'
-import type { AnswerOutcome, AskPayload, AttachResult, DeliveryBatch, DeliveryEvent, LiveRun, LiveRuns,
+import type { ActivityState, AnswerOutcome, AskPayload, AttachResult, DeliveryBatch, DeliveryEvent, LiveRun, LiveRuns,
   LockControl, OpenWait, OwnerReply, ParkControl, RunState } from './swarm-contracts.js'
 
 export const maxNeedLoops = 4
@@ -15,6 +15,8 @@ type Launch = (binding: WorkMasterBinding, args: SpecialistArgs, relay: Relay, r
 const matches = (s: Scope, id: string, gen: number) => s.workId === id && s.generation === gen
 
 export class Running implements LiveRun {
+  batchId?: string
+  previewId?: string
   readonly controller = new AbortController()
   readonly aliases = new Set<string>()
   readonly key
@@ -22,7 +24,7 @@ export class Running implements LiveRun {
   readonly completion: Promise<SpecialistCallResult>
   private done!: (result: SpecialistCallResult) => void
   private phase: RunState = 'preflight'
-  private displayPhase?: RunState
+  private displayPhase?: ActivityState
   private started = false
   private attach?: { accept(result: AttachResult): void; reject(reason: unknown): void }
   private waits = new Map<string, { wait: OpenWait; finish(answer: Answer): void }>()
@@ -50,11 +52,17 @@ export class Running implements LiveRun {
     this.completion = new Promise(resolve => { this.done = resolve })
   }
   state() { return this.phase }
-  displayState(): RunState {
+  waitingReason(): ActivityState | undefined {
+    if (this.waits.size) return this.openWaits().some(w => w.kind === 'permission') ? 'waiting-permission' : 'waiting-input'
+    if (this.phase === 'queued' && !this.displayPhase) return 'waiting-slot'
+    const state = this.displayPhase
+    return state === 'parked' ? 'waiting-permission' : state?.startsWith('waiting-') || state === 'quiet' || state === 'stalled' ? state : undefined
+  }
+  displayState(): ActivityState {
     if (this.phase === 'ended' || this.waits.size) return this.phase
     return this.displayPhase ?? this.phase
   }
-  setDisplayState(state?: RunState) {
+  setDisplayState(state?: ActivityState) {
     this.lastActivityAt = Date.now()
     if (this.phase === 'ended' || this.waits.size) return
     this.displayPhase = state && state !== this.phase ? state : undefined
@@ -189,6 +197,20 @@ export class Running implements LiveRun {
     this.pool.publish(this, { kind: 'parked', ...this.identity(), waits: [wait], needLoops: this.chain.loops })
     return result
   }
+  async permission(wait: Extract<OpenWait, { kind: 'permission' }>, decide: () => Promise<boolean>) {
+    this.waits.set(wait.waitId, { wait, finish: () => this.waits.delete(wait.waitId) })
+    this.phase = 'parked'
+    this.displayPhase = undefined
+    this.pool.broadcast(this)
+    this.pool.publish(this, { kind: 'parked', ...this.identity(), waits: [wait], needLoops: this.chain.loops })
+    try { return await decide() && this.waits.has(wait.waitId) }
+    finally {
+      this.waits.delete(wait.waitId)
+      this.pool.expire(this, wait.waitId)
+      this.phase = 'starting'
+      this.pool.wake(this.key)
+    }
+  }
   answer(id: string, text: string, _by: 'kin' | 'host'): AnswerOutcome {
     const entry = this.waits.get(id)
     if (!entry) return this.closed.get(id) ?? 'unknown'
@@ -217,7 +239,7 @@ export class Running implements LiveRun {
       else if (this.phase === 'queued' && this.pool.blocked(this, r)) parkedElsewhere++
     }
     if (blockedBy.length || parkedElsewhere) this.attach.accept({ ...this.identity(), kind: 'queued',
-      phase: ['preflight', 'queued'].includes(this.phase) ? 'waiting-slot' : 'running-detached', blockedBy, parkedElsewhere })
+      phase: this.displayState() === 'waiting-workspace' ? 'waiting-workspace' : ['preflight', 'queued'].includes(this.phase) ? 'waiting-slot' : 'running-detached', blockedBy, parkedElsewhere })
   }
   async nextEvent(tool: AbortSignal): Promise<AttachResult> {
     tool.throwIfAborted()
@@ -237,6 +259,38 @@ export class Running implements LiveRun {
 export class RunPool implements LiveRuns {
   readonly runs = new Set<Running>()
   readonly items: Item[] = []
+  private listeners = new Set<(steering?: Scope) => void>()
+  steer(workId: string, generation: number) { for (const fn of [...this.listeners]) fn({ workId, generation }) }
+  private notify() { for (const fn of [...this.listeners]) fn() }
+  awaitAny(id: string, gen: number, batchId: string | undefined, signal: AbortSignal) {
+    signal.throwIfAborted()
+    return new Promise<DeliveryEvent | undefined>((resolve, reject) => {
+      const clear = () => { signal.removeEventListener('abort', abort); this.listeners.delete(poll) }
+      const abort = () => { clear(); reject(signal.reason) }
+      const poll = (steering?: Scope) => {
+        if (steering && matches(steering, id, gen)) {
+          clear()
+          resolve(undefined)
+          return
+        }
+        const runs = this.of(id, gen).filter(r => !batchId || r.batchId === batchId)
+        const item = this.items.find(i => !i.owner && !i.stale &&
+          (i.run ? runs.includes(i.run) : matches(i, id, gen) && !batchId))
+        if (item) {
+          clear()
+          item.batch = randomUUID()
+          item.owner = 'attached'
+          resolve(item.event)
+        } else if (!runs.some(r => r.state() !== 'ended' && r.state() !== 'parked')) {
+          clear()
+          resolve(undefined)
+        }
+      }
+      signal.addEventListener('abort', abort, { once: true })
+      this.listeners.add(poll)
+      poll()
+    })
+  }
   private replies = new Map<string, Scope>()
   constructor(private launch: Launch, readonly wake: (scope: Scope) => void = () => {},
     readonly blocked: (queued: Running, parked: Running) => boolean = () => true,
@@ -246,6 +300,7 @@ export class RunPool implements LiveRuns {
     const role = args.purpose === 'gate-audit' ? 'audit' : args.purpose === 'polish' ? 'polish' : 'work'
     const run = new Running(this, b, relay?.runId ?? 'run_' + randomUUID(), args.specialistId ?? 'task',
       { role, auditMode: args.auditMode })
+    run.batchId = args.batchId
     this.runs.add(run)
     const signal = AbortSignal.any([b.signal, run.controller.signal])
     const abort = () => run.cancel(signal.reason)
@@ -267,6 +322,7 @@ export class RunPool implements LiveRuns {
   publish(run: Running, event: DeliveryEvent) {
     this.items.push({ ...run.key, run, event })
     run.poll()
+    this.notify()
     this.wake(run.key)
   }
   private remove(item: Item) {
@@ -287,11 +343,13 @@ export class RunPool implements LiveRuns {
       else this.remove(i)
     }
   }
-  settleTool(event: AttachResult, committed: boolean) {
+  settleTool(event: AttachResult | DeliveryEvent, committed: boolean) {
     const i = this.items.find(i => i.event === event && i.owner === 'attached')
     if (!i) return
+    if (i.batch) return committed ? this.commitDelivery(i.batch) : this.rollbackDelivery(i.batch)
     if (committed || i.stale) this.remove(i)
     else i.owner = undefined
+    this.notify()
     this.wake(i)
   }
   enqueueReply(reply: OwnerReply) {
@@ -300,6 +358,7 @@ export class RunPool implements LiveRuns {
     const scope = { workId: reply.id, generation: reply.expectedGeneration }
     this.replies.set(key, scope)
     this.items.push({ ...scope, event: { kind: 'owner-reply', reply } })
+    this.notify()
     this.wake(scope)
   }
   beginDelivery(id: string, gen: number, build: Parameters<LiveRuns['beginDelivery']>[2]) {
@@ -320,6 +379,7 @@ export class RunPool implements LiveRuns {
       if (rollback && !i.stale) { i.batch = undefined; i.owner = undefined }
       else this.remove(i)
     }
+    this.notify()
     if (items.length) this.wake(items[0])
     return items[0]
   }

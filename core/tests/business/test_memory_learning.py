@@ -58,8 +58,19 @@ def test_one_plan_cannot_heat_every_step_and_old_trial_cannot_enable_new_weights
         assert strengths(conn, mind.scope.key(), [rid], mind.clock())[rid]["uses"] == 1
         with pytest.raises(Conflict):
             record(conn, mind.scope.key(), rid, "fictional-result", "verified_task", mind.clock())
-    with pytest.raises(Conflict):
-        MemoryContinuity(mind).configure({"reinforcement_ranking": True, "temperature_shadow_started_at": "2020-01-01T00:00:00+00:00"})
+    from kin_mind.reinforcement import observe
+
+    memory = MemoryContinuity(mind)
+    started = mind.clock()
+    memory.configure({"usage_reinforcement": True})
+    assert memory.settings()["reinforcement_started_at"] == started
+    with mind.engine.db.connect(write=True) as conn:
+        for _ in range(7):
+            observe(conn, mind.scope.key(), mind.clock(), {"nonzero_count": 1})
+            clock[0] += timedelta(days=1)
+    with pytest.raises(Conflict, match="current replay and owner approval"):
+        memory.configure({"reinforcement_ranking": True, "reinforcement_validation": {
+            "owner_approved": True, "weight_version": "obsolete", "evaluated_at": mind.clock()}})
 
 def record_trial(methods, **trial):
     """A replay verdict as the replay job records it; the host trial entry is gone (K2-16)."""
@@ -259,8 +270,8 @@ def test_background_model_slots_are_shared_and_foreground_bypasses(env):
             with pytest.raises(RuntimeError, match="capacity"):
                 with model_slot(provider, "third-background"):
                     pass
-            with model_slot(SimpleNamespace(engine=mind.engine, background=False), "foreground"):
-                pass
+            with model_slot(SimpleNamespace(engine=mind.engine, background=False), "foreground", default="foreground") as lease:
+                assert lease is not None and lease.lane == "foreground"
         finally:
             release.set()
         for f in futures:

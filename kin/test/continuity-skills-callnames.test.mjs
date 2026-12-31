@@ -150,11 +150,14 @@ describe('Kin continuity, skills, bash-scoped helpers, callnames & heartbeat deb
           if (key === 'sessionController') return { resolveAgent: async () => ({ agent: { session: { id: 'own-sess', header: {} } } }) }
           if (key === 'subagents') {
             return {
-              startActivation: async () => ({
-                childId: 'child-bash',
-                dispose: async () => {},
-                result: new Promise((r) => { resolveRun = r }),
-              }),
+              startActivation: async req => {
+                assert.equal(req.agentPreset, 'kin-crew')
+                return {
+                  childId: 'child-bash',
+                  dispose: async () => {},
+                  result: new Promise((r) => { resolveRun = r }),
+                }
+              },
             }
           }
           if (key === 'agents') return new Map()
@@ -168,7 +171,7 @@ describe('Kin continuity, skills, bash-scoped helpers, callnames & heartbeat deb
       const promise = runHelper({
         label: 'work-review', prompt: 'review', cwd: ownCwd, timeoutMs: 5000,
         signal: new AbortController().signal,
-        readOnlyRoots: [ownerRoot], writableDirs: [ownCwd, skillsDir], allowBash: true,
+        artifactBounds: { min: 1, max: 2 }, readOnlyRoots: [ownerRoot], writableDirs: [ownCwd, skillsDir], allowBash: true,
       })
       await new Promise((r) => setImmediate(r))
       const agent = { session: { id: 'child-bash', header: { parentSession: 'own-sess' } } }
@@ -181,6 +184,7 @@ describe('Kin continuity, skills, bash-scoped helpers, callnames & heartbeat deb
       assert.equal((await preExecHook({ name: 'write', arguments: { file_path: join(skillsDir, 'my-skill', 'SKILL.md') }, agent }, async () => ({ kind: 'allow' }))).kind, 'allow')
       assert.equal((await preExecHook({ name: 'write', arguments: { file_path: join(dataDir, 'models.json') }, agent }, async () => ({ kind: 'allow' }))).kind, 'deny')
 
+      assert.equal((await preExecHook({ name: 'structured_output', arguments: { artifacts: [] }, agent }, async () => ({ kind: 'allow' }))).reason, 'invalid-artifact-count')
       // Safe bash + skill + structured_output + DSH 0.3.0 helper tools allowed; protected DB / destructive rm on owner root denied
       assert.equal((await preExecHook({ name: 'structured_output', arguments: { summary: 'ok', artifacts: ['review.md'], verification: [], remaining: [] }, agent }, async () => ({ kind: 'allow' }))).kind, 'allow')
       assert.equal((await preExecHook({ name: 'todo_write', arguments: { todos: [] }, agent }, async () => ({ kind: 'allow' }))).kind, 'allow')

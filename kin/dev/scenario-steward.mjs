@@ -3,6 +3,7 @@ import { replyEnvelope } from './reply-fixture.mjs'
 // lane and her task lane are scripted here: she hands the owner's work to a DSH worker, has a quick
 // subagent jot something down in the owner's folder, explores a question through Core's DSH backend,
 // and makes the step of a plan she decided on. DSH's Auto review asks the same script, which allows.
+import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -182,7 +183,8 @@ async function run(ctx, config, scripted) {
   const friend = JSON.parse(readFileSync(join(config.dataDir, 'sessions.json'), 'utf8'))['app:friend']
   const friendWork = await ctx.kinSteward.delegate({ session: friend.sessionId, label: '朋友的整理', folder: config.workDir, task: '整理一份测试清单。' })
   report.friendWork = await until(() => ctx.kinSteward.list().find((item) => item.id === friendWork.id && item.state !== 'running'), 60_000)
-  await until(() => report.taskEvents.some((event) => event.task_id === friendWork.id), 10_000)
+  const friendResult = await until(() => report.taskEvents.find(event => event.task_id === `${friendWork.id}:g1`), 10_000)
+  assert.ok(friendResult, 'timed out waiting for the first-generation friend task result')
 
   // A quick helper inside the conversation: DSH's subagent, which inherits her conversation's Auto and
   // so may write in the owner's folder, each step reviewed first.

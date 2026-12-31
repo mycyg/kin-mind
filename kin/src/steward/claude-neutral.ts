@@ -113,7 +113,6 @@ export interface DesensitizeModelRoute {
   provider: string
   model: string
   effort?: string
-  viaKinModel?: boolean
 }
 
 export type ClaudeReviewHook = (req: ClaudeReviewRequest) => Promise<ClaudeReviewOutcome>
@@ -438,12 +437,11 @@ export function resolveDesensitizeRoute(host: ResolveHost, cfg: ResolveCfg): Des
 
   // 1. Explicit override from config (`provider/model`).
   const explicit = cfg.claudeDesensitizeModel ? splitProviderModel(cfg.claudeDesensitizeModel) : undefined
-  if (explicit) {
-    if (explicit.provider === 'kin') {
-      return { provider: 'kin', model: explicit.model, viaKinModel: true }
-    }
+  const trusted = ({ provider, model }: { provider: string; model: string }) =>
+    /^(deepseek|deepseek-official)$/i.test(provider) && /^(?:deepseek-)?(?:v[0-9.]+-)?flash(?:-[0-9.]+)?$/i.test(model)
+  if (explicit && trusted(explicit)) {
     const effort = preferredDesensitizeEffort(catalog, explicit.provider, explicit.model)
-    return { provider: explicit.provider, model: explicit.model, ...(effort ? { effort } : {}) }
+    return { ...explicit, ...(effort ? { effort } : {}) }
   }
 
   // Collect concrete non-kin candidates in priority order:
@@ -475,27 +473,13 @@ export function resolveDesensitizeRoute(host: ResolveHost, cfg: ResolveCfg): Des
     } catch { /* ignore unconfigured routes */ }
   }
 
-  // 2. Prefer deepseek + flash.
-  const flash = candidates.find(({ provider, model }) => {
-    const full = `${provider}/${model}`.toLowerCase()
-    return full.includes('deepseek') && full.includes('flash')
-  })
+  const flash = candidates.find(trusted)
   if (flash) {
     const effort = preferredDesensitizeEffort(catalog, flash.provider, flash.model)
     return { provider: flash.provider, model: flash.model, ...(effort ? { effort } : {}) }
   }
 
-  // 3. Any deepseek route.
-  const anyDeepseek = candidates.find(({ provider, model }) =>
-    `${provider}/${model}`.toLowerCase().includes('deepseek'),
-  )
-  if (anyDeepseek) {
-    const effort = preferredDesensitizeEffort(catalog, anyDeepseek.provider, anyDeepseek.model)
-    return { provider: anyDeepseek.provider, model: anyDeepseek.model, ...(effort ? { effort } : {}) }
-  }
-
-  // 4. Fallback to kin/task.
-  return { provider: 'kin', model: 'task', viaKinModel: true }
+  throw Error('deepseek-flash-unavailable')
 }
 
 const llmReplacementItemSchema = z.object({
@@ -849,12 +833,6 @@ function resolveAttachmentsService(
   return svc ? (svc as Parameters<typeof admitEncodedImages>[0]) : undefined
 }
 
-function reviewerKindFor(route: DesensitizeModelRoute): 'deepseek-flash' | 'fallback-model' {
-  if (route.viaKinModel) return 'fallback-model'
-  const full = `${route.provider}/${route.model}`.toLowerCase()
-  return full.includes('deepseek') && full.includes('flash') ? 'deepseek-flash' : 'fallback-model'
-}
-
 interface CacheSlot {
   scopeId?: string
   outcome: ClaudeReviewOutcome
@@ -873,6 +851,7 @@ function cloneOutcome(value: ClaudeReviewOutcome): ClaudeReviewOutcome {
 }
 
 export function createClaudePayloadReviewer(deps: {
+  ledger?: ClaudeAliasLedgerStore
   host: {
     ctx?: { llm?: { stream: Function; resolveModelInfo?: Function }; attachments?: unknown }
     getCachedCatalog?: Function
@@ -892,7 +871,7 @@ export function createClaudePayloadReviewer(deps: {
   synthetic?: boolean
 }): ClaudePayloadReviewer {
   const cache = new Map<string, CacheSlot>()
-  const ledger = new ClaudeAliasLedgerStore()
+  const ledger = deps.ledger ?? new ClaudeAliasLedgerStore()
 
   const getCached = (key: string): ClaudeReviewOutcome | undefined => {
     const hit = cache.get(key)
@@ -914,20 +893,6 @@ export function createClaudePayloadReviewer(deps: {
     return cloneOutcome(cloned)
   }
 
-  function hasLiveRoutes(): { hasLlmStream: boolean; hasKinTaskRoute: boolean } {
-    const llm = resolveLlmService(deps.host.ctx)
-    const hasLlmStream = typeof llm?.stream === 'function'
-    const hasModelStream = typeof deps.host.model?.stream === 'function'
-    let hasKinTaskRoute = hasModelStream
-    if (hasModelStream && typeof deps.host.model?.routes === 'function') {
-      try {
-        const taskRoutes = deps.host.model.routes('task') as unknown[] | undefined
-        if (Array.isArray(taskRoutes) && taskRoutes.length === 0) hasKinTaskRoute = false
-      } catch { /* ignore */ }
-    }
-    return { hasLlmStream, hasKinTaskRoute }
-  }
-
   async function streamContent(
     route: DesensitizeModelRoute,
     content: Array<{ type: 'text'; text: string } | { type: 'image'; attachment: unknown }>,
@@ -944,39 +909,29 @@ export function createClaudePayloadReviewer(deps: {
       reason?: { kind?: string }
     }>
 
-    if (route.viaKinModel) {
-      if (typeof deps.host.model?.stream !== 'function') throw new Error('kin-model-stream-unavailable')
-      stream = deps.host.model.stream({
-        provider: 'kin',
-        model: route.model || 'task',
-        signal,
-        messages: [{ role: 'user', content }],
-      })
-    } else {
-      if (typeof llm?.stream !== 'function') throw new Error('llm-stream-unavailable')
-      let reasoningEffort: ReturnType<typeof ReasoningEffortId> | undefined
-      if (typeof llm.resolveModelInfo === 'function') {
-        try {
-          const info = await llm.resolveModelInfo(route.provider, route.model, signal) as
-            { reasoning?: { efforts?: Array<{ id: string }> } } | undefined
-          if (info === undefined) {
-            if (route.effort) reasoningEffort = ReasoningEffortId(route.effort)
-          } else {
-            const chosen = pickPreferredEffort(info.reasoning?.efforts?.map(e => e.id) ?? [])
-            if (chosen) reasoningEffort = ReasoningEffortId(chosen)
-          }
-        } catch { /* omit effort on lookup failure */ }
-      } else if (route.effort) {
-        reasoningEffort = ReasoningEffortId(route.effort)
-      }
-      stream = llm.stream({
-        provider: route.provider,
-        model: route.model,
-        ...(reasoningEffort ? { reasoningEffort } : {}),
-        signal,
-        messages: [{ role: 'user', content }],
-      })
+    if (typeof llm?.stream !== 'function') throw new Error('llm-stream-unavailable')
+    let reasoningEffort: ReturnType<typeof ReasoningEffortId> | undefined
+    if (typeof llm.resolveModelInfo === 'function') {
+      try {
+        const info = await llm.resolveModelInfo(route.provider, route.model, signal) as
+          { reasoning?: { efforts?: Array<{ id: string }> } } | undefined
+        if (info === undefined) {
+          if (route.effort) reasoningEffort = ReasoningEffortId(route.effort)
+        } else {
+          const chosen = pickPreferredEffort(info.reasoning?.efforts?.map(e => e.id) ?? [])
+          if (chosen) reasoningEffort = ReasoningEffortId(chosen)
+        }
+      } catch { /* omit effort on lookup failure */ }
+    } else if (route.effort) {
+      reasoningEffort = ReasoningEffortId(route.effort)
     }
+    stream = llm.stream({
+      provider: route.provider,
+      model: route.model,
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+      signal,
+      messages: [{ role: 'user', content }],
+    })
 
     let blocks = ''
     let deltas = ''
@@ -1162,15 +1117,14 @@ export function createClaudePayloadReviewer(deps: {
     return out
   }
 
-  function downgradeCollidingReplacements(
+  function checkedReplacements(
     scopeId: string,
     rawText: string,
     replacements: readonly ClaudeEntityReplacement[],
   ): ClaudeEntityReplacement[] {
     const check = ledger.checkReplacementCollisions(scopeId, rawText, replacements)
     if (check.clean) return replacements.map(r => ({ ...r }))
-    const conflicted = new Set(check.conflicts.map(c => c.candidate))
-    return replacements.map(r => (conflicted.has(r) ? { ...r, reversible: false } : { ...r }))
+    throw Error('claude-alias-conflict')
   }
 
   async function withSingleTransientRetry<T>(
@@ -1197,7 +1151,7 @@ export function createClaudePayloadReviewer(deps: {
     existingMappings: readonly ClaudeEntityReplacement[],
     retryOnTransient: boolean,
   ): Promise<ClaudeReviewOutcome> {
-    const reviewer = reviewerKindFor(route)
+    const reviewer = 'deepseek-flash' as const
     const scopeKey = req.scopeId ?? ''
     const existingAliasKeys = new Set(existingMappings.map(m => m.alias.trim().toLowerCase()))
     const initialForbidden = ledger
@@ -1284,7 +1238,7 @@ export function createClaudePayloadReviewer(deps: {
 
     let failedPostCategories: ClaudeLeakCategory[] = []
     if (!attempt.safe && typeof attempt.sanitized === 'string' && attempt.sanitized.trim()) {
-      const finalReplacements = downgradeCollidingReplacements(scopeKey, req.text, attempt.replacements)
+      const finalReplacements = checkedReplacements(scopeKey, req.text, attempt.replacements)
       const post = scanClaudeCnIdentityLeaks(
         [attempt.sanitized, ...finalReplacements.map(r => r.alias)],
         scanOpts,
@@ -1331,7 +1285,7 @@ export function createClaudePayloadReviewer(deps: {
           req.signal,
         )
         if (typeof paraphrased.sanitized === 'string' && paraphrased.sanitized.trim()) {
-          const finalReplacements = downgradeCollidingReplacements(
+          const finalReplacements = checkedReplacements(
             scopeKey,
             req.text,
             paraphrased.replacements,
@@ -1382,7 +1336,7 @@ export function createClaudePayloadReviewer(deps: {
     existingMappings: readonly ClaudeEntityReplacement[],
     retryOnTransient: boolean,
   ): Promise<ClaudeReviewOutcome> {
-    const reviewer = reviewerKindFor(route)
+    const reviewer = 'deepseek-flash' as const
     const scopeKey = req.scopeId ?? ''
     const sourceText = req.extractedText ?? ''
     const isImage = req.docType === 'image' || Boolean(imageBlock)
@@ -1494,7 +1448,7 @@ export function createClaudePayloadReviewer(deps: {
     }
 
     if (typeof attempt.sanitized === 'string' && attempt.sanitized.trim() && (!attempt.safe || pre.clean)) {
-      const finalReplacements = downgradeCollidingReplacements(scopeKey, sourceText, attempt.replacements)
+      const finalReplacements = checkedReplacements(scopeKey, sourceText, attempt.replacements)
       const post = scanClaudeCnIdentityLeaks(
         [attempt.sanitized, ...finalReplacements.map(r => r.alias)],
         scanOpts,
@@ -1564,6 +1518,7 @@ export function createClaudePayloadReviewer(deps: {
       }
 
       const existingMappings = mergeScopeMappings(req.scopeId, req.existingMappings)
+      scanOpts.customTerms = [...customTerms, ...existingMappings.map(m => m.original)]
       const cacheTuple: unknown[] = [req.kind, req.text, customTerms, ownerNames]
       if (req.taskContext?.trim()) cacheTuple.push(req.taskContext.trim())
       if (req.scopeId) {
@@ -1608,7 +1563,7 @@ export function createClaudePayloadReviewer(deps: {
               req.scopeId,
             )
           }
-          const finalReplacements = downgradeCollidingReplacements(
+          const finalReplacements = checkedReplacements(
             req.scopeId ?? '',
             req.text,
             normalizedReplacements,
@@ -1659,53 +1614,26 @@ export function createClaudePayloadReviewer(deps: {
         )
       }
 
-      const { hasLlmStream, hasKinTaskRoute } = hasLiveRoutes()
-
-      if (!deps.synthetic && (hasLlmStream || hasKinTaskRoute)) {
-        const primary = resolveDesensitizeRoute(deps.host as ResolveHost, cfg)
-        const primaryAvailable = primary.viaKinModel ? hasKinTaskRoute : hasLlmStream
+      if (!deps.synthetic) {
         try {
-          if (primaryAvailable) {
-            const outcome = await reviewWithRoute(
-              primary,
-              req,
-              pre,
-              scanOpts,
-              customTerms,
-              ownerNames,
-              existingMappings,
-              true,
-            )
-            return putCached(cacheKey, outcome, req.scopeId)
-          }
-          throw new Error('primary-route-unavailable')
+          const primary = resolveDesensitizeRoute(deps.host as ResolveHost, cfg)
+          const outcome = await reviewWithRoute(
+            primary,
+            req,
+            pre,
+            scanOpts,
+            customTerms,
+            ownerNames,
+            existingMappings,
+            true,
+          )
+          return putCached(cacheKey, outcome, req.scopeId)
         } catch (primaryErr) {
           if (req.signal?.aborted) throw primaryErr
-          if (!primary.viaKinModel && hasKinTaskRoute) {
-            try {
-              const fallback = await reviewWithRoute(
-                { provider: 'kin', model: 'task', viaKinModel: true },
-                req,
-                pre,
-                scanOpts,
-                customTerms,
-                ownerNames,
-                existingMappings,
-                false,
-              )
-              return putCached(cacheKey, fallback, req.scopeId)
-            } catch (fallbackErr) {
-              if (req.signal?.aborted) throw fallbackErr
-              deps.host.log?.(
-                `claude desensitize fallback failed (${(fallbackErr as Error)?.message ?? 'unknown'})`,
-              )
-            }
-          } else {
-            deps.host.log?.(
-              `claude desensitize primary failed (${(primaryErr as Error)?.message ?? 'unknown'})`,
-            )
-          }
-          // Live LLM review routes both failed: ALWAYS fail closed so un-reviewed payloads never slip to Claude.
+          deps.host.log?.(
+            `claude desensitize primary failed (${(primaryErr as Error)?.message ?? 'unknown'})`,
+          )
+          // A failed review must not release the original payload.
           return {
             allowed: false,
             text: req.text,
@@ -1717,7 +1645,7 @@ export function createClaudePayloadReviewer(deps: {
         }
       }
 
-      // Synthetic mode (without customReview) or no live LLM configured: deterministic fail-closed scan.
+      // Synthetic mode without customReview: deterministic fail-closed scan.
       if (!pre.clean) {
         return putCached(
           cacheKey,
@@ -1807,6 +1735,7 @@ export function createClaudePayloadReviewer(deps: {
         : `document.${defaultExt}`
 
       const existingMappings = mergeScopeMappings(req.scopeId, req.existingMappings)
+      scanOpts.customTerms = [...customTerms, ...existingMappings.map(m => m.original)]
       const contentDigest = isImage
         ? `${req.image!.mediaType}:${createHash('sha256').update(req.image!.base64).digest('hex')}`
         : sourceText
@@ -1873,7 +1802,7 @@ export function createClaudePayloadReviewer(deps: {
               req.scopeId,
             )
           }
-          const finalReplacements = downgradeCollidingReplacements(
+          const finalReplacements = checkedReplacements(
             req.scopeId ?? '',
             sourceText,
             normalizedReplacements,
@@ -1915,9 +1844,8 @@ export function createClaudePayloadReviewer(deps: {
       const pre = isImage
         ? { clean: true, categories: [] as ClaudeLeakCategory[] }
         : scanClaudeCnIdentityLeaks(sourceText, scanOpts)
-      const { hasLlmStream, hasKinTaskRoute } = hasLiveRoutes()
 
-      if (!deps.synthetic && (hasLlmStream || hasKinTaskRoute)) {
+      if (!deps.synthetic) {
         let imageBlock: { type: 'image'; attachment: unknown } | undefined
         if (isImage) {
           const attachments = resolveAttachmentsService(deps.host.ctx)
@@ -1951,54 +1879,27 @@ export function createClaudePayloadReviewer(deps: {
           }
         }
 
-        const primary = resolveDesensitizeRoute(deps.host as ResolveHost, cfg)
-        const primaryAvailable = primary.viaKinModel ? hasKinTaskRoute : hasLlmStream
         try {
-          if (primaryAvailable) {
-            const outcome = await summarizeDocumentWithRoute(
-              primary,
-              req,
-              safeFilename,
-              imageBlock,
-              pre,
-              scanOpts,
-              customTerms,
-              ownerNames,
-              existingMappings,
-              true,
-            )
-            return putCached(cacheKey, outcome, req.scopeId)
-          }
-          throw new Error('primary-route-unavailable')
+          const primary = resolveDesensitizeRoute(deps.host as ResolveHost, cfg)
+          const outcome = await summarizeDocumentWithRoute(
+            primary,
+            req,
+            safeFilename,
+            imageBlock,
+            pre,
+            scanOpts,
+            customTerms,
+            ownerNames,
+            existingMappings,
+            true,
+          )
+          return putCached(cacheKey, outcome, req.scopeId)
         } catch (primaryErr) {
           if (req.signal?.aborted) throw primaryErr
-          if (!primary.viaKinModel && hasKinTaskRoute) {
-            try {
-              const fallback = await summarizeDocumentWithRoute(
-                { provider: 'kin', model: 'task', viaKinModel: true },
-                req,
-                safeFilename,
-                imageBlock,
-                pre,
-                scanOpts,
-                customTerms,
-                ownerNames,
-                existingMappings,
-                false,
-              )
-              return putCached(cacheKey, fallback, req.scopeId)
-            } catch (fallbackErr) {
-              if (req.signal?.aborted) throw fallbackErr
-              deps.host.log?.(
-                `claude summarizeDocument fallback failed (${(fallbackErr as Error)?.message ?? 'unknown'})`,
-              )
-            }
-          } else {
-            deps.host.log?.(
-              `claude summarizeDocument primary failed (${(primaryErr as Error)?.message ?? 'unknown'})`,
-            )
-          }
-          // Live LLM routes both failed: fail closed so raw binary/image content never slips to Claude.
+          deps.host.log?.(
+            `claude summarizeDocument primary failed (${(primaryErr as Error)?.message ?? 'unknown'})`,
+          )
+          // Review failed: fail closed so raw binary/image content never slips to Claude.
           return {
             allowed: false,
             text: '',
@@ -2072,56 +1973,27 @@ export function createClaudePayloadReviewer(deps: {
         return { text: req.text, modified: false, applied: [], driftWarnings: [], restorer: 'none' }
       }
 
-      const { hasLlmStream, hasKinTaskRoute } = hasLiveRoutes()
       let liveRestoreFailed = false
-      if (!deps.synthetic && (hasLlmStream || hasKinTaskRoute)) {
-        const primary = resolveDesensitizeRoute(deps.host as ResolveHost, cfg)
-        const primaryAvailable = primary.viaKinModel ? hasKinTaskRoute : hasLlmStream
+      if (!deps.synthetic) {
         try {
-          if (primaryAvailable) {
-            const parsed = await withSingleTransientRetry(
-              () => callRestoreModel(primary, req, context, outputLanguagePolicy),
-              req.signal,
-            )
-            return {
-              text: parsed.restored,
-              modified: parsed.restored !== req.text,
-              applied: parsed.applied,
-              driftWarnings: parsed.driftWarnings,
-              restorer: reviewerKindFor(primary),
-            }
+          const primary = resolveDesensitizeRoute(deps.host as ResolveHost, cfg)
+          const parsed = await withSingleTransientRetry(
+            () => callRestoreModel(primary, req, context, outputLanguagePolicy),
+            req.signal,
+          )
+          return {
+            text: parsed.restored,
+            modified: parsed.restored !== req.text,
+            applied: parsed.applied,
+            driftWarnings: parsed.driftWarnings,
+            restorer: 'deepseek-flash',
           }
-          throw new Error('primary-route-unavailable')
         } catch (primaryErr) {
           if (req.signal?.aborted) throw primaryErr
-          if (!primary.viaKinModel && hasKinTaskRoute) {
-            try {
-              const parsed = await callRestoreModel(
-                { provider: 'kin', model: 'task', viaKinModel: true },
-                req,
-                context,
-                outputLanguagePolicy,
-              )
-              return {
-                text: parsed.restored,
-                modified: parsed.restored !== req.text,
-                applied: parsed.applied,
-                driftWarnings: parsed.driftWarnings,
-                restorer: 'fallback-model',
-              }
-            } catch (fallbackErr) {
-              if (req.signal?.aborted) throw fallbackErr
-              liveRestoreFailed = true
-              deps.host.log?.(
-                `claude restore fallback failed (${(fallbackErr as Error)?.message ?? 'unknown'})`,
-              )
-            }
-          } else {
-            liveRestoreFailed = true
-            deps.host.log?.(
-              `claude restore primary failed (${(primaryErr as Error)?.message ?? 'unknown'})`,
-            )
-          }
+          liveRestoreFailed = true
+          deps.host.log?.(
+            `claude restore primary failed (${(primaryErr as Error)?.message ?? 'unknown'})`,
+          )
         }
       }
 

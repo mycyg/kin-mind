@@ -59,7 +59,9 @@ class DeviceLockPairTests(unittest.TestCase):
     def test_locks_are_unlocked_plain_locks(self):
         for pair in (("mps", "cpu"), ("cpu", "cpu")):
             with self.subTest(pair=pair):
-                for lock in device_lock_pair(*pair):
+                locks = device_lock_pair(*pair)
+                self.assertEqual(len(locks), 2)
+                for lock in locks:
                     self.assertIsInstance(lock, type(threading.Lock()))
                     self.assertFalse(lock.locked())
 

@@ -85,6 +85,28 @@ describe('workspace-watch read-only scanner & path guard', () => {
     assert.equal(watchMod.isSafeReadablePath(join(allowed, 'db_storage', 'chat.db'), [allowed]).ok, false)
   })
 
+  it('only exempts directories strictly inside each protected runtime directory', () => {
+    const root = join(tempRoot, 'writable')
+    const dataDir = join(root, 'runtime')
+    const helperCwd = join(dataDir, 'explorations', 'helper')
+    mkdirSync(helperCwd, { recursive: true })
+    const check = (path, exemptDirs = [helperCwd, root]) =>
+      watchMod.isSafeReadablePath(path, [root, helperCwd], { blockedDirs: [dataDir], exemptDirs })
+    const denied = { ok: false, reason: 'protected-runtime-directory-blocked' }
+    assert.deepEqual(check(join(dataDir, 'persona.md')), denied)
+    assert.deepEqual(check(join(dataDir, 'persona.md'), [dataDir]), denied)
+    assert.equal(check(join(helperCwd, 'scratch.txt')).ok, true)
+    assert.equal(check(join(root, 'kin-notes', 'note.md')).ok, true)
+    for (const option of ['writableDirs', 'exemptReadOnlyRoots']) {
+      const bash = (path, dirs) => helpersMod.checkSafeBashCommand(`cat "${path}"`, {
+        dataDir, readOnlyRoots: [root], writableDirs: [], [option]: dirs,
+      })
+      assert.deepEqual(bash(join(dataDir, 'persona.md'), [helperCwd, root]), denied)
+      assert.deepEqual(bash(join(dataDir, 'persona.md'), [dataDir]), denied)
+      assert.equal(bash(join(helperCwd, 'scratch.txt'), [root, helperCwd]).ok, true)
+    }
+  })
+
   it('returns null when workspace watch is disabled or has no roots', () => {
     assert.equal(watchMod.scanWorkspaceActivity({ enabled: false, roots: [tempRoot], windowHours: 48 }), null)
     assert.equal(watchMod.scanWorkspaceActivity({ enabled: true, roots: [], windowHours: 48 }), null)
@@ -194,6 +216,14 @@ describe('workspace-watch read-only scanner & path guard', () => {
     await new Promise((r) => setImmediate(r))
     const rwAgent = { session: { id: childSessionId, header: { parentSession: 'own-sess' } } }
     const targetFile = join(root, 'kin-notes', 'note.md')
+    for (const name of ['read', 'write']) {
+      const check = (file_path) => preExecHook({ name, arguments: { file_path }, agent: rwAgent }, async () => ({ kind: 'allow' }))
+      const denied = await check(join(dataDir, 'persona.md'))
+      assert.equal(denied.kind, 'deny')
+      assert.match(denied.reason, /protected-runtime-directory-blocked/)
+      assert.equal((await check(join(helperCwd, 'scratch.txt'))).kind, 'allow')
+      assert.equal((await check(targetFile)).kind, 'allow')
+    }
     assert.equal((await preExecHook({ name: 'write', arguments: { file_path: targetFile }, agent: rwAgent }, async () => ({ kind: 'allow' }))).kind, 'allow')
     assert.equal((await preExecHook({ name: 'edit', arguments: { file_path: targetFile }, agent: rwAgent }, async () => ({ kind: 'allow' }))).kind, 'allow')
     assert.equal((await preExecHook({ name: 'bash', arguments: { command: 'rm -rf .' }, agent: rwAgent }, async () => ({ kind: 'allow' }))).kind, 'deny')

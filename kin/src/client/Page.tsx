@@ -1,7 +1,17 @@
 /** One persistent conversation, shown over a page or as its own destination. */
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react'
+import { installKinFavicon } from './lg/art/index.js'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent } from 'react'
+import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { Context } from '@deepseek-ai/cordis'
-import { api, invalidateApi, useApi, type AppearanceData, type Home, type WorkNotice, type WorkSummary, type WorkSummaryCounts } from './api.js'
+import { api, invalidateApi, listKinOperations, resumeKinOperation, useApi, type AppearanceData, type Home, type WorkNotice, type WorkSummary, type WorkSummaryCounts } from './api.js'
+import { useWorkSummary } from './lg/views/studio/room/useTasks.js'
+import { normalizeFontPack } from '../font-packs.js'
+import { useFontPack } from './lg/shell/fonts.js'
+import { useManifest } from './lg/shell/world.js'
+import { LivingGlassShell } from './lg/Shell.js'
+import type { LivingGlassViews } from './lg/Shell.js'
+import { LIVING_GLASS_CSS } from './index.js'
 import { createChat } from './Chat.js'
 import { glide, useDocumentHidden, useNarrow, useSheen, useWindowActive } from './glass.js'
 import { Bento, Bubble, Pulse, Sliders, Swarm } from './icons.js'
@@ -152,19 +162,16 @@ function desktopSentinel(open: (item: WorkItem, notice: WorkNotice) => void) {
 function useDesktopSentinel(work: ReturnType<typeof useApi<WorkSummary>>, open: (item: WorkItem, notice: WorkNotice) => void) {
   const navigate = useRef(open)
   navigate.current = open
-  const receiver = useRef<ReturnType<typeof desktopSentinel>>()
+  const receiver = useRef<ReturnType<typeof desktopSentinel> | null>(null)
   useEffect(() => {
     const sentinel = receiver.current = desktopSentinel((item, notice) => navigate.current(item, notice))
     const resume = () => { sentinel.resume(); void work.reload() }
     const mute = () => { if (!canNotify()) sentinel.clear() }
-    // Keep the same Work cadence in background tabs where useApi normally suspends refreshes.
-    const timer = setInterval(() => { if (document.hidden && canNotify()) void work.reload() }, 10_000)
     window.addEventListener('storage', mute)
     window.addEventListener('pagehide', sentinel.pause)
     window.addEventListener('beforeunload', sentinel.pause)
     window.addEventListener('pageshow', resume)
     return () => {
-      clearInterval(timer)
       window.removeEventListener('storage', mute)
       window.removeEventListener('pagehide', sentinel.pause)
       window.removeEventListener('beforeunload', sentinel.pause)
@@ -175,16 +182,48 @@ function useDesktopSentinel(work: ReturnType<typeof useApi<WorkSummary>>, open: 
   useEffect(() => { if (work.data) void receiver.current?.refresh(work.data) }, [work.data])
 }
 
-export function createPage(ctx: Context) {
+type Shell = 'classic' | 'living-glass'
+
+// Install before the dock and dialogue take their first layout measurements.
+function LivingGlassStyles({ css }: { css: string }) {
+  useLayoutEffect(() => {
+    if (typeof document === 'undefined' || !document.head?.append || typeof document.createElement !== 'function') return
+    const style = document.createElement('style')
+    style.dataset.kinLg = ''
+    style.textContent = css
+    document.head.append(style)
+    return () => style.remove?.()
+  }, [css])
+  return null
+}
+
+export function createPage(ctx: Context, options?: { lgCss?: string; views?: LivingGlassViews }) {
   const Chat = createChat(ctx)
+  const catalog = (ctx.sessions as unknown as ISessions | undefined)?.list
 
   return function Page() {
-    const home = useApi<Home>('api/kin/home', 30_000)
-    const root = useRef<HTMLDivElement>(null)
-    const narrow = useNarrow(root, 860)
+    useEffect(() => installKinFavicon(), [])
+    useEffect(() => {
+      for (const entry of listKinOperations()) {
+        void resumeKinOperation(entry).catch(error => console.warn('没能接着读取任务进度', error))
+      }
+    }, [])
     const [appearance, setAppearance] = useState(readCachedAppearance)
     const [preview, setPreview] = useState<AppearanceData | null>()
     const theme = preview ?? appearance
+    const manifest = useManifest()
+    const fontPack = normalizeFontPack(theme.livingGlass?.fontPack, manifest?.fonts)
+    useFontPack(fontPack, manifest)
+    const [shellOverride, setShellOverride] = useState<Shell>()
+    const [switchError, setSwitchError] = useState('')
+    const [lgLandingTask, setLgLandingTask] = useState<{ id: string }>()
+    const param = typeof location === 'undefined' ? null : new URLSearchParams(location.search).get('shell')
+    const queryShell = param === 'classic' || param === 'living-glass' ? param : undefined
+    const activeShell = queryShell ?? shellOverride ?? appearance.uiShell ?? 'living-glass'
+    const home = useApi<Home>('api/kin/home', activeShell === 'living-glass' ? 15_000 : 30_000)
+    // Classic's observers follow its root when the page returns from Living Glass.
+    const root = useMemo<{ current: HTMLDivElement | null }>(() => ({ current: null }), [activeShell])
+    const narrow = useNarrow(root, 860)
     const resolvedMode = resolveColorMode(theme.colorMode, useHostDarkMode())
     const wpUrl = wallpaperUrlOf(theme)
     const [section, setSection] = useState<Section>(appearance.defaultSection ?? 'now')
@@ -194,8 +233,7 @@ export function createPage(ctx: Context) {
     const studio = useStudioSession()
     const [, setWorkId] = studio.selected
     const [, setDetail] = studio.detail
-    const work = useApi<WorkSummary>('api/kin/work?scope=all&state=all&limit=12', d =>
-      d?.summary?.running || d?.work?.some(i => i.state === 'running') ? 2_500 : 10_000)
+    const work = useWorkSummary()
     const navigated = useRef(false)
     const saved = useRef(false)
     const panel = useRef<HTMLElement>(null)
@@ -205,10 +243,53 @@ export function createPage(ctx: Context) {
     const [place, setPlace] = useState<Place>()
     const [settingsTab, setSettingsTab] = useState<{ tab: SettingsTab; id: number }>()
     const [chatId, setChatId] = useState<string>()
+    // On reload the HTTP response can precede the DSH catalog. Both shells retain only known sessions.
+    const listedChat = () => !catalog || !chatId || !!catalog.getSnapshot().byId[chatId as SessionId]
+    const available = useSyncExternalStore(catalog?.subscribe ?? (() => () => {}), listedChat, listedChat)
+    const sessionId = available ? chatId : undefined
     const [chatError, setChatError] = useState<string>()
+    const [chatAttempt, setChatAttempt] = useState(0)
     // A line for her composer to start with (the calendar's 和她说说); a new id each time, so the same line can come again.
     const [seed, setSeed] = useState<{ text: string; id: number }>()
     const [speaking, setSpeaking] = useState(false)
+    const switchId = useRef(0)
+
+    function applyAppearance(next: AppearanceData) {
+      saved.current = true
+      setPreview(undefined)
+      setAppearance(next)
+      writeCachedAppearance(next)
+    }
+    async function refreshAppearance() {
+      applyAppearance(await api<AppearanceData>('api/kin/appearance'))
+    }
+    async function switchShell(next: Shell) {
+      const id = ++switchId.current
+      setShellOverride(next)
+      setSwitchError('')
+      setDrawer(false)
+      setSpeaking(false)
+      setSeed(undefined)
+      setPreview(undefined)
+      setLgLandingTask(undefined)
+      if (typeof location !== 'undefined' && typeof history !== 'undefined' && history.replaceState) {
+        const params = new URLSearchParams(location.search)
+        if (params.has('shell')) {
+          params.delete('shell')
+          try {
+            history.replaceState(history.state, '', location.pathname + (params.size ? '?' + params : '') + location.hash)
+          } catch (error) { console.warn('无法更新界面地址', error) }
+        }
+      }
+      try {
+        const data = await api<AppearanceData>('api/kin/appearance', { uiShell: next })
+        if (id !== switchId.current) return
+        applyAppearance(data)
+        setShellOverride(undefined)
+      } catch (error) {
+        if (id === switchId.current) setSwitchError('界面已切换，但偏好保存失败，' + (error as Error).message)
+      }
+    }
     useSheen(root)
     const active = useWindowActive()
     const hidden = useDocumentHidden()
@@ -241,17 +322,18 @@ export function createPage(ctx: Context) {
         else chat.querySelector('textarea')?.focus()
         trigger.current = null
       }
-    }, [drawer, chatMode])
+    }, [drawer, chatMode, activeShell])
 
     // Decouple desktop chat startup from slow home state reads.
     useEffect(() => {
       if (chatId) return
+      setChatError(undefined)
       let cancelled = false
       void api<{ sessionId: string }>('api/kin/chat')
         .then((chat) => { if (!cancelled && chat?.sessionId) { setChatError(undefined); setChatId((prev) => prev ?? chat.sessionId) } })
         .catch((reason: Error) => { if (!cancelled) setChatError(reason.message) })
       return () => { cancelled = true }
-    }, [])
+    }, [chatId, chatAttempt])
 
     // Her desktop conversation exists from the first visit on.
     useEffect(() => {
@@ -268,8 +350,8 @@ export function createPage(ctx: Context) {
       return () => { cancelled = true }
     }, [home.data, chatId])
 
-    const warmth = warmthOf(home.data?.state.dimensions)
-    const feeling = home.data?.overview.affect_layers?.feeling ?? home.data?.state.affect_layers?.feeling?.text
+    const warmth = warmthOf(home.data?.state?.dimensions)
+    const feeling = home.data?.overview?.affect_layers?.feeling ?? home.data?.state?.affect_layers?.feeling?.text
     const status = !home.data && home.error ? '她的心智还没醒来：' + home.error
       : chatError && !chatId ? '聊天没打开：' + chatError
       : feeling ? `此刻：${feeling}${home.error ? ' · 刷新中断' : ''}` : '正在醒来…'
@@ -285,6 +367,10 @@ export function createPage(ctx: Context) {
     useDesktopSentinel(work, (item, notice) => {
       // Seed Studio with the verified generation, including tasks outside the current filter.
       invalidateApi('api/kin/work?')
+      if (activeShell === 'living-glass') {
+        setLgLandingTask({ id: item.id })
+        return
+      }
       const ids = (item.asks ?? []).map(a => a.kind === 'question' ? a.askId : a.id)
         .filter(id => !studio.answers[0].get(JSON.stringify([item.id, item.generation, id]))?.receipt)
       setLanding({ tag: noticeTag(notice), index: ids.indexOf(notice.eventId), count: ids.length })
@@ -331,9 +417,16 @@ export function createPage(ctx: Context) {
         }
       }
     }
+    if (activeShell === 'living-glass') return <>
+      <LivingGlassStyles css={options?.lgCss ?? LIVING_GLASS_CSS} />
+      <LivingGlassShell manifest={manifest} ctx={ctx} appearance={theme}
+        onRefreshAppearance={refreshAppearance} onSwitchShell={switchShell} chatId={sessionId} chatError={chatError}
+        retryChat={() => setChatAttempt(n => n + 1)}
+        views={options?.views} externalTask={lgLandingTask} status={status} home={home} work={work} switchError={switchError} />
+    </>
     const summary = work.data?.summary ? { items: work.data.work, summary: work.data.summary } : undefined
     return (
-      <div className="kin" ref={root} data-section={section} data-inactive={active ? undefined : ''} data-hidden={hidden ? '' : undefined}
+      <div className="kin" data-font-pack={fontPack} ref={root} data-section={section} data-inactive={active ? undefined : ''} data-hidden={hidden ? '' : undefined}
         data-narrow={narrow ? '' : undefined} data-mode={resolvedMode} data-preset={theme.preset} data-surface={theme.surface}
         data-wallpaper={wpUrl ? '' : undefined} style={themeStyleFor(theme, resolvedMode)}>
         <Sky warmth={warmth} wallpaperUrl={wpUrl} wallpaperDisplay={theme.wallpaperDisplay}
@@ -341,16 +434,15 @@ export function createPage(ctx: Context) {
           themeKey={`${theme.preset}:${resolvedMode}:${theme.customColors?.accent ?? ''}:${theme.customColors?.sky ?? ''}`} />
         <div className="kin-stage">
           <div className="kin-background" ref={node => { if (node) node.inert = drawer }}>
+            <button type="button" className="kin-btn kin-shell-switch" aria-label="切换到 Living Glass 液态玻璃界面"
+              style={{ position: 'absolute', top: 12, right: 14, zIndex: 5, fontSize: 12 }}
+              onClick={() => void switchShell('living-glass')}>Living Glass</button>
+            {switchError && <span role="alert" className="kin-error" style={{ position: 'absolute', top: 50, right: 14, zIndex: 5 }}>{switchError}</span>}
             {shown !== 'chat' && (
               <main className="kin-right" id={`kin-panel-${shown}`} role="tabpanel" aria-labelledby={`kin-dock-${shown}`}
                 hidden={section === 'chat'}>
                 {shown === 'settings' ? <Settings tabRequest={settingsTab} appearance={appearance} onAppearancePreview={setPreview}
-                  onAppearanceChange={(next: AppearanceData) => {
-                    saved.current = true
-                    setAppearance(next)
-                    setPreview(undefined)
-                    writeCachedAppearance(next)
-                  }} />
+                  onAppearanceChange={applyAppearance} />
                   : shown === 'swarm' ? <SwarmStudio key={landing?.tag} session={studio} warmth={warmth}
                     onOpenSettings={() => openSettingsTab('models')} onRefresh={work.reload} />
                   : shown === 'world' ? <World home={home.data} place={place} go={next => glide(() => setPlace(next), !!next && !place)}
@@ -374,7 +466,7 @@ export function createPage(ctx: Context) {
           <section className="kin-chat-col kin-glass" id="kin-panel-chat" ref={panel} data-mode={chatMode}
             role={drawer ? 'dialog' : 'tabpanel'} aria-modal={drawer || undefined} aria-label="和 KIN 聊天"
             aria-hidden={chatMode === 'hidden'} onKeyDown={handleModal}>
-            <Chat sessionId={chatId} warmth={warmth} seed={seed} onSpeakingChange={setSpeaking} status={status} speaking={speaking}
+            <Chat sessionId={sessionId} warmth={warmth} seed={seed} onSpeakingChange={setSpeaking} status={status} speaking={speaking}
               mode={chatMode} visible={chatMode !== 'hidden'} onUnreadChange={setUnread}
               onExpandFull={() => { setReturnTo(section); setSection('chat'); setDrawer(false) }}
               onCloseDrawer={() => setDrawer(false)}

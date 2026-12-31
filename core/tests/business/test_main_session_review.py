@@ -228,9 +228,7 @@ def test_committed_diary_is_recallable_once_as_personal_reflection(setup):
                        'provider':'custom','reasoning':'medium','usage':{'input_tokens':50,'output_tokens':30}}}
     jobs=Appraisals(mind);job=jobs.enqueue([sid],'synthetic-v1');out=jobs.run_one(native_provider(mind,exchange))
     assert out['state']=='complete',out
-    with mind.engine.db.connect() as conn:
-        result=json.loads(conn.execute('SELECT data FROM mind_appraisals WHERE id=?',(job['id'],)).fetchone()[0])['result']
-    MemoryContinuity(mind).remember_reflection(result)
+    assert out["id"] == job["id"]
     with mind.engine.db.connect() as conn:
         rows=conn.execute("SELECT data FROM records WHERE json_extract(data,'$.attributes.host_event')='diary'").fetchall()
         assert len(rows)==1
@@ -465,15 +463,23 @@ def test_an_idle_review_set_aside_closes_its_event_and_schedules_the_next(setup)
     mind, memory, actions, clock = idle_world(setup)
     jobs = Appraisals(mind)
     actions.drain(jobs)
+    from kin_mind.appraisal import MAX_TRANSIENT_FAILURES
     with mind.engine.db.connect(write=True) as conn:
         event = conn.execute("SELECT id,data FROM mind_action_events WHERE kind='idle-review'").fetchone()
         job_id = json.loads(event["data"])["job_id"]
-        conn.execute("UPDATE mind_appraisals SET state='needs-repair' WHERE id=?", (job_id,))
+        conn.execute("UPDATE mind_appraisals SET data=json_set(data,'$.transient_failures',?) WHERE id=?",
+                     (MAX_TRANSIENT_FAILURES, job_id))
+        before = conn.execute("SELECT next_review FROM mind_action_schedule WHERE scope=?", (mind.scope.key(),)).fetchone()[0]
+        assert timestamp(before) <= timestamp(mind.clock())
+    answer = {"state": "waiting", "reason": "fork-failed", "model_invoked": True, "started": True,
+              "receipt": {"model": "gpt-6-astra", "native_turn_id": "t", "fork_thread_id": "f", "usage": None}}
+    result = jobs.run_one(native_provider(mind, lambda request: answer), lane="action", job_id=job_id)
+    assert result["state"] == "needs-repair", result
     actions.drain(jobs)
     with mind.engine.db.connect() as conn:
         assert conn.execute("SELECT state FROM mind_action_events WHERE id=?", (event["id"],)).fetchone()[0] == "needs-review"
         data = json.loads(conn.execute("SELECT data FROM mind_appraisals WHERE id=?", (job_id,)).fetchone()[0])
-    jobs._reschedule_idle(data, memory.settings())
+        assert data["transient_failures"] == MAX_TRANSIENT_FAILURES + 1
     assert memory.due() is None
     with mind.engine.db.connect() as conn:
         after = conn.execute("SELECT next_review FROM mind_action_schedule WHERE scope=?", (mind.scope.key(),)).fetchone()[0]

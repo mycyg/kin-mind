@@ -9,6 +9,7 @@ import type { Host, Scope } from '../index.js'
 import { PROVIDER, type Lane, type Route } from '../models.js'
 import { renderContext, stamp } from '../render.js'
 import { PLATFORMS } from './conversations.js'
+import { coarseAmbient } from '../ambient.js'
 import { DEFAULT_OWNER_NAME, isGroup, OWNER, ownerOf, ownersLabelOf } from './people.js'
 
 export interface DialogueTurn {
@@ -111,11 +112,16 @@ export async function draft(host: Host, occasion: Occasion): Promise<{ decision:
   const recent = ((memory.recent_dialogue ?? []) as DialogueTurn[])
     .filter((turn) => (turn.recipient_person_id ?? OWNER) === occasion.scope.recipient_person_id && turn.text)
     .slice(-12).map((turn) => dialogueLine(turn, occasion.who))
-  const externalSummary = await host.ctx.get('kinMcpBridges')?.backgroundSummary()
+  const privateView = scope.recipient_person_id === OWNER && !occasion.group
+  const externalSummary = await host.ctx.get('kinMcpBridges')?.backgroundSummary(!privateView)
     .catch((error: Error) => (host.log(`contact draft external_context: ${error.message}`), '')) ?? ''
+  const weather = host.ctx.get('kinAmbient')
+  const ambientLine = await (privateView
+    ? weather?.promptLine('draft') : weather?.snapshot?.().then(coarseAmbient))?.catch(() => '') ?? ''
   const facts = [
     `现在是 ${new Date().toLocaleString('zh-CN', { hour12: false })}。对方是${occasion.who}。`,
     host.ctx.get('kinCalendar')?.current() ?? '',
+    ambientLine,
     externalSummary ? '此刻外部状态参考（仅作背景留意，注意同步时间与日期，别把旧记录或暂无同步当成此刻，对方勿扰/息屏或没必要时不必硬提）：\n' + externalSummary : '',
     renderContext(memory, kin.dimensions(), kin.nameOf).text,
     recent.length ? '你们最近的对话：\n' + recent.join('\n') : '',

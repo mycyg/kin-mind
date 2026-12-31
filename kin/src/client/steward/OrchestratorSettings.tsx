@@ -522,7 +522,7 @@ export function OrchestratorSettings({ editor, draft: controlled, onDraftChange 
       {status.error ? <StaleBanner error={status.error} retry={status.reload} /> : null}
       {live?.recoveryError ? <p className="kin-error">{live.recoveryError}</p> : null}
       {live?.recoveryState ? <p className="kin-dim">
-        {live.swarmEnabled ? '已启用' : '未启用'} · 活跃进程 {live.activeProcs} · 工作树 {live.activeWorktrees}
+        {live.swarmEnabled ? '已启用' : '未启用'}{live.activeProcs > 0 && ` · 活跃进程 ${live.activeProcs}`}{live.activeWorktrees > 0 && ` · 工作树 ${live.activeWorktrees}`}
       </p> : null}
       {live?.externalExecDisabled ? <p className="kin-swarm-offline">离线保护已开启，外部命令和命令行专家测试已停用。</p> : null}
       {config.error ? <StaleBanner error={config.error} retry={config.reload} label="蜂群配置读取失败" /> : null}
@@ -541,13 +541,13 @@ export function OrchestratorSettings({ editor, draft: controlled, onDraftChange 
             <Switch label="自主创作接入蜂群" checked={data.applyToCreation} change={applyToCreation => change({ applyToCreation })} />
             <Switch label="让 Kin 参考订阅余量" checked={data.quotaAwareDispatch ?? true}
               change={quotaAwareDispatch => change({ quotaAwareDispatch })}
-              hint="分配任务与自主创作时兼顾专家特长和订阅剩余额度（约每 30 分钟异步更新一次）。" />
+              hint="分配任务时兼顾专家特长和已知余量。Claude 和 Codex 的余量随任务运行更新。" />
             <Switch label="显示专家订阅余量" checked={data.showSpecialistQuota ?? true}
               change={showSpecialistQuota => change({ showSpecialistQuota })}
-              hint="在蜂群成员胶囊与席位详情中低调展示已知订阅余量。" />
+              hint="在蜂群成员胶囊与帮手详情中低调展示已知订阅余量。" />
             <Switch label="Claude 脱敏改写与影子隔离" checked={data.claudeCnDesensitize ?? true}
               change={claudeCnDesensitize => change({ claudeCnDesensitize })}
-              hint="默认开启。发往 Claude 的提示词、工作区代码/文档、材料及 PPT/PDF/图片先由 DeepSeek-Flash（max）自动脱敏或转述并交 Kin 发前把关，完成后自动语义回改；关闭后将直接原样发给 Claude，不启用影子工作区与自动回改。" />
+              hint="DeepSeek Flash 先对提示词、文档和图片脱敏或转述，Claude 在独立工作区处理。关闭后暂停向 Claude 派发任务。" />
             <Switch label="自动清理空闲 Git Worktree（安全模式，绝不删未提交改动）" checked={data.autoCleanupWorktrees ?? false}
               change={autoCleanupWorktrees => change({ autoCleanupWorktrees })} />
             <Switch label="多路并发写代码（Git Worktree）" checked={data.enableGitWorktrees}

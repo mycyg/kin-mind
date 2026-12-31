@@ -7,6 +7,7 @@
  */
 import { existsSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { ambientExternalSnapshot } from '../ambient.js'
 import { sanitizeExploreRoots } from '../fs-picker.js'
 import { canonicalPath } from './workspace.js'
 import type { Host } from '../index.js'
@@ -120,9 +121,7 @@ export function exploring(host: Host, run: Helpers, skillsDir?: string): Outing 
       ? await Promise.resolve().then(() => archive?.recentChatsSnapshot?.() ?? null).catch(() => null)
       : null
     const bridges = host.ctx.get?.('kinMcpBridges')
-    const external = await Promise.resolve()
-      .then(() => bridges?.backgroundSnapshot?.() ?? null)
-      .catch(() => null)
+    const external = await ambientExternalSnapshot(host.ctx)
     const externalToolsEnabled = Boolean(
       bridges?.hasBackgroundBridges?.()
       ?? (bridges?.listConfigs?.() ?? []).some(cfg => isEligibleBackgroundBridge(cfg)),

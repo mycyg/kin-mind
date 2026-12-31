@@ -49,11 +49,10 @@ function makeValidWav(samples = 320) {
   return buf
 }
 
-function makeHost(dataDir, { conversations = {}, mindCall, transports, sessionEvents } = {}) {
+function makeHost(t, dataDir, { conversations = {}, mindCall, transports, sessionEvents } = {}) {
   mkdirSync(dataDir, { recursive: true })
   const routes = new Map()
   const services = new Map()
-  const effects = []
   if (transports) services.set('kinTransports', transports)
 
   const eventsBySession = sessionEvents ?? new Map()
@@ -115,7 +114,10 @@ function makeHost(dataDir, { conversations = {}, mindCall, transports, sessionEv
     provide: (name, value) => services.set(name, value),
     effect: (fn) => {
       const dispose = fn()
-      if (typeof dispose === 'function') effects.push(dispose)
+      if (typeof dispose === 'function') t.after(async () => {
+        const close = await dispose()
+        if (typeof close === 'function') await close()
+      })
     },
     inject: (deps, fn) => {
       if (deps.every((d) => services.has(d))) {
@@ -157,11 +159,6 @@ function makeHost(dataDir, { conversations = {}, mindCall, transports, sessionEv
     routes,
     services,
     eventsBySession,
-    close: () => {
-      for (const fn of effects) {
-        try { const dispose = fn(); if (typeof dispose === 'function') dispose() } catch {}
-      }
-    },
   }
   return host
 }
@@ -205,9 +202,9 @@ after(() => {
 })
 
 describe('Wave 4: /api/kin/memes CRUD, upload security & /api/kin/media?path=', () => {
-  it('supports GET, upload, update, delete with magic-byte/size/symlink checks and serves via ?path=', async () => {
+  it('supports GET, upload, update, delete with magic-byte/size/symlink checks and serves via ?path=', async (t) => {
     const dataDir = join(tempRoot, 'memes-api')
-    const host = makeHost(dataDir)
+    const host = makeHost(t, dataDir)
     channelsIndexMod.channels(host)
     const route = host.routes.get('/api/kin/memes')
     assert.ok(route, 'expected /api/kin/memes route')
@@ -308,12 +305,11 @@ describe('Wave 4: /api/kin/memes CRUD, upload security & /api/kin/media?path=', 
     }))
     assert.equal(deleted.ok, true)
     assert.equal(existsSync(origFile), false)
-    host.close()
   })
 })
 
 describe('Wave 4: Expanded sticker semantic matching, embedding boost & send compression', () => {
-  it('lifts recall >=95% across everyday Chinese intents (including 摸鱼 & 无语), avoids single-char noise, supports embedding boost & send compression', async () => {
+  it('lifts recall >=95% across everyday Chinese intents (including 摸鱼 & 无语), avoids single-char noise, supports embedding boost & skips compression of small stickers', async () => {
     const memesDir = join(tempRoot, 'memes-match', 'memes')
     const originals = join(memesDir, 'originals')
     mkdirSync(originals, { recursive: true })
@@ -417,24 +413,58 @@ describe('Wave 4: Expanded sticker semantic matching, embedding boost & send com
       embedServer.close()
     }
 
-    // Send compression skips small stickers and caches compressed copy for >256KB PNG on macOS
     const smallPath = join(originals, 'm-happy.png')
     assert.equal(await stickersMod.prepareStickerForSend(memesDir, smallPath), smallPath)
-    if (process.platform === 'darwin' && existsSync('/usr/bin/sips')) {
-      const bigPath = join(originals, 'big.png')
-      writeFileSync(bigPath, Buffer.concat([PNG_1X1, Buffer.alloc(300 * 1024)]))
-      const prepared = await stickersMod.prepareStickerForSend(memesDir, bigPath)
-      assert.notEqual(prepared, bigPath)
-      assert.ok(prepared.includes(join('memes', 'send')))
-      assert.ok(statSync(prepared).size < statSync(bigPath).size)
+  })
+
+  async function compressLargeSticker(ffmpeg) {
+    const memesDir = join(mkdtempSync(join(tempRoot, 'compress-')), 'memes')
+    const originals = join(memesDir, 'originals')
+    mkdirSync(originals, { recursive: true })
+    const bigPath = join(originals, 'big.png')
+    writeFileSync(bigPath, Buffer.concat([PNG_1X1, Buffer.alloc(300 * 1024)]))
+    const prepared = await stickersMod.prepareStickerForSend(memesDir, bigPath, ffmpeg)
+    assert.notEqual(prepared, bigPath)
+    assert.equal(dirname(prepared), join(memesDir, 'send'))
+    assert.ok(statSync(prepared).size < statSync(bigPath).size)
+    return { memesDir, bigPath, prepared }
+  }
+
+  it('uses ffmpeg for PNG stickers over 256 KiB without sips and reuses the smaller copy', async (t) => {
+    const ffmpeg = join(tempRoot, 'ffmpeg')
+    writeFileSync(ffmpeg, `#!/usr/bin/env node
+import fs from 'node:fs'
+const args = process.argv.slice(2)
+fs.writeFileSync(process.argv[1] + '.args', JSON.stringify(args))
+fs.writeFileSync(args.at(-1), fs.readFileSync(args[args.indexOf('-i') + 1]).subarray(0, ${PNG_1X1.length}))
+`, { mode: 0o755 })
+    const exists = fs.existsSync
+    const probe = t.mock.method(fs, 'existsSync', path => path !== '/usr/bin/sips' && exists(path))
+    syncBuiltinESMExports()
+    try {
+      const { memesDir, bigPath, prepared } = await compressLargeSticker(ffmpeg)
+      const args = JSON.parse(readFileSync(ffmpeg + '.args', 'utf8'))
+      assert.equal(args[args.indexOf('-i') + 1], bigPath)
+      assert.match(args[args.indexOf('-vf') + 1], /scale=.*512/)
+      assert.deepEqual(readFileSync(prepared), PNG_1X1)
+      assert.equal(await stickersMod.prepareStickerForSend(memesDir, bigPath), prepared)
+    } finally {
+      probe.mock.restore()
+      syncBuiltinESMExports()
     }
+  })
+
+  it('compresses PNG stickers over 256 KiB with macOS sips', {
+    skip: process.platform !== 'darwin' || !existsSync('/usr/bin/sips'),
+  }, async () => {
+    await compressLargeSticker()
   })
 })
 
 describe('Wave 4: /api/kin/channels/hearing & voice referenceAudio/referenceText', () => {
-  it('persists and clears referenceAudio/referenceText on voice and local ASR config on hearing', async () => {
+  it('persists and clears referenceAudio/referenceText on voice and local ASR config on hearing', async (t) => {
     const dataDir = join(tempRoot, 'channels-settings')
-    const host = makeHost(dataDir)
+    const host = makeHost(t, dataDir)
     channelsIndexMod.channels(host)
 
     const channelsGet = host.routes.get('/api/kin/channels').GET
@@ -502,7 +532,6 @@ describe('Wave 4: /api/kin/channels/hearing & voice referenceAudio/referenceText
       body: JSON.stringify({ clear: true }),
     }))
     assert.equal(hCleared.hearing, null)
-    host.close()
   })
 })
 
@@ -697,10 +726,10 @@ describe('Wave 4: SILK v3 decode, WeChat m4a/ref_msg media & Feishu parent_id LR
 })
 
 describe('Wave 4: Desktop kin_send_file, HEIC detection & shared media serving', () => {
-  it('delivers image and PDF files in Desktop chat without throwing and serves staged files safely', async () => {
+  it('delivers image and PDF files in Desktop chat without throwing and serves staged files safely', async (t) => {
     const dataDir = join(tempRoot, 'desktop-files')
     const eventsRecorded = []
-    const host = makeHost(dataDir, {
+    const host = makeHost(t, dataDir, {
       conversations: { app: { sessionId: 'sess:app', channel: 'app', recipient: OWNER } },
       mindCall: async (action, args) => { eventsRecorded.push({ action, args }); return {} },
     })
@@ -764,12 +793,11 @@ describe('Wave 4: Desktop kin_send_file, HEIC detection & shared media serving',
     assert.equal(storeMod.isHeic('/tmp/pic.heif'), true)
     assert.equal(storeMod.isHeic('/tmp/pic.bin', Buffer.from([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x68, 0x65, 0x69, 0x63])), true)
     assert.equal(storeMod.isHeic('/tmp/pic.png', PNG_1X1), false)
-    host.close()
   })
 })
 
 describe('Wave 4: Smart self-relay, dynamic quiet hours, failover, pacing & delivery API', () => {
-  it('bypasses quiet hours for active owner self-relay while deferring friend relays, reconciles quiet changes & handles delivery controls', async () => {
+  it('bypasses quiet hours for active owner self-relay while deferring friend relays, reconciles quiet changes & handles delivery controls', async (t) => {
     const dataDir = join(tempRoot, 'contact-wave4')
     mkdirSync(dataDir, { recursive: true })
     // Configure quiet hours covering the current local hour
@@ -812,7 +840,7 @@ describe('Wave 4: Smart self-relay, dynamic quiet hours, failover, pacing & deli
       'wechat:wx-ming': { sessionId: 'sess:wx-ming', channel: 'wechat', recipient: 'person:ming', address: { chat: 'wx-ming', kind: 'direct' } },
       'feishu:oc-ming': { sessionId: 'sess:fs-ming', channel: 'feishu', recipient: 'person:ming', address: { chat: 'oc-ming', kind: 'direct' } },
     }
-    const host = makeHost(dataDir, {
+    const host = makeHost(t, dataDir, {
       conversations,
       transports,
       mindCall: async (action, args) => { mindLog.push({ action, args }); return {} },
@@ -922,7 +950,7 @@ describe('Wave 4: Smart self-relay, dynamic quiet hours, failover, pacing & deli
       stickers: () => [],
       usedSticker: () => {},
     }
-    const frozenHost = makeHost(frozenDir, {
+    const frozenHost = makeHost(t, frozenDir, {
       conversations: {
         app: { sessionId: 'sess:f-app', channel: 'app', recipient: OWNER },
         'wechat:wx-ming': { sessionId: 'sess:f-ming', channel: 'wechat', recipient: 'person:ming', address: { chat: 'wx-ming', kind: 'direct' } },
@@ -951,11 +979,9 @@ describe('Wave 4: Smart self-relay, dynamic quiet hours, failover, pacing & deli
     for (const listener of connectedListeners) listener('wechat')
     for (let i = 0; i < 40 && frozenSends.length === 0; i++) await new Promise((r) => setTimeout(r, 10))
     assert.equal(frozenSends.length, 1)
-    frozenHost.close()
-    host.close()
   })
 
-  it('fails over in placeOf() away from login-required/failed channels, prunes >30d needs-review, and paces multi-bubble sends', async () => {
+  it('fails over in placeOf() away from login-required/failed channels, prunes >30d needs-review, and paces multi-bubble sends', async (t) => {
     const dataDir = join(tempRoot, 'failover-pacing')
     mkdirSync(dataDir, { recursive: true })
     const oldDate = new Date(Date.now() - 35 * 86_400_000).toISOString()
@@ -979,7 +1005,7 @@ describe('Wave 4: Smart self-relay, dynamic quiet hours, failover, pacing & deli
       send: async () => ({ state: 'accepted', platformId: 'p1' }),
       typing: async (_to, on) => { typingCalls.push({ id, on }) },
     })
-    const host = makeHost(dataDir, {
+    const host = makeHost(t, dataDir, {
       conversations: {
         'wechat:wx-owner': { sessionId: 's1', channel: 'wechat', recipient: OWNER, address: { chat: 'wx-owner', kind: 'direct' } },
         'feishu:oc-owner': { sessionId: 's2', channel: 'feishu', recipient: OWNER, address: { chat: 'oc-owner', kind: 'direct' } },
@@ -1039,13 +1065,12 @@ describe('Wave 4: Smart self-relay, dynamic quiet hours, failover, pacing & deli
       if (prevFast === undefined) delete process.env.KIN_FAST_PACING
       else process.env.KIN_FAST_PACING = prevFast
     }
-    host.close()
   })
 })
 
 it('voice settings preserve local fields on speaker-only saves and clear a stale DeepSeek ffmpeg path', async t => {
   const dataDir = join(tempRoot, 'voice-partial')
-  const host = makeHost(dataDir)
+  const host = makeHost(t, dataDir)
   channelsIndexMod.channels(host)
   const voice = host.routes.get('/api/kin/channels/voice')
   const post = patch => voice.POST(new Request('http://localhost/', { method: 'POST', body: JSON.stringify(patch) }))
@@ -1068,7 +1093,7 @@ it('voice settings preserve local fields on speaker-only saves and clear a stale
 
 it('SILK detection reads only the leading 16 bytes before invoking local transcription', async t => {
   const dir = join(tempRoot, 'silk-header')
-  const host = makeHost(dir)
+  const host = makeHost(t, dir)
   const file = join(dir, 'sample.audio')
   writeFileSync(file, Buffer.alloc(64000))
   host.save('channels.json', { voice: { provider: 'local' }, hearing: { python: join(dir, 'absent') } })
@@ -1083,5 +1108,5 @@ it('SILK detection reads only the leading 16 bytes before invoking local transcr
   try {
     await assert.rejects(host.services.get('kinTransports').hear(file), { code: 'ENOENT' })
     assert.deepEqual(lengths, [16])
-  } finally { spy.mock.restore(); syncBuiltinESMExports(); host.close() }
+  } finally { spy.mock.restore(); syncBuiltinESMExports() }
 })

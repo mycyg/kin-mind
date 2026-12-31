@@ -54,9 +54,11 @@ def columns(conn, table):
         "mind_vector_items": ["item_id", "content", "embedding_json", "dim", "updated_at"]}),
     (memory_sleep.ensure_sleep_schema, {
         "mind_sleep_archive": ["archive_id", "original_id", "content", "source_ids_json", "reason",
-                               "merged_into", "archived_at", "expires_at", "restored_at"],
+                               "merged_into", "archived_at", "expires_at", "restored_at",
+                               "scope", "source_table", "original_revision", "original_status",
+                               "archived_revision"],
         "mind_sleep_runs": ["run_id", "mode", "examined", "archived", "synthesized",
-                            "started_at", "finished_at"]}),
+                            "started_at", "finished_at", "scope", "skipped", "conflicts"]}),
 ])
 def test_schemas_match_the_contract_and_can_be_ensured_twice(ensure, expected):
     fresh = sqlite3.connect(":memory:")
@@ -988,3 +990,352 @@ def test_embed_status_uses_local_health_and_survives_missing_dependency(tmp_path
     monkeypatch.setattr(operational_status, "embedding_service", unavailable)
     status = host.dispatch(config, "embed-status", {})
     assert status["mode"] == "lexical_fallback" and "ModuleNotFoundError" in status["notice"]
+
+
+def test_sleep_schema_additive_migration_from_legacy_tables():
+    legacy = sqlite3.connect(":memory:")
+    legacy.execute(
+        "CREATE TABLE mind_sleep_archive("
+        "archive_id TEXT PRIMARY KEY, original_id TEXT NOT NULL, content TEXT NOT NULL,"
+        "source_ids_json TEXT NOT NULL, reason TEXT NOT NULL, merged_into TEXT,"
+        "archived_at TEXT NOT NULL, expires_at TEXT NOT NULL, restored_at TEXT)"
+    )
+    legacy.execute(
+        "CREATE TABLE mind_sleep_runs("
+        "run_id TEXT PRIMARY KEY, mode TEXT NOT NULL, examined INT, archived INT, synthesized INT,"
+        "started_at TEXT NOT NULL, finished_at TEXT NOT NULL)"
+    )
+    legacy.execute(
+        "INSERT INTO mind_sleep_archive VALUES(?,?,?,?,?,?,?,?,?)",
+        ("archive_legacy", "mem_old", "legacy note", '["src_old"]', "exact_duplicate",
+         "mem_keep", NOW, "2099-01-01T00:00:00+00:00", None),
+    )
+    legacy.commit()
+
+    memory_sleep.ensure_sleep_schema(legacy)
+    memory_sleep.ensure_sleep_schema(legacy)
+    assert {"scope", "source_table", "original_revision", "original_status", "archived_revision"} <= set(
+        columns(legacy, "mind_sleep_archive")
+    )
+    assert {"scope", "skipped", "conflicts"} <= set(columns(legacy, "mind_sleep_runs"))
+    # Legacy row with unconfirmed source_table/scope is kept intact, and refused when require_source=True.
+    assert memory_sleep.restore_sleep_archive(legacy, "archive_legacy", require_source=True) is None
+    assert select(legacy, "SELECT restored_at FROM mind_sleep_archive WHERE archive_id='archive_legacy'") == [(None,)]
+    legacy.close()
+
+
+def test_sleep_archive_excludes_from_recall_context_graph_and_restores_cleanly(tmp_path):
+    from eventmem.core import Engine
+    from eventmem.core.models import RecallRequest, RecordInput, Scope, SourceInput
+    from kin_mind import host
+    from kin_mind.context import Contexts
+    from kin_mind.memory import MemoryContinuity
+    from kin_mind.state import Mind
+
+    scope = Scope(persona="sleep-flow")
+    other_scope = Scope(persona="sleep-other")
+    config = {"root": str(tmp_path), "scope": scope.model_dump()}
+    other_config = {"root": str(tmp_path), "scope": other_scope.model_dump()}
+
+    # Read-only RPCs before store exists must not initialize disk files.
+    assert host.dispatch(config, "memory-sleep-last", {}) == {"run": None}
+    assert host.dispatch(config, "memory-sleep-archive", {}) == {"items": [], "total": 0}
+    assert not (tmp_path / "memory.sqlite3").exists()
+
+    engine = Engine(tmp_path)
+    mind = Mind(engine, scope)
+    init_src = engine.receive(SourceInput(
+        namespace="synthetic-init", key="profile-init", scope=scope, occurred_at=NOW,
+        text="synthetic profile initialization", authority="explicit",
+    ))
+    mind.initialize(agent_version="synthetic-v1", evidence_ids=[init_src["id"]])
+    memory = MemoryContinuity(mind)
+    memory.configure({"records": True, "context": True, "graph": True, "graph_recall": True})
+    contexts = Contexts(mind)
+
+    src_keep = engine.receive(SourceInput(
+        namespace="synthetic-chat", key="msg-keep", scope=scope, occurred_at=NOW,
+        text="synthetic morning conversation keep", authority="explicit",
+    ))
+    src_dup = engine.receive(SourceInput(
+        namespace="synthetic-chat", key="msg-dup", scope=scope, occurred_at=NOW,
+        text="synthetic afternoon conversation dup", authority="explicit",
+    ))
+    # Replace root records' importance via explicit records so survivor vs archived is deterministic.
+    keep_rec = engine.add_record(RecordInput(
+        scope=scope, kind="preference", title="synthetic jasmine oolong keep", content="synthetic jasmine oolong ritual",
+        source_ids=[src_keep["id"]], valid_from=NOW, importance=0.9,
+    ), "keep-rec")
+    dup_rec = engine.add_record(RecordInput(
+        scope=scope, kind="preference", title="synthetic jasmine oolong dup", content="synthetic jasmine oolong ritual",
+        source_ids=[src_dup["id"]], valid_from=NOW, importance=0.2,
+    ), "dup-rec")
+
+    # Project dup_rec into EventGraph and add a finding citing dup_rec.
+    with engine.db.connect(write=True) as conn:
+        memory.graph.ensure(conn, dup_rec["id"])
+        refs = mind._evidence(conn, [dup_rec["id"]])
+        finding = memory.graph._put(conn, {
+            "id": memory.graph.identifier("finding", "dup-finding"),
+            "kind": "finding",
+            "title": "synthetic jasmine oolong finding",
+            "text": "synthetic jasmine oolong ritual note",
+            "source_ids": [src_dup["id"]],
+            "record_ids": [dup_rec["id"]],
+            "evidence": refs,
+            "basis": "inferred",
+            "occurred_at": NOW,
+        })
+
+    def recalled_ids():
+        return [
+            entry["id"]
+            for entry in engine.recall(
+                RecallRequest(scope=scope, query="synthetic jasmine oolong ritual"), original=True
+            )["items"]
+        ]
+
+    def context_ids():
+        res = contexts.build(query="synthetic jasmine oolong ritual", purpose="read", allow_model=False)
+        return [entry["id"] for entry in res["index"]]
+
+    # Before sleep: duplicate record, its projected graph node, and its finding are all active & fresh.
+    assert {keep_rec["id"], dup_rec["id"]} <= set(recalled_ids())
+    assert dup_rec["id"] in context_ids()
+    graph_before = memory.graph.read(query="synthetic jasmine oolong", hops=0)
+    by_id_before = {n["id"]: n for n in graph_before["nodes"]}
+    assert dup_rec["id"] in by_id_before and not by_id_before[dup_rec["id"]]["needs_review"]
+    assert finding["id"] in by_id_before and not by_id_before[finding["id"]]["needs_review"]
+
+    # Run sleep: duplicate record must be archived transactionally across records, recall, context, and graph.
+    run_result = host.dispatch(config, "memory-sleep-run", {})
+    assert run_result["archived"] >= 1
+    dup_entry = next(e for e in run_result["archive_proposed"] if e["original_id"] == dup_rec["id"])
+    assert dup_entry["reason"] == "exact_duplicate" and dup_entry["merged_into"] == keep_rec["id"]
+    archive_id = dup_entry["archive_id"]
+
+    assert engine.get(dup_rec["id"])["status"] == "archived"
+    assert dup_rec["id"] not in recalled_ids()
+    assert keep_rec["id"] in recalled_ids()
+    assert dup_rec["id"] not in context_ids()
+    assert finding["id"] not in context_ids()
+    graph_after = memory.graph.read(query="synthetic jasmine oolong", hops=0)
+    by_id_after = {n["id"]: n for n in graph_after["nodes"]}
+    assert dup_rec["id"] not in by_id_after
+    assert memory.graph.read(focus=dup_rec["id"], hops=1)["nodes"] == []
+    if finding["id"] in by_id_after:
+        assert by_id_after[finding["id"]]["needs_review"] is True
+
+    # Preview after sleep sees only active items (no repeated proposal for archived dup_rec).
+    preview_after = host.dispatch(config, "memory-sleep-preview", {})
+    assert all(e["original_id"] != dup_rec["id"] for e in preview_after["archive_proposed"])
+
+    # Read RPCs: last run and active archive list are scope-isolated and truthful.
+    last_run = host.dispatch(config, "memory-sleep-last", {})["run"]
+    assert last_run is not None and last_run["run_id"] == run_result["run_id"]
+    assert last_run["archived"] == run_result["archived"]
+    assert host.dispatch(other_config, "memory-sleep-last", {}) == {"run": None}
+
+    archive_list = host.dispatch(config, "memory-sleep-archive", {})
+    listed = next(e for e in archive_list["items"] if e["archive_id"] == archive_id)
+    assert listed["source_table"] == "records" and listed["original_status"] == "active"
+    assert listed["restorable"] is True
+    assert host.dispatch(other_config, "memory-sleep-archive", {}) == {"items": [], "total": 0}
+    assert host.dispatch(other_config, "memory-sleep-restore", {"archive_id": archive_id}) == {"restored": None}
+
+    # Restore: record, recall, context, and graph projection/finding become active & fresh again.
+    restored = host.dispatch(config, "memory-sleep-restore", {"archive_id": archive_id})["restored"]
+    assert restored is not None and restored["id"] == dup_rec["id"]
+    assert restored["source_table"] == "records"
+    assert engine.get(dup_rec["id"])["status"] == "active"
+    assert {keep_rec["id"], dup_rec["id"]} <= set(recalled_ids())
+    assert dup_rec["id"] in context_ids()
+    graph_restored = memory.graph.read(query="synthetic jasmine oolong", hops=0)
+    by_id_restored = {n["id"]: n for n in graph_restored["nodes"]}
+    assert dup_rec["id"] in by_id_restored and not by_id_restored[dup_rec["id"]]["needs_review"]
+    assert finding["id"] in by_id_restored and not by_id_restored[finding["id"]]["needs_review"]
+
+    # Restored entry leaves the active archive list and cannot be restored a second time.
+    after_restore_list = host.dispatch(config, "memory-sleep-archive", {})
+    assert all(e["archive_id"] != archive_id for e in after_restore_list["items"])
+    assert host.dispatch(config, "memory-sleep-restore", {"archive_id": archive_id}) == {"restored": None}
+
+    # Archiving a duplicate must not silently cancel its future delivery.
+    with engine.db.connect(write=True) as conn:
+        conn.execute("INSERT INTO schedules VALUES(?,?,?,?,?,?,?)",
+                     ("sched-1", "policy-1", dup_rec["id"], "2099-01-01T00:00:00Z", "scheduled", 1, "{}"))
+    host.dispatch(config, "memory-sleep-run", {})
+    assert engine.get(dup_rec["id"])["status"] == "active"
+    with engine.db.connect() as conn:
+        assert conn.execute("SELECT state FROM schedules WHERE id='sched-1'").fetchone()[0] == "scheduled"
+
+
+def test_sleep_archive_erased_memory_cannot_be_restored(tmp_path):
+    from eventmem.core import Engine
+    from eventmem.core.models import RecordInput, Scope, SourceInput
+    from kin_mind import host
+
+    scope = Scope(persona="sleep-erase")
+    config = {"root": str(tmp_path), "scope": scope.model_dump()}
+    engine = Engine(tmp_path)
+    src_a = engine.receive(SourceInput(
+        namespace="synthetic-chat", key="e1", scope=scope, occurred_at=NOW, text="erase target",
+    ))
+    src_b = engine.receive(SourceInput(
+        namespace="synthetic-chat", key="e2", scope=scope, occurred_at=NOW, text="erase survivor",
+    ))
+    engine.add_record(RecordInput(
+        scope=scope, kind="fact", content="synthetic secret recipe", source_ids=[src_b["id"]],
+        valid_from=NOW, importance=0.9,
+    ), "keep")
+    dup = engine.add_record(RecordInput(
+        scope=scope, kind="fact", content="synthetic secret recipe", source_ids=[src_a["id"]],
+        valid_from=NOW, importance=0.1,
+    ), "dup")
+
+    run_res = host.dispatch(config, "memory-sleep-run", {})
+    dup_entry = next(e for e in run_res["archive_proposed"] if e["original_id"] == dup["id"])
+    archive_id = dup_entry["archive_id"]
+
+    # Formal erasure deletes the derived sleep archive row and writes tombstones.
+    engine.delete(src_a["id"])
+    assert host.dispatch(config, "memory-sleep-restore", {"archive_id": archive_id}) == {"restored": None}
+    assert all(
+        e["archive_id"] != archive_id
+        for e in host.dispatch(config, "memory-sleep-archive", {"include_expired": True, "include_restored": True})["items"]
+    )
+
+    # Defense in depth: even if a stale archive row were present alongside a tombstone, restore refuses.
+    with engine.db.connect(write=True) as conn:
+        conn.execute(
+            "INSERT INTO mind_sleep_archive VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("archive_tomb", dup["id"], "synthetic secret recipe", json.dumps([src_a["id"]]),
+             "exact_duplicate", None, NOW, "2099-01-01T00:00:00+00:00", None,
+             scope.key(), "records", 1, "active", 2),
+        )
+    assert host.dispatch(config, "memory-sleep-restore", {"archive_id": "archive_tomb"}) == {"restored": None}
+
+
+def test_sleep_archive_expiry_and_naturally_expired_records(tmp_path):
+    from eventmem.core import Engine
+    from eventmem.core.models import RecallRequest, RecordInput, Scope
+    from kin_mind import host
+
+    scope = Scope(persona="sleep-expiry")
+    config = {"root": str(tmp_path), "scope": scope.model_dump()}
+    engine = Engine(tmp_path)
+    engine.add_record(RecordInput(
+        scope=scope, kind="fact", content="synthetic duplicate note", valid_from=NOW, importance=0.9,
+    ), "keep")
+    dup = engine.add_record(RecordInput(
+        scope=scope, kind="fact", content="synthetic duplicate note", valid_from=NOW, importance=0.1,
+    ), "dup")
+    expired_rec = engine.add_record(RecordInput(
+        scope=scope, kind="fact", content="synthetic temporary errand",
+        valid_from="2026-03-01T00:00:00Z", valid_until="2026-03-05T00:00:00Z", importance=0.5,
+    ), "temp")
+
+    run_res = host.dispatch(config, "memory-sleep-run", {"now_iso": NOW, "retention_days": 7})
+    dup_archive = next(e for e in run_res["archive_proposed"] if e["original_id"] == dup["id"])["archive_id"]
+    exp_archive = next(e for e in run_res["archive_proposed"] if e["original_id"] == expired_rec["id"])["archive_id"]
+
+    # Naturally expired record must not unconditionally become an active fact via restore.
+    assert host.dispatch(config, "memory-sleep-restore", {"archive_id": exp_archive, "now_iso": NOW}) == {"restored": None}
+    assert engine.get(expired_rec["id"])["status"] == "archived"
+
+    # Past the 7-day restore window: restore refuses, AND the archived duplicate NEVER re-enters recall.
+    past_window = "2026-04-01T12:00:00+00:00"
+    assert host.dispatch(config, "memory-sleep-restore", {"archive_id": dup_archive, "now_iso": past_window}) == {"restored": None}
+    assert engine.get(dup["id"])["status"] == "archived"
+    recalled = [
+        r["id"]
+        for r in engine.recall(RecallRequest(scope=scope, query="synthetic duplicate note"), original=True)["items"]
+    ]
+    assert dup["id"] not in recalled
+    expired_list = host.dispatch(config, "memory-sleep-archive", {"now_iso": past_window, "include_expired": True})
+    dup_listed = next(e for e in expired_list["items"] if e["archive_id"] == dup_archive)
+    assert dup_listed["restorable"] is False
+
+
+def test_sleep_archive_and_restore_memory_nodes_and_admission(tmp_path):
+    from eventmem.core import Engine
+    from eventmem.core.models import Scope, SourceInput
+    from kin_mind import host, recall_admission
+    from kin_mind.context import Contexts
+    from kin_mind.memory import MemoryContinuity
+    from kin_mind.state import Mind
+
+    scope = Scope(persona="sleep-nodes")
+    config = {"root": str(tmp_path), "scope": scope.model_dump()}
+    engine = Engine(tmp_path)
+    mind = Mind(engine, scope)
+    init_src = engine.receive(SourceInput(
+        namespace="synthetic-init", key="profile-init", scope=scope, occurred_at=NOW,
+        text="synthetic profile initialization", authority="explicit",
+    ))
+    mind.initialize(agent_version="synthetic-v1", evidence_ids=[init_src["id"]])
+    memory = MemoryContinuity(mind)
+    memory.configure({"records": True, "context": True, "graph": True, "graph_recall": True})
+    contexts = Contexts(mind)
+
+    src = engine.receive(SourceInput(
+        namespace="synthetic-chat", key="node-src", scope=scope, occurred_at=NOW, text="node source",
+    ))
+    with engine.db.connect(write=True) as conn:
+        memory._put(conn, {
+            "id": "work_keep", "kind": "work", "title": "synthetic cedar desk",
+            "summary": "synthetic cedar desk", "source_ids": [src["id"]], "record_ids": [],
+            "importance": 0.9, "first_at": NOW, "last_at": NOW,
+        })
+        memory._put(conn, {
+            "id": "work_dup", "kind": "work", "title": "synthetic cedar desk",
+            "summary": "synthetic cedar desk", "source_ids": [src["id"]], "record_ids": [],
+            "importance": 0.1, "first_at": NOW, "last_at": NOW,
+        })
+
+    assert {n["id"] for n in memory.history("work", query="synthetic cedar desk")["items"]} == {"work_keep", "work_dup"}
+
+    # Replay an already ranked result so a missing embedding service cannot hide a leaked node.
+    def ranked_recall():
+        ids = ["work_dup", "work_keep"]
+        result = recall_admission.Admission(contexts).run(
+            "synthetic cedar desk",
+            [({"id": key, "revision": 1, "text": "synthetic cedar desk"}, "deep") for key in ids],
+            settings={}, seen={}, deep={"state": "ranked", "selected": ids}, record=False,
+        )
+        return [item["id"] for item in result["admitted"]]
+
+    assert ranked_recall() == ["work_dup", "work_keep"]
+    run_res = host.dispatch(config, "memory-sleep-run", {})
+    dup_entry = next(e for e in run_res["archive_proposed"] if e["original_id"] == "work_dup")
+    archive_id = dup_entry["archive_id"]
+
+    # Archived memory node disappears from history(), graph.read(), and recall admission.
+    assert [n["id"] for n in memory.history("work", query="synthetic cedar desk")["items"]] == ["work_keep"]
+    assert "work_dup" not in {n["id"] for n in memory.graph.read(query="synthetic cedar desk", hops=0)["nodes"]}
+    assert memory.graph.read(focus="work_dup")["nodes"] == []
+    admission_res = recall_admission.Admission(contexts).run(
+        "synthetic cedar desk",
+        [({"id": "work_dup", "revision": 2, "text": "synthetic cedar desk"}, "work")],
+        settings={"recall_admission_threshold": 0.5, "recall_admission_quota": 6, "recall_admission_timeout_ms": 1000},
+        seen={},
+        record=False,
+    )
+    assert admission_res["admitted"] == []
+    assert ("work_dup", "archived") in admission_res["dropped"]
+    assert ranked_recall() == ["work_keep"]
+
+    # Restoring brings work_dup back into history() and graph.read().
+    with engine.db.connect(write=True) as conn:
+        conn.execute("CREATE TEMP TRIGGER ignore_restore BEFORE UPDATE OF restored_at ON mind_sleep_archive "
+                     "BEGIN SELECT RAISE(IGNORE); END")
+        with pytest.raises(RuntimeError, match="restore"):
+            memory_sleep.restore_sleep_archive(conn, archive_id, engine=engine, scope=scope.key())
+        assert memory._get(conn, "work_dup")["state"] == "archived"
+        assert memory.graph.get(conn, "work_dup")["state"] == "archived"
+        conn.execute("DROP TRIGGER ignore_restore")
+    restored = host.dispatch(config, "memory-sleep-restore", {"archive_id": archive_id})["restored"]
+    assert restored is not None and restored["id"] == "work_dup" and restored["source_table"] == "mind_memory_nodes"
+    assert {n["id"] for n in memory.history("work", query="synthetic cedar desk")["items"]} == {"work_keep", "work_dup"}
+    assert "work_dup" in {n["id"] for n in memory.graph.read(query="synthetic cedar desk", hops=0)["nodes"]}
+    assert ranked_recall() == ["work_dup", "work_keep"]

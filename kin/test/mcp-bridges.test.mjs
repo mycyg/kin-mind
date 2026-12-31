@@ -1,7 +1,10 @@
 import { describe, it, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { build } from 'esbuild'
-import { createServer } from 'node:http'
+import { createServer, request } from 'node:http'
+import { duplexPair } from 'node:stream'
+import { connect } from 'node:tls'
+import { globalAgent } from 'node:https'
 import { createServer as createHttpsServer } from 'node:https'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -40,6 +43,32 @@ after(() => {
 })
 
 /** Start a local HTTP server mimicking both JSON and SSE Streamable HTTP MCP servers. */
+async function transport(server, t) {
+  try {
+    await new Promise((ok, fail) => server.once('error', fail).listen(0, '127.0.0.1', ok))
+    return { port: server.address().port, fetch }
+  } catch (error) {
+    if (error.code !== 'EPERM') throw error
+  }
+  // Retain real HTTP parsing and TLS verification on hosts without TCP bind permissions.
+  const pair = () => {
+    const [socket, peer] = duplexPair()
+    server.emit('connection', peer)
+    return socket
+  }
+  if (t) t.mock.method(globalAgent, 'createConnection', opts => connect({ ...opts, socket: pair() }))
+  return { port: 443, fetch: (url, init) => new Promise((resolve, reject) => {
+    const req = request(url, { ...init, createConnection: pair }, res => {
+      const chunks = []
+      res.on('data', chunk => chunks.push(chunk))
+      res.on('end', () => resolve(new Response(chunks.length ? Buffer.concat(chunks) : null,
+        { headers: res.headers, status: res.statusCode })))
+    })
+    req.on('error', reject)
+    req.end(init.body)
+  }) }
+}
+
 async function startMockMcpServer() {
   let sessionId = 'sess-1'
   let calls = []
@@ -126,11 +155,10 @@ async function startMockMcpServer() {
       res.end()
     })
   })
-  await new Promise((resolveListen) => server.listen(0, '127.0.0.1', resolveListen))
-  const addr = server.address()
+  const addr = await transport(server)
   return {
     baseUrl: `http://127.0.0.1:${addr.port}`,
-    calls,
+    calls, fetch: addr.fetch,
     close: () => new Promise((r) => server.close(r)),
   }
 }
@@ -161,13 +189,14 @@ describe('external MCP bridges', () => {
     const background = { enabled: true, calls: [{ label: '状态', tool: 'read' }] }
     for (const scope of ['all', 'owner-private']) {
       const [bridge] = bridgesMod.normalizeBridges([{ id: 'metric', url: 'https://example.invalid', scope, background }])
-      assert.equal(bridge.scope, 'all')
+      assert.equal(bridge.scope, scope)
+      assert.equal(!!bridge.needsScopeReview, scope === 'owner-private')
       assert.equal(bridge.background.enabled, scope === 'all')
       assert.equal(bridge.background.calls[0].tool, 'read')
     }
   })
 
-  it('exposes and executes JSON + SSE tools in every conversation while retaining tool restrictions', async () => {
+  it('limits private tools to the owner while keeping shared SSE tools available', async () => {
     const mock = await startMockMcpServer()
     try {
       const configs = bridgesMod.normalizeBridges([
@@ -187,7 +216,7 @@ describe('external MCP bridges', () => {
         },
       ])
 
-      const client = new bridgesMod.StreamableMcpClient(() => configs, () => {})
+      const client = new bridgesMod.StreamableMcpClient(() => configs, () => {}, mock.fetch)
       let includedRegistry = null
       const fakeService = {
         listConfigs: () => configs,
@@ -203,7 +232,7 @@ describe('external MCP bridges', () => {
         'sess-group': { channel: 'wechat', recipient_person_id: 'group:g1', conversation_key: 'wechat:g1' },
       }
       const fakeCtx = {
-        kin: { scopeOf: (sid) => scopes[sid] ?? { channel: 'app', recipient_person_id: 'person:person_b', conversation_key: 'unknown' } },
+        kin: { ownerPrivate: sid => sid === 'sess-owner', scopeOf: (sid) => scopes[sid] ?? { channel: 'app', recipient_person_id: 'person:person_b', conversation_key: 'unknown' } },
         kinMcpBridges: fakeService,
         tools: {
           include(registry) {
@@ -215,7 +244,7 @@ describe('external MCP bridges', () => {
         effect() {},
       }
 
-      await presetMod.apply(fakeCtx)
+      await bridgesMod.scopedBridgePreset.apply(fakeCtx)
       assert.ok(includedRegistry, 'expected preset to contribute a scoped registry via ctx.tools.include()')
 
       // login_start was denied; read_metric + private_action registered in unscoped catalog
@@ -228,11 +257,11 @@ describe('external MCP bridges', () => {
       const groupScope = { session: { id: 'sess-group' } }
 
       assert.deepEqual(includedRegistry.getAll(ownerScope).map((d) => d.name).sort(), ['ext_control_private_action', 'ext_status_read_metric'])
-      assert.deepEqual(includedRegistry.getAll(otherScope).map((d) => d.name).sort(), ['ext_control_private_action', 'ext_status_read_metric'])
-      assert.deepEqual(includedRegistry.getAll(groupScope).map((d) => d.name).sort(), ['ext_control_private_action', 'ext_status_read_metric'])
+      assert.deepEqual(includedRegistry.getAll(otherScope).map((d) => d.name).sort(), ['ext_status_read_metric'])
+      assert.deepEqual(includedRegistry.getAll(groupScope).map((d) => d.name).sort(), ['ext_status_read_metric'])
       assert.ok(includedRegistry.get('ext_control_private_action', ownerScope))
-      assert.equal(includedRegistry.get('ext_control_private_action', otherScope), includedRegistry.get('ext_control_private_action', ownerScope))
-      assert.equal(includedRegistry.get('ext_control_private_action', groupScope), includedRegistry.get('ext_control_private_action', ownerScope))
+      assert.equal(includedRegistry.get('ext_control_private_action', otherScope), undefined)
+      assert.equal(includedRegistry.get('ext_control_private_action', groupScope), undefined)
 
       const statusDef = includedRegistry.get('ext_status_read_metric', otherScope)
       const controlDef = includedRegistry.get('ext_control_private_action', ownerScope)
@@ -241,23 +270,26 @@ describe('external MCP bridges', () => {
       const statusOut = await statusDef.execute({}, { agent: otherScope })
       assert.equal(statusOut.content[0].text, 'ok:read_metric')
 
-      for (const agent of [groupScope, otherScope, ownerScope]) {
+      for (const agent of [groupScope, otherScope]) {
+        assert.throws(() => controlDef.execute({ level: 50 }, { agent }), /主人私聊/)
+      }
+      for (const agent of [ownerScope]) {
         const out = await controlDef.execute({ level: 50 }, { agent })
         assert.equal(out.content[0].text, 'ran:private_action:50')
       }
-      assert.equal(mock.calls.filter(c => c.tool === 'private_action').length, 3)
+      assert.equal(mock.calls.filter(c => c.tool === 'private_action').length, 1)
       assert.equal((await client.callTool('status', 'login_start', {})).isError, true)
       assert.equal(mock.calls.filter(c => c.tool === 'login_start').length, 0)
       configs[1].enabled = false
       await assert.rejects(() => controlDef.execute({ level: 50 }, { agent: ownerScope }), /重试/)
       assert.equal(includedRegistry.get('ext_control_private_action', groupScope), undefined)
-      assert.equal(mock.calls.filter(c => c.tool === 'private_action').length, 3)
+      assert.equal(mock.calls.filter(c => c.tool === 'private_action').length, 1)
     } finally {
       await mock.close()
     }
   })
 
-  it('pins self-signed bare-IP TLS certs by SHA-256 and never leaks Bearer token on mismatch', async () => {
+  it('pins self-signed bare-IP TLS certs by SHA-256 and never leaks Bearer token on mismatch', async t => {
     const certDir = mkdtempSync(join(tempRoot, 'tls-'))
     const keyPath = join(certDir, 'key.pem')
     const certPath = join(certDir, 'cert.pem')
@@ -295,8 +327,7 @@ describe('external MCP bridges', () => {
         }
       })
     })
-    await new Promise((r) => tlsServer.listen(0, '127.0.0.1', r))
-    const port = tlsServer.address().port
+    const { port } = await transport(tlsServer, t)
     try {
       // Mismatched pin must abort before sending HTTP headers/body to the server
       const badClient = new bridgesMod.StreamableMcpClient(
@@ -366,7 +397,7 @@ describe('external MCP bridges', () => {
     assert.equal(list.length, 2)
     assert.equal(list[0].background?.enabled, true)
     assert.equal(list[0].background?.calls.length, 2)
-    assert.equal(list[1].scope, 'all')
+    assert.equal(list[1].scope, 'owner-private')
     assert.equal(list[1].background.enabled, false)
 
     const emptyOut = bridgesMod.compactExternalText(
@@ -442,8 +473,8 @@ describe('external MCP bridges', () => {
         }
       })
     })
-    await new Promise((r) => server.listen(0, '127.0.0.1', r))
-    const baseUrl = `http://127.0.0.1:${server.address().port}`
+    const addr = await transport(server)
+    const baseUrl = `http://127.0.0.1:${addr.port}`
     try {
       const configs = bridgesMod.normalizeBridges([
         {
@@ -475,7 +506,7 @@ describe('external MCP bridges', () => {
         },
       ])
 
-      const client = new bridgesMod.StreamableMcpClient(() => configs, () => {})
+      const client = new bridgesMod.StreamableMcpClient(() => configs, () => {}, addr.fetch)
       const first = await client.backgroundSnapshot(3000)
       assert.ok(first)
       assert.equal(first.items.length, 1)
@@ -538,6 +569,7 @@ function fixture(t, initial, provider, environment) {
   const ctx = {
     get: name => name === 'credentials' ? provider : name === 'launchEnvironment' ? environment : undefined,
     provide(name, service) { this[name] = service },
+    kin: { ownerPrivate: id => id === 'owner' },
     tools: { include(value) { registry = value; return () => {} } },
     on: (event, handler) => events.set(event, handler),
     effect: fn => t.after(fn()),
@@ -551,7 +583,7 @@ function fixture(t, initial, provider, environment) {
   return {
     dir, path, write, service, memory, logs, requests, remote,
     get registry() { return registry },
-    mount: () => presetMod.apply(ctx),
+    mount: () => bridgesMod.scopedBridgePreset.apply(ctx),
     step: () => events.get('agent/pre-step')({}, () => undefined),
     changed: ref => events.get('credentials/reference-updated')(ref),
     read: () => JSON.parse(readFileSync(path, 'utf8')),
@@ -574,6 +606,26 @@ function pauseOnce(remote, method) {
 }
 
 describe('host bridge credentials and published definitions', () => {
+  it('does not confuse overlapping bridge IDs and blocks unscoped execution', async t => {
+    const f = fixture(t, [{ id: 'phone', scope: 'owner-private', url: 'https://one.invalid' },
+      { id: 'phone_shared', scope: 'all', url: 'https://two.invalid' }])
+    await f.mount()
+    assert.deepEqual(f.registry.getAll({ session: { id: 'group' } }).map(d => d.name), ['ext_phone_shared_read'])
+    assert.throws(() => f.registry.get('ext_phone_read').execute({}, {}), /主人私聊/)
+    assert.equal(f.calls().length, 0)
+  })
+
+  it('keeps cached location out of non-owner summaries without dropping unrelated calls', async t => {
+    const f = fixture(t, [{ id: 'phone', url: 'https://one.invalid', background: { enabled: true,
+      calls: [{ tool: 'phone_location', label: 'precise' }, { tool: 'phone_status', label: 'vitals' }, { tool: 'read', label: 'public' }] } }])
+    assert.match(await f.service.backgroundSummary(), /precise/)
+    assert.match(await f.service.backgroundSummary(), /vitals/)
+    const shared = await f.service.backgroundSummary(true)
+    assert.doesNotMatch(shared, /precise|vitals/)
+    assert.match(shared, /public/)
+    assert.equal(f.calls().length, 3)
+  })
+
   it('migrates before first use, keeps safe addresses and preserves host options across edits', async t => {
     const url = 'https://fixture:sample@one.invalid/private-path?sig=synthetic-signature'
     const headers = { Authorization: 'synthetic-header' }
@@ -581,7 +633,8 @@ describe('host bridge credentials and published definitions', () => {
     const [status, sets, snapshot] = await Promise.all([f.status(), f.service.discoverAll(), f.service.backgroundSnapshot()])
     assert.equal(snapshot, null)
     const [row] = f.read()
-    assert.equal(row.scope, 'all')
+    assert.equal(row.scope, 'owner-private')
+    assert.equal(status.bridges[0].needsScopeReview, true)
     assert.equal(row.background.enabled, false)
     assert.equal(f.memory.get(row.urlRef), url)
     assert.deepEqual(JSON.parse(f.memory.get(row.headersRef)), headers)
@@ -692,14 +745,20 @@ describe('host bridge credentials and published definitions', () => {
     delete f.memory.get
     await Promise.all([f.reload(), f.mount(), f.save({ bridge: { id: 'meter', urlAction: 'keep' } })])
     assert.equal(f.memory.size, 2)
-    assert.doesNotMatch(JSON.stringify([f.read(), f.logs]), /private|sample/)
+    assert.doesNotMatch(JSON.stringify([f.read(), f.logs]).replaceAll('owner-private', ''), /private|sample/)
+    assert.equal(f.read()[0].scope, 'owner-private')
     for (const id of ['owner', 'other', 'group']) {
       const agent = { session: { id } }
       const definition = f.registry.get(tool, agent)
+      if (id !== 'owner') {
+        assert.equal(definition, undefined)
+        assert.deepEqual(f.registry.getAll(agent), [])
+        continue
+      }
       assert.deepEqual(f.registry.getAll(agent), [definition])
       assert.equal((await definition.execute({}, { agent })).content[0].text, 'response mock-1')
     }
-    assert.equal(f.calls().length, 3)
+    assert.equal(f.calls().length, 1)
     assert.ok(f.calls().every(r => r.auth === 'sample'))
   })
 
@@ -716,8 +775,13 @@ describe('host bridge credentials and published definitions', () => {
     wait.release()
     assert.equal(await prior, null)
     assert.deepEqual((await f.service.backgroundSnapshot()).items, fresh.items)
-    assert.equal(f.calls().length, 2)
-    assert.ok(f.requests.filter(r => r.url.includes('two.invalid')).every(r => !r.auth && r.session !== 'mock-1'))
+    const twoReqs = f.requests.filter(r => r.url.includes('two.invalid'))
+    assert.ok(twoReqs.length > 0)
+    assert.ok(twoReqs.every(r => r.auth === undefined && r.session !== 'mock-1'))
+    assert.deepEqual(f.calls(), [
+      { url: 'https://one.invalid/mcp', method: 'tools/call', session: 'mock-1', auth: 'old' },
+      { url: 'https://two.invalid/mcp', method: 'tools/call', session: 'mock-2', auth: undefined },
+    ])
   })
 
   it('checks the actual same-name credential before TTL hits, rejects captured calls, and republishes new schemas', async t => {
@@ -957,15 +1021,23 @@ it('backs off failed background snapshots without delaying direct tool calls', a
 
 it('continues discovery beyond one thousand advancing cursors', async () => {
   const configs = bridgesMod.normalizeBridges([{ id: 'demo', url: 'https://demo.invalid', enabled: true }])
+  const visited = []
   const client = new bridgesMod.StreamableMcpClient(() => configs, () => {}, async (_, init) => {
     const { id, method, params } = JSON.parse(init.body)
     if (id === undefined) return new Response(null, { status: 202 })
-    const page = Number(params?.cursor ?? 0)
-    const result = method !== 'tools/list' ? {} : page < 1001
+    if (method !== 'tools/list') return Response.json({ jsonrpc: '2.0', id, result: {} })
+    const page = visited.length
+    visited.push(params?.cursor)
+    if (page > 1001 || params?.cursor !== (page === 0 ? undefined : String(page))) {
+      throw Error('Unexpected discovery cursor on page ' + page)
+    }
+    const result = page < 1001
       ? { tools: [], nextCursor: String(page + 1) } : { tools: [{ name: 'last' }] }
     return Response.json({ jsonrpc: '2.0', id, result })
   })
-  assert.deepEqual((await client.discoverAll())[0].tools.map(t => t.name), ['last'])
+  const [discovery] = await client.discoverAll()
+  assert.deepEqual(visited, [undefined, ...Array.from({ length: 1001 }, (_, i) => String(i + 1))])
+  assert.deepEqual(discovery.tools.map(t => t.name), ['last'])
 })
 
 describe('catalog stability across transient bridge outages vs auth/config revocation', () => {
@@ -1546,7 +1618,7 @@ describe('session-expiry recovery, concurrent reset, and background poll resilie
     const snap1 = await client.backgroundSnapshot()
     assert.equal(snap1.items.length, 3)
     assert.equal(maxInFlight, 1, 'per-bridge background calls must execute sequentially')
-    assert.ok(timeoutCalls.every(ms => ms === 15_000), 'default backgroundSnapshot must respect bridge.timeoutMs')
+    assert.deepEqual(timeoutCalls, [15_000, 15_000, 15_000])
 
     // Simulate >30m server idle session expiry and TTL expiry -> only the first call hits 404 once, re-initializes once, and calls 2 & 3 reuse bg-2.
     activeSession = ''
@@ -1563,7 +1635,7 @@ describe('session-expiry recovery, concurrent reset, and background poll resilie
     timeoutCalls.length = 0
     now += 1_000_000
     await client.backgroundSnapshot(2_000)
-    assert.ok(timeoutCalls.every(ms => ms === 2_000))
+    assert.deepEqual(timeoutCalls, [2_000, 2_000, 2_000])
   })
 
   it('clears lastError on partial background poll success, recovers automatically after total outage, and short-circuits unreachable bridges', async () => {
@@ -1584,16 +1656,12 @@ describe('session-expiry recovery, concurrent reset, and background poll resilie
     }])
 
     let mode = 'ok'
-    let callAttempts = []
-    let offlineInitAttempts = 0
+    const callAttempts = []
     const client = new bridgesMod.StreamableMcpClient(() => configs, () => {}, async (_, init) => {
       const { id, method, params } = JSON.parse(init.body)
-      if (mode === 'offline') {
-        if (method === 'initialize') offlineInitAttempts++
-        throw Error('ECONNREFUSED')
-      }
+      callAttempts.push(method === 'tools/call' ? [method, params.name] : [method])
+      if (mode === 'offline') throw Error('ECONNREFUSED')
       if (mode === 'init-timeout') {
-        if (method === 'initialize') offlineInitAttempts++
         await new Promise((_, reject) => {
           // Simulate an active hanging network socket keeping the event loop alive until AbortSignal.timeout fires.
           const sock = setTimeout(() => {}, 10_000)
@@ -1607,7 +1675,6 @@ describe('session-expiry recovery, concurrent reset, and background poll resilie
       if (method === 'tools/list') {
         return Response.json({ jsonrpc: '2.0', id, result: { tools: ['get_sleep', 'get_steps', 'get_hr'].map(name => ({ name, description: name, inputSchema: { type: 'object', properties: {} } })) } })
       }
-      callAttempts.push(params.name)
       if (mode === 'last-fails' && params.name === 'get_hr') throw Error('upstream timeout')
       if (mode === 'tool-error' && params.name === 'get_hr') {
         return Response.json({ jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: 'ConnectTimeout' }] } })
@@ -1645,26 +1712,29 @@ describe('session-expiry recovery, concurrent reset, and background poll resilie
     // Offline bridge (initialize fails) short-circuits on the first background call instead of probing all 3.
     now += 10_000
     mode = 'offline'
-    callAttempts = []
-    offlineInitAttempts = 0
+    callAttempts.length = 0
     await client.backgroundSnapshot()
-    assert.equal(callAttempts.length, 0)
-    assert.equal(offlineInitAttempts, 2, 'only the first background call should attempt initialize before breaking')
+    assert.deepEqual(callAttempts, [['initialize'], ['initialize']])
     assert.equal(client.statuses()[0].connected, false)
     assert.match(client.statuses()[0].lastError, /initialize/)
 
     // Initialize timeout does not double-hang on a second initialize retry or remaining background calls.
     now += 65_000
     mode = 'init-timeout'
-    offlineInitAttempts = 0
+    callAttempts.length = 0
     await client.backgroundSnapshot(40)
-    assert.equal(offlineInitAttempts, 1, 'timed-out initialize must not retry a second full timeout')
+    assert.deepEqual(callAttempts, [['initialize']])
     assert.match(client.statuses()[0].lastError, /initialize 请求超时/)
 
     // Bridge recovers -> subsequent background poll automatically clears lastError and restores connected: true.
     now += 65_000
     mode = 'ok'
+    callAttempts.length = 0
     const recovered = await client.backgroundSnapshot()
+    assert.deepEqual(callAttempts, [
+      ['initialize'], ['notifications/initialized'],
+      ['tools/call', 'get_sleep'], ['tools/call', 'get_steps'], ['tools/call', 'get_hr'],
+    ])
     assert.deepEqual(recovered.items.map(i => i.label), ['睡眠', '步数', '心率'])
     assert.equal(client.statuses()[0].connected, true)
     assert.equal(client.statuses()[0].lastError, undefined)
@@ -2107,5 +2177,87 @@ describe('session-expiry recovery, concurrent reset, and background poll resilie
       assert.equal(res.ok, true, `expected allowed for ${bridgeId}/${toolName} ${JSON.stringify(args)}`)
       assert.ok(res.text.includes(toolName))
     }
+  })
+
+  it('never slices structured JSON mid-payload in callReadOnlyTool and rejects oversized or non-JSON {format:"json"} replies', async () => {
+    let responseText = ''
+    const seenArgs = []
+    const configs = bridgesMod.normalizeBridges([{
+      id: 'phone',
+      url: 'https://phone-json.invalid/mcp',
+      enabled: true,
+      background: { enabled: true, ttlSeconds: 300, calls: [{ label: '手机状态', tool: 'phone_status' }] },
+    }])
+    const client = new bridgesMod.StreamableMcpClient(() => configs, () => {}, async (_, init) => {
+      const { id, method, params } = JSON.parse(init.body)
+      if (method === 'initialize') return Response.json({ jsonrpc: '2.0', id, result: {} })
+      if (method === 'notifications/initialized') return new Response(null, { status: 202 })
+      if (method === 'tools/list') {
+        return Response.json({
+          jsonrpc: '2.0', id,
+          result: {
+            tools: [
+              { name: 'phone_status', description: 'status', inputSchema: { type: 'object', properties: { format: { type: 'string' } } } },
+              { name: 'phone_usage', description: 'usage', inputSchema: { type: 'object', properties: { format: { type: 'string' } } } },
+            ],
+          },
+        })
+      }
+      seenArgs.push({ name: params.name, args: params.arguments })
+      return Response.json({
+        jsonrpc: '2.0', id,
+        result: { content: [{ type: 'text', text: responseText }] },
+      })
+    })
+
+    // 1) Structured JSON larger than the old 12,000-char prose cap is returned intact (never truncated mid-JSON).
+    const largeStructured = {
+      telemetry_age_sec: 15,
+      usage: {
+        date: '2026-12-30',
+        usage_permission_granted: true,
+        total_screen_time_min: 185,
+        unlock_count_today: 42,
+        top_apps_today: Array.from({ length: 40 }, (_, i) => ({
+          label: `SyntheticApp-${i}-` + 'x'.repeat(500),
+          minutes: 5 + i,
+          category: i % 2 === 0 ? 'work' : 'other',
+        })),
+      },
+    }
+    responseText = JSON.stringify(largeStructured, null, 2)
+    assert.ok(responseText.length > 20_000)
+    const okJson = await client.callReadOnlyTool('phone', 'phone_usage', { format: 'json' })
+    assert.equal(okJson.ok, true)
+    assert.ok(okJson.text.length > 12_000)
+    assert.deepEqual(JSON.parse(okJson.text), largeStructured)
+    assert.deepEqual(seenArgs.at(-1), { name: 'phone_usage', args: { format: 'json' } })
+
+    // 2) Structured JSON returned even without explicit {format:"json"} is also never sliced mid-JSON.
+    const okImplicit = await client.callReadOnlyTool('phone', 'phone_usage', {})
+    assert.equal(okImplicit.ok, true)
+    assert.deepEqual(JSON.parse(okImplicit.text), largeStructured)
+
+    // 3) Oversized JSON (> 128 KiB) returns a clean payload-too-large error instead of half-sliced JSON.
+    responseText = JSON.stringify({
+      telemetry_age_sec: 10,
+      usage: { top_apps_today: [{ label: 'A'.repeat(140 * 1024), minutes: 10 }] },
+    })
+    const tooBig = await client.callReadOnlyTool('phone', 'phone_usage', { format: 'json' })
+    assert.equal(tooBig.ok, false)
+    assert.equal(tooBig.reason, 'payload-too-large')
+
+    // 4) Legacy Chinese prose returned for a {format:"json"} request is rejected cleanly as invalid-json.
+    responseText = '数据时间：2026-12-30 12:00:00（1分钟前同步）\n电量：82% · 未充电'
+    const legacyProse = await client.callReadOnlyTool('phone', 'phone_status', { format: 'json' })
+    assert.equal(legacyProse.ok, false)
+    assert.equal(legacyProse.reason, 'invalid-json')
+
+    // 5) Plain prose without {format:"json"} keeps the 12,000-char text cap cleanly.
+    responseText = '普通状态说明：' + '文'.repeat(13_000)
+    const plainTrimmed = await client.callReadOnlyTool('phone', 'phone_status', {})
+    assert.equal(plainTrimmed.ok, true)
+    assert.equal(plainTrimmed.text.length, 12_000)
+    assert.ok(plainTrimmed.text.endsWith('…'))
   })
 })

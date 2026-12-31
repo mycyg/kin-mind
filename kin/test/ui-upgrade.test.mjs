@@ -5,10 +5,12 @@ import { syncBuiltinESMExports } from 'node:module'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { crc32, deflateSync } from 'node:zlib'
+import { spawnSync } from 'node:child_process'
+import { crc32, deflateSync, inflateSync } from 'node:zlib'
 import { build } from 'esbuild'
 
 const root = resolve(import.meta.dirname, '..')
+const catalogRoot = join(homedir(), ".kin-catalog-test-" + process.pid)
 const tmp = fs.realpathSync(fs.mkdtempSync(join(root, '.test-upgrade-')))
 after(() => fs.rmSync(tmp, { recursive: true, force: true }))
 function mkdir(path) {
@@ -97,6 +99,8 @@ const models = 'orchestrator/models'
 const refresh = models + '/refresh'
 function catalog(t, lib) {
   const f = fixture(t, lib)
+  // Catalog probes never launch work. The config still requires a non-temporary work root.
+  f.stored['orchestrator.json'].externalWorkRoot = catalogRoot
   const agy = put(join(f.bin, 'agy'), 'fixture', 0o700)
   const codex = put(join(f.bin, 'codex'), 'fixture', 0o700)
   put(join(f.bin, 'claude'))
@@ -474,8 +478,9 @@ function animatedWebp() {
   riff.writeUInt32LE(4 + chunks.length, 4)
   return Buffer.concat([riff, chunks])
 }
-function appearance(t, verifyImage) {
+function appearance(t, verifyImage, python) {
   const f = fixture(t)
+  if (python) f.host.config.python = python
   const config = join(f.data, 'appearance.json')
   const dir = join(f.data, 'appearance')
   const upload = bytes => f.routes[wall].POST(new Request(url(), {
@@ -491,7 +496,7 @@ test('appearance persists preferences, rejects malformed colors and server-owned
     customColors: { accent: '#aAbBcC', secondary: '#123456', sky: '#eeffee' },
     wallpaperDisplay: { scrim: 26, blur: 8, position: 'center' } }
   const saved = await f.post('appearance', prefs)
-  assert.deepEqual(saved, { ...prefs, wallpaper: null })
+  assert.deepEqual(saved, { ...prefs, locationSource: 'phone_fallback_manual', wallpaper: null })
   assert.deepEqual(await f.get('appearance'), saved)
   for (const patch of [{ wallpaper: null }, { wallpaper: { file: 'other.png' } }, { file: 'other.png' },
     ...['#abc', '#12345g', 'abcdef', '#abcdef00'].map(accent => ({ customColors: { ...prefs.customColors, accent } }))])
@@ -532,11 +537,41 @@ test('wallpaper rejects markup, animation chunks, truncation and excessive dimen
   assert.equal((await f.get('appearance')).wallpaper, null)
 })
 
-test('wallpaper decodes PNG pixels, rejects corrupt IDAT, sets response headers and locks the file path', async t => {
+test('wallpaper decodes PNG pixels with the production Pillow verifier', async t => {
+  // Probe before fixture() replaces PATH and HOME. Pillow may be installed in the user site.
+  const home = homedir()
+  let python
+  for (const bin of [resolve(root, '../core/.venv/bin/python'), 'python3']) {
+    const probe = spawnSync(bin, ['-c', 'import sys; from PIL import Image; print(sys.executable)'], { encoding: 'utf8' })
+    if (probe.error?.code === 'ENOENT' || /No module named ['"]PIL['"]/.test(probe.stderr)) continue
+    if (probe.error) throw probe.error
+    assert.equal(probe.status, 0, probe.stderr)
+    python = probe.stdout.trim()
+    break
+  }
+  if (!python) return t.skip('Pillow unavailable in the core virtual environment and python3')
+  const f = appearance(t, undefined, python)
+  process.env.HOME = home
+  const { wallpaper } = await f.upload(png())
+  assert.equal(wallpaper.mime, 'image/png')
+  await assert.rejects(f.upload(png({ corrupt: true })), bad)
+  const badCrc = png()
+  badCrc[badCrc.indexOf('IEND') - 5] ^= 1
+  await assert.rejects(f.upload(badCrc), bad)
+  assert.deepEqual(f.files(), ['wallpaper-' + wallpaper.version + '.png'])
+})
+
+test('wallpaper rejects corrupt IDAT, sets response headers and locks the file path', async t => {
   const bytes = png()
-  const python = resolve(root, '../core/.venv/bin/python')
-  const f = appearance(t, fs.existsSync(python) ? undefined : (path, mime) =>
-    mime === 'image/png' && fs.readFileSync(path).equals(bytes))
+  // The synthetic 1×1 RGB fixture has a single IDAT with one unfiltered scanline.
+  const f = appearance(t, (path, mime) => {
+    const data = fs.readFileSync(path)
+    const start = data.indexOf('IDAT')
+    const end = start + 4 + data.readUInt32BE(start - 4)
+    if (mime !== 'image/png' || crc32(data.subarray(start, end)) !== data.readUInt32BE(end)) return false
+    const row = inflateSync(data.subarray(start + 4, end))
+    return row.length === 4 && row[0] === 0 && row[1] === 32 && row[2] === 0 && row[3] === 0
+  })
   const { wallpaper } = await f.upload(bytes)
   assert.equal(wallpaper.mime, 'image/png')
   assert.ok(wallpaper.version)

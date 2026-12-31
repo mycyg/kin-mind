@@ -913,7 +913,7 @@ _CALENDAR_CHANGES_PROMPT_TPL = (
     "mark（特别日子 add/remove，from_day 与可选 to_day）；"
     "reminder（单次提醒 add/remove，at ISO 时间与可选 remind_before_minutes）；"
     "routine（固定日常 add/remove，time HH:MM 与可选 weekdays 1–7）；"
-    "cycle（自适应周期追踪 add/log/remove：新建填 text/prior_days/可选 day 与 recipient_person_id，确认新一轮实际开始日期时用 action=\"log\" 填 id 与 day YYYY-MM-DD，宿主会自动校准周期均值并续排下一轮提醒）。"
+    "cycle（周期追踪 add/log/unlog/remove，新建填 text、prior_days 与 purpose（月经填 period，其他填 other），可选 day 与 recipient_person_id。确认开始日期用 log，撤销误记的日期用 unlog，两者都填 id 与 day YYYY-MM-DD，删除整个周期才用 remove）。"
     "给自己安排写 recipient_person_id=\"own\"（或留空），给{owners}或其他联系人/群写清对应编号。")
 CALENDAR_CHANGES_PROMPT = _for_owner(_CALENDAR_CHANGES_PROMPT_TPL)
 

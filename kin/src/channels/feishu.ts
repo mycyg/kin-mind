@@ -544,16 +544,37 @@ export class Feishu implements Transport {
     return value.data ?? value
   }
 
+  async probe() {
+    const socketState = this.status().state
+    if (!this.account.appId || !this.account.appSecret || !this.account.domain) return { ok: false, socketState, error: '请先配置飞书账号' }
+    try {
+      const signal = AbortSignal.timeout(10_000)
+      const { tenant_access_token } = await this.authenticate(signal)
+      const response = await fetch(this.url('/open-apis/bot/v3/info'), {
+        method: 'GET', headers: { authorization: 'Bearer ' + tenant_access_token }, signal,
+      })
+      const info = await response.json() as { code: number; bot?: { app_name?: string; open_id?: string } }
+      if (!response.ok || info.code || !info.bot) throw Error('bot-info')
+      return { ok: true, socketState, botName: info.bot.app_name, openId: info.bot.open_id }
+    } catch { return { ok: false, socketState, error: '飞书鉴权或机器人信息读取失败' } }
+  }
+
+  private async authenticate(signal: AbortSignal) {
+    const response = await fetch(this.url('/open-apis/auth/v3/tenant_access_token/internal'), {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ app_id: this.account.appId, app_secret: this.account.appSecret }), signal,
+    })
+    const value = await response.json() as { code: number; msg?: string; tenant_access_token: string; expire: number }
+    if (value.code !== 0) throw new Error(`飞书不认这个应用：${value.code} ${value.msg ?? ''}`.trim())
+    if (!response.ok || !value.tenant_access_token) throw Error('飞书未返回凭据')
+    return value
+  }
+
   private async tenant(): Promise<string> {
     if (this.token && this.token.until > Date.now()) return this.token.value
     if (this.tokenPending) return this.tokenPending
     const pending = (async () => {
-      const response = await fetch(this.url('/open-apis/auth/v3/tenant_access_token/internal'), {
-        method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ app_id: this.account.appId, app_secret: this.account.appSecret }), signal: AbortSignal.timeout(15_000),
-      })
-      const value = await response.json() as { code: number; msg?: string; tenant_access_token: string; expire: number }
-      if (value.code !== 0) throw new Error(`飞书不认这个应用：${value.code} ${value.msg ?? ''}`.trim())
+      const value = await this.authenticate(AbortSignal.timeout(15_000))
       this.token = { value: value.tenant_access_token, until: Date.now() + (value.expire - 300) * 1000 }
       return this.token.value
     })().finally(() => { if (this.tokenPending === pending) this.tokenPending = undefined })

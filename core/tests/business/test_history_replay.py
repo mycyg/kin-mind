@@ -71,8 +71,7 @@ def migration(engine, name):
 @pytest.mark.parametrize("ending", ["superseded", "needs-repair", "missing"])
 def test_the_semantic_replay_moves_past_a_job_that_ended_any_way(world, ending):
     engine, mind, memory = world
-    for n in range(20):
-        runtime_event(engine, n, historical=True)
+    sources = [runtime_event(engine, n, historical=True) for n in range(20)]
     jobs = Jobs()
     first = memory.queue_history(jobs, "fixture-v1")
     assert first["state"] == "pending" and len(jobs.enqueued) == 1
@@ -82,6 +81,8 @@ def test_the_semantic_replay_moves_past_a_job_that_ended_any_way(world, ending):
         jobs.states[first["job_id"]] = ending
     second = memory.queue_history(jobs, "fixture-v1")
     assert len(jobs.enqueued) == 2 and second["job_id"] != first["job_id"]
+    assert jobs.enqueued == [sources[:16], sources[16:]]
+    assert set(jobs.enqueued[0]).isdisjoint(jobs.enqueued[1])
     assert second["deferred_repairs"] == [first["job_id"]] and second["ended"] == {ending: 1}
 
 

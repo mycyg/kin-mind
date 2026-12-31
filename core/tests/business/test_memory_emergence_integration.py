@@ -243,24 +243,25 @@ def test_mps_local_embedding_app_serializes_embed_and_rerank(tmp_path):
     client = TestClient(app)
 
     errors = []
+    statuses = {}
 
-    def run_embed():
-        r = client.post("/v1/embeddings", headers=auth, json={"model": MODEL, "input": ["alpha"], "dimensions": 32})
-        if r.status_code != 200:
-            errors.append(r.text)
+    def post(path, payload):
+        try:
+            statuses[path] = client.post(path, headers=auth, json=payload).status_code
+        except BaseException as exc:
+            errors.append(exc)
 
-    def run_rerank():
-        r = client.post("/v1/rerank", headers=auth, json={"model": RERANKER_MODEL, "query": "alpha", "documents": ["alpha doc"]})
-        if r.status_code != 200:
-            errors.append(r.text)
-
-    t1 = threading.Thread(target=run_embed)
-    t2 = threading.Thread(target=run_rerank)
+    t1 = threading.Thread(target=post, args=("/v1/embeddings", {"model": MODEL, "input": ["alpha"], "dimensions": 32}))
+    t2 = threading.Thread(target=post, args=("/v1/rerank", {
+        "model": RERANKER_MODEL, "query": "alpha", "documents": ["alpha doc"]}))
     t1.start()
     t2.start()
     t1.join(timeout=5)
     t2.join(timeout=5)
-    assert not errors
+    assert not t1.is_alive() and not t2.is_alive()
+    if errors:
+        raise errors[0]
+    assert statuses == {"/v1/embeddings": 200, "/v1/rerank": 200}
     assert max_active == 1
 
 

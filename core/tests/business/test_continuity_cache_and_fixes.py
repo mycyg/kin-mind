@@ -414,6 +414,7 @@ def test_procedure_replay_not_applied_strips_rejected_ids_for_partial_and_all_fa
         ).fetchone()[0])
         assert hist["result_ids"] == [tasks[0]["id"], tasks[1]["id"]]
         # Stored evidence stays slim per `evidence_refs.as_stored`.
+        assert {ref["record_id"] for ref in after_all["evidence"]} == {refs[0]["record_id"]}
         assert all(evidence_refs.is_slim(ref) for ref in after_all["evidence"])
         # Re-running the same apply fails concurrency fencing (`current != p`).
         with pytest.raises(Conflict, match="Procedure changed during replay"):

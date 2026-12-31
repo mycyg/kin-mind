@@ -317,6 +317,8 @@ def test_after_the_move_the_decision_and_its_result_are_read_by_id(setup):
     assert decisions.load_archived(mind, "explore_found") == stored
     assert decisions.load_archived(mind, "explore_old00") is None, "a decision still in the document is read there"
     [item] = items
+    assert item["refs"] == ["explore_found", result, *observed]
+    assert set(item["evidence_ids"]) == {root_id(sid) for sid in [result, *observed]}
     for identifier in item["refs"][1:]:
         assert mind.engine.source(identifier)["id"] == identifier
     report = read_segment(mind.engine, stored["evidence"][[r["source_id"] for r in stored["evidence"]].index(result)]["record_id"])
@@ -493,7 +495,7 @@ def test_an_appraisal_can_create_a_new_wish_for_a_moved_shared_result(setup):
         row = conn.execute("SELECT state,data FROM mind_appraisals WHERE id=?", (job["id"],)).fetchone()
     data = json.loads(row["data"])
     assert row["state"] == "complete", data.get("error")
-    assert not (data.get("rejected_sections") or []), data.get("rejected_sections")
+    assert not data["result"].get("rejected_sections"), data["result"]
     saved = document(mind)["desires"]
     added = set(saved) - desires
     assert len(added) == 1
@@ -502,13 +504,33 @@ def test_an_appraisal_can_create_a_new_wish_for_a_moved_shared_result(setup):
 
 
 def test_an_appraisal_shown_a_decision_that_moved_since_is_not_refused_for_it(setup):
-    from kin_mind.manifest import _written
-    mind, _, clock = setup
-    moved_away(mind, clock, "explore_seen")
+    mind, source, clock = setup
+    switch(mind)
+    decided(mind, clock, "explore_seen")
+    for index in range(VIEW - 1):
+        decided(mind, clock, f"explore_newer{index:02d}")
+    clock[0] += timedelta(days=10)
+    shown, moved = [], []
+
+    class Reviewing:
+        def appraise(self, context):
+            shown.extend(context["state"]["exploration_decisions"])
+            # One newer decision pushes the oldest out of the visible window.
+            decided(mind, clock, "explore_latest")
+            moved.extend(decisions.archive(mind, apply=True)["moved"])
+            paid(self)
+            return answered(Appraisal(reason="Reviewed the results", values={"curiosity": 61}))
+
+    jobs = Appraisals(mind, exploration_capabilities={"decisions": True})
+    job = jobs.enqueue([source("review-results")], AGENT)
+    result = jobs.run_one(Reviewing(), job_id=job["id"])
+    assert {"explore_seen", "explore_newer00"} <= {d["exploration_id"] for d in shown}
+    assert moved == ["explore_seen"]
+    assert result["state"] == "complete" and not result["result"].get("rejected_sections"), result
+    assert mind.read()["dimensions"]["curiosity"]["value"] == 61
     state = document(mind)
-    shown = {"decisions": {"explore_seen": {"revision": 1}, "explore_newer00": {"revision": 1}}}
-    assert _written(shown, state) == [("decisions", {"explore_seen": 1, "explore_newer00": 1},
-                                       {"explore_seen": 1, "explore_newer00": 1})]
+    assert "explore_seen" not in state["exploration_decisions"]
+    assert decisions.revision_of(state, "explore_seen") == decisions.revision_of(state, "explore_newer00") == 1
     assert decisions.revision_of(state, "explore_never") is None
 
 
@@ -567,6 +589,8 @@ def test_a_moved_decision_becomes_a_memory_whose_id_reads_the_whole_decision(set
     whole = archive_memory.read(mind, entry)
     assert (whole["kind"], whole["id"], whole["outcome"]) == (decisions.MEMORY_KIND, "explore_tea", "keep")
     assert whole["record"]["reason"] == stored["reason"] and whole["record"]["revision"] == stored["revision"]
+    assert {(ref["source_id"], ref["record_id"], ref["revision"]) for ref in whole["record"]["evidence"]} == {
+        (sid, root_id(sid), 1) for sid in [result, *observed]}
     assert all("metadata" not in ref for ref in whole["record"]["evidence"])
     assert whole["entries"][0]["refs"] == ["explore_tea", result, *observed]
 

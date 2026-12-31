@@ -94,6 +94,27 @@ function outputFile(dir: string, index: number) {
 export function createOutputStore(rootDir: string, opts: OutputStoreOptions = {}) {
   mkdirSync(rootDir, { recursive: true, mode: 0o700 })
   const resolve = opts.resolveRef ?? ((ref: string) => opts.refs?.get(ref))
+  const diagnosticsPath = join(rootDir, 'attempts.json')
+  const attempt = z.object({ workId: internalId, generation: z.number(), runId: internalId, attemptId: internalId,
+    specialistId: internalId, backend: z.string(), requestedAt: z.number(), slotAcquiredAt: z.number().optional(),
+    processStartedAt: z.number().optional(), firstEventAt: z.number().optional(), endedAt: z.number(),
+    nativeSessionId: internalId.optional(), effectiveMode: z.string(), health: z.string(), exitCode: z.number().nullable(),
+    deniedAction: z.string().optional(), targetScope: z.string().optional(),
+    resumable: z.boolean(), failureLayer: z.string().optional(), lastEvidenceAt: z.number().optional(),
+    sourceIds: z.array(z.string()) })
+  type Attempt = z.infer<typeof attempt>
+  let attempts = readState(diagnosticsPath, z.array(attempt), [])
+  function recordAttempt(input: Attempt) {
+    opts.assertCurrent?.(input, input.sourceIds)
+    const rows = [...attempts, attempt.parse(input)]
+    saveState(diagnosticsPath, rows)
+    attempts = rows
+  }
+  function purgeAttempts(matches: (row: Attempt) => boolean) {
+    const rows = attempts.filter(row => !matches(row))
+    if (rows.length !== attempts.length) saveState(diagnosticsPath, rows)
+    attempts = rows
+  }
   const index = new Map<string, Location>()
   const writing = new Set<{ scope: OutputScope; runId: string; sourceIds: string[] }>()
   const path = (dir: string) => join(dir, 'manifest.json')
@@ -207,11 +228,11 @@ export function createOutputStore(rootDir: string, opts: OutputStoreOptions = {}
     finally { writing.delete(pendingRun); writer?.close() }
   }
 
-  function stageBatch(input: Batch): RoomBatchEntry[] {
+  function stageBatch(input: Batch, sealed = false): RoomBatchEntry[] {
     const scope = work.parse(input)
     const batchId = internalId.parse(input.batchId)
     const seats = [...input.seats].sort((a, b) => a.seatIndex - b.seatIndex)
-    if (!seats.some(s => s.status === 'ok')) return []
+    if (!sealed && !seats.some(s => s.status === 'ok')) return []
     if (seats.some((s, i) => s.seatIndex !== i) ||
       new Set(seats.map(s => s.runId)).size !== seats.length ||
       new Set(seats.map(s => s.specialistId)).size !== seats.length) throw Error('invalid-output-batch')
@@ -264,9 +285,9 @@ export function createOutputStore(rootDir: string, opts: OutputStoreOptions = {}
     return points
   }
 
-  function readRunOutput({ runId, scope, offset = 0, resolveRef }: {
-    runId: string; offset?: number; scope: OutputScope; resolveRef?: ResolveRef
-  }) {
+  type ReadRequest = { runId: string; offset?: number; scope: OutputScope; resolveRef?: ResolveRef }
+
+  function authorizedOutput({ runId, scope, offset = 0 }: ReadRequest) {
     if (!Number.isSafeInteger(offset) || offset < 0) throw RangeError('offset 必须是非负安全整数')
     const key = outputKey(scopeSchema.parse(scope), runId)
     if (!index.has(key)) reindex()
@@ -281,12 +302,41 @@ export function createOutputStore(rootDir: string, opts: OutputStoreOptions = {}
       const history = opts.roomEvents?.(manifest.scope.workId) ?? []
       if (manifest.batchId) {
         const row = batchRows(manifest, history)[seat.seatIndex]
-        if (!row || row.retracted) throw Error('output-not-revealed')
+        if (!row || row.sealed || row.retracted) throw Error('output-not-revealed')
       } else if (history.some(e => e.generation === generation && e.runId === runId && e.retracted))
         throw Error('output-unavailable')
     }
-    if (offset > seat.codePoints) throw RangeError('offset 超出全文码点范围')
-    const points = readBody(dir, seat, resolveRef)
+    return { dir, seat }
+  }
+
+  function readRunOutput(request: ReadRequest) {
+    const rows = attempts.filter(a => same(a, request.scope) && a.runId === request.runId)
+    if (rows.length && !index.has(outputKey(request.scope, request.runId))) {
+      opts.assertCurrent?.(request.scope, rows.flatMap(r => r.sourceIds))
+      if (!Number.isSafeInteger(request.offset ?? 0) || (request.offset ?? 0) < 0) throw RangeError('offset')
+      const diagnostics = rows.map(({ sourceIds, nativeSessionId, ...row }) => row)
+      return { ...page(request, Array.from(JSON.stringify(diagnostics))), diagnostics }
+    }
+    const { dir, seat } = authorizedOutput(request)
+    if ((request.offset ?? 0) > seat.codePoints) throw RangeError('offset 超出全文码点范围')
+    const result = page(request, readBody(dir, seat, request.resolveRef))
+    return rows.length ? { ...result, diagnostics: rows.map(({ sourceIds, nativeSessionId, ...row }) => row) } : result
+  }
+
+  function readSanitizedOutput(request: ReadRequest, readSafe: () => string | undefined) {
+    try {
+      authorizedOutput(request)
+      const safe = readSafe()
+      if (safe !== undefined) return page(request, Array.from(safe))
+    } catch (error) {
+      if (error instanceof RangeError) throw error
+      throw Error('sanitized-output-unavailable', { cause: error })
+    }
+    throw Error('sanitized-output-unavailable')
+  }
+
+  function page({ runId, offset = 0 }: ReadRequest, points: string[]) {
+    if (offset > points.length) throw RangeError('offset 超出全文码点范围')
     const end = offset + OUTPUT_PAGE_CODE_POINTS
     return { runId, offset, codePoints: points.length, text: points.slice(offset, end).join(''),
       ...(end < points.length && { nextOffset: end }) }
@@ -315,12 +365,14 @@ export function createOutputStore(rootDir: string, opts: OutputStoreOptions = {}
     return removed.map(e => e.runId)
   }
   function removeRun(runId: string, scope?: OutputScope) {
+    purgeAttempts(a => a.runId === runId && (!scope || same(scope, a)))
     for (const run of writing) if (run.runId === runId && (!scope || same(scope, run.scope))) writing.delete(run)
     return scan().found.flatMap(location => scope && !same(scope, location.manifest.scope) ? []
       : retract(location, e => e.runId === runId))
   }
   function purgeBySources(sourceIds: Iterable<string>) {
     const erased = new Set(sourceIds)
+    purgeAttempts(a => a.sourceIds.some(id => erased.has(id)))
     for (const run of writing) if (run.sourceIds.some(id => erased.has(id))) writing.delete(run)
     opts.refs?.purgeBySources(erased)
     return scan().found.flatMap(location => retract(location, e => e.sourceIds.some(id => erased.has(id))))
@@ -329,6 +381,7 @@ export function createOutputStore(rootDir: string, opts: OutputStoreOptions = {}
     const removed: string[] = []
     const matches = (scope: OutputScope) => 'workId' in scope && scope.workId === workId &&
       (generation === undefined || generation === scope.generation)
+    purgeAttempts(matches)
     for (const run of writing) if (matches(run.scope)) writing.delete(run)
     for (const location of scan().found) {
       const { scope, seats } = location.manifest
@@ -399,8 +452,9 @@ export function createOutputStore(rootDir: string, opts: OutputStoreOptions = {}
   }
 
   function trackedSources() {
-    return [...new Set(scan().found.flatMap(({ manifest }) => manifest.seats.flatMap(e => e.sourceIds)))]
+    return [...new Set([...attempts.flatMap(a => a.sourceIds), ...scan().found.flatMap(({ manifest }) => manifest.seats.flatMap(e => e.sourceIds))])]
   }
-  return { writeRunOutput, writeRunStream, stageBatch, readRunOutput, recover, rebuildIndex() { reindex() }, trackedSources,
+  const hasAttempt = (scope: OutputScope, runId: string) => attempts.some(a => same(a, scope) && a.runId === runId)
+  return { hasAttempt, recordAttempt, writeRunOutput, writeRunStream, stageBatch, readRunOutput, readSanitizedOutput, recover, rebuildIndex() { reindex() }, trackedSources,
     removeRun, purgeBySources, purgeWork, purgeGeneration: (workId: string, generation: number) => purgeWork(workId, generation) }
 }

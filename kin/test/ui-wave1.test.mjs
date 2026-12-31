@@ -59,6 +59,9 @@ export function useRef(initial) {
   return node.hooks[idx].ref
 }
 
+let nextId = 0
+export const useId = () => useMemo(() => 'id-' + ++nextId, [])
+
 export function useMemo(factory, deps) {
   const node = currentNode
   const idx = hookIndex++
@@ -744,6 +747,9 @@ describe('Wave 1 UI: VoiceCompanion, VoiceBubble, Channels preview, and SWR draf
     assert.equal(findOne(app.tree, (n) => hasClass(n, 'kin-call-btn')).props['data-phase'], 'speaking')
     assert.equal(findOne(app.tree, (n) => hasClass(n, 'kin-call-error')), undefined)
     assert.equal(env.createdUrls.length, 1)
+    assert.equal(env.audioInstances[0].playCalls, 1)
+    assert.ok(env.audioInstances[0].src)
+    assert.equal(env.audioInstances[0].src, env.createdUrls[0])
     env.audioInstances[0].onended()
     await app.flush()
     assert.deepEqual(env.revokedUrls, env.createdUrls)
@@ -857,7 +863,7 @@ describe('Wave 1 UI: VoiceCompanion, VoiceBubble, Channels preview, and SWR draf
     await new Promise((r) => setImmediate(r))
     assert.equal(env.createdUrls.length, 0)
 
-    // 2. Playback error & play() rejection both revoke ObjectURL cleanly.
+    // 2. Normal playback releases its URL as soon as it ends.
     mode = 'ok'
     const app2 = fakeReact.mount(() => fakeReact.jsx(channelsMod.Voice, {
       data: { provider: 'deepseek', voiceId: 'stella' },
@@ -867,12 +873,22 @@ describe('Wave 1 UI: VoiceCompanion, VoiceBubble, Channels preview, and SWR draf
     findButton(app2.tree, '试听一下').props.onClick()
     await app2.flush()
     assert.equal(env.createdUrls.length, 1)
-    env.audioInstances[0].onerror()
-    await app2.flush()
+    assert.equal(env.audioInstances[0].playCalls, 1)
+    assert.equal(env.audioInstances[0].src, env.createdUrls[0])
+    assert.deepEqual(env.revokedUrls, [])
+    env.audioInstances[0].onended()
     assert.deepEqual(env.revokedUrls, [env.createdUrls[0]])
+
+    // 3. Playback error also releases its URL.
+    findButton(app2.tree, '试听一下').props.onClick()
+    await app2.flush()
+    assert.equal(env.createdUrls.length, 2)
+    env.audioInstances[1].onerror()
+    await app2.flush()
+    assert.deepEqual(env.revokedUrls, env.createdUrls)
     assert.ok(textOf(app2.tree).includes('试听音频播放失败'))
 
-    // 3. play() throws -> ObjectURL still revoked.
+    // 4. play() throws -> ObjectURL still revoked.
     const OrigAudio = globalThis.Audio
     globalThis.Audio = class RejectingAudio extends OrigAudio {
       constructor(src) {
@@ -882,7 +898,7 @@ describe('Wave 1 UI: VoiceCompanion, VoiceBubble, Channels preview, and SWR draf
     }
     findButton(app2.tree, '试听一下').props.onClick()
     await app2.flush()
-    assert.equal(env.createdUrls.length, 2)
+    assert.equal(env.createdUrls.length, 3)
     assert.deepEqual(env.revokedUrls, env.createdUrls)
     assert.ok(textOf(app2.tree).includes('Autoplay blocked'))
     app2.unmount()

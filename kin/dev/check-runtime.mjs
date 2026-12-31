@@ -1,11 +1,79 @@
+import { Context } from '@deepseek-ai/cordis'
+import Loader, { Group, interpolate } from '@deepseek-ai/cordis-plugin-loader'
+import AgentPresetRegistry from '@deepseek-ai/dsh-agent-preset-registry'
+import { parse } from 'yaml'
 import assert from 'node:assert/strict'
 import { build } from 'esbuild'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { dirname, join, resolve } from 'node:path'
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { readFileSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { assertObjectJsonSchema } from '@deepseek-ai/dsh-tools'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
+const kin = join(root, 'kin')
+const manifest = name => JSON.parse(readFileSync(join(kin, name ? 'node_modules/@deepseek-ai/' + name : '', 'package.json'), 'utf8'))
+assert.equal(manifest().engines.dsh, '0.4.0-rc.2')
+assert.equal(manifest('dsh').version, '0.4.0-rc.2')
+assert.match(manifest('cordis').version, /^4\.3\./)
+assert.match(manifest('schemastery').version, /^3\.21\./)
+
+async function checkPresets() {
+  const ctx = new Context()
+  const path = join(kin, 'cordis.patch.yml')
+  ctx.baseUrl = pathToFileURL(path).href
+  const patch = parse(readFileSync(path, 'utf8'), {
+    customTags: [{ tag: 'tag:yaml.org,2002:js', resolve: __jsExpr => ({ __jsExpr }) }],
+  })
+  const host = id => patch.find(entry => entry.id === id)
+  for (const id of ['session-search-sqlite', 'session-environment', 'session-title-llm']) assert.equal(host(id).disabled, true)
+  assert.deepEqual(host('session-query-sqlite').config, { path: ':memory:', openAt: 'never' })
+  assert.deepEqual(host('auxiliary-model-session-title').config.model, { provider: 'kin', model: 'summary' })
+  const flatten = rows => rows.flatMap(row => [row, ...(Array.isArray(row.config) ? flatten(row.config) : [])])
+  const sections = []
+  try {
+    await ctx.plugin(Loader, { name: 'cordis' }).await()
+    ctx.loader.builtins.group = { default: Group }
+    ctx.provide('kin', {})
+    for (const service of ['fs', 'workingDirectory', 'web', 'llm', 'sessions', 'shell', 'shellEnv',
+      'subprocess', 'goals', 'userQuestions', 'cordisInspect', 'sessionPersistence',
+      'terminalController', 'sandboxPolicy']) ctx.provide(service, {})
+    ctx.provide('jobs', { attachController: () => {}, events: { subscribe: () => () => {} } })
+    ctx.provide('skills', { registerProvider: () => () => {} })
+    ctx.provide('subagents', { getProvider: () => undefined })
+    ctx.provide('tokenMeter', { measure: () => ({ nodes: [] }) })
+    ctx.provide('commands', { register: () => () => {} })
+    ctx.provide('agents', { list: () => [], get: () => undefined })
+    ctx.provide('sessionProjections', { register: async () => ({ stateOf: () => null }) })
+    ctx.provide('tools', { register: () => () => {}, include: () => () => {}, restrict: () => () => {} })
+    ctx.provide('systemPrompt', {
+      section: section => { sections.push(section); return () => {} },
+      context: () => () => {}, variable: () => () => {}, getSectionOrder: () => 1700, getContextOrder: () => 100,
+    })
+    await ctx.plugin(AgentPresetRegistry, { default: 'kin' }).await()
+    for (const id of ['kin', 'kin-crew', 'kin-swarm-master', 'kin-swarm-isolated']) {
+      const row = patch[0].insert.find(entry => entry.id === 'preset-' + id)
+      assert.equal(row?.config.id, id)
+      const config = interpolate({ ctx, baseUrl: ctx.baseUrl, process }, row.config)
+      const plugins = flatten(config.plugins)
+      assert.ok(!plugins.some(p => p.isolate?.workflowEngine !== undefined ||
+        ['@deepseek-ai/dsh-workflow-ptc', '@deepseek-ai/dsh-tool-workflow'].includes(p.name)))
+      const basic = plugins.find(p => p.id === 'compaction-basic').config
+      assert.equal(basic.retainTail, true)
+      assert.equal(basic.retainTokens, 20000)
+      assert.equal(basic.maxSummaryOmissions, 0)
+      assert.equal(plugins.some(p => p.name === '@deepseek-ai/dsh-progress-updates'), ['kin-crew', 'kin-swarm-master'].includes(id))
+      await ctx.agentPresets.register(config)
+      const resolved = await ctx.agentPresets.resolve(id)
+      assert.equal(resolved.broken, undefined, id + ': ' + resolved.broken)
+    }
+    assert.equal(sections.find(section => section.name === 'kin-reply-envelope')?.order, 9900)
+    console.log('PASS: RC2 host policy, four preset compositions and Kin reply envelope')
+  } finally {
+    await ctx.fiber.dispose()
+  }
+}
+await checkPresets()
+
 const output = root + '/kin/.regression'
 await build({
   entryPoints: [

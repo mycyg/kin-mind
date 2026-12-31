@@ -1,4 +1,5 @@
 // Validate all real Core schemas against synthetic values; no business tool is executed.
+import { finishSuite } from './env.mjs'
 import assert from 'node:assert/strict'
 import { createMcpToolDefinition } from '@deepseek-ai/dsh-mcp-client'
 import { execFileSync } from 'node:child_process'
@@ -6,8 +7,9 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { build } from 'esbuild'
 const dir = mkdtempSync(resolve('.tool-regression-'))
+let passed = 0
 let failed = 0
-const check = async (name, test) => { try { await test(); console.log('✓ ' + name) } catch (e) { failed++; console.error('✗ ' + name + '\n' + e.stack) } }
+const check = async (name, test) => { try { await test(); passed++; console.log('✓ ' + name) } catch (e) { failed++; console.error('✗ ' + name + '\n' + e.stack) } }
 try {
   await build({ entryPoints: [resolve('src/tool-arguments.ts')], outfile: join(dir, 'validator.mjs'), bundle: true, packages: 'external', format: 'esm', platform: 'node' })
   const { checkedToolCall, checkedTool } = await import(join(dir, 'validator.mjs'))
@@ -87,3 +89,4 @@ try {
   console.log(`Core schema matrix: ${validCount} valid dispatches, ${rejectedCount} invalid dispatches blocked`)
 } finally { rmSync(dir, { recursive: true, force: true }) }
 if (failed) process.exitCode = 1
+await finishSuite(import.meta.filename, passed, failed)

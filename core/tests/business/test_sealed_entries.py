@@ -183,10 +183,16 @@ def test_until_its_day_a_sealed_entry_is_in_no_file_of_the_store_and_no_model_or
              "read_continuity_context": {"scope": scope, "query": "晚上 信"},
              "read_autonomous_plans": {"scope": scope, "history": True}, "read_trait_ledger": {"scope": scope},
              "read_share_history": {"scope": scope}, "read_work_history": {"scope": scope},
+             "read_diary": {"scope": scope}, "read_letters": {"scope": scope},
              "browse_topics": {"scope": scope}, "memory_status": {}}
     assert set(reads) <= set(tools_of(server))
     for name, arguments in reads.items():
-        clean(answer(call(server, name, **arguments)), name)
+        result = answer(call(server, name, **arguments))
+        clean(result, name)
+        if name == "read_diary":
+            assert result["entries"]
+        if name == "read_letters":
+            assert {entry["kind"] for entry in result["items"] if entry["state"] == "sealed"} == {"letter", "diary"}
     for identifier in records:
         clean(answer(call(server, "read_memory", record_id=identifier)), identifier)
         clean(answer(call(server, "memory_history", record_id=identifier)), identifier)
@@ -394,19 +400,36 @@ def test_one_entry_that_cannot_open_never_stops_the_minute(setup, monkeypatch):
     assert sealed.open_due(mind)["opened"] == [broken["id"]]
 
 
-def test_a_repair_of_a_proposal_that_may_seal_a_diary_is_never_cached(monkeypatch):
-    """Asked as a look, so no request is ever sent: the cache is read first, or the look stops it."""
-    from eventmem.core.db import unrecorded
-    provider = A.DeepSeek("https://api.deepseek.com", A.APPRAISAL_MODEL, "SYNTHETIC_SEALED_KEY")
+def test_a_repair_of_a_proposal_that_may_seal_a_diary_is_never_cached(setup, monkeypatch):
+    """Identical requests must each reach the transport, even for a sealable diary."""
+    import httpx
+
+    sent = []
+
+    def respond(request):
+        name = json.loads(request.content)["tools"][0]["name"]
+        sent.append(name)
+        return httpx.Response(200, json={"model": A.APPRAISAL_MODEL, "id": f"request-{len(sent)}",
+            "content": [{"type": "tool_use", "name": name, "input": {"reason": f"answer-{len(sent)}"}}]})
+
+    provider = A.DeepSeek("https://api.deepseek.com", A.APPRAISAL_MODEL, "SYNTHETIC_SEALED_KEY",
+                          transport=httpx.MockTransport(respond))
+    provider.engine = setup[0].engine
     monkeypatch.setenv("SYNTHETIC_SEALED_KEY", "synthetic")
 
+    from eventmem.core.db import unrecorded
     assert not hasattr(provider, '_cache_get')
-    with unrecorded():
-        for name in ['repair_appraisal', 'compress']:
-            for sealing in [False, True]:
-                provider.sealing = sealing
-                with pytest.raises(RuntimeError, match="deepseek-session-required"):
-                    provider.structured(name, Appraisal, "s", {"proposal": {}})
+    for name in ["repair_appraisal", "compress"]:
+        for sealing in [False, True]:
+            provider.sealing = sealing
+            for _ in range(2):
+                index = len(sent) + 1
+                result, receipt = provider.structured(name, Appraisal, "s", {"proposal": {}})
+                assert len(sent) == index and sent[-1] == name
+                assert result.reason == f"answer-{index}" and receipt["cache_hit"] is False
+            with unrecorded(), pytest.raises(RuntimeError, match="deepseek-session-required"):
+                provider.structured(name, Appraisal, "s", {"proposal": {}})
+            assert len(sent) == index
 
 
 def test_a_main_session_fork_never_seals(setup):

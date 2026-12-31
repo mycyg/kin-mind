@@ -49,6 +49,7 @@ TEXT_KEYS = frozenset({
     # Exploration / trait / reply-review / rhythm / person-impression free-text fields that also carry copied words.
     "snippet", "response_excerpt", "citation_title", "semantic_note", "public_text", "remainder_owed",
     "current_activity", "enjoyment", "reply_text", "recall_hint", "topic_key", "rendered",
+    "suggested_text", "suggested_recall_hint", "previous_text",
     # WeChat archive event/message/file free-text fields.
     "progress_note", "continuity_reason", "latest_progress",
     "change_note", "event_key", "display_name", "conv_name", "sender_name",
@@ -782,6 +783,21 @@ def erase(conn, records, sources, at, *, write=True, again=False, stopped=False)
         targets = ids | deferred if table == "mind_state" else ids
         counts[table] = _plain(conn, table, targets, nodes if table == "mind_memory_nodes" else None, write=write,
                                keys=changed.setdefault(table, set()), links=links if table == "mind_reply_choices" else None)
+    if nodes and _table(conn, "mind_sleep_archive"):
+        from .memory_sleep import erase_sleep_records
+        if write:
+            extra_sleep = erase_sleep_records(conn, nodes)
+        else:
+            matches = "IN (SELECT value FROM json_each(:ids))"
+            extra_sleep = conn.execute(
+                "SELECT COUNT(*) FROM mind_sleep_archive"
+                " WHERE original_id IN (SELECT value FROM json_each(:nodes))"
+                f" AND NOT (original_id {matches}"
+                f" OR EXISTS (SELECT 1 FROM json_each(source_ids_json) WHERE value {matches}))",
+                {"nodes": json.dumps(sorted(nodes)), "ids": json.dumps(list(ids))},
+            ).fetchone()[0]
+        if extra_sleep:
+            counts["mind_sleep_archive"] = counts.get("mind_sleep_archive", 0) + extra_sleep
     all_erased_nodes = frozenset().union(*affected_events.values(), *erased_nodes.values()) if (affected_events or erased_nodes) else frozenset()
     if all_erased_nodes and _table(conn, "mind_isolation_archive"):
         counts["mind_isolation_archive"] = counts.get("mind_isolation_archive", 0) + _erase_isolation_archive(
@@ -980,18 +996,30 @@ def _erase_person_impressions(conn, doomed, at, *, write=True):
     if not doomed or not _table(conn, "mind_person_impression_items"):
         return 0
     matched_keys = []
+    suggestions = []
     affected = set()
     for row in mentions(conn, "mind_person_impression_items", doomed, "rowid AS key,scope,person_id,data"):
         try:
             data = json.loads(row["data"]) if row["data"] else {}
         except ValueError:
             continue
-        if isinstance(data, dict) and cites(data, doomed):
+        if not isinstance(data, dict):
+            continue
+        suggestion = data.get("pending_suggestion")
+        if cites(data, doomed):
             matched_keys.append(row["key"])
-            affected.add((row["scope"], row["person_id"]))
-    if not matched_keys:
+        elif isinstance(suggestion, dict) and cites(suggestion, doomed):
+            del data["pending_suggestion"]
+            suggestions.append((dumps(data), row["key"]))
+        else:
+            continue
+        affected.add((row["scope"], row["person_id"]))
+    if not affected:
         return 0
     if write:
+        conn.executemany(
+            "UPDATE mind_person_impression_items SET revision=revision+1, data=? WHERE rowid=?", suggestions,
+        )
         for key in matched_keys:
             conn.execute("DELETE FROM mind_person_impression_items WHERE rowid=?", (key,))
         if _table(conn, "mind_person_impressions"):
@@ -1017,7 +1045,7 @@ def _erase_person_impressions(conn, doomed, at, *, write=True):
                         "INSERT INTO mind_person_impressions VALUES(?,?,?,?,?,?,?,?,?)",
                         (scope, person_id, 1, 1, None, None, 0.0, 0, dumps({"erased_dirty": True, "last_erased_at": at})),
                     )
-    return len(matched_keys)
+    return len(matched_keys) + len(suggestions)
 
 
 def _drop_cache(conn, table, ids, *, write=True):

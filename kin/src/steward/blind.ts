@@ -23,7 +23,7 @@ export class BlindRound {
     this.stop.abort(Error('blind-cancelled'))
     await this.exit
   }
-  run(orchestrator: Pick<Orchestrator, 'runPrivate'>, input: Omit<PrivateInput, 'specialistId'>, timeoutMs: number) {
+  run(orchestrator: Pick<Orchestrator, 'runPrivate'>, input: Omit<PrivateInput, 'specialistId'>, timeoutMs: number, sealed = false) {
     const { workId, generation, room } = this.b
     const { batchId } = this
     const assertValid = () => {
@@ -57,10 +57,10 @@ export class BlindRound {
     this.exit = exit
     return exit.then(seats => {
       assertValid()
-      const rows = seats.some(s => s.status === 'ok') ? this.outputs.stageBatch({ workId, generation, batchId, seats }) : []
-      if (rows.length) room.appendBatch(rows, assertValid)
+      const rows = this.outputs.stageBatch({ workId, generation, batchId, seats }, sealed)
+      const published = rows.length ? room.appendBatch(rows, assertValid, sealed) : []
       return { batchId, seats: seats.map(({ specialistId, seatIndex, runId, status, reason }) =>
-        ({ specialistId, seatIndex, status, reason, ...(status === 'ok' && { runId, summary: rows[seatIndex].message }) })) }
+        ({ specialistId, seatIndex, status, reason, ...(status === 'ok' && { runId, seatSeq: published[seatIndex].seq, summary: published[seatIndex].message }) })) }
     }).finally(() => { clearTimeout(timer); input.signal.removeEventListener('abort', cancel) })
   }
 }

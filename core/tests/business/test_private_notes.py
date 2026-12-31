@@ -113,16 +113,18 @@ def test_receipts_keep_partial_delivery_distinct_from_note_and_reply(tmp_path):
 def test_real_outputs_survive_restart(tmp_path):
     import os
     from pathlib import Path
-    fixtures=os.environ.get('KIN_TEST_NOTE_FIXTURES')
-    if not fixtures:pytest.skip('live model fixtures not supplied')
+    fixtures = Path(os.environ.get("KIN_TEST_NOTE_FIXTURES", Path(__file__).parent / "fixtures" / "private_notes"))
     mind,_=setup(tmp_path);notes=PrivateNotes(mind)
     for model in ['k3','deepseek-flash','gpt-6.1-sol']:
-        data=json.loads((Path(fixtures)/('note-'+model)/'answer.txt').read_text())
+        data=json.loads((fixtures/('note-'+model)/'answer.txt').read_text())
         notes.save({'id':model,'group_id':'g-'+model,'input_id':'input-1','text':data['private_note'],'reply_text':'\n'.join(data['bubbles']),'model':model})
+    mind.engine.db.close_pooled()
     restarted=PrivateNotes(Mind(Engine(mind.engine.db.root),mind.scope,clock=mind.clock))
     for model in ['k3','deepseek-flash','gpt-6.1-sol']:
-        original=json.loads((Path(fixtures)/('note-'+model)/'answer.txt').read_text())
-        assert restarted.read(identifier=model)['notes'][0]['text']==original['private_note']
+        original=json.loads((fixtures/('note-'+model)/'answer.txt').read_text())
+        note, = restarted.read(identifier=model)["notes"]
+        assert note["id"] == model and note["text"] == original["private_note"]
+        assert note["reply_text"] == "\n".join(original["bubbles"])[:2000]
 
 
 def test_appraisal_sees_only_private_role_material_and_erasure_roots(tmp_path):

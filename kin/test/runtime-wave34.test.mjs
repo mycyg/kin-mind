@@ -481,6 +481,7 @@ describe('Wave 4A: kin_remind tool & Calendar routines + in-place edit APIs', ()
           ...(p.title !== undefined ? { title: p.title } : {}),
           ...(p.prompt !== undefined ? { prompt: p.prompt } : {}),
           ...(p.active !== undefined ? { status: p.active ? 'active' : 'paused' } : {}),
+          ...(p.timing?.kind === 'at' ? { kind: 'at', scheduledAt: p.timing.at, time: undefined, timeZone: undefined, weekdays: undefined } : {}),
           ...(p.timing?.kind === 'daily' ? { kind: 'daily', time: p.timing.daily.time, weekdays: undefined } : {}),
           ...(p.timing?.kind === 'weekly' ? { kind: 'weekly', time: p.timing.weekly.time, weekdays: p.timing.weekly.weekdays } : {}),
         }
@@ -532,17 +533,18 @@ describe('Wave 4A: kin_remind tool & Calendar routines + in-place edit APIs', ()
     assert.match(addMsg, /提前 10 分钟/)
     const listMsg = await tools.get('kin_remind').execute({ action: 'list' }, {})
     assert.match(listMsg, /喝杯温水/)
-    const remId = kinCalendar.reminders()[0].id
+    const { id: remId, scheduleId: remScheduleId } = kinCalendar.reminders()[0]
+    assert.equal(schedules.get(remScheduleId).scheduledAt, new Date(Date.parse(futureIso) - 10 * 60_000).toISOString())
 
     // Parse routine rules cleanly (both human-friendly and iCalendar RRULE strings from Calendar.tsx).
-    assert.deepEqual(calendarMod.parseRoutineRule('daily 09:00'), { time: '09:00', rule: 'daily 09:00' })
-    assert.deepEqual(calendarMod.parseRoutineRule('weekly 1,3,5 21:30'), { time: '21:30', weekdays: [1, 3, 5], rule: 'weekly 1,3,5 21:30' })
-    assert.deepEqual(calendarMod.parseRoutineRule('每周一、三 08:15'), { time: '08:15', weekdays: [1, 3], rule: 'weekly 1,3 08:15' })
-    assert.deepEqual(calendarMod.parseRoutineRule('FREQ=DAILY;BYHOUR=9;BYMINUTE=0'), { time: '09:00', rule: 'daily 09:00' })
+    assert.deepEqual(calendarMod.parseRoutineRule('daily 09:00'), { time: '09:00', freq: 'DAILY', interval: 1, rule: 'daily 09:00' })
+    assert.deepEqual(calendarMod.parseRoutineRule('weekly 1,3,5 21:30'), { time: '21:30', freq: 'WEEKLY', interval: 1, weekdays: [1, 3, 5], rule: 'weekly 1,3,5 21:30' })
+    assert.deepEqual(calendarMod.parseRoutineRule('每周一、三 08:15'), { time: '08:15', freq: 'WEEKLY', interval: 1, weekdays: [1, 3], rule: 'weekly 1,3 08:15' })
+    assert.deepEqual(calendarMod.parseRoutineRule('FREQ=DAILY;BYHOUR=9;BYMINUTE=0'), { time: '09:00', freq: 'DAILY', interval: 1, rule: 'daily 09:00' })
     assert.deepEqual(calendarMod.parseRoutineRule('RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=9;BYMINUTE=30'), {
-      time: '09:30', weekdays: [1, 2, 3, 4, 5], rule: 'weekly 1,2,3,4,5 09:30',
+      time: '09:30', freq: 'WEEKLY', interval: 1, weekdays: [1, 2, 3, 4, 5], rule: 'weekly 1,2,3,4,5 09:30',
     })
-    assert.deepEqual(calendarMod.parseRoutineRule('FREQ=DAILY;BYHOUR=21'), { time: '21:00', rule: 'daily 21:00' })
+    assert.deepEqual(calendarMod.parseRoutineRule('FREQ=DAILY;BYHOUR=21'), { time: '21:00', freq: 'DAILY', interval: 1, rule: 'daily 21:00' })
     assert.throws(() => calendarMod.parseRoutineRule('FREQ=DAILY;BYHOUR=25;BYMINUTE=0'), (err) => err.status === 400)
 
     // HTTP POST routine create (using Calendar.tsx RRULE format) -> GET routines -> toggle -> update -> delete.
@@ -572,16 +574,22 @@ describe('Wave 4A: kin_remind tool & Calendar routines + in-place edit APIs', ()
     assert.equal(updated.routine.active, true)
 
     // In-place edit for daily, reminder, and mark!
-    const dailyAdded = await kinCalendar.addDaily({ day: '2026-12-20', text: '旧打算', by: 'owner' })
+    const day = toIso.slice(0, 10)
+    const dailyAdded = await kinCalendar.addDaily({ day, text: '旧打算', by: 'owner' })
     const editedDaily = await calPost({ kind: 'edit', entryKind: 'daily', id: dailyAdded.id, title: '新打算', at: '14:30', remindBeforeMinutes: 15 })
     assert.equal(editedDaily.daily.text, '新打算')
     assert.equal(editedDaily.daily.time, '14:30')
     assert.equal(editedDaily.daily.remindBeforeMinutes, 15)
+    const dailyTask = schedules.get(editedDaily.daily.scheduleId)
+    assert.equal(dailyTask.kind, 'at')
+    assert.equal(dailyTask.scheduledAt, new Date(`${day}T14:15:00`).toISOString())
 
     const editedRem = await calPost({ kind: 'edit', entryKind: 'reminder', id: remId, title: '记得喝温水', remindBeforeMinutes: 5 })
     assert.equal(editedRem.reminder.id, remId, 'in-place reminder edit must keep original reminder id')
     assert.equal(editedRem.reminder.text, '记得喝温水')
     assert.equal(editedRem.reminder.remindBeforeMinutes, 5)
+    assert.equal(editedRem.reminder.scheduleId, remScheduleId)
+    assert.equal(schedules.get(remScheduleId).scheduledAt, new Date(Date.parse(futureIso) - 5 * 60_000).toISOString())
 
     const markAdded = kinCalendar.mark({ from: '2026-12-22', to: '2026-12-23', text: '旧日程', by: 'owner' })
     const editedMark = await calPost({ kind: 'edit', entryKind: 'mark', id: markAdded.id, title: '改后日程', date: '2026-12-24', to: '2026-12-25' })
@@ -592,6 +600,7 @@ describe('Wave 4A: kin_remind tool & Calendar routines + in-place edit APIs', ()
     const deletedRoutine = await calPost({ kind: 'routine', action: 'delete', id: createdRoutine.routine.id })
     assert.equal(deletedRoutine.removed, true)
     assert.equal(await tools.get('kin_remind').execute({ action: 'remove', id: remId }, {}), '取消了。')
+    assert.equal(schedules.has(remScheduleId), false)
   })
 })
 
@@ -669,8 +678,10 @@ if (args.includes('worker')) {
           : { isError: false, content: [{ type: 'text', text: 'ok' }] }
       } else if (name === 'delete_memory') {
         result = { isError: false, content: [{ type: 'text', text: JSON.stringify({ id: req.args?.arguments?.object_id, status: 'deleted', source_ids: ['src_deleted_9'] }) }] }
-      } else {
+      } else if (name === 'set_memory_quiet' || name === 'mark_memorable') {
         result = { isError: false, content: [{ type: 'text', text: JSON.stringify({ ok: true }) }] }
+      } else {
+        throw new Error('Unexpected chat-tool: ' + name)
       }
     } else if (req.action === 'ingest') {
       result = { source_id: 'src_owner_act' }
@@ -694,7 +705,7 @@ if (args.includes('worker')) {
         if (typeof dispose === 'function') cleanups.push(dispose)
         return () => {}
       },
-      inject: () => () => {},
+      inject: () => ({ dispose() {} }),
       on: () => () => {},
       provide: (k, v) => services.set(k, v),
       get: (k) => services.get(k),
@@ -771,8 +782,13 @@ if (args.includes('worker')) {
       assert.deepEqual(topics.json.topics, [{ id: 'fam_1', title: '咖啡与书', count: 2, kind: 'family' }])
 
       // Memory actions: missing target on quiet fails with 400 and does NOT ingest; valid quiet, memorable, and delete succeed; delete marks model.erased!
+      const readActions = () => readFileSync(actionsLog, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+      const start = readActions().length
       const quietMiss = await dispatch('/api/kin/memories/action', 'POST', { action: 'quiet', id: 'mem_missing' })
       assert.equal(quietMiss.status, 400)
+      const missed = readActions().slice(start)
+      assert.deepEqual(missed.map(({ action, args }) => [action, args.name, args.arguments?.record_id]),
+        [['chat-tool', 'read_memory', 'mem_missing']])
       const quietOk = await dispatch('/api/kin/memories/action', 'POST', { action: 'quiet', id: 'mem_10' })
       assert.equal(quietOk.status, 200)
       assert.equal(quietOk.json.quiet, true)
@@ -783,6 +799,17 @@ if (args.includes('worker')) {
       assert.equal(delOk.json.deleted, true)
       assert.ok(adapter.erased.has('mem_9'), 'deleting a memory must immediately mark it erased in host model')
       assert.ok(adapter.erased.has('src_deleted_9'), 'returned source_ids must also be marked erased')
+      const actions = readActions().slice(start + missed.length)
+      const tools = actions.filter(req => req.action === 'chat-tool').map(req => req.args)
+      assert.deepEqual(tools.map(tool => tool.name), ['read_memory', 'set_memory_quiet', 'mark_memorable', 'delete_memory'])
+      assert.equal(tools[0].arguments.record_id, 'mem_10')
+      assert.equal(actions.filter(req => req.action === 'ingest').length, 1)
+      const quiet = tools[1].arguments.request
+      assert.equal(quiet.item_id, 'mem_10')
+      assert.equal(quiet.quiet, true)
+      assert.deepEqual(quiet.evidence_ids, ['src_owner_act'])
+      assert.deepEqual(tools[2].arguments.evidence_ids, ['mem_10'])
+      assert.equal(tools[3].arguments.object_id, 'mem_9')
 
       // Explore controls: defaults frequency to 'normal', updates via owner-habit fallback, rejects invalid input with 400.
       const exp1 = await dispatch('/api/kin/explore')
@@ -797,7 +824,11 @@ if (args.includes('worker')) {
       assert.deepEqual(expUpdated.json.controls.directions, ['天文', '摄影'])
       assert.equal(expUpdated.json.controls.minIntervalMinutes, 60)
     } finally {
-      for (const dispose of cleanups) { try { dispose() } catch {} }
+      const errors = []
+      for (const dispose of cleanups) {
+        try { await dispose() } catch (error) { errors.push(error) }
+      }
+      if (errors.length) throw new AggregateError(errors, 'Host teardown failed')
     }
   })
 
@@ -966,8 +997,9 @@ describe('Deferred replies and managed media after a deletion', () => {
     host.save('replies.json', [held('a'), held('b')])
     const call = host.mind.call
     host.mind.call = async (action, args) => {
+      const result = call(action, args)
       if (action === 'read') { reading.resolve(); await proceed.promise }
-      return call(action, args)
+      return result
     }
     talkMod.talk(host)
     const talk = services.get('kinTalk')
@@ -978,6 +1010,7 @@ describe('Deferred replies and managed media after a deletion', () => {
     assert.equal(calls.length, 0)
     ready.resolve()
     await reading.promise
+    assert.deepEqual(calls.map(c => c.action), ['read'])
     await host.forgot(['mem_a'])
     talk.hold(held('a'))
     assert.deepEqual(talk.held(), [held('b')])
@@ -1025,23 +1058,51 @@ describe('Deferred replies and managed media after a deletion', () => {
   it('revokes while resolving the agent or flushing, and retains handed across settlement retries', async () => {
     for (const phase of ['resolve', 'flush', 'retry']) {
       const { host, services, agent, ticks, messages, calls } = fixture()
-      host.save('replies.json', [held('a')])
+      const reply = held('a')
+      const forwarded = []
+      if (phase === 'flush') {
+        reply.reason = host.sensitiveRefs.put(reply.reason, ['src_a'], 'test')
+        assert.equal(host.sensitiveRefs.get(reply.reason).text, 'same reason')
+        host.ctx.llm = {
+          resolveModelInfo: async () => ({}),
+          async *stream(req) {
+            forwarded.push(req.messages[0])
+            yield { type: 'text-delta', index: 0, text: 'ok' }
+            yield { type: 'finish', reason: { kind: 'stop' } }
+          },
+        }
+        host.model = new modelsMod.KinModel(host.ctx, () => [{ provider: 'test', model: 'test' }], host.sensitiveRefs)
+      }
+      host.save('replies.json', [reply])
       services.get('sessionController').resolveAgent = async () => {
         if (phase === 'resolve') await host.forgot(['input-a'])
         return { agent }
       }
       let flushed = false
       services.get('sessions').flush = async () => {
-        if (phase === 'flush') await host.forgot(['src_a'])
+        if (phase === 'flush') {
+          const request = { provider: 'kin', model: 'chat', messages }
+          await Array.fromAsync(host.model.stream(request))
+          await host.forgot(['src_a'])
+          await Array.fromAsync(host.model.stream(request))
+        }
         if (phase === 'retry' && !flushed) { flushed = true; throw new Error('retry') }
       }
       talkMod.talk(host)
-      await ticks.get('replies')()
+      const first = await ticks.get('replies')()
+      if (phase === 'flush') assert.notEqual(first?.state, 'failed', first?.reason)
       if (phase === 'retry') assert.equal(host.load('replies.json')[0].handed, true)
       await ticks.get('replies')()
       assert.equal(messages.length, phase === 'resolve' ? 0 : 1)
       assert.equal(calls.filter(x => x.action === 'chat-tool').length, phase === 'retry' ? 1 : 0)
-      if (phase === 'flush') assert.equal(host.sensitiveRefs.get(messages[0].content[0].text), null)
+      if (phase === 'flush') {
+        assert.deepEqual(messages[0].source.rests, ['src_a', 'input-a', 'mem_a'])
+        assert.equal(host.sensitiveRefs.get(reply.reason), null)
+        assert.equal(forwarded.length, 2)
+        assert.match(forwarded[0].content[0].text, /same input.*same reason/)
+        assert.match(forwarded[1].content[0].text, /已经撤下/)
+        assert.doesNotMatch(JSON.stringify(forwarded[1]), /same input|same reason|@kin-ref:/)
+      }
     }
   })
 
@@ -1159,7 +1220,9 @@ describe('Deferred replies and managed media after a deletion', () => {
     await f.host.forgot(['src_' + ordinary.id, live.observation])
     await f.reconnect()
     assert.deepEqual(f.sent, [])
-    assert.ok(Object.values(queued()).every(d => d.erased && d.state === 'cancelled'))
+    const cancelled = queued()
+    assert.deepEqual(new Set(Object.keys(cancelled)), new Set([ordinary.id, live.id]))
+    assert.ok(Object.values(cancelled).every(d => d.erased && d.state === 'cancelled'))
   })
 
   it('recovers legacy queued replies past the forwarding cursor before a reconnect and checks each send', async () => {
@@ -1266,8 +1329,10 @@ describe('Deferred replies and managed media after a deletion', () => {
     host.save('delivery-media.json', [{ id, file, part: 0, fileId: 'clip', sessionId: session.id,
       sourceIds: [], messageId: message.id, seq: String(seq) }])
     host.model = new modelsMod.KinModel(host.ctx, () => [], host.sensitiveRefs)
-    host.mind.call = async (_, args) => ({ deleted: [],
-      assistant_source_ids: args.assistant_output_ids?.includes(id) ? { [id]: 'src_legacy' } : {} })
+    host.mind.call = async (action, args) => {
+      assert.equal(action, 'deleted-sources')
+      return { deleted: [], assistant_source_ids: args.assistant_output_ids?.includes(id) ? { [id]: 'src_legacy' } : {} }
+    }
     const index = indexMod.sourceIndex(host, () => ({ sources: [], inputs: [] }))
     Object.assign(host, { forgot: index.forgot, onForgot: index.onForgot })
     Object.assign(services.get('kin'), index, { verifySources: index.verify })

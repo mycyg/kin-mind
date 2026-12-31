@@ -179,9 +179,9 @@ def test_document_versions_and_locators(engine):
     while worker.run_once():
         pass
     rows = engine.list_records(Scope())["items"]
-    assert all(
-        r["status"] == "superseded" for r in rows if old["id"] in r["source_ids"]
-    )
+    old_rows = [r for r in rows if old["id"] in r["source_ids"]]
+    assert len(old_rows) == 3
+    assert all(r["status"] == "superseded" for r in old_rows)
     new_rows = [r for r in rows if new["id"] in r["source_ids"]]
     assert len(new_rows) == 3
     assert any(r["locator"].get("char_start") == 16 for r in new_rows)

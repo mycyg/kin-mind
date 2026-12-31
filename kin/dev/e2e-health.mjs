@@ -5,7 +5,7 @@
 // Usage: node dev/e2e-health.mjs        (run `npm run build` first; about a minute)
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { bootDsh, kinDir, PACE, repo, signIn, stopDsh } from './env.mjs'
+import { finishChecks, bootDsh, kinDir, PACE, repo, signIn, stopDsh } from './env.mjs'
 
 const out = join(repo, '.dev', 'e2e-health', 'probe.json')
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -65,4 +65,5 @@ try {
 
 for (const [name, ok] of Object.entries(checks)) console.log(`${ok ? '✓' : '✗'} ${name}`)
 console.log(`\nproblems found: ${seen.broken.problems.map((p) => `${p.level} ${p.title}`).join(' · ')}`)
+await finishChecks(import.meta.filename, checks)
 process.exit(Object.values(checks).every(Boolean) ? 0 : 1)

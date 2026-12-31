@@ -237,8 +237,21 @@ export function filterSystemPromptSections(assembly: PromptPresentation, allowed
 }
 
 type Release = () => void
-type Waiter = { roots: string[]; signal?: AbortSignal; start: () => void; cancel: (reason: unknown) => void }
+type Waiter = {
+  waiting?: () => void; roots: string[]; signal?: AbortSignal; start: () => void; cancel: (reason: unknown) => void }
+export function scratchSlot(base: ExecutionBoundary, seat: string): ExecutionBoundary {
+  if (!/^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$/.test(seat)) throw Error('invalid-seat')
+  const slot = join(canonicalPath(base.workspaceRoot), 'slots', seat)
+  if (guardedPath(base, slot, true) !== slot) throw Error('invalid-slot')
+  mkdirSync(slot, { recursive: true, mode: 0o700 })
+  if (realpathSync(slot) !== slot) throw Error('invalid-slot')
+  return { ...base, workspaceRoot: slot, lockRoot: slot, writableRoots: [slot],
+    readableRoots: [slot, ...base.inputsDir ? [base.inputsDir] : []],
+    exemptDirs: [...base.exemptDirs ?? [], slot] }
+}
+
 export interface LockOptions {
+  onWorkspaceWait?: () => void
   runId?: string
   onLockControl?: (control: LockControl) => void
   onParkedBlocked?: (owner: string, runId?: string) => void
@@ -264,7 +277,8 @@ export class WorkspaceCoordinator {
         signal?.removeEventListener('abort', abort)
         return this.queue.delete(entry)
       }
-      const entry: Waiter = { roots, signal,
+      const entry: Waiter = {
+        waiting: options.onWorkspaceWait, roots, signal,
         cancel: error => { if (remove()) reject(error) },
         start: () => {
           if (!remove()) return
@@ -311,6 +325,7 @@ export class WorkspaceCoordinator {
         continue
       }
       if (!busy.some(overlaps)) item.start()
+      else item.waiting?.()
       busy.push(...item.roots)
     }
   }

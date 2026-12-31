@@ -45,7 +45,9 @@ try {
   releaseSecond()
   await second
   assert.equal(conversations.pending, false)
-  await conversations.queue('owner-chat', async () => { throw new Error('refused') })
+  let ran = 0
+  await conversations.queue('owner-chat', async () => { ran++; throw new Error('refused') })
+  assert.equal(ran, 1)
   assert.equal(conversations.pending, false)
 
   host.ms = () => 0

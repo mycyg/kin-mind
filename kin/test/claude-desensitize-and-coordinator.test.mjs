@@ -12,6 +12,7 @@
 import { describe, it, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
+import { crc32, deflateSync, inflateSync } from 'node:zlib'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -421,16 +422,12 @@ describe('2. Deterministic CN identity scanner (scanClaudeCnIdentityLeaks)', () 
 })
 
 describe('3. Always-on DeepSeek-Flash reviewer & strict non-Claude bypass', () => {
-  it('resolveDesensitizeRoute prioritizes deepseek-flash from specialists/catalog/routes, prefers max effort with fallback, falls back to kin/task, respects explicit override', () => {
-    // 1. Explicit override (defaults to max effort when catalog is unknown)
-    assert.deepEqual(
-      neutralMod.resolveDesensitizeRoute({}, { claudeDesensitizeModel: 'custom-prov/fast-lite' }),
-      { provider: 'custom-prov', model: 'fast-lite', effort: 'max' },
-    )
-    assert.deepEqual(
-      neutralMod.resolveDesensitizeRoute({}, { claudeDesensitizeModel: 'kin/task' }),
-      { provider: 'kin', model: 'task', viaKinModel: true },
-    )
+  it('resolveDesensitizeRoute uses only trusted Flash routes and rejects untrusted overrides', () => {
+    for (const claudeDesensitizeModel of ['custom-prov/fast-lite', 'kin/task']) {
+      assert.throws(() => neutralMod.resolveDesensitizeRoute({}, { claudeDesensitizeModel }), /deepseek-flash-unavailable/)
+    }
+    assert.deepEqual(neutralMod.resolveDesensitizeRoute({}, { claudeDesensitizeModel: 'deepseek/deepseek-flash' }),
+      { provider: 'deepseek', model: 'deepseek-flash', effort: 'max' })
 
     // 2. Specialist seat with deepseek-flash declaring max effort selects max
     assert.deepEqual(
@@ -480,11 +477,9 @@ describe('3. Always-on DeepSeek-Flash reviewer & strict non-Claude bypass', () =
       { provider: 'deepseek-official', model: 'deepseek-flash', effort: 'max' },
     )
 
-    // 5. Fallback to kin/task when no deepseek route exists
-    assert.deepEqual(
-      neutralMod.resolveDesensitizeRoute({ model: { routes: () => [{ provider: 'openai', model: 'gpt-5' }] } }, { specialists: [] }),
-      { provider: 'kin', model: 'task', viaKinModel: true },
-    )
+    assert.throws(() => neutralMod.resolveDesensitizeRoute(
+      { model: { routes: () => [{ provider: 'openai', model: 'gpt-5' }] } }, { specialists: [] }),
+    /deepseek-flash-unavailable/)
   })
 
   it('createClaudePayloadReviewer reviews every kind, caches by content hash, rewrites naturally, and fails closed on residual leaks', async () => {
@@ -796,11 +791,8 @@ describe('4. M1–M3 structural isolation, staging, quota proxy guard, and owner
       assert.ok(denyIdx > allowClaudeIdx, `Seatbelt must deny ${sub} after allowing ~/.claude`)
     }
 
-    const withResume = await backendsMod.confine(fakeSandbox, ['/bin/echo', '--resume', 'sess-1'], boundary, false, undefined, undefined, 'claude-cli')
-    const profileResume = withResume[2]
-    assert.ok(profileResume.includes(JSON.stringify(join(claudeDir, 'history.jsonl'))))
-    assert.equal(profileResume.includes(`(deny file-read* (subpath ${JSON.stringify(join(claudeDir, 'projects'))}))`), false,
-      'Seatbelt allows ~/.claude/projects when --resume is active')
+    await assert.rejects(backendsMod.confine(fakeSandbox, ['/bin/echo', '--resume', randomUUID()],
+      boundary, false, undefined, undefined, 'claude-cli'), /claude-session-unavailable/)
   })
 
   it('mcp-server neutral=true rejects /ask with wechat (403) and orchestrator onReadOutput isolates claude-cli from non-Claude runIds', async t => {
@@ -961,7 +953,7 @@ describe('4. M1–M3 structural isolation, staging, quota proxy guard, and owner
     assert.equal(existsSync(claudeDir), false)
   })
 
-  it('quota.ts probeClaudeOAuthUsage returns undefined without issuing unproxied fetch when proxy env is set', async t => {
+  it('quota refresh stays passive with or without a proxy', async t => {
     const originalFetch = globalThis.fetch
     let fetchCalls = 0
     globalThis.fetch = async () => {
@@ -970,14 +962,13 @@ describe('4. M1–M3 structural isolation, staging, quota proxy guard, and owner
     }
     t.after(() => { globalThis.fetch = originalFetch })
 
-    const ac = new AbortController()
-    for (const env of [
-      { HTTPS_PROXY: 'http://127.0.0.1:7890' },
-      { http_proxy: 'http://127.0.0.1:7890' },
-      { ALL_PROXY: 'socks5://127.0.0.1:7891' },
-    ]) {
-      const res = await quotaMod.probeClaudeOAuthUsage(ac.signal, env)
-      assert.equal(res, undefined)
+    assert.equal(quotaMod.probeClaudeOAuthUsage, undefined)
+    const tracker = quotaMod.createQuotaTracker()
+    const oldProxy = process.env.HTTPS_PROXY
+    t.after(() => { if (oldProxy === undefined) delete process.env.HTTPS_PROXY; else process.env.HTTPS_PROXY = oldProxy })
+    for (const proxy of ['', 'http://127.0.0.1:7890', 'socks5://127.0.0.1:7891']) {
+      process.env.HTTPS_PROXY = proxy
+      assert.equal(await tracker.refresh([{ backend: 'claude-cli', enabled: true, id: 'opus', model: 'opus' }], { force: true }), false)
     }
     assert.equal(fetchCalls, 0)
   })
@@ -1413,7 +1404,7 @@ describe('5. Semantic alias ledger, DS restore, shadow workspace, pre-send gate 
   it('DS semantic restore handles Chinese + driftWarnings, full-English match-original, keep-english (explicit English & code), hides reversible=false, and falls back with warning when live routes fail', async () => {
     const restorePayloads = []
     let primaryRestoreFail = false
-    let fallbackRestoreFail = false
+    let fallbackCalls = 0
     const host = {
       ctx: {
         llm: {
@@ -1464,7 +1455,7 @@ describe('5. Semantic alias ledger, DS restore, shadow workspace, pre-send gate 
       model: {
         routes: () => [{ provider: 'local', model: 'fallback' }],
         async *stream() {
-          if (fallbackRestoreFail) throw new Error('fallback-restore-down')
+          fallbackCalls++
           yield* llmChunks(JSON.stringify({
             restored: '回退模型还原：昆药集团在人民网首发。',
             applied: [{ original: '昆药集团', alias: 'Stryker' }],
@@ -1525,17 +1516,16 @@ describe('5. Semantic alias ledger, DS restore, shadow workspace, pre-send gate 
     assert.equal(restorePayloads.at(-1).outputLanguagePolicy, 'keep-english')
     assert.match(rEn.text, /Kunming Pharmaceutical Group/)
 
-    // 4. Primary restore fails -> falls back to kin/task
+    // 4. Primary restore fails -> keep mappings local
     primaryRestoreFail = true
     const rFallbackModel = await reviewer.restore({
       scopeId: 'sc-zh',
       text: 'Stryker on Reuters',
     })
-    assert.equal(rFallbackModel.restorer, 'fallback-model')
-    assert.match(rFallbackModel.text, /回退模型还原：昆药集团/)
+    assert.equal(rFallbackModel.restorer, 'deterministic-fallback')
+    assert.equal(rFallbackModel.text, '昆药集团 on 人民网')
+    assert.equal(fallbackCalls, 0)
 
-    // 5. Both primary & fallback restore fail -> deterministic fallbackRestoreClaudeAliases + warning
-    fallbackRestoreFail = true
     const rDet = await reviewer.restore({
       scopeId: 'sc-zh',
       text: 'Stryker launched on Reuters.',
@@ -1551,7 +1541,7 @@ describe('5. Semantic alias ledger, DS restore, shadow workspace, pre-send gate 
     const reviewCalls = []
     const restoreCalls = []
     const claudeCalls = []
-    let turn = 0
+    const shadows = []
     let readOwnOutputRes
     let stepProgressSeen
     let askWaitSeen
@@ -1572,19 +1562,17 @@ describe('5. Semantic alias ledger, DS restore, shadow workspace, pre-send gate 
         if (req.ephemeral && !req.write && req.prompt.includes('Independent read-only review')) {
           return ok('Stryker opinion on Reuters channel looks strong.')
         }
-        turn++
-        // Verify Claude runs inside isolated shadow workspace & real workspace is in blockedDirs!
-        assert.notEqual(req.boundary.workspaceRoot, f.ws, 'Claude must NEVER run in real workspaceRoot')
-        assert.ok(req.boundary.blockedDirs?.includes(f.ws), 'real workspaceRoot must be in blockedDirs')
-        assert.equal(existsSync(join(req.boundary.workspaceRoot, '昆药产品介绍.md')), false, 'raw CN filename must be aliased')
-        assert.equal(existsSync(join(req.boundary.workspaceRoot, 'doc-1.md')), true, 'aliased shadow file must exist')
-        const shadowDoc = readFileSync(join(req.boundary.workspaceRoot, 'doc-1.md'), 'utf8')
-        assert.doesNotMatch(shadowDoc, /昆药|人民网/)
-        assert.match(shadowDoc, /Stryker/)
-        const shadowCode = readFileSync(join(req.boundary.workspaceRoot, 'app.ts'), 'utf8')
-        assert.doesNotMatch(shadowCode, /昆药|人民网/)
-        assert.match(shadowCode, /Stryker/)
-        assert.equal(existsSync(join(req.boundary.workspaceRoot, 'photo.png')), false, 'binary files must be skipped from shadow workspace')
+        // Capture the files before the orchestrator disposes the shadow, even on abort.
+        const { workspaceRoot, blockedDirs } = req.boundary
+        const doc = join(workspaceRoot, 'doc-1.md')
+        const turn = shadows.push({
+          workspaceRoot,
+          blockedDirs: [...(blockedDirs ?? [])],
+          rawDoc: existsSync(join(workspaceRoot, '昆药产品介绍.md')),
+          shadowDoc: existsSync(doc) ? readFileSync(doc, 'utf8') : undefined,
+          shadowCode: readFileSync(join(workspaceRoot, 'app.ts'), 'utf8'),
+          photo: existsSync(join(workspaceRoot, 'photo.png')),
+        })
 
         if (turn === 1) {
           assert.match(req.prompt, /Match the language of the task prompt/)
@@ -1631,6 +1619,10 @@ describe('5. Semantic alias ledger, DS restore, shadow workspace, pre-send gate 
           }
           put(join(req.boundary.workspaceRoot, 'plan.md'), '# Stryker Plan v2\nUpdated Reuters schedule.\n')
           return ok('Stryker v2 completed.')
+        }
+        if (turn === 4) {
+          put(join(workspaceRoot, 'plan.md'), 'Stryker Medicare Part B')
+          return ok('Updated plan.')
         }
         // Turn 3: simulate mid-run failure after corrupting shadow plan.md -> real workspace MUST stay untouched!
         put(join(req.boundary.workspaceRoot, 'plan.md'), '# CORRUPTED Stryker ALIAS\n')
@@ -1753,7 +1745,7 @@ describe('5. Semantic alias ledger, DS restore, shadow workspace, pre-send gate 
       prompt: '根据 Q4 预算更新 plan.md',
       claudePreviewId: pre2.previewId,
     }).run())
-    assert.equal(parked2.kind, 'parked', 'Claude ask_kin should park the run for Kin')
+    assert.equal(parked2.kind, 'parked', `Claude ask_kin should park the run for Kin: ${JSON.stringify(parked2)}`)
     askWaitSeen = parked2.waits[0]
     assert.match(askWaitSeen.questions[0], /昆药集团/, 'onAsk must restore aliases before surfacing to Kin')
     const res2 = JSON.parse(await call('work_call_specialist', {
@@ -1776,8 +1768,25 @@ describe('5. Semantic alias ledger, DS restore, shadow workspace, pre-send gate 
       write: true,
       prompt: '再次修改 plan.md',
     })
+    assert.equal(shadows.length, 3)
+    for (const shadow of shadows) {
+      assert.notEqual(shadow.workspaceRoot, f.ws, 'Claude must NEVER run in real workspaceRoot')
+      assert.ok(shadow.blockedDirs.includes(f.ws), 'real workspaceRoot must be in blockedDirs')
+      assert.equal(shadow.rawDoc, false, 'raw CN filename must be aliased')
+      assert.notEqual(shadow.shadowDoc, undefined, 'aliased shadow file must exist')
+      assert.doesNotMatch(shadow.shadowDoc, /昆药|人民网/)
+      assert.match(shadow.shadowDoc, /Stryker/)
+      assert.doesNotMatch(shadow.shadowCode, /昆药|人民网/)
+      assert.match(shadow.shadowCode, /Stryker/)
+      assert.equal(shadow.photo, false, 'binary files must be skipped from shadow workspace')
+    }
+    assert.equal(res3.stderr, 'simulated-abort')
     assert.equal(res3.health, 'failed')
     assert.equal(readFileSync(join(f.ws, 'plan.md'), 'utf8'), diskPlan2, 'failed Claude run must never corrupt real workspace')
+    const unsafe = await f.api.runSpecialistTool(b, { specialistId: 'opus', write: true, prompt: 'Update plan.md' })
+    assert.equal(unsafe.health, 'failed')
+    assert.match(unsafe.driftWarnings.join(' '), /Medicare Part B/)
+    assert.equal(readFileSync(join(f.ws, 'plan.md'), 'utf8'), diskPlan2)
 
     // Audit & polish route through claudeReviewer.review with aliased shadow candidate paths
     const beforeGateReviews = reviewCalls.length
@@ -1814,6 +1823,43 @@ describe('5. Semantic alias ledger, DS restore, shadow workspace, pre-send gate 
     put(join(orphanWs, 'main', 'a.txt'), 'temp')
     await f.api.forgot(['src-1'])
     assert.equal(existsSync(orphanWs), false, 'forgot must remove orphan claude-workspace dirs')
+  })
+
+  it('restores large text locally, preserves existing binary and checks real bytes before deletion', async t => {
+    const mapping = { original: 'Example Entity', alias: 'Neutral Sample', category: 'custom-term', reversible: true }
+    const f = makeOrchFixture(t, {
+      reviewClaudePayload: async ({ text }) => ({
+        allowed: true, reviewer: 'custom-hook', categories: [], text: text.replaceAll(mapping.original, mapping.alias),
+        modified: text.includes(mapping.original), replacements: text.includes(mapping.original) ? [mapping] : [],
+      }),
+      restoreClaudePayload: async ({ text }) => {
+        assert.ok(text.length < 512 * 1024)
+        return { text, modified: false, applied: [], driftWarnings: [], restorer: 'custom-hook' }
+      },
+      synthetic: async ({ boundary: { workspaceRoot } }) => {
+        put(join(workspaceRoot, 'long.md'), '\uFEFFNeutral Sample\r\n' + 'x'.repeat(524288) + ' Neutral Sample')
+        put(join(workspaceRoot, 'data'), 'Neutral Sample')
+        put(join(workspaceRoot, 'asset.bin'), Buffer.from([0, 2]))
+        for (const name of ['edited.md', 'removed.md']) rmSync(join(workspaceRoot, name))
+        put(join(f.ws, 'edited.md'), 'local edit')
+        return ok()
+      },
+    })
+    for (const name of ['edited.md', 'removed.md']) put(join(f.ws, name), mapping.original)
+    put(join(f.ws, 'asset.bin'), Buffer.from([0, 1]))
+    put(join(f.ws, 'data'), Buffer.from([0xff, 0xfe, 2]))
+    const call = makeMasterToolCaller(t, f, f.binding())
+    const args = { specialistId: 'opus', write: true, prompt: 'Update Example Entity' }
+    const preview = JSON.parse(await call('work_call_specialist', args).run())
+    assert.ok(preview.previewId, JSON.stringify(preview))
+    const result = JSON.parse(await call('work_call_specialist', { ...args, claudePreviewId: preview.previewId }).run())
+    assert.equal(result.health, 'completed', JSON.stringify(result))
+    assert.equal(readFileSync(join(f.ws, 'long.md'), 'utf8'), '\uFEFFExample Entity\r\n' + 'x'.repeat(524288) + ' Example Entity')
+    assert.deepEqual(readFileSync(join(f.ws, 'data')), Buffer.from([0xff, 0xfe, 2]))
+    assert.deepEqual(readFileSync(join(f.ws, 'asset.bin')), Buffer.from([0, 1]))
+    assert.equal(readFileSync(join(f.ws, 'edited.md'), 'utf8'), 'local edit')
+    assert.equal(existsSync(join(f.ws, 'removed.md')), false)
+    for (const name of ['asset.bin', 'edited.md']) assert.ok(result.driftWarnings.some(w => w.includes(name)))
   })
 
   it('pre-send review gate handles rejection -> Codex edit -> stale claudePreviewId rejection, and specialist fallback from failed Claude to Codex receives raw prompt & real workspace', async t => {
@@ -1949,11 +1995,21 @@ describe('5. Semantic alias ledger, DS restore, shadow workspace, pre-send gate 
     pdfBody += `trailer\n<< /Size ${pdfObjects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefPos}\n%%EOF\n`
     const pdfBytes = Buffer.from(pdfBody, 'utf8')
 
-    // Valid 1x1 PNG (> 32 bytes, real PNG signature + IHDR + IDAT + IEND)
-    const pngBytes = Buffer.from(
-      '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c6360f8cf000002010100c9fe92ef0000000049454e44ae426082',
-      'hex',
-    )
+    // One unfiltered, opaque green RGBA pixel.
+    const chunk = (type, data) => {
+      const bytes = Buffer.alloc(12 + data.length)
+      bytes.writeUInt32BE(data.length, 0)
+      bytes.write(type, 4, 'ascii')
+      data.copy(bytes, 8)
+      bytes.writeUInt32BE(crc32(bytes.subarray(4, -4)), bytes.length - 4)
+      return bytes
+    }
+    const pngBytes = Buffer.concat([
+      Buffer.from('89504e470d0a1a0a', 'hex'),
+      chunk('IHDR', Buffer.from('00000001000000010806000000', 'hex')),
+      chunk('IDAT', deflateSync(Buffer.from([0, 0, 255, 0, 255]))),
+      chunk('IEND', Buffer.alloc(0)),
+    ])
     assert.ok(pngBytes.length >= 32)
 
     const f = makeOrchFixture(t, {
@@ -1991,8 +2047,6 @@ describe('5. Semantic alias ledger, DS restore, shadow workspace, pre-send gate 
         summarizeCalls.push(req)
         assert.ok(req.taskContext && req.taskContext.includes('整理骨科推广计划'), 'summarizeDocument must receive taskContext')
         if (req.docType === 'image') {
-          assert.equal(req.image?.mediaType, 'image/png')
-          assert.ok(req.image?.base64.length > 20)
           return {
             allowed: true,
             text: 'Visual briefing: orthopedic campaign poster for Stryker on Reuters channel.',
@@ -2048,6 +2102,27 @@ describe('5. Semantic alias ledger, DS restore, shadow workspace, pre-send gate 
       prompt: '基于工作区材料整理骨科推广计划并写到 plan.md（昆药集团）',
     }).run())
     assert.equal(pre.kind, 'claude_pre_send_review')
+    const images = summarizeCalls.filter(req => req.docType === 'image')
+    assert.equal(images.length, 1)
+    const { image } = images[0]
+    assert.equal(image.mediaType, 'image/png')
+    assert.ok(image.base64.length > 20)
+    const bytes = Buffer.from(image.base64, 'base64')
+    assert.deepEqual(bytes, pngBytes)
+    assert.deepEqual(bytes.subarray(0, 8), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
+    let offset = 8
+    for (const type of ['IHDR', 'IDAT', 'IEND']) {
+      const length = bytes.readUInt32BE(offset)
+      const end = offset + 8 + length
+      assert.equal(bytes.toString('ascii', offset + 4, offset + 8), type)
+      assert.equal(bytes.readUInt32BE(end), crc32(bytes.subarray(offset + 4, end)), type + ' CRC')
+      const data = bytes.subarray(offset + 8, end)
+      if (type === 'IHDR') assert.deepEqual([...data], [0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0])
+      if (type === 'IDAT') assert.deepEqual([...inflateSync(data)], [0, 0, 255, 0, 255])
+      if (type === 'IEND') assert.equal(length, 0)
+      offset = end + 4
+    }
+    assert.equal(offset, bytes.length)
     assert.equal(pre.binaryDocDescriptions.length, 4)
     assert.deepEqual(
       pre.binaryDocDescriptions.map(d => d.docType).sort(),
@@ -2140,7 +2215,7 @@ describe('5. Semantic alias ledger, DS restore, shadow workspace, pre-send gate 
     assert.equal(paraphraseCalls.length, 1)
   })
 
-  it('claudeCnDesensitize=false bypasses shadow workspace, claude-inputs, pre-send gate & DS calls, updates master prompt, and round-trips via Settings UI & /api/kin/orchestrator/config', async t => {
+  it('claudeCnDesensitize=false blocks direct Claude dispatch and opinion calls, updates master prompt, and round-trips via Settings UI & /api/kin/orchestrator/config', async t => {
     const workId = 'work-toggle-off'
     let reviewCount = 0
     let summarizeCount = 0
@@ -2178,7 +2253,7 @@ describe('5. Semantic alias ledger, DS restore, shadow workspace, pre-send gate 
     const call = makeMasterToolCaller(t, f, b)
     await call('work_stage_note', { filename: 'brief.md', content: '人民网参考摘要' }).run()
 
-    // 2. work_call_specialist to claude-cli does NOT pause for claude_pre_send_review and runs directly on real workspace/inputs
+    // A disabled guard must not send raw instructions or grant the original workspace.
     const directRes = JSON.parse(await call('work_call_specialist', {
       specialistId: 'opus',
       write: true,
@@ -2186,24 +2261,22 @@ describe('5. Semantic alias ledger, DS restore, shadow workspace, pre-send gate 
       prompt: '直接处理昆药集团与人民网的策划方案',
     }).run())
     assert.equal(directRes.kind, undefined, 'claudeCnDesensitize=false must NOT pause with claude_pre_send_review')
-    assert.equal(directRes.health, 'completed')
-    assert.match(directRes.response, /昆药集团在人民网的方案/)
-    assert.equal(seen.length, 1)
-    assert.equal(seen[0].boundary.workspaceRoot, f.ws, 'must run directly on real workspaceRoot without shadow swap')
-    assert.equal(seen[0].boundary.inputsDir, inputsDir, 'must use real inputsDir without claude-inputs swap')
-    assert.match(seen[0].prompt, /直接处理昆药集团与人民网的策划方案/)
+    assert.equal(directRes.health, 'unsupported')
+    assert.equal(directRes.reason, 'claude-cn-desensitization-required')
+    assert.equal(seen.length, 0)
     assert.equal(existsSync(join(f.externalWorkRoot, 'claude-workspace', workId)), false)
     assert.equal(existsSync(join(f.externalWorkRoot, 'claude-inputs', workId)), false)
-    assert.equal(readFileSync(join(f.ws, 'direct.md'), 'utf8'), '直接写入昆药集团方案\n')
-    assert.deepEqual(directRes.changedPaths, [join(f.ws, 'direct.md')])
+    assert.equal(existsSync(join(f.ws, 'direct.md')), false)
+    assert.equal(directRes.changedPaths, undefined)
 
-    // 3. Private opinion also bypasses DS review/restore cleanly
     const opRes = await f.api.runPrivate({ kind: 'opinion', requestId: 'op-off' }, {
       workId, generation: 1, specialistId: 'opus', signal: b.signal, isCurrent: b.isCurrent,
       budget: b.room.budget, materials: { revision: 1, files: [], sourceIds: [] },
       prompt: '直接复核昆药集团材料',
     })
-    assert.equal(opRes.health, 'completed')
+    assert.equal(opRes.health, 'unsupported')
+    assert.equal(opRes.stderr, 'claude-cn-desensitization-required')
+    assert.equal(seen.length, 0)
     assert.equal(reviewCount, 0, 'claudeCnDesensitize=false must never call DS review')
     assert.equal(summarizeCount, 0, 'claudeCnDesensitize=false must never call DS summarize')
     assert.equal(restoreCount, 0, 'claudeCnDesensitize=false must never call DS restore')
@@ -2227,12 +2300,16 @@ describe('5. Semantic alias ledger, DS restore, shadow workspace, pre-send gate 
     assert.equal(f.api.config().claudeCnDesensitize, true)
     assert.match(f.api.buildMasterPrompt('task', { workId, folder: f.ws }), /对 opus（claude-cli）的专项脱敏规则/)
 
+    const ledger = new neutralMod.ClaudeAliasLedgerStore(f.data)
+    const mapping = { original: 'Sample Entity', alias: 'Example Name', category: 'custom-term', reversible: true }
+    ledger.record(workId, { rawText: 'Sample Entity', replacements: [mapping] })
     const disabledAgain = await cfgRoute.POST({
       ...enabledCfg,
       claudeCnDesensitize: false,
       expectedConfigVersion: enabledCfg.configVersion,
     })
     assert.equal(disabledAgain.claudeCnDesensitize, false)
+    assert.deepEqual(new neutralMod.ClaudeAliasLedgerStore(f.data).getExistingMappings(workId), [mapping])
     assert.equal(f.api.config().claudeCnDesensitize, false)
 
     // 6. OrchestratorSettings.tsx exposes claudeCnDesensitize toggle (default true) & validates it in validReceipt

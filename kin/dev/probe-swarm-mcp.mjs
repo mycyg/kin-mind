@@ -36,6 +36,7 @@ const dir = name => { const path = join(temp, name); mkdirSync(path, { recursive
 const scratch = dir('scratch')
 const originalLogin = process.env.CODEX_HOME || join(homedir(), '.codex')
 process.env.TMPDIR = scratch
+let executedChecks = 0
 const stop = new AbortController()
 for (const event of ['SIGTERM', 'SIGINT']) process.once(event, () => stop.abort())
 const sandbox = new LocalSandboxProvider(new Context(), LocalSandboxProvider.Config({}))
@@ -167,6 +168,7 @@ async function suite(api, backend) {
   let probe, observations
   async function check(action, fn) {
     if (stop.signal.aborted) return
+    executedChecks++
     observations = []
     let outcome
     try {
@@ -505,5 +507,9 @@ try {
   }
 } finally {
   rmSync(temp, { recursive: true, force: true })
+  if (executedChecks === 0) {
+    emit({ status: 'no-checks-executed', executedChecks })
+    process.exitCode = 1
+  }
   if (stop.signal.aborted) process.exitCode = 130
 }

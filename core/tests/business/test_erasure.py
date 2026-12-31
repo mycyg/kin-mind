@@ -68,16 +68,20 @@ def texts_everywhere(engine, needle):
     """Every table and column of the store that still holds `needle`, as (table, column)."""
     found = set()
     with sqlite3.connect(engine.db.path) as conn:
-        tables = [row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")]
-        for table in tables:
+        tables = conn.execute("SELECT name,sql FROM sqlite_master WHERE type='table'").fetchall()
+        shadows = {f"{name}_{suffix}" for name, sql in tables if "using fts5" in (sql or "").lower()
+                   for suffix in ("data", "idx", "content", "docsize", "config")}
+        for table, _ in tables:
+            if table in shadows:
+                continue
+            column = "<schema>"
             try:
-                columns = [row[1] for row in conn.execute(f"PRAGMA table_info('{table}')")]
-                for column in columns:
-                    if conn.execute(f"SELECT 1 FROM '{table}' WHERE instr(CAST(\"{column}\" AS TEXT),?)>0 LIMIT 1",
+                for _, column, *_ in conn.execute(f'PRAGMA table_info("{table}")'):
+                    if conn.execute(f'SELECT 1 FROM "{table}" WHERE instr(CAST("{column}" AS TEXT),?)>0 LIMIT 1',
                                     (needle,)).fetchone():
                         found.add((table, column))
-            except sqlite3.DatabaseError:
-                continue
+            except sqlite3.DatabaseError as error:
+                raise sqlite3.DatabaseError(f"Cannot scan {table}.{column}: {error}") from error
     return found
 
 
@@ -123,7 +127,7 @@ def test_delete_takes_the_words_out_of_every_layer_the_mind_built(system):
     assert states["secret-event"] == "deleted"
     # A node that still stands on other evidence keeps its words and loses only the erased refs.
     assert states["shared-event"] != "deleted" and shared["title"] == "A shared evening"
-    assert all(ref.get("source_id") != secret for ref in shared["evidence"])
+    assert {ref["source_id"] for ref in shared["evidence"]} == {other}
     assert [row[0] for row in remaining] == ["unrelated-summary"]
     # The wish is still there as an entry that needs review: its words are gone, not its identity.
     desire = next(d for d in mind.read()["desires"] if d["id"] == created["desire_id"])
@@ -153,6 +157,7 @@ def test_the_patch_chain_rebuilds_by_revision_after_an_erase(system):
 
     assert texts_everywhere(mind.engine, MARKER) == set()
     verdicts = sweep(mind)
+    assert before and set(verdicts) == set(before)
     assert set(verdicts.values()) <= {"readable"}
     with mind.engine.db.connect() as conn:
         for revision in verdicts:
@@ -165,7 +170,10 @@ def test_the_patch_chain_rebuilds_by_revision_after_an_erase(system):
     assert "failed" not in sweep(mind).values()
 
 
-def test_a_second_delete_during_a_rewrite_waits_for_its_own_pass(system):
+def test_a_second_delete_during_a_rewrite_waits_for_its_own_pass(system, monkeypatch):
+    from functools import partial
+
+    monkeypatch.setattr(erasure, "rewrite_history", partial(erasure.rewrite_history, rows=2))
     mind, memory, source, clock = system
     memory.configure({"history_patches": True})
     first, second = source("first", f"One {MARKER}"), source("second", "Two zetaother")
@@ -173,11 +181,30 @@ def test_a_second_delete_during_a_rewrite_waits_for_its_own_pass(system):
     rounds(mind, clock, source, 4)
     wish(mind, clock, [second], "second-wish", "Second zetaother")
     rounds(mind, clock, source, 4, start=4)
+    # Keep the first source in scope past the first batch, even with patch-only revisions.
+    wish(mind, clock, [first], "later-wish", f"Later {MARKER}")
     mind.engine.delete(first)
     worker = Worker(mind.engine)
-    worker.run_once()  # the purge or the plan: one step only, so the first pass is under way
+
+    def progress():
+        with mind.engine.db.connect() as conn:
+            row = conn.execute("SELECT data FROM mind_memory_migrations WHERE name=? AND scope=?",
+                               (erasure.HISTORY_MIGRATION, mind.scope.key())).fetchone()
+            return json.loads(row[0]) if row else {"passes": []}
+
+    while not (passes := progress()["passes"]) or passes[0]["after"] is None:
+        assert worker.run_once()
+    [started] = passes
+    assert started["after"] is not None and first in started["ids"]
     mind.engine.delete(second)
+    while len(passes := progress()["passes"]) == 1:
+        assert worker.run_once()
+    running, waiting = passes
+    assert running["after"] >= started["after"] and running["ids"] == started["ids"]
+    assert waiting["after"] is None and second in waiting["ids"] and first not in waiting["ids"]
     settle(mind.engine)
+    finished = progress()
+    assert finished["completed"] == 2 and not finished["passes"]
     assert texts_everywhere(mind.engine, MARKER) == set()
     assert texts_everywhere(mind.engine, "zetaother") == set()
     assert "failed" not in sweep(mind).values()
@@ -350,10 +377,23 @@ def test_transfer_keeps_external_backup_even_with_same_named_archive_file(system
     assert outside.exists() and (history_compaction.archive_dir(engine.db) / outside.name).exists()
 
 
-def test_vector_cleanup_follows_source_through_repeated_delete_and_failure(system):
+def test_vector_cleanup_follows_source_through_repeated_delete_and_failure(system, monkeypatch):
+    from eventmem.core.vectors import VectorIndex
+
     mind, _, source, _ = system
     engine = mind.engine
+
     sid = source("purge")
+    target = engine.source(sid)["record_ids"][0]
+    control = engine.source(source("control"))["record_ids"][0]
+    index = VectorIndex(engine, VectorIndex.register(engine, "synthetic-embedding", 2))
+    index.upsert([{"id": rid, "scope": mind.scope.key(), "revision": 1, "vector": vector}
+                  for rid, vector in ((target, [1.0, 0.0]), (control, [0.0, 1.0]))])
+
+    def vectors():
+        return set(index.table().to_arrow()["id"].to_pylist())
+
+    assert vectors() == {target, control}
     receipt = engine.delete(sid)
     purge, = set(receipt["job_ids"]) - {receipt["history_job"]}
 
@@ -366,15 +406,27 @@ def test_vector_cleanup_follows_source_through_repeated_delete_and_failure(syste
     with engine.db.connect(write=True) as conn:
         state, raw = conn.execute("SELECT state,payload FROM jobs WHERE id=?", (purge,)).fetchone()
         assert state == "pending" and set(json.loads(raw)["ids"]) == {sid, *receipt["record_ids"]}
-        conn.execute("UPDATE jobs SET state='failed',error='purge failed' WHERE id=?", (purge,))
+        # Run the original job first, with a single attempt so its failure is observable.
+        conn.execute("UPDATE jobs SET max_attempts=1,priority=-1 WHERE id=?", (purge,))
+
+    def unavailable(index):
+        raise ValueError("purge failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(VectorIndex, "purge", unavailable)
+        assert Worker(engine).run_once()
+    assert vectors() == {target, control}
+    # The second sweep removes the vector while the first job's failure remains visible.
     settle(engine)
+    assert vectors() == {control}
     failed = status()
     assert failed["cleanup"] == "pending" and failed["job_ids"] == [purge]
     assert failed["cleanup_error"] == "purge failed"
     with engine.db.connect(write=True) as conn:
-        conn.execute("UPDATE jobs SET state='pending',error=NULL WHERE id=?", (purge,))
+        conn.execute("UPDATE jobs SET state='pending',error=NULL,available=0 WHERE id=?", (purge,))
     settle(engine)
     assert status()["cleanup"] == "complete"
+    assert vectors() == {control}
 
 
 def test_restore_refuses_an_unreadable_archive_row(system, monkeypatch):
@@ -472,6 +524,14 @@ def test_a_context_rendered_from_erased_words_keeps_its_identity_and_is_never_se
     contexts.build("harbour walk", purpose="chat", session="thread-1", event_id="turn-1")
     injection = packed["injection"]
     assert injection["state"] == "prepared" and MARKER in injection["text"]
+
+    def identities(delivery):
+        return [(i["id"], i["revision"], i["depth"]) for i in delivery["items"]]
+
+    with mind.engine.db.connect() as conn:
+        before = identities(json.loads(conn.execute("SELECT data FROM mind_context_deliveries WHERE id=?",
+                                                    (injection["id"],)).fetchone()[0]))
+    assert before
     tables = {table for table, _ in texts_everywhere(mind.engine, MARKER)}
     assert {"mind_context_deliveries", "mind_context_windows"} <= tables
 
@@ -485,6 +545,7 @@ def test_a_context_rendered_from_erased_words_keeps_its_identity_and_is_never_se
         window = json.loads(conn.execute("SELECT data FROM mind_context_windows WHERE session='thread-1'").fetchone()[0])
     assert (stored["id"], stored["marker"], stored["state"]) == \
         (injection["id"], injection["marker"], "prepared")
+    assert identities(stored) == before
     assert stored["text"] == erasure.ERASED and stored["erased_at"] and all("text" not in i for i in stored["items"])
     begun = ContextDelivery(contexts).begin("thread-1", injection["epoch"], injection["id"])
     assert begun["state"] == "erased" and not begun.get("acquired")
@@ -902,13 +963,20 @@ def test_main_fts_repair_even_when_aligned_and_erased_nodes_stay_out(system):
             conn.execute(f"INSERT INTO {table}(rowid,id,tokens) VALUES(700,'orphan','staletoken')")
     assert set(repair.run(engine.db.root, steps=("indexes",))["steps"]["indexes"]["plan"]) == {"search", "graph", "memory"}
     repair.run(engine.db.root, steps=("indexes",), apply=True)
+    with engine.db.connect() as conn:
+        for table in tables:
+            assert not conn.execute(f"SELECT 1 FROM {table} WHERE {table} MATCH 'staletoken'").fetchone()
+            assert conn.execute(f"SELECT 1 FROM {table} WHERE {table} MATCH 'kepttoken'").fetchone()
     engine.delete(gone)
     with engine.db.connect(write=True) as conn:
         assert not conn.execute("SELECT 1 FROM mind_memory_search WHERE id=?", ("note_" + MARKER,)).fetchone()
-        align_search(conn)
         for table in tables:
             assert not conn.execute(f"SELECT 1 FROM {table} WHERE {table} MATCH ?", (MARKER + " OR staletoken",)).fetchone()
             assert conn.execute(f"SELECT 1 FROM {table} WHERE {table} MATCH 'kepttoken'").fetchone()
+        align_search(conn)
+        assert not conn.execute("SELECT 1 FROM mind_memory_search WHERE mind_memory_search MATCH ?",
+                                (MARKER + " OR staletoken",)).fetchone()
+        assert conn.execute("SELECT 1 FROM mind_memory_search WHERE mind_memory_search MATCH 'kepttoken'").fetchone()
         assert not conn.execute("SELECT 1 FROM mind_graph_search WHERE id=?", ("graph_" + MARKER,)).fetchone()
         assert not conn.execute("SELECT 1 FROM mind_memory_search WHERE id=?", ("note_" + MARKER,)).fetchone()
         assert repair.plan_indexes(conn) == {}
@@ -1106,7 +1174,6 @@ def test_file_cleanup_recovers_old_markers_and_keeps_shared_revision(system, tmp
 
 def test_archive_only_repair_retries_broken_walk_without_touching_user_backup(system, monkeypatch, tmp_path):
     from eventmem.core import repair
-    from eventmem.core.db import Conflict
     mind, _, source, clock = system
     engine = mind.engine
     sid = source("archive", MARKER)
@@ -1136,14 +1203,18 @@ def test_archive_only_repair_retries_broken_walk_without_touching_user_backup(sy
         assert plan["history_ids"] == 0 and plan["archives"] == 1
     job = repair.apply_reerase(engine)["history_job"]
     assert job
+    assert Worker(engine).run_once()
     with engine.db.connect() as conn:
-        payload = json.loads(conn.execute("SELECT payload FROM jobs WHERE id=?", (job,)).fetchone()[0])
-    with pytest.raises(Conflict):
-        erasure.history_step(engine, payload)
+        retry = conn.execute("SELECT state,error,attempts FROM jobs WHERE id=?", (job,)).fetchone()
+        assert tuple(retry) == ("retry", "History compaction refused", 1)
     with sqlite3.connect(second) as db:
         assert db.execute("SELECT 1 FROM mind_events_v1 WHERE instr(data,?)", (MARKER,)).fetchone()
         db.execute("UPDATE mind_events_v1 SET data=? WHERE revision=?", (raw, rev))
+    with engine.db.connect(write=True) as conn:
+        conn.execute("UPDATE jobs SET available=0 WHERE id=?", (job,))
     settle(Engine(engine.db.root))
+    with engine.db.connect() as conn:
+        assert conn.execute("SELECT state FROM jobs WHERE id=?", (job,)).fetchone()[0] == "complete"
     with sqlite3.connect(second) as db:
         assert not db.execute("SELECT 1 FROM mind_events_v1 WHERE instr(data,?)", (MARKER,)).fetchone()
     assert repair.apply_reerase(engine)["history_job"] is None

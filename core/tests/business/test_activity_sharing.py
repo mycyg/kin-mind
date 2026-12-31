@@ -193,8 +193,18 @@ def test_one_reply_to_two_people_counts_each_bubble_for_its_own_recipient(system
 
 
 def test_repeated_report_projection_keeps_its_existing_database_unit_ids(system):
-    first = findings(system)
-    assert [unit["id"] for unit in findings(system)] == [unit["id"] for unit in first]
+    def project():
+        ids = [unit["id"] for unit in findings(system)]
+        with system[0].engine.db.connect() as conn:
+            stored = [row[0] for row in conn.execute(
+                "SELECT id FROM mind_graph_nodes WHERE kind='finding' AND json_extract(data,'$.owner_id')=? ORDER BY rowid",
+                ("explore-fixture",))]
+        assert len(set(stored)) == 3
+        assert ids == stored
+        return ids
+
+    first = project()
+    assert project() == first
 
 
 @pytest.mark.parametrize("scrubbed", [False, True])

@@ -12,7 +12,6 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from eventmem.core.db import digest
 from kin_mind import affect_layers as L
 from kin_mind.continuity import ContinuityConfig, RhythmProposal
 from kin_mind.profile import DIMENSIONS
@@ -455,7 +454,8 @@ def test_the_view_and_every_projection_of_it_carry_the_layers(setup):
 
 
 def test_the_affect_item_revision_holds_within_the_rounding_band(setup):
-    from kin_mind.context import affect_projection
+    from kin_mind.context import Contexts
+    from kin_mind.memory import MemoryContinuity
     block = {"undertone": {"status": "tracking", "text": "平静", "leaning": {}}, "feeling": {"text": "开心"}, "lingering": None,
              "vitals": {"heart_rate_bpm": 71, "breaths_per_min": 15, "basis": "derived", "status": "current"}}
     nudged = deepcopy(block)
@@ -471,8 +471,13 @@ def test_the_affect_item_revision_holds_within_the_rounding_band(setup):
     # (a clock moved back behind the fixture's evidence would mark every score for review instead).
     clock[0] = (clock[0] + timedelta(hours=1)).replace(minute=10)
 
+    MemoryContinuity(mind).configure({"context": True})
+
     def revision():
-        return digest(affect_projection(mind.read()))
+        context = Contexts(mind).build("", purpose="chat", record=False)
+        [item] = [entry for entry in context["index"] if entry["id"] == "affect"]
+        assert item["revision"] == mind.read()["revision"]
+        return item["revision"]
 
     first = revision()
     for _ in range(3):

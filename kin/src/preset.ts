@@ -2,6 +2,8 @@
  * Mounted inside the KIN agent preset, so every listener here sees KIN's sessions only:
  * agent events are scope-filtered by agent. Ordinary coding sessions never reach this file.
  */
+import { EXPERIMENTAL_BLOCKED_TOOLS, EXPERIMENTAL_BLOCKED_PROMPT_SECTIONS } from './dsh/tool-visibility.js'
+import { guardReplyNoteSaveFailure } from './dsh/request-finish.js'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-attachment'
@@ -21,7 +23,7 @@ import { OWNER } from './contact/people.js'
 import { PLATFORMS } from './contact/conversations.js'
 import { dialogueLine, type DialogueTurn } from './contact/draft.js'
 import * as contact from './contact/preset.js'
-import * as mcpBridgesPreset from './mcp-bridges/preset.js'
+import { scopedBridgePreset } from './mcp-bridges/index.js'
 import * as wechatArchivePreset from './wechat-archive/preset.js'
 import { MindError } from './mind.js'
 import { noteSources, noteText, replyNoteContext, type PrivateNote } from './reply-context.js'
@@ -32,6 +34,8 @@ import { stripLeadingSpeakerPrefix } from './recall-clean.js'
 import * as steward from './steward/preset.js'
 import * as talk from './talk/preset.js'
 import { attachmentPathsOf, spoken, textOf, typed } from './turn.js'
+
+type AmbientKeys = { weather: string; astronomy: string; health: string }
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -67,6 +71,8 @@ declare module '@deepseek-ai/dsh-llm' {
       readonly memoryKeys?: readonly string[]
       /** Calendar stretch-of-days hint emitted in this block, for cross-turn & cold-restart deduplication. */
       readonly days?: string
+      readonly ambient?: string
+      readonly ambientKeys?: AmbientKeys
       /** Quiet/wait window hint emitted in this block, for cross-turn & cold-restart deduplication. */
       readonly asked?: string
       /** Omitted recall ids already surfaced in this block, preventing repeated standalone omission notices. */
@@ -78,8 +84,11 @@ declare module '@deepseek-ai/dsh-llm' {
 export const name = 'kin-preset'
 export const inject = ['kin', 'agents', 'systemPrompt', 'tools']
 
+export const KIN_REPLY_ENVELOPE_ORDER = 9900
+
 /** Host-global / agent-injected non-chat tools hidden from `preset-kin` chat sessions (other presets untouched). */
 export const HIDDEN_HOST_TOOLS = new Set([
+  ...EXPERIMENTAL_BLOCKED_TOOLS,
   'cua',
   'cua_run_code',
   'chatgpt_connectors_search',
@@ -90,7 +99,7 @@ export const HIDDEN_HOST_TOOLS = new Set([
 ])
 
 /** Host-injected non-chat system prompt sections stripped from `preset-kin` chat sessions only. */
-export const HIDDEN_PROMPT_SECTIONS = new Set(['computer-use:dsh-cua'])
+export const HIDDEN_PROMPT_SECTIONS = new Set(['computer-use:dsh-cua', ...EXPERIMENTAL_BLOCKED_PROMPT_SECTIONS])
 
 /** How she keeps someone company while she works: a word first, and what is said meanwhile reaches her mid-turn. */
 const PRESENCE = '回话要快而轻：日常闲聊一轮直接说完就结束，有心情想记就顺手写进回复 JSON 的 private_note，不必另调 kin_note。'
@@ -269,7 +278,7 @@ function memorySources<T extends { rendered_text?: string; text?: string }>(answ
   return { ...answer, [field]: normalized }
 }
 
-export function apply(ctx: Context) {
+export function apply(ctx: Context, options?: { extraExcludedSources?: (sessionId: string) => Iterable<string> }) {
   const { kin } = ctx
   const warn = (what: string) => (error: Error) => ctx.logger('kin').warn('%s: %s', what, error.message)
 
@@ -309,7 +318,7 @@ export function apply(ctx: Context) {
     })
   }
 
-  ctx.effect(() => ctx.systemPrompt.section({ name: 'kin-reply-envelope', order: ctx.systemPrompt.getSectionOrder('STRUCTURED_OUTPUT'), text: () => replyInstruction(kin.nameOf(OWNER)) }), 'kin reply envelope')
+  ctx.effect(() => ctx.systemPrompt.section({ name: 'kin-reply-envelope', order: KIN_REPLY_ENVELOPE_ORDER, text: () => replyInstruction(kin.nameOf(OWNER)) }), 'kin reply envelope')
   // DSH persists pre-step messages. Keep this snapshot on the request only.
   const resumes = new Map<string, UserMessage>()
   const takeResume = (session: string) => {
@@ -333,7 +342,7 @@ export function apply(ctx: Context) {
     return request
   })
 
-  ctx.on('agent/request-error', async ({ failure }, next) => failure.code === 'REPLY_NOTE_SAVE_FAILED' ? undefined : next(), { prepend: true })
+  guardReplyNoteSaveFailure(ctx)
 
   // Per-session deduplication for repeated mood/standing/impressions/memories/channel/elsewhere/days/asked/omitted context blocks across turns.
   const feelings = new Map<string, string>()
@@ -343,6 +352,7 @@ export function apply(ctx: Context) {
   const shownMemories = new Map<string, Set<string>>()
   const shownOmitted = new Map<string, Set<string>>()
   const shownDays = new Map<string, string>()
+  const shownAmbient = new Map<string, AmbientKeys>()
   const shownAsked = new Map<string, string>()
   const receiptsSeen = new Set<string>()
   const shownHere = new Set<string>()
@@ -362,6 +372,7 @@ export function apply(ctx: Context) {
     memoryKeys?: string[]
     omittedIds?: string[]
     days?: string
+    ambient?: AmbientKeys
     asked?: string
     hasReceipt?: boolean
     here?: boolean
@@ -375,6 +386,7 @@ export function apply(ctx: Context) {
     shownMemories.delete(id)
     shownOmitted.delete(id)
     shownDays.delete(id)
+    shownAmbient.delete(id)
     shownAsked.delete(id)
     receiptsSeen.delete(id)
     shownHere.delete(id)
@@ -401,6 +413,7 @@ export function apply(ctx: Context) {
       let mood = ''
       let standing = ''
       let days = ''
+      let ambient: AmbientKeys | undefined
       let asked = ''
       let here = false
       let hasReceipt = false
@@ -449,6 +462,7 @@ export function apply(ctx: Context) {
         const legacy = needLegacy ? extractLegacyContextHints(body) : undefined
         if (source.here || legacy?.here) here = true
         if (typeof source.days === 'string' && source.days) days = source.days
+        if (source.ambientKeys) ambient = source.ambientKeys
         if (typeof source.asked === 'string' && source.asked) asked = source.asked
         else if (legacy?.asked) asked = legacy.asked
         if (Array.isArray(source.omittedIds)) {
@@ -477,6 +491,7 @@ export function apply(ctx: Context) {
       if (memoryKeys.size) shownMemories.set(session.id, memoryKeys)
       if (omittedIds.size) shownOmitted.set(session.id, omittedIds)
       if (days) shownDays.set(session.id, days)
+      if (ambient) shownAmbient.set(session.id, ambient)
       if (asked) shownAsked.set(session.id, asked)
       if (hasReceipt) receiptsSeen.add(session.id)
       if (mood) feelings.set(session.id, mood)
@@ -494,6 +509,7 @@ export function apply(ctx: Context) {
       memories: shownMemories.get(session.id),
       omitted: shownOmitted.get(session.id),
       days: shownDays.get(session.id) ?? '',
+      ambient: shownAmbient.get(session.id),
       asked: shownAsked.get(session.id) ?? '',
       elsewhere: shownElsewhere.get(session.id),
     }
@@ -579,6 +595,8 @@ export function apply(ctx: Context) {
       ...decision.messages.flatMap((message) => (message.source.kind === 'kin-channel' && message.source.source ? [message.source.source] : [])),
       ...(step > 1 && kin.lastSources.get(session) ? [kin.lastSources.get(session)!] : []),
       ...recentInWindow.sourceIds,
+      ...(options?.extraExcludedSources?.(session) ?? []),
+      ...(kin.excludedSourcesOf?.(session) ?? []),
     ])]
     const excludeSet = excludeSources.length ? new Set(excludeSources) : undefined
     const hints = hydrateSessionHints(agent.session)
@@ -663,6 +681,13 @@ export function apply(ctx: Context) {
     // The stretch of days she is in (a trip of the owner's, an exam week), as her calendar has it.
     const rawDays = (step === 1 && ctx.get('kinCalendar')?.current()) || ''
     const days = rawDays && rawDays !== hints.days ? rawDays : ''
+    const ownerPrivate = kin.ownerPrivate?.(session) ?? (scope.recipient_person_id === OWNER && channel !== 'own')
+    const sky = step === 1 ? ctx.get('kinAmbient')?.cachedPrompt?.(session, !ownerPrivate) : undefined
+    const keys = { weather: sky?.weather ?? '', astronomy: sky?.astronomy ?? '',
+      health: step === 1 && ownerPrivate ? kin.phoneHealth?.() ?? '' : '' }
+    const ambient = (['weather', 'astronomy', 'health'] as const)
+      .map(key => keys[key] !== hints.ambient?.[key] ? keys[key] : '').filter(Boolean).join('\n')
+    if (step === 1 && !ambient && hints.ambient) shownAmbient.set(session, keys)
     // They asked her to leave them be for a while: she may be here on a reminder, and they may be the one to take it back.
     const wait = step === 1 && channel !== 'own' && ctx.get('kinContact')?.askedToWait(scope.recipient_person_id)
     const rawAsked = wait ? `（对方说过先别打扰，到 ${wait} 为止。）` : ''
@@ -672,7 +697,7 @@ export function apply(ctx: Context) {
     const continuity = elsewhere.length ? '和这个人在其他对话里最近的记录（按原时间）：\n'
       + elsewhere.map(turn => dialogueLine({ ...turn, text: turn.text.slice(0, 500) }, kin.nameOf(scope.recipient_person_id))).join('\n') : ''
     const dependencies = [...new Set([...rests, ...elsewhere.map(turn => turn.source_id)])]
-    const context = [here, days, away, asked, recalled, continuity, work].filter(Boolean).join('\n')
+    const context = [here, days, ambient, away, asked, recalled, continuity, work].filter(Boolean).join('\n')
     const text = context
     if (!text) {
       if (feeling !== undefined && feeling !== hints.feeling) {
@@ -692,6 +717,7 @@ export function apply(ctx: Context) {
         ...(recalled && standingEmitted && standingText ? { standing: standingText } : {}),
         ...(needHere ? { here: true } : {}),
         ...(days ? { days } : {}),
+        ...(ambient ? { ambient, ambientKeys: keys } : {}),
         ...(asked ? { asked } : {}),
         ...(elsewhereSeenIds.length ? { elsewhereIds: elsewhereSeenIds } : {}),
         ...(recalled && emittedMemoryKeys.length ? { memoryKeys: emittedMemoryKeys } : {}),
@@ -707,6 +733,7 @@ export function apply(ctx: Context) {
       ...(recalled && emittedMemoryKeys.length ? { memoryKeys: emittedMemoryKeys } : {}),
       ...(recalled && emittedOmittedIds.length ? { omittedIds: emittedOmittedIds } : {}),
       ...(days ? { days } : {}),
+      ...(ambient ? { ambient: keys } : {}),
       ...(asked ? { asked } : {}),
       ...(recalled && receipt ? { hasReceipt: true } : {}),
       ...(needHere ? { here: true } : {}),
@@ -767,6 +794,7 @@ export function apply(ctx: Context) {
         for (const id of shown.omittedIds) seen.add(id)
       }
       if (shown.days) shownDays.set(session.id, shown.days)
+      if (shown.ambient) shownAmbient.set(session.id, shown.ambient)
       if (shown.asked) shownAsked.set(session.id, shown.asked)
       if (shown.hasReceipt) receiptsSeen.add(session.id)
       if (shown.here) shownHere.add(session.id)
@@ -1034,6 +1062,6 @@ export function apply(ctx: Context) {
   ctx.plugin(talk)
 
   // Optional external Streamable HTTP MCP bridges configured in `<dataDir>/mcp-bridges.json`.
-  ctx.plugin(mcpBridgesPreset)
+  ctx.plugin(scopedBridgePreset)
   ctx.plugin(wechatArchivePreset)
 }

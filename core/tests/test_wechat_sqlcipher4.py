@@ -55,6 +55,21 @@ def files(tmp_path):
     return plain, source, salt, IncrementalShadowStore(tmp_path / "shadow")
 
 
+def test_page_one_matches_independent_reference_tag():
+    # Fixed synthetic vector generated with PBKDF2HMAC, OpenSSL enc and HMAC-SHA512.
+    # The tag authenticates the ciphertext, IV and little-endian page number.
+    salt, iv = bytes(range(16)), bytes(range(16, 32))
+    plain = b"SQLite format 3\0" + bytes(range(250)) * 16 + bytes(80)
+    keys = derive_keys(KEY, salt)
+    page = encrypt_page(plain, 1, *keys, salt=salt, iv=iv)
+    assert page[:16] == salt and page[-80:-64] == iv
+    assert page[-64:].hex() == (
+        "4d5cd8aa6eb764584f1f56215aec19d2a524b415406686e0939c4e36e2240d64"
+        "72d1accc6e037934322c63989b72674d01d5f077ce0017f94c88398ba8b731d3"
+    )
+    assert verify_and_decrypt_page(page, 1, *keys) == plain
+
+
 def test_round_trip_and_permissions(files):
     plain, source, _, store = files
     with closing(sqlite3.connect(source)) as db, pytest.raises(sqlite3.DatabaseError):

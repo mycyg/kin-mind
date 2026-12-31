@@ -7,6 +7,7 @@
  * plugin's own reload, so what is left is the owner's: freeze her heartbeat (every lane, her proactive contact
  * with it) and the memory worker, and see what is still under way.
  */
+import { z } from 'zod'
 import { BadRequestError, type Host } from '../index.js'
 import { daily, LANE_NAMES, selfCheck, watch, type Finding } from './checks.js'
 
@@ -28,7 +29,7 @@ interface Problem extends Finding {
 }
 
 interface State {
-  frozen: { since: string } | null
+  frozen: { since: string; until?: string } | null
   problems: Record<string, Problem>
   /** Problems that cleared, latest last. */
   resolved: { title: string; since: string; until: string }[]
@@ -42,7 +43,28 @@ export function health(host: Host) {
   const logger = host.ctx.logger('kin')
   const state = host.load<State>('health.json', { frozen: null, problems: {}, resolved: [], checked: {}, days: [] })
   // Frozen before a restart, she wakes frozen: her heartbeat has not started yet, so nothing runs in between.
+  let thaw: NodeJS.Timeout | undefined
+  function setFreeze(frozen: State['frozen'], message: string) {
+    state.frozen = frozen
+    heartbeat.freeze(!!frozen)
+    host.save('health.json', state)
+    void host.ctx.get('kinCalendar')?.rest().catch((error: Error) => host.log('calendar: freeze change: ' + error.message))
+    host.log(message)
+  }
+  function armAutoThaw() {
+    clearTimeout(thaw)
+    if (!state.frozen?.until) return
+    const delay = Date.parse(state.frozen.until) - Date.now()
+    if (delay > 0) {
+      thaw = setTimeout(armAutoThaw, Math.min(delay, 2_147_483_647)).unref()
+      return
+    }
+    setFreeze(null, 'auto-thawed at scheduled until')
+    void host.ready.then(() => heartbeat.ensureBeating(), error => host.log('health: ' + String(error)))
+  }
   if (state.frozen) heartbeat.freeze(true)
+  armAutoThaw()
+  host.ctx.effect(() => () => clearTimeout(thaw), 'kin auto thaw')
 
   async function run(depth: Depth) {
     const found: [Depth, Finding[]][] = [['watch', await watch(host)]]
@@ -132,16 +154,17 @@ export function health(host: Host) {
   })
   host.route('/api/kin/health/freeze', {
     POST: async (request) => {
-      const { frozen } = await host.body<{ frozen: boolean }>(request)
-      if (typeof frozen !== 'boolean') throw new BadRequestError('要说清楚是冻结还是解冻')
-      if (frozen !== Boolean(state.frozen)) {
-        state.frozen = frozen ? { since: new Date().toISOString() } : null
-        heartbeat.freeze(frozen)
-        host.save('health.json', state)
-        // The routines she set herself are DSH's to start, not her heartbeat's: they rest and resume with it.
-        void host.ctx.get('kinCalendar')?.rest().catch((error: Error) => host.log('calendar: freeze change: ' + error.message))
-        host.log(frozen ? 'frozen by the owner: her heartbeat and memory worker rest' : 'thawed by the owner')
+      const parsed = z.strictObject({ frozen: z.boolean(), until: z.string().datetime({ offset: true }).nullish() })
+        .safeParse(await host.body(request))
+      if (!parsed.success) throw new BadRequestError('请检查冻结状态和解冻时间')
+      const { frozen, until } = parsed.data
+      if (frozen && until) {
+        const delay = Date.parse(until) - Date.now()
+        if (delay < MINUTE || delay > 7 * 24 * HOUR) throw new BadRequestError('冻结时长应在 1 分钟到 7 天之间')
       }
+      if (frozen || state.frozen) setFreeze(frozen ? { since: state.frozen?.since ?? new Date().toISOString(),
+        ...(until && { until }) } : null, frozen ? 'frozen by the owner' : 'thawed by the owner')
+      armAutoThaw()
       // If thawing right after a restart while startup recovery is still in flight, wait briefly for
       // `host.ready` (never failing the route if boot fails) so the heartbeat timer & worker arm before returning.
       if (!frozen && (!heartbeat.running || !heartbeat.lastMinute)) {

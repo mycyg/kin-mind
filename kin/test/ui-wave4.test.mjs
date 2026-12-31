@@ -58,6 +58,9 @@ export function useRef(initial) {
   return node.hooks[idx].ref
 }
 
+let nextId = 0
+export const useId = () => useMemo(() => 'id-' + ++nextId, [])
+
 export function useMemo(factory, deps) {
   const node = currentNode
   const idx = hookIndex++
@@ -369,6 +372,7 @@ function installEnv() {
 
   return {
     storage,
+    runAllIntervals() { for (const { fn } of [...intervals.values()]) fn() },
     restore() {
       globalThis.window = saved.window
       globalThis.document = saved.document
@@ -397,12 +401,14 @@ describe('Wave 4 UI: World summary, Memes, Calendar routines/edit, WindowNotes, 
 
   it('World Collection uses single /api/kin/world/summary poll and falls back to /api/kin/diary on legacy responses', async () => {
     const requested = []
-    globalThis.fetch = async (url) => {
+    let summaryGets = 0, diaryCount = 12
+    globalThis.fetch = async (url, init) => {
       requested.push(url)
-      if (url === 'api/kin/world/summary') {
+      if (url === 'api/kin/world/summary' && (init?.method ?? 'GET') === 'GET') {
+        summaryGets++
         return {
           ok: true, status: 200, json: async () => ({
-            diary: { count: 12, latest: new Date().toISOString() },
+            diary: { count: diaryCount, latest: new Date().toISOString() },
             dreams: { count: 4 },
             letters: { pending: 2, ready: 1, opened: 3 },
             wander: { count: 7 },
@@ -420,7 +426,7 @@ describe('Wave 4 UI: World summary, Memes, Calendar routines/edit, WindowNotes, 
       place: undefined, go: () => {}, openSettings: () => {}, talk: () => {},
     }))
     await app.flush()
-    assert.ok(requested.includes('api/kin/world/summary'))
+    assert.equal(summaryGets, 1)
     assert.equal(requested.includes('api/kin/diary'), false, 'should not fire separate diary poll when summary is available')
     assert.equal(requested.includes('api/kin/dreams'), false)
     assert.equal(requested.includes('api/kin/letters'), false)
@@ -431,6 +437,14 @@ describe('Wave 4 UI: World summary, Memes, Calendar routines/edit, WindowNotes, 
     assert.ok(text.includes('9 段小记'))
     assert.ok(text.includes('40 张表情'))
     assert.ok(text.includes('1 封可以拆了'))
+
+    diaryCount = 17
+    env.runAllIntervals()
+    await app.flush()
+    assert.equal(summaryGets, 2)
+    assert.ok(textOf(app.tree).includes('17 页'))
+    assert.equal(textOf(app.tree).includes('12 页'), false)
+    assert.equal(requested.includes('api/kin/diary'), false)
     app.unmount()
 
     // Graceful fallback when /api/kin/world/summary returns legacy empty object {}.
@@ -913,6 +927,13 @@ describe('Wave 4 UI: World summary, Memes, Calendar routines/edit, WindowNotes, 
     const ledger = Object.fromEntries(deliveries.map((d, index) => [d.id, {
       ...d, transport: 'feishu', recipient: 'person:person_a',
       parts: Array.from({ length: index === 5 ? 2 : Math.max(1, d.sent.length) }, () => ({ text: 'sample' })),
+      sourceIds: ['src_synthetic_1', 'src_synthetic_2'],
+      sensitiveSourceIds: ['src_synthetic_secret'],
+      pendingCore: { text: 'internal', bubbles: ['internal'] },
+      written: { session: 'sess-synthetic', turn: 1, step: 0, known: true },
+      references: [{ unit_id: 'u1', version: 1 }],
+      requiredFiles: ['shared/example.txt'],
+      directDesktop: { sessionId: 'sess-synthetic', sayId: 'say-1' },
     }]))
     hostContact({
       load: (name, fallback) => name === 'deliveries.json' ? ledger : fallback,
@@ -923,6 +944,9 @@ describe('Wave 4 UI: World summary, Memes, Calendar routines/edit, WindowNotes, 
     const response = await routes.get('/api/kin/contact').GET()
     assert.equal(response.deliveries[5].partCount, 2)
     assert.ok(!('parts' in response.deliveries[5]))
+    for (const key of ['sourceIds', 'sensitiveSourceIds', 'pendingCore', 'written', 'references', 'requiredFiles', 'directDesktop']) {
+      assert.ok(!(key in response.deliveries[5]), `unexpected internal delivery field exposed: ${key}`)
+    }
     globalThis.fetch = async () => Response.json(response)
     const app = fakeReact.mount(() => fakeReact.jsx(contactMod.Contact, {}))
     await app.flush()

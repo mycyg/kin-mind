@@ -383,13 +383,5 @@ def test_a_late_answer_for_a_source_deleted_meanwhile_leaves_only_its_cost(engin
     assert metrics(engine, "job_result_discarded")[0]["answers_kept"] == 0
     # What the call cost is on record; what it said is not.
     assert len(metrics(engine, "model_cost")) == 1
-    with sqlite3.connect(engine.db.path) as conn:
-        for (table,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall():
-            columns = [row[1] for row in conn.execute(f"PRAGMA table_info('{table}')")]
-            for column in columns:
-                try:
-                    found = conn.execute(f"SELECT 1 FROM '{table}' WHERE instr(CAST(\"{column}\" AS TEXT),?)>0 LIMIT 1",
-                                         (words,)).fetchone()
-                except sqlite3.DatabaseError:
-                    continue
-                assert not found, (table, column)
+    from test_erasure import texts_everywhere
+    assert texts_everywhere(engine, words) == set()

@@ -1,3 +1,7 @@
+import childProcess from 'node:child_process'
+import { syncBuiltinESMExports } from 'node:module'
+import { randomUUID } from 'node:crypto'
+import { mkdirSync, writeFileSync, symlinkSync } from 'node:fs'
 /**
  * Offline unit & integration tests for Swarm specialist subscription quota awareness
  * (quota.ts parsers/caching/TTL, orchestrator dynamic context/routes/config, and client helpers).
@@ -78,25 +82,32 @@ describe('quota.ts parsers and model group mapping', () => {
     assert.equal(quotaMod.agyGroupForModel('mystery-custom-alias'), undefined)
   })
 
-  it('parses Codex app-server & rollout rate_limits (100 - usedPercent) and never treats credits as subscription %', () => {
-    const rpc = quotaMod.parseCodexRateLimitsResult({
+  it('parses Codex stream & rollout rate_limits (100 - usedPercent) and never treats credits as subscription %', () => {
+    const parseStream = event => {
+      const profile = { backend: 'codex-cli', id: 'sample' }
+      const tracker = quotaMod.createQuotaTracker({ now: () => Date.parse('2026-12-22T10:00:00Z') })
+      tracker.observe(profile, event)
+      const [quota] = tracker.snapshot([profile])
+      return quota.state === 'unknown' ? undefined : quota
+    }
+    const stream = parseStream({
       rateLimits: {
         limitId: 'codex',
         primary: { usedPercent: 87, windowDurationMins: 10080, resetsAt: 1798322295 },
         secondary: { usedPercent: 25, windowDurationMins: 300, resetsAt: 1797950000 },
         credits: { hasCredits: true, unlimited: false, balance: '5502.67' },
       },
-    }, '2026-12-22T10:00:00Z')
-    assert.equal(rpc.windows.length, 2)
+    })
+    assert.equal(stream.windows.length, 2)
     assert.deepEqual(
-      rpc.windows.map(w => [w.window, w.remainingPercent]),
-      [['weekly', 13], ['5h', 75]],
+      stream.windows.map(w => [w.window, w.remainingPercent]),
+      [['5h', 75], ['weekly', 13]],
     )
 
     // Rollout tail with only credits and no primary/secondary must return undefined (no fabricated %).
-    const creditsOnly = quotaMod.parseCodexRateLimitsResult({
+    const creditsOnly = parseStream({
       rateLimits: { limitId: 'codex', primary: null, secondary: null, credits: { hasCredits: true, balance: '500' } },
-    }, '2026-12-22T10:00:00Z')
+    })
     assert.equal(creditsOnly, undefined)
 
     const tail = JSON.stringify({
@@ -109,16 +120,7 @@ describe('quota.ts parsers and model group mapping', () => {
     assert.equal(local.windows[0].source, 'local-session')
   })
 
-  it('parses Claude OAuth usage (0..100 scale) and passive stream rate_limit_event (0..1 fraction) preserving per-window timestamps', () => {
-    const oauth = quotaMod.parseClaudeOAuthUsage({
-      five_hour: { utilization: 35.4, resets_at: '2026-12-22T15:00:00+00:00' },
-      seven_day: { utilization: 12.0, resets_at: '2026-12-28T13:00:00+00:00' },
-      seven_day_opus: { utilization: 82.0, resets_at: '2026-12-28T13:00:00+00:00' },
-    }, '2026-12-22T10:00:00Z')
-    assert.equal(oauth.get('default').windows.find(w => w.window === '5h').remainingPercent, 65)
-    assert.equal(oauth.get('default').windows.find(w => w.window === 'weekly').remainingPercent, 88)
-    assert.equal(oauth.get('opus').windows.find(w => w.window === 'weekly').remainingPercent, 18)
-
+  it('parses passive Claude stream utilization and warning status', () => {
     const passive = quotaMod.parseClaudeRateLimitEvent({
       type: 'rate_limit_event',
       rate_limit_info: { status: 'allowed_warning', rateLimitType: 'five_hour', utilization: 0.85, resetsAt: 1797955000 },
@@ -146,11 +148,68 @@ describe('quota.ts caching, 30-min TTL, dedup, staleness, and offline guard', ()
     { id: 'task', enabled: true, backend: 'dsh-route', model: 'kin/task', approvalMode: 'auto', strengths: '', weaknesses: '', notes: '' },
   ]
 
+  it('forced Claude and Codex refresh never executes Keychain, app-server, OAuth HTTP or retired probe hooks', async t => {
+    const calls = []
+    const trap = (...args) => { calls.push(args[0]); throw Error('unexpected active probe') }
+    for (const key of ['spawn', 'execFile', 'execFileSync', 'spawnSync']) t.mock.method(childProcess, key, trap)
+    t.mock.method(globalThis, 'fetch', trap)
+    syncBuiltinESMExports()
+    t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports() })
+    for (const options of [{}, { probeClaude: trap, probeCodex: trap, probeCodexLocal: trap }]) {
+      let clock = Date.now()
+      const tracker = quotaMod.createQuotaTracker({ ...options, now: () => clock })
+      const targets = profiles.slice(2, 4)
+      assert.equal(await tracker.refresh(targets, { force: true }), false)
+      assert.deepEqual(tracker.snapshot(targets).map(q => q.state), ['unknown', 'unknown'])
+      tracker.observe(targets[1], { type: 'rate_limit_event', rate_limit_info: { status: 'rejected', rateLimitType: 'five_hour' } })
+      assert.equal(tracker.snapshot(targets)[1].state, 'limited')
+      const observedAt = new Date(clock).toISOString()
+      clock += quotaMod.MAX_STALE_AGE_MS + 1
+      await tracker.refresh(targets, { force: true })
+      const quota = tracker.snapshot(targets)[1]
+      assert.equal(quota.state, 'unknown')
+      assert.equal(quota.observedAt, observedAt)
+    }
+    assert.deepEqual(calls, [])
+  })
+
+  it('keeps model-specific weekly limits separate and applies the shared five-hour limit to both', () => {
+    const tracker = quotaMod.createQuotaTracker()
+    const opus = profiles[3], sonnet = { ...opus, id: 'sonnet', model: 'sonnet' }
+    const observe = (rateLimitType, status) => tracker.observe(opus, {
+      type: 'rate_limit_event', rate_limit_info: { rateLimitType, status, utilization: status === 'rejected' ? 1 : 0.2 },
+    })
+    const states = () => tracker.snapshot([opus, sonnet]).map(q => q.state)
+    observe('seven_day_opus', 'rejected')
+    assert.deepEqual(states(), ['limited', 'unknown'])
+    observe('seven_day_opus', 'allowed')
+    observe('five_hour', 'rejected')
+    assert.deepEqual(states(), ['limited', 'limited'])
+  })
+
+  it('only reads the launched thread in the isolated home, rejecting linked files', () => {
+    const dir = join(buildDir, 'sessions', '2026', '12', '22')
+    mkdirSync(dir, { recursive: true })
+    const thread = randomUUID()
+    const other = randomUUID()
+    const path = id => join(dir, 'rollout-sample-' + id + '.jsonl')
+    const write = (id, used_percent) => writeFileSync(path(id), JSON.stringify({
+      payload: { type: 'token_count', rate_limits: { primary: { used_percent, window_minutes: 300 } } },
+    }))
+    write(thread, 39)
+    write(other, 100)
+    const linked = randomUUID()
+    symlinkSync(path(other), path(linked))
+    assert.equal(quotaMod.readCodexRollout(buildDir, linked), undefined)
+    assert.equal(quotaMod.readCodexRollout(buildDir, randomUUID()), undefined)
+    const tracker = quotaMod.createQuotaTracker()
+    tracker.observeRollout(profiles[2], quotaMod.readCodexRollout(buildDir, thread))
+    assert.equal(tracker.snapshot(profiles)[2].remainingPercent, 61)
+  })
+
   it('deduplicates concurrent probes, respects 30-min TTL, marks past-reset stale, and skips when offline', async () => {
     let clock = Date.parse('2026-12-22T10:00:00Z')
     let agyCalls = 0
-    let codexCalls = 0
-    let claudeCalls = 0
     const tracker = quotaMod.createQuotaTracker({
       now: () => clock,
       probeAgy: async () => {
@@ -167,22 +226,13 @@ describe('quota.ts caching, 30-min TTL, dedup, staleness, and offline guard', ()
           },
         }), new Date(clock).toISOString())
       },
-      probeCodex: async () => {
-        codexCalls++
-        return { group: 'codex', windows: [{ window: 'weekly', windowMinutes: 10080, remainingPercent: 40, observedAt: new Date(clock).toISOString(), source: 'live-probe' }] }
-      },
-      probeClaude: async () => {
-        claudeCalls++
-        return new Map([['opus', { group: 'claude-opus', windows: [{ window: 'weekly', windowMinutes: 10080, remainingPercent: 72, observedAt: new Date(clock).toISOString(), source: 'live-probe' }] }]])
-      },
     })
+    tracker.observe(profiles[2], { rate_limits: { primary: { used_percent: 60, window_minutes: 10080 } } })
+    tracker.observe(profiles[3], { type: 'rate_limit_event', rate_limit_info: { utilization: 0.28, rateLimitType: 'seven_day_opus' } })
 
     // Overlapping refreshes share one probe per backend source (neon & neon2 share one agy probe!).
     await Promise.all([tracker.refresh(profiles), tracker.refresh(profiles)])
     assert.equal(agyCalls, 1)
-    assert.equal(codexCalls, 1)
-    assert.equal(claudeCalls, 1)
-
     // Pure sync snapshot reflects all 3 backends + not-applicable for dsh-route.
     const snap1 = tracker.snapshot(profiles)
     assert.equal(snap1.find(s => s.specialistId === 'neon').remainingPercent, 65)
@@ -212,8 +262,6 @@ describe('quota.ts caching, 30-min TTL, dedup, staleness, and offline guard', ()
     const offline = quotaMod.createQuotaTracker({
       isExternalExecDisabled: () => true,
       probeAgy: async () => { offlineCalls++; return undefined },
-      probeCodex: async () => { offlineCalls++; return undefined },
-      probeClaude: async () => { offlineCalls++; return undefined },
     })
     assert.equal(await offline.refresh(profiles, { force: true }), false)
     assert.equal(offlineCalls, 0)
@@ -249,7 +297,7 @@ describe('Orchestrator quota wiring & client restrained helpers', () => {
         },
         on: () => () => {},
       },
-      sensitiveRefs: { get: () => undefined, put: (x) => x, isSensitive: () => false, sourceIdsIn: () => [] },
+      sensitiveRefs: { resolveText: text => ({ text }), get: () => undefined, put: (x) => x, isSensitive: () => false, sourceIdsIn: () => [] },
       model: { erased: new Set(), routes: () => [], registerRouteProfile: () => {} },
       load: (k, d) => (k in files ? structuredClone(files[k]) : d),
       save: (k, v) => { files[k] = structuredClone(v) },
@@ -259,12 +307,12 @@ describe('Orchestrator quota wiring & client restrained helpers', () => {
     }
 
     const orch = orchMod.createOrchestrator(host, {
+      synthetic: async req => {
+        req.onCliEvent({ rate_limits: { primary: { used_percent: 81, window_minutes: 10080 } } })
+        return { health: 'completed', code: 0, stdout: 'ok', stderr: '' }
+      },
       quotaProbes: {
         isExternalExecDisabled: () => false,
-        probeCodex: async () => ({
-          group: 'codex',
-          windows: [{ window: 'weekly', windowMinutes: 10080, remainingPercent: 19, resetAt: '2026-12-28T10:00:00Z', observedAt: new Date().toISOString(), source: 'live-probe' }],
-        }),
         probeAgy: async () => new Map([
           ['Gemini Models', {
             group: 'Gemini Models',
@@ -290,6 +338,14 @@ describe('Orchestrator quota wiring & client restrained helpers', () => {
     const postRes = await routes.get('/api/kin/orchestrator/quota/refresh').POST(new Request('http://localhost', { method: 'POST', body: '{}' }))
     assert.equal(postRes.accepted, true)
     await new Promise(r => setTimeout(r, 30))
+    assert.equal(orch.quotaSnapshot().quotas.find(q => q.specialistId === 'astra').state, 'unknown')
+    const dispatch = await orch.runSpecialistTool({
+      workId: 'sample', generation: 1, room: orch.createRoom('sample', 1), isCurrent: () => true,
+      sourceIds: () => [], signal: new AbortController().signal,
+      boundary: { workspaceRoot: dir, dataDir: dir, readableRoots: [dir], writableRoots: [], writeScope: 'workspace-sandbox',
+        strictIsolation: false, network: true, allowShell: false, allowExternalEffects: true },
+    }, { specialistId: 'astra', prompt: 'inspect sample' })
+    assert.equal(dispatch.health, 'completed')
     const snap = await routes.get('/api/kin/orchestrator/quota').GET()
     const astraQ = snap.quotas.find(q => q.specialistId === 'astra')
     const neonQ = snap.quotas.find(q => q.specialistId === 'neon')

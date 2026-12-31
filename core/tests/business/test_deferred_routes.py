@@ -216,7 +216,7 @@ def test_an_enrichment_shown_a_deferral_can_place_it(setup):
     jobs = Appraisals(mind)
     jobs.enqueue([source("today", "今天天气不错")], "synthetic-v1", origin="reflection", stimulus="memory-backfill")
     result = jobs.run_one(Placing(), lane="enrichment")
-    assert result["state"] == "complete" and not result.get("rejected_sections"), result
+    assert result["state"] == "complete" and not result["result"].get("rejected_sections"), result
     assert seen == [kept["id"]] and deferrals(mind) == []
     assert metric(mind, "event_deferrals_settled") == [{}]
 

@@ -23,13 +23,28 @@ def serve(engine, **options):
     return TestClient(create_app(engine=engine, token="synthetic-scopes", workers=False, mcp_enabled=False, **options))
 
 
-def test_scopes_are_listed_a_page_at_a_time_by_index_seeks(tmp_path):
+def test_scopes_are_listed_a_page_at_a_time_by_index_seeks(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
     engine = Engine(tmp_path / "db")
     scopes = [Scope(project=f"project-{i:02d}") for i in range(7)]
     for i, scope in enumerate(scopes):
         receive(engine, scope, f"k{i}", f"synthetic record {i}")
         receive(engine, scope, f"k{i}-more", f"another synthetic record {i}")
     client = serve(engine)
+    statements = []
+    connect = engine.db.connect
+
+    @contextmanager
+    def traced(**options):
+        with connect(**options) as conn:
+            conn.set_trace_callback(statements.append)
+            try:
+                yield conn
+            finally:
+                conn.set_trace_callback(None)
+
+    monkeypatch.setattr(engine.db, "connect", traced)
     seen, cursor, pages = [], "", 0
     while True:
         page = client.get("/v1/scopes", headers=HEADERS, params={"limit": 3, "cursor": cursor}).json()
@@ -40,10 +55,12 @@ def test_scopes_are_listed_a_page_at_a_time_by_index_seeks(tmp_path):
             break
         cursor = page["cursor"]
     assert pages == 3 and seen == sorted((s.model_dump() for s in scopes), key=lambda s: Scope(**s).key())
-    with engine.db.connect() as conn:
-        plan = " ".join(row[3] for row in conn.execute(
-            "EXPLAIN QUERY PLAN SELECT scope FROM records WHERE scope>? AND deleted=0 ORDER BY scope LIMIT 1", ("",)))
-    assert plan.startswith("SEARCH records USING COVERING INDEX")
+    queries = [s for s in statements if "FROM records" in s]
+    assert len(queries) >= len(scopes)
+    with connect() as conn:
+        for query in queries:
+            plan = " ".join(row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + query))
+            assert plan.startswith("SEARCH records USING COVERING INDEX")
 
 
 def test_a_read_that_names_no_scope_reads_the_deployments_own(tmp_path):

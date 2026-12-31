@@ -73,7 +73,7 @@ BATCH = 16
 VECTORS_KEPT = 4000
 # Reason codes an observation names a drop by.
 REASONS = ("below_threshold", "no_score", "no_query", "quota", "seen", "covered", "quiet", "pool",
-           "not_selected")
+           "not_selected", "archived")
 
 # Model-facing (NEEDS 用户甲 OK): the one line an automatic context carries when its recall items
 # could not be scored, so none were taken.
@@ -528,6 +528,12 @@ class Admission:
         threshold = float(settings.get("recall_admission_threshold", DEFAULT_THRESHOLD))
         quota = int(settings.get("recall_admission_quota", DEFAULT_QUOTA))
         timeout = int(settings.get("recall_admission_timeout_ms", DEFAULT_TIMEOUT_MS)) / 1000
+        from .memory_sleep import archived_ids as sleep_archived_ids
+        with self.engine.db.connect() as conn:
+            sleep_excluded = sleep_archived_ids(conn, self.mind.scope.key())
+        archived_dropped = [(item["id"], "archived") for item, _ in candidates if item["id"] in sleep_excluded]
+        if archived_dropped:
+            candidates = [(item, route) for item, route in candidates if item["id"] not in sleep_excluded]
         pool_counts, scored, beyond = Counter(), [], []
         for item, route in candidates:
             if route in EXEMPT_ROUTES or route == "deep":
@@ -628,7 +634,7 @@ class Admission:
             covered = lambda admitted: self.covered(admitted, notes, seen)  # noqa: E731
         admitted, dropped = decide(kept, scores=scores, threshold=threshold, quota=quota, seen=seen,
                                    state=state, selected=selected, covered=covered)
-        dropped = [*dropped, *((item["id"], "pool") for item, _ in beyond)]
+        dropped = [*archived_dropped, *dropped, *((item["id"], "pool") for item, _ in beyond)]
         exempt = [item for item, route in candidates if route in EXEMPT_ROUTES]
         observation = {
             "v": 1, "state": state.split(":")[0], "reason": state.split(":", 1)[1] if ":" in state else None,

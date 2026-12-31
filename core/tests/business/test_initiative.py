@@ -73,7 +73,7 @@ def test_every_provider_is_told_an_idle_review_may_start_something():
 
 # --- 2. An idle review states a contact decision, and sees how long it has been quiet ---------------
 
-def test_an_idle_review_must_answer_with_a_contact_decision_and_is_shown_the_silence(setup):
+def test_an_idle_review_must_answer_with_a_contact_decision_and_is_shown_the_silence(setup, monkeypatch):
     mind, source, clock = setup
     # Thirty hours ago: a contact wish that never went out. Six hours later a contact was sent, and
     # ten hours in an exploration failed with a code, and another with only words.
@@ -114,10 +114,24 @@ def test_an_idle_review_must_answer_with_a_contact_decision_and_is_shown_the_sil
         {"exploration_id": "explore_coded", "state": "failed", "hours_ago": 20.5, "desire_id": "desire_x", "code": "native-run-incomplete"}]
     assert facts["contact_wishes_unsent_a_day"] == [{"desire_id": made, "status": "wanted", "hours_since_made": 30.5}]
     assert result["result"]["contact_decision"] == {"state": "not-now", "move": "rest"}
-    # The same for the tool schema DeepSeek is given: the move is required and takes no null.
-    tool = A.appraisal_schema(True, False, ("next_move",), required=("next_move",))
-    assert "next_move" in tool["required"] and tool["properties"]["next_move"] == {"$ref": "#/$defs/NextMove"}
-    assert "next_move" not in A.appraisal_schema(True, False, ("next_move",)).get("required", [])
+    # DeepSeek shares a nullable schema across stimuli and puts the requirement in this turn's guidance.
+    from test_ds_recall import Endpoint, submits
+
+    endpoint = Endpoint(mind, monkeypatch, submits({"reason": "Quiet review", "next_move": {
+        "move": "rest", "reason": "Check again later", "grounds": [], "wish_ref": None,
+        "step_ref": None, "alternative": ""}}))
+    clock[0] += timedelta(days=1)
+    jobs = idle_review(mind, memory, actions, clock)
+    reviewed = jobs.run_one(endpoint.provider, lane="action")
+    assert reviewed["state"] == "complete" and reviewed["result"]["contact_decision"]["move"] == "rest", reviewed
+    [sent] = endpoint.sent
+    [tool] = [t["input_schema"] for t in sent["tools"] if t["name"] == "submit_appraisal"]
+    assert "next_move" not in tool.get("required", [])
+    options = tool["properties"]["next_move"]["anyOf"]
+    assert {"$ref": "#/$defs/NextMove"} in options and {"type": "null"} in options
+    guidance = "本轮为 idle-review，submit_appraisal 的 next_move 字段必填且不能为 null。"
+    assert guidance in json.dumps(sent["messages"][0]["content"], ensure_ascii=False)
+    assert guidance not in sent["system"]
 
 
 @pytest.mark.parametrize("answer,expected", [

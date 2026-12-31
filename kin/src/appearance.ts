@@ -6,35 +6,77 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { z } from 'zod'
 import { BadRequestError, type Host } from './index.js'
+import { ACCEPTED_FONT_PACK_IDS, type FontPackId, normalizeFontPack } from './font-packs.js'
+import { detectAvailableFonts, SCENE_IDS } from './scenes.js'
 import { readState } from './steward/workspace.js'
 
 const MAX_BYTES = 8 * 1024 * 1024
 const suffix = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp' } as const
 type ImageMime = keyof typeof suffix
 export type ImageVerifier = (tmpPath: string, mime: ImageMime) => Promise<void | boolean> | void | boolean
-export interface AppearanceDeps { verifyImage?: ImageVerifier }
+export interface AppearanceDeps {
+  verifyImage?: ImageVerifier
+  availableFonts?: () => Readonly<Record<string, string>>
+}
 
 const color = z.string().regex(/^#[0-9a-fA-F]{6}$/)
-const preferences = z.strictObject({
+export const locationSource = z.enum(['phone', 'manual', 'phone_fallback_manual'])
+const preferences = (getFonts: () => Readonly<Record<string, string>>) => z.strictObject({
+  locationSource: locationSource.default('phone_fallback_manual'),
   preset: z.enum(['sakura', 'glacier', 'sage', 'terracotta', 'aurora', 'graphite', 'custom']),
   colorMode: z.enum(['system', 'light', 'dark']),
   surface: z.enum(['glass', 'frosted', 'solid']),
   defaultSection: z.enum(['now', 'swarm', 'chat']),
+  uiShell: z.enum(['classic', 'living-glass']).optional(),
+  livingGlass: z.strictObject({
+    scene: z.enum(SCENE_IDS).optional(),
+    followDate: z.boolean().optional(),
+    holdHour: z.number().min(0).max(24).nullable().optional(),
+    weatherOverride: z.string().max(24).nullable().optional(),
+    colourWay: z.enum(['auto', 'own']).optional(),
+    colourHour: z.boolean().optional(),
+    colourWeather: z.boolean().optional(),
+    colourStrength: z.number().min(30).max(140).optional(),
+    hue: z.number().min(0).max(360).optional(),
+    vivid: z.number().min(0).max(100).optional(),
+    second: z.enum(['sky', 'own']).optional(),
+    hue2: z.number().min(0).max(360).optional(),
+    ownLight: z.boolean().optional(),
+    motion: z.enum(['living', 'calm', 'still']).optional(),
+    fontPack: z.enum(ACCEPTED_FONT_PACK_IDS).transform((value): FontPackId =>
+      normalizeFontPack(value, value === 'native' ? getFonts() : undefined)).optional(),
+    manualLocation: z.strictObject({
+      lat: z.number().min(-90).max(90),
+      lon: z.number().min(-180).max(180),
+      city: z.string().max(80).optional(),
+      district: z.string().max(80).optional(),
+      tz: z.string().min(2).max(64),
+    }).nullable().optional(),
+  }).optional(),
   customColors: z.strictObject({ accent: color, secondary: color, sky: color }).optional(),
   wallpaperDisplay: z.strictObject({
     blur: z.number().min(0).max(24), scrim: z.number().min(15).max(85),
     position: z.enum(['center', 'top', 'bottom', 'left', 'right']),
   }),
 })
-const update = preferences.partial().extend({ customColors: preferences.shape.customColors.nullable() })
 const wallpaperName = /^wallpaper-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.(?:png|jpg|webp)$/
 const wallpaper = z.strictObject({
   file: z.string().regex(wallpaperName), version: z.uuid(), mime: z.enum(['image/png', 'image/jpeg', 'image/webp']),
 }).refine(w => w.file === `wallpaper-${w.version}.${suffix[w.mime]}`)
-export const AppearanceConfigSchema = preferences.extend({ wallpaper: wallpaper.nullable() })
+function appearanceSchemas(getFonts: () => Readonly<Record<string, string>>) {
+  const prefs = preferences(getFonts)
+  const update = prefs.partial().extend({
+    locationSource: locationSource.optional(),
+    customColors: prefs.shape.customColors.nullable(),
+    livingGlass: prefs.shape.livingGlass.nullable(),
+  })
+  return { update, config: prefs.extend({ wallpaper: wallpaper.nullable() }) }
+}
+const schemas = appearanceSchemas(detectAvailableFonts)
+export const AppearanceConfigSchema = schemas.config
 export type AppearanceConfig = z.infer<typeof AppearanceConfigSchema>
 export const DEFAULT_APPEARANCE: AppearanceConfig = {
-  preset: 'sakura', colorMode: 'system', surface: 'glass', defaultSection: 'now',
+  locationSource: 'phone_fallback_manual', preset: 'sakura', colorMode: 'system', surface: 'glass', defaultSection: 'now',
   wallpaperDisplay: { blur: 0, scrim: 45, position: 'center' }, wallpaper: null,
 }
 
@@ -172,9 +214,31 @@ function privateDir(path: string) {
   chmodSync(path, 0o700)
 }
 
+export function appearanceStore(host: Host, schema = AppearanceConfigSchema) {
+  const { dataDir } = host.config
+  const configPath = join(dataDir, 'appearance.json')
+  function load() {
+    try { return readState(configPath, schema, DEFAULT_APPEARANCE) }
+    catch { throw Error('无法读取外观配置。') }
+  }
+  function save(config: AppearanceConfig) {
+    const tmp = configPath + '.' + randomUUID()
+    try {
+      privateDir(dataDir)
+      writeFileSync(tmp, JSON.stringify(schema.parse(config)), { flag: 'wx', mode: 0o600 })
+      renameSync(tmp, configPath)
+    } catch {
+      rmSync(tmp, { force: true })
+      throw Error('无法保存外观配置。')
+    }
+    return view(config)
+  }
+
+  return { load, save }
+}
+
 export function registerAppearanceRoutes(host: Host, deps: AppearanceDeps = {}): void {
   const { dataDir, python } = host.config
-  const configPath = join(dataDir, 'appearance.json')
   const dir = join(dataDir, 'appearance')
   const verify: ImageVerifier = deps.verifyImage ?? (async (tmp, mime) => {
     const { stdout } = await promisify(execFile)(python, ['-c', FIXED_PIL_VERIFY_SCRIPT, tmp], { timeout: 15_000 })
@@ -186,22 +250,8 @@ export function registerAppearanceRoutes(host: Host, deps: AppearanceDeps = {}):
     decoding = result.then(() => {}, () => {}) // The caller receives the error. Keep the queue usable.
     return result
   }
-  function load() {
-    try { return readState(configPath, AppearanceConfigSchema, DEFAULT_APPEARANCE) }
-    catch { throw Error('无法读取外观配置。') }
-  }
-  function save(config: AppearanceConfig) {
-    const tmp = configPath + '.' + randomUUID()
-    try {
-      privateDir(dataDir)
-      writeFileSync(tmp, JSON.stringify(AppearanceConfigSchema.parse(config)), { flag: 'wx', mode: 0o600 })
-      renameSync(tmp, configPath)
-    } catch {
-      rmSync(tmp, { force: true })
-      throw Error('无法保存外观配置。')
-    }
-    return view(config)
-  }
+  const { update, config } = deps.availableFonts ? appearanceSchemas(deps.availableFonts) : schemas
+  const { load, save } = appearanceStore(host, config)
 
   function currentFile(file: string) {
     if (!wallpaperName.test(file)) return
@@ -222,15 +272,26 @@ export function registerAppearanceRoutes(host: Host, deps: AppearanceDeps = {}):
   }
 
   host.route('/api/kin/appearance', {
-    GET: async () => view(load()),
+    GET: async request => {
+      const value = view(load())
+      if (request?.url && new URL(request.url).searchParams.get('effectiveFont') === '1' && !value.livingGlass?.fontPack) {
+        const fontPack = normalizeFontPack('native', (deps.availableFonts ?? detectAvailableFonts)())
+        return { ...value, livingGlass: { ...value.livingGlass, fontPack } }
+      }
+      return value
+    },
     POST: async request => {
       const patch = update.safeParse(await host.body(request))
       if (!patch.success) throw new BadRequestError('外观参数不正确。请通过壁纸上传或清除功能更改图片。')
-      const { customColors, ...changes } = patch.data
+      const { customColors, livingGlass, ...changes } = patch.data
       const next = { ...load(), ...changes }
       if (customColors === null) delete next.customColors
       else if (customColors) next.customColors = customColors
-      return save(next)
+      if (livingGlass === null) delete next.livingGlass
+      else if (livingGlass) next.livingGlass = { ...next.livingGlass, ...livingGlass }
+      const result = save(next)
+      host.ctx?.get?.('kinAmbient')?.invalidate?.()
+      return result
     },
   })
 

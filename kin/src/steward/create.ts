@@ -817,7 +817,8 @@ async function runSwarm(host: Host, run: Helpers, orch: Orchestrator, claimed: C
         },
       })
       budget.throwIfAborted()
-      if (!switcher.signal.aborted) return result(ordinary, made.session, made.structured, made.state === 'complete')
+      if (!switcher.signal.aborted) return result(ordinary, made.session, made.structured, made.state === 'complete', undefined,
+        made.state !== 'complete' && made.diagnostic === 'structured-output-missing' ? made.diagnostic : undefined)
     } catch (error) {
       if (!switcher.signal.aborted || budget.aborted || (error as Error)?.message === 'helper-drain-failed') throw error
     } finally {
@@ -1286,7 +1287,8 @@ export function creating(host: Host, run: Helpers, skillsDir?: string, orchestra
           writableDirs: skillsDir ? [workspace, skillsDir] : [workspace],
           allowBash: true, prompt: briefFor(targetName) + (skillsDir ? '\n' + skillsGuide(skillsDir) + '\n' : ''),
         })
-        return { workspace, complete: made.state === 'complete', structured: made.structured, files: undefined, failureCode: undefined as string | undefined,
+        return { workspace, complete: made.state === 'complete', structured: made.structured, files: undefined,
+          failureCode: made.state !== 'complete' && made.diagnostic === 'structured-output-missing' ? made.diagnostic : undefined,
           receipt: { executor: 'dsh-helper', model: 'kin/task', thread_id: made.session,
             ...(made.wechatReads?.length ? { wechat_reads: made.wechatReads } : {}) } }
       }

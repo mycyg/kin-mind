@@ -5,7 +5,7 @@
 // Usage: node dev/e2e-contact.mjs (after `npm run build`).
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { bootDsh, kinDir, repo } from './env.mjs'
+import { finishChecks, bootDsh, kinDir, repo } from './env.mjs'
 
 const out = join(repo, '.dev', 'e2e-contact', 'report.json')
 const dataDir = join(repo, '.dev', 'e2e-contact', 'kin-data')
@@ -127,4 +127,5 @@ const checks = {
 if (Object.values(checks).some(ok => !ok)) console.log('cross-session readings:', JSON.stringify(report.looks))
 for (const [name, ok] of Object.entries(checks)) console.log(`${ok ? '✓' : '✗'} ${name}`)
 console.log(`\ndrafts: ${JSON.stringify(report.drafts)}\nsent: ${JSON.stringify(report.mingSends?.map((s) => s.text))} · report: ${out}`)
+await finishChecks(import.meta.filename, checks)
 process.exit(Object.values(checks).every(Boolean) ? 0 : 1)

@@ -99,6 +99,8 @@ def test_message_draws_attention_without_resetting_phase_activity_or_mood(flexib
     before = raw(mind)["dimensions"]
     clock[0] += timedelta(minutes=1)
     received(memory, clock, "hello")
+    persisted = Mind(mind.engine, mind.scope, clock=mind.clock).read()["rhythm"]
+    assert persisted["attention_for"] == "owner_message" and persisted["return_to"] == "resting"
     # The public seam works for older hosts too; the ingest seam is connected by memory.py.
     mind.attend("hello")
     after = Mind(mind.engine, mind.scope, clock=mind.clock)

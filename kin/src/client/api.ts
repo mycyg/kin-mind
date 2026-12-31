@@ -1,13 +1,62 @@
 /** The page's side of KIN's host routes (src/index.ts), and the shapes Core answers with. */
+import { isOperationRoute } from '../operations.js'
+import type { AmbientSnapshot } from '../ambient.js'
+import type { AppearanceConfig } from '../appearance.js'
+import type { Weather35, SavedWeatherConfig } from '../weather-qweather.js'
+import type { CycleTracker, Item, RoutineView } from '../calendar.js'
+import type { Reply } from '../timeline.js'
+import type { RearviewEntry, RearviewStats } from '../health/rearview.js'
+import type { RoomEvent } from '../steward/room.js'
+import type { TaskAllowRule } from '../steward/work.js'
+export type { AmbientSnapshot } from '../ambient.js'
 import type { OpenWait, OwnerQuestion, RunState, SeatState } from '../steward/swarm-contracts.js'
 export type { SeatState, OwnerReply } from '../steward/swarm-contracts.js'
 import { useCallback, useEffect, useRef, useState } from 'react'
 
+/** While the page is being left, what is still sent has to outlive it. A browser keeps no more than 64 KB for that. */
+let leaving = false
+if (typeof window !== 'undefined') {
+  // Deferred edits flush on the first event. A cancelled navigation may never reach pagehide.
+  window.addEventListener('beforeunload', () => {
+    leaving = true
+    setTimeout(() => { leaving = false }, 0)
+  }, true)
+  window.addEventListener('pagehide', () => { leaving = true }, true)
+  window.addEventListener('pageshow', () => { leaving = false })
+}
+const OUTLIVES = 20_000
+
 // Browser-relative routes: the page's carrier resolves them against its own base.
-export async function api<T>(route: string, body?: unknown): Promise<T> {
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number, readonly code?: string) { super(message) }
+}
+const pendingReads = new Map<string, Promise<unknown>>()
+function readKey(route: string) {
+  const url = new URL(route, typeof document === 'undefined' || !document.baseURI ? 'http://localhost/' : document.baseURI)
+  url.searchParams.sort()
+  url.hash = ''
+  return url.href
+}
+export function api<T>(route: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  // A new folder selection must probe Git again even if an obsolete selection is still pending.
+  if (signal || body !== undefined || route.startsWith('api/kin/fs/list?')) return request<T>(route, body, signal)
+  const key = readKey(route)
+  const reading = pendingReads.get(key)
+  if (reading) return reading as Promise<T>
+  const next = request<T>(route).finally(() => {
+    if (pendingReads.get(key) === next) pendingReads.delete(key)
+  })
+  pendingReads.set(key, next)
+  return next
+}
+async function request<T>(route: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  if (body && typeof body === 'object' && isOperationRoute('/' + route.replace(/^\//, ''))) {
+    body = { async: true, requestId: crypto.randomUUID(), ...body }
+  }
+  const text = JSON.stringify(body)
   const response = await fetch(route, body === undefined
-    ? { headers: { accept: 'application/json' } }
-    : { method: 'POST', headers: { accept: 'application/json', 'content-type': 'application/json' }, body: JSON.stringify(body) })
+    ? { signal, headers: { accept: 'application/json' } }
+    : { signal, method: 'POST', keepalive: leaving && text.length < OUTLIVES, headers: { accept: 'application/json', 'content-type': 'application/json' }, body: text })
   let value
   try {
     if (response.text) {
@@ -15,11 +64,151 @@ export async function api<T>(route: string, body?: unknown): Promise<T> {
       value = raw.length ? JSON.parse(raw) : {}
     } else value = await response.json()
   } catch (cause) {
+    signal?.throwIfAborted()
     if (response.ok) throw new Error('服务器响应不完整，请重试。', { cause })
   }
-  if (!response.ok) throw Object.assign(new Error(value?.error ?? `${response.status} ${response.statusText}`), { status: response.status })
-  if (route === 'api/kin/wechat-archive/purge') refEvents.dispatchEvent(new Event('purge'))
+  if (!response.ok) throw new ApiError(value?.error ?? `${response.status} ${response.statusText}`, response.status, value?.code)
+  const id = value?.operationId ?? value?.id
+  if (body !== undefined && response.status === 202 && typeof id === 'string' && id) {
+    const kind = route.replace(/^\/?api\/kin\//, '').split('?')[0]!
+    const operation: KinOperation = { id, kind, startedAt: Date.now() }
+    if (kind === 'impressions/refresh') {
+      const person = (body as { personId?: string }).personId
+      operation.personId = person || null
+    }
+    saveOperations([...listKinOperations().filter(entry => entry.id !== id), operation])
+    value = await resumeKinOperation<T>(operation, signal)
+  }
+  if (route === 'api/kin/wechat-archive/purge' ||
+    ((route === 'api/kin/chat/message-memory' || route === 'api/kin/memories/action') && value?.deleted)) {
+    refEvents.dispatchEvent(new Event('purge'))
+  }
   return value as T
+}
+
+export interface KinOperation { id: string; kind: string; startedAt: number; personId?: string | null }
+export interface OperationProgress {
+  done?: number; total?: number; batches?: number; remainingDirty?: boolean | number
+  processedPeople?: number; remainingPeople?: number; doneBatches?: number
+}
+const operationKey = 'kin.pendingOperations'
+function saveOperations(entries: KinOperation[]) {
+  try {
+    if (entries.length) sessionStorage.setItem(operationKey, JSON.stringify(entries))
+    else sessionStorage.removeItem(operationKey)
+  } catch { /* Private browsing can disable storage. Polling still works. */ }
+}
+export function listKinOperations(): KinOperation[] {
+  try {
+    const rows = JSON.parse(sessionStorage.getItem(operationKey) ?? '[]')
+    if (!Array.isArray(rows)) return []
+    const valid = rows.filter(row => typeof row?.id === 'string' && typeof row.kind === 'string' && Number.isFinite(row.startedAt))
+    if (valid.length !== rows.length) saveOperations(valid)
+    return valid
+  } catch { return [] }
+}
+
+type ProgressListener = (progress: OperationProgress) => void
+const polling = new Map<string, Promise<unknown>>()
+const watching = new Map<string, Set<(value?: OperationProgress) => void>>()
+export function resumeKinOperation<T>(entry: KinOperation, signal?: AbortSignal): Promise<T> {
+  const { id, kind } = entry
+  const existing = polling.get(id)
+  if (existing) return existing as Promise<T>
+  const notify = (progress?: OperationProgress) => watching.get(kind)?.forEach(listener => listener(progress))
+  notify({})
+  const poll = awaitKinOperation<T>(id, signal, notify).finally(() => { polling.delete(id); notify(undefined) })
+  polling.set(id, poll)
+  return poll
+}
+
+/** A remounted view follows the existing request, without submitting it again. */
+export function useKinOperation<T>(kind: string, finished: (value: T, entry: KinOperation) => void, failed: (reason: unknown, entry: KinOperation) => void) {
+  const [progress, setProgress] = useState<OperationProgress>()
+  const handlers = useRef({ finished, failed })
+  handlers.current = { finished, failed }
+  useEffect(() => {
+    let here = true
+    const listeners = watching.get(kind) ?? new Set<(value?: OperationProgress) => void>()
+    watching.set(kind, listeners)
+    listeners.add(setProgress)
+    const pending = listKinOperations().filter(entry => entry.kind === kind)
+    if (pending.length) {
+      setProgress({})
+      void Promise.allSettled(pending.map(entry => resumeKinOperation<T>(entry))).then(results => {
+        if (!here) return
+        setProgress(undefined)
+        for (const [index, result] of results.entries()) {
+          if (result.status === 'fulfilled') handlers.current.finished(result.value, pending[index]!)
+          else handlers.current.failed(result.reason, pending[index]!)
+        }
+      })
+    }
+    return () => { here = false; listeners.delete(setProgress) }
+  }, [kind])
+  return progress
+}
+
+export function operationWords(progress?: OperationProgress) {
+  if (!progress) return ''
+  const { done, total, processedPeople, remainingPeople, remainingDirty } = progress
+  const batches = progress.doneBatches ?? progress.batches
+  return [
+    done && (total ? '已整理 ' + done + ' / ' + total : '已整理 ' + done + ' 项'),
+    processedPeople && '想过了 ' + processedPeople + ' 位',
+    batches && '理完了 ' + batches + ' 批',
+    remainingPeople ? '还有 ' + remainingPeople + ' 位' : typeof remainingDirty === 'number' && remainingDirty ? '还有 ' + remainingDirty + ' 项' : remainingDirty && '还有些没理完',
+  ].filter(Boolean).join('，')
+}
+
+export async function awaitKinOperation<T>(operationId: string, signal?: AbortSignal, onProgress?: ProgressListener): Promise<T> {
+  const route = 'api/kin/operations/' + encodeURIComponent(operationId)
+  const clear = () => saveOperations(listKinOperations().filter(entry => entry.id !== operationId))
+  for (let delay = 500; ; delay = Math.min(delay * 2, 4000)) {
+    signal?.throwIfAborted()
+    await new Promise<void>((resolve, reject) => {
+      const cancel = () => { clearTimeout(timer); reject(signal?.reason) }
+      const timer = setTimeout(() => {
+        signal?.removeEventListener('abort', cancel)
+        resolve()
+      }, delay)
+      signal?.addEventListener('abort', cancel, { once: true })
+    })
+    signal?.throwIfAborted()
+    const op = await request<{ id?: string; operationId?: string; progress?: OperationProgress; status?: string; state?: string; result: T; error?: string }>(route, undefined, signal)
+      .catch(error => {
+        if (error instanceof ApiError && [404, 410].includes(error.status)) clear()
+        throw error
+      })
+    const id = op.operationId ?? op.id
+    if (id !== undefined && id !== operationId) { clear(); throw new Error('操作编号不匹配。') }
+    if (op.progress) onProgress?.(op.progress)
+    switch (op.state ?? op.status) {
+      case 'done':
+      case 'completed':
+      case 'partial': clear(); return op.result
+      case 'expired':
+      case 'error':
+      case 'failed': clear(); throw new Error(op.error || '这次没能完成，请再试一次。')
+      case 'cancelled': clear(); throw new Error(op.error || '操作已取消。')
+      case 'queued':
+      case 'pending':
+      case 'running': break
+      default: clear(); throw new Error('没有读到任务进度，请稍后再试。')
+    }
+  }
+}
+
+export interface PhonePairing { url: string; code: string; expiresIn: number; tlsPinSha256?: string }
+
+export async function pairPhoneRelay(signal?: AbortSignal): Promise<PhonePairing> {
+  const { url, code, expiresIn, tlsPinSha256 } = await api<PhonePairing>('api/kin/phone-relay/pair', {}, signal)
+  if (!url || !code || !(expiresIn > 0)) throw new Error('配对码没能生成，请再试一次。')
+  return { url, code, expiresIn, ...(tlsPinSha256 ? { tlsPinSha256 } : {}) }
+}
+
+export function phonePairingJson({ url, code, tlsPinSha256 }: PhonePairing): string {
+  return JSON.stringify({ url, code, ...(tlsPinSha256 ? { tlsPinSha256 } : {}) })
 }
 
 // In-memory bounded SWR cache across tab switches so returning to a section renders immediately with zero flash.
@@ -35,8 +224,17 @@ function setCache(key: string, value: unknown) {
   }
 }
 export function invalidateApi(prefix?: string) {
+  for (const key of pendingReads.keys()) {
+    if (!prefix || (prefix.includes('?') && !prefix.endsWith('?') ? key === readKey(prefix) : key.includes(prefix))) pendingReads.delete(key)
+  }
   if (!prefix) return cache.clear()
   for (const key of cache.keys()) if (key.startsWith(prefix)) cache.delete(key)
+}
+
+const stale = new Set<(prefix: string) => void>()
+/** Whoever shows something from there on another page reads it again now. It is called once one's own reading is under way, which is then not asked for twice. */
+export function tellOthers(prefix: string) {
+  for (const notify of stale) notify(prefix)
 }
 
 export function useDebouncedQuery(search: string) {
@@ -68,7 +266,7 @@ export function useApi<T>(route: string | undefined, everyMs?: number | ((data: 
   const [result, setResult] = useState(cached)
   const routeRef = useRef(route)
   const latest = useRef(0)
-  const inFlight = useRef<{ route: string; asked: number }>()
+  const inFlight = useRef<{ route: string; asked: number } | undefined>(undefined)
   routeRef.current = route
   useEffect(() => {
     latest.current++
@@ -78,6 +276,7 @@ export function useApi<T>(route: string | undefined, everyMs?: number | ((data: 
   const reload = useCallback((overrideRoute?: unknown) => {
     const target = routeRef.current
     if (!target) return Promise.resolve()
+    if (inFlight.current?.route === target) invalidateApi(target)
     const asked = ++latest.current
     inFlight.current = { route: target, asked }
     return api<T>(typeof overrideRoute === 'string' ? overrideRoute : target)
@@ -100,6 +299,7 @@ export function useApi<T>(route: string | undefined, everyMs?: number | ((data: 
   // During a filter change, the previous result is still in state until effects run.
   const { data, error, errorStatus } = result.route === route ? result : cached()
   const intervalMs = typeof everyMs === 'function' ? everyMs(data) : everyMs
+  const rested = useRef(false)
   useEffect(() => {
     if (!route) return
     void reload()
@@ -109,12 +309,17 @@ export function useApi<T>(route: string | undefined, everyMs?: number | ((data: 
     }
   }, [route, reload])
   useEffect(() => {
-    if (!route || !intervalMs) return
+    if (!route || !intervalMs) {
+      rested.current = true
+      return
+    }
     // Gate polling on visibility (!document.hidden), not focus, so side-by-side desktop usage stays live.
     // Keep auto-refresh single-flight per route so slow responses (> intervalMs) are never dropped forever.
     const refresh = () => {
       if (!document.hidden && inFlight.current?.route !== routeRef.current) void reload()
     }
+    if (rested.current) refresh() // after a rest it looks at once
+    rested.current = false
     const timer = setInterval(refresh, intervalMs)
     window.addEventListener('focus', refresh)
     document.addEventListener('visibilitychange', refresh)
@@ -124,6 +329,16 @@ export function useApi<T>(route: string | undefined, everyMs?: number | ((data: 
       document.removeEventListener('visibilitychange', refresh)
     }
   }, [route, reload, intervalMs])
+  useEffect(() => {
+    if (!route) return
+    const onStale = (prefix: string) => {
+      if (!route.startsWith(prefix)) return
+      if (inFlight.current?.route === route && pendingReads.has(readKey(route))) return
+      void reload()
+    }
+    stale.add(onStale)
+    return () => { stale.delete(onStale) }
+  }, [route, reload])
   return { data, error, errorStatus, reload }
 }
 
@@ -227,6 +442,8 @@ export interface WorkRoomApprovalMeta {
   reason?: string
 }
 export interface WorkRoomMessage {
+  agrees?: string[]
+  weave?: RoomEvent['weave']
   seq: number
   generation: number
   batchId?: string
@@ -245,7 +462,7 @@ export interface WorkRoomMessage {
   seatOutcome?: 'ok' | 'failed' | 'timeout' | 'aborted'
   approval?: WorkRoomApprovalMeta
 }
-export interface WorkRoomResponse { workId: string; generation: number; messages: WorkRoomMessage[] }
+export interface WorkRoomResponse { workId: string; generation: number; oldestSeq?: number | null; newestSeq?: number | null; hasMore?: boolean; messages: WorkRoomMessage[] }
 
 export interface ActiveSpecialistRun {
   runId: string
@@ -260,9 +477,9 @@ export interface ActiveSpecialistRun {
 }
 export interface WorkFile { name: string; path: string; size?: number; mtimeMs?: number; url?: string }
 export interface WorkApproval { id: string; question: string; detail?: string; fullDetail?: string; askedAt: number }
-export interface WaitingApproval { id: string; tool: string; summary: string; detail?: string }
+export interface WaitingApproval { canAlwaysAllow?: boolean; specialistId?: string; plain?: string; means?: string; id: string; tool: string; summary: string; detail?: string }
 
-export type WorkAsk = ({ kind: 'approval' } & WaitingApproval) | ({ kind: 'question' } & OwnerQuestion)
+export type WorkAsk = ({ kind: 'approval' } & WaitingApproval) | ({ kind: 'question'; choices?: string[] } & OwnerQuestion)
 export interface WorkNotice {
   id: string
   expectedGeneration: number
@@ -272,7 +489,26 @@ export interface WorkNotice {
 }
 export interface WorkOutput { runId: string; text: string; codePoints: number; nextOffset?: number }
 
+export type WorkLaunch = ({ scratch: true; folder?: never } | { folder: string; scratch?: never }) & {
+  task: string; label?: string; requestId?: string; sourceMessageId?: string
+  wechatQuery?: string; allowedSpecialists?: string[]; enableWorktrees?: boolean; seedFiles?: string[]
+  seatModes?: Record<string, ApprovalMode>; defaultSeatMode?: ApprovalMode
+  round: 'apart' | 'together'; expectedConfigVersion: number
+}
+export const resumeWork = (input: { id: string; expectedGeneration: number; requestId: string }) =>
+  api<{ ok: boolean }>('api/kin/work/resume', input)
+export const lastSleep = () => api<{ run: { started_at: string; archived: number; synthesized: number } | null }>('api/kin/memory/sleep/last')
+export const sleepArchive = (offset = 0) => api<{ items: { archive_id: string; content: string; archived_at: string; restorable: boolean }[]; total: number }>('api/kin/memory/sleep/archive?limit=50&offset=' + offset)
+
 export interface Work {
+  artifacts?: { path: string; bytes?: number }[]
+  progressPct?: number
+  round?: WorkLaunch['round']
+  mergeStatus?: string
+  mergeConflicts?: string[]
+  archivedAt?: string
+  blindBatches?: Array<{ batchId: string; generation: number; seatTotal: number; okCount: number; sealed: boolean; unsealedAt?: string }>
+  allowRules?: TaskAllowRule[]
   configVersion?: number
   doing?: Array<{
     runId: string
@@ -379,7 +615,12 @@ export type ThemePresetId = 'sakura' | 'glacier' | 'sage' | 'terracotta' | 'auro
 export type ColorMode = 'system' | 'light' | 'dark'
 export type SurfaceMode = 'glass' | 'frosted' | 'solid'
 export type DefaultSection = 'now' | 'swarm' | 'chat'
+export type LocationSource = 'phone_fallback_manual' | 'phone' | 'manual'
+export type LivingGlassAppearance = NonNullable<AppearanceConfig['livingGlass']>
 export interface AppearanceData {
+  locationSource?: LocationSource
+  uiShell?: 'classic' | 'living-glass'
+  livingGlass?: LivingGlassAppearance | null
   preset: ThemePresetId
   colorMode: ColorMode
   surface: SurfaceMode
@@ -480,6 +721,7 @@ export interface Concern { id: string; status?: string; kind?: string; content?:
 export interface Plan { id: string; title?: string; goal?: string; status: string; updated_at?: string; steps?: { id: string; goal: string; state: string; not_before?: string | null; execution?: { host_gate?: { state: string; reason: string | null; max_per_day: number; sent_today: number } | null } }[] }
 
 export interface HomeDrives {
+  intimacy?: { value: number; threshold?: number; high?: boolean }
   enabled?: boolean
   mode?: string
   boredom?: { value: number; threshold?: number; bored?: boolean; last_engaging_at?: string | null }
@@ -523,6 +765,13 @@ export interface WorldSummary {
 }
 
 export type ImpressionBucket = 'fact' | 'preference' | 'dated_cue' | 'recent'
+export interface ImpressionSuggestion {
+  suggestedText: string
+  suggestedBucket?: ImpressionBucket | null
+  action: 'update' | 'retire'
+  reason?: string | null
+  createdAt?: string | null
+}
 export interface ImpressionItem {
   id: string
   personId: string
@@ -533,6 +782,7 @@ export interface ImpressionItem {
   recallHint?: string | null
   basis: string
   updatedAt: string
+  pendingSuggestion?: ImpressionSuggestion | null
 }
 export interface PersonImpressionCard {
   personId: string
@@ -549,6 +799,87 @@ export interface ImpressionsResponse {
   enabled: boolean
   budget: number
   people: PersonImpressionCard[]
+}
+
+const impressionReasons: Record<string, string> = {
+  'inferred-conflict': '她猜到的和原来记的不一样',
+  'owner-edited-conflict': '和你亲手改过的内容不一样',
+  'owner-edited-suggested': '这句你改过，等你看过再改',
+  'owner-edited-retire-suggested': '这句你改过，等你点头再拿掉',
+  'targeted-retirement': '新消息说这件事已经过去了',
+  'stale-evidence': '原来的依据有些旧了',
+  duplicate: '这件事已经记过了',
+  'low-confidence': '她还拿不准',
+  'invalid-text': '这句话没说清楚',
+  'invalid-evidence': '没找到能印证这句话的记录',
+  'unrelated-shared-fact': '还看不出这件事和这个人有关',
+  'invalid-as-of': '事情发生的日期不清楚',
+  'invalid-expires-at': '还不清楚该记到哪天',
+  'dated-cue-missing-date': '还没说是哪一天',
+  'dated-cue-relative-time': '还得确认具体日期',
+  'recent-already-expired': '这件事的期限已经过了',
+  'expired-retired': '到期的印象已经收起来了',
+  'no-delta': '没有新的线索',
+  'no-change': '这次没有变化',
+  'evidence-erased-during-run': '整理时，相关记录被删掉了',
+}
+export function impressionReason(reason?: string | null): string {
+  const text = reason?.trim() ?? ''
+  const fallback = '还需要再确认一下'
+  if (Object.hasOwn(impressionReasons, text)) return impressionReasons[text]!
+  const translated = text.replace(/\b(?:[a-z]+(?:[-_][a-z0-9]+)+|duplicate)\b/gi, code => impressionReasons[code] ?? fallback)
+  return /[\u3400-\u9fff]/.test(translated) ? translated : fallback
+}
+
+interface ImpressionChanges {
+  updatedOwnerEdited?: { previous_text?: string; previousText?: string; text: string }[]
+  retiredOwnerEdited?: { previous_text?: string; previousText?: string }[]
+  rejectedUpserts?: { text?: string; reason?: string }[]
+}
+export interface ImpressionRefreshDetail {
+  personId: string
+  outcome?: string
+  error?: string | null
+  batchesRun?: number
+  hasMore?: boolean
+  remainingDirty?: boolean
+  acceptedUpserts?: number
+  retired?: number
+  suggestionsAdded?: number
+}
+export interface ImpressionRefreshResponse extends ImpressionChanges {
+  ok: boolean
+  refreshed: string[]
+  skipped: string[]
+  failed: string[]
+  hasMore: boolean
+  batchesRun: number
+  remainingDirty?: boolean
+  error?: string | null
+  details: (ImpressionRefreshDetail & ImpressionChanges & { reason?: string })[]
+}
+
+export function impressionRefreshMessage(
+  result: ImpressionRefreshResponse, people: PersonImpressionCard[], all: boolean,
+): { note: string; error?: string } {
+  const { refreshed = [], skipped = [], failed = [], details = [] } = result
+  const name = (id: string) => people.find(p => p.personId === id)?.name || '这位联系人'
+  const batches = result.batchesRun > 0 ? `已连续整理 ${result.batchesRun} 批，` : ''
+  const progress = result.hasMore || result.remainingDirty ? batches + '仍有剩余记忆待继续整理' : ''
+  if (failed.length || result.ok === false || result.error) {
+    const reasons = details.filter(d => d.error).map(d => `${name(d.personId)}：${impressionReason(d.error)}`)
+    if (result.error && !details.some(d => d.error === result.error)) reasons.unshift(impressionReason(result.error))
+    const withoutReason = failed.filter(id => !details.some(d => d.personId === id && d.error))
+    if (withoutReason.length) reasons.push(withoutReason.map(name).join('、'))
+    const error = reasons.length ? '整理失败：' + reasons.join('；') : '整理失败'
+    const updated = refreshed.length ? '已整理 ' + refreshed.map(name).join('、') : ''
+    return { error, note: [updated, progress].filter(Boolean).join('。') }
+  }
+  if (progress) return { note: progress }
+  if (!all) return { note: refreshed.length ? '已重新整理' : skipped.length ? '已是最新，暂无新变化' : '整理完成' }
+  if (refreshed.length && skipped.length) return { note: `已整理 ${refreshed.length} 位，${skipped.length} 位已是最新` }
+  if (refreshed.length) return { note: `已整理 ${refreshed.length} 位联系人的印象` }
+  return { note: skipped.length ? '所有联系人的印象都已是最新' : '全部整理完成' }
 }
 
 export interface MemeItem {
@@ -777,6 +1108,7 @@ export interface McpBridgeEdit {
 }
 
 export interface McpBridgeStatus {
+  needsScopeReview?: boolean
   id: string
   url: string
   hasUrl: boolean
@@ -886,3 +1218,298 @@ export interface WorkspaceWatchStatus {
 /** Concerns and wishes that are still with her. */
 export const openConcern = (concern: Concern) => !['resolved', 'archived'].includes(concern.status ?? '')
 export const activeWish = (wish: Wish) => ['wanted', 'waiting', 'in_progress'].includes(wish.status) && !wish.expired
+
+export function fetchAmbient(force = false): Promise<AmbientSnapshot> {
+  return api('api/kin/ambient' + (force ? '?force=1' : ''))
+}
+
+export interface DayTimelineSnapshot {
+  at: string
+  localHour: number
+  kind: string
+  feeling: string
+  undertone: string
+  lingering: string | null
+  valence: number
+  arousal: number
+  energy: number | null
+  rhythmPhase: string
+  vitals: { heartRate: number | null; breathRate: number | null } | null
+}
+export interface DayTimelineMoment {
+  id: string
+  at: string
+  localHour: number | null
+  kind: string
+  title: string
+  preview?: string | null
+  sourceId?: string | null
+  done?: boolean
+  until?: string
+}
+export interface DayTimelineData {
+  date: string
+  tz: string
+  isToday: boolean
+  asOf: string
+  snapshots: DayTimelineSnapshot[]
+  moments: DayTimelineMoment[]
+  astronomy: AmbientSnapshot['astronomy']
+  hourlyWeather: AmbientSnapshot['hourly24']
+}
+export function fetchDayTimeline(date: string): Promise<DayTimelineData> {
+  return api('api/kin/day-timeline?date=' + encodeURIComponent(date))
+}
+
+export type OwnerAxis = 'energy' | 'company' | 'load'
+export type OwnerAxisBand = 'low' | 'steady' | 'high'
+export interface OwnerAxisReading {
+  value: number | null
+  band: OwnerAxisBand | null
+  confidence: 'none' | 'low' | 'medium' | 'high'
+  baselineDelta: number | null
+  overriddenByOwner: boolean
+  signals: { key: string; label: string }[]
+}
+export interface OwnerStateData {
+  date: string
+  status: 'opted-out' | 'insufficient' | 'partial' | 'ready'
+  doNotReadToday: boolean
+  baselineDays: number
+  baselineReady: boolean
+  telemetryFresh: boolean
+  telemetryAgeSec: number | null
+  axes: Record<OwnerAxis, OwnerAxisReading>
+  reasoning: string | null
+  updatedAt: string
+}
+export type OwnerStateAction =
+  | { action: 'opt-out-today'; enabled: boolean }
+  | { action: 'correct'; axis: OwnerAxis; band: OwnerAxisBand; note?: string }
+  | { action: 'clear-correction'; axis?: OwnerAxis }
+
+export const fetchOwnerState = () => api<OwnerStateData>('api/kin/owner-state')
+export const postOwnerState = (action: OwnerStateAction) => api<OwnerStateData>('api/kin/owner-state', action)
+
+export interface EphemeralTurn { role: 'user' | 'assistant'; text: string }
+export interface EphemeralChatRequest { text: string; history?: EphemeralTurn[]; includeMood?: boolean }
+export interface EphemeralChatHandlers {
+  onMeta?: (meta: { ephemeral: true; route: string }) => void
+  onDelta: (text: string) => void
+  onDone?: (result: { finishReason: string; route: string }) => void
+  onError?: (error: { code: string; message: string }) => void
+}
+
+/** Only the caller owns this conversation. Decode bytes before looking for SSE event boundaries. */
+export async function streamEphemeralChat(req: EphemeralChatRequest, handlers: EphemeralChatHandlers, signal?: AbortSignal): Promise<void> {
+  const response = await fetch('api/kin/chat/ephemeral', {
+    method: 'POST', cache: 'no-store', signal, body: JSON.stringify(req),
+    headers: { accept: 'text/event-stream', 'content-type': 'application/json' },
+  })
+  if (!response.ok) {
+    const detail = await response.json().catch(() => null)
+    throw Object.assign(new Error(detail?.error || '暂时无法回复悄悄话'), { status: response.status })
+  }
+  if (!response.body) throw new Error('没有收到悄悄话')
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  const cancel = () => { void reader.cancel().catch(() => undefined) }
+  signal?.addEventListener('abort', cancel, { once: true })
+  let buffer = ''
+  try {
+    signal?.throwIfAborted()
+    for (;;) {
+      const { done, value } = await reader.read()
+      signal?.throwIfAborted()
+      buffer += decoder.decode(value, { stream: !done })
+      const frames = buffer.split(/(?:\r\n|\r(?!\n)|\n){2}/)
+      buffer = done ? '' : frames.pop()!
+      for (const frame of frames) {
+        signal?.throwIfAborted()
+        const lines = frame.split(/\r\n?|\n/)
+        const event = lines.find(line => line.startsWith('event:'))?.slice(6).trim()
+        const data = lines.filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n')
+        if (!data || !event) continue
+        const payload = JSON.parse(data)
+        switch (event) {
+          case 'meta': handlers.onMeta?.(payload); break
+          case 'delta': handlers.onDelta(payload.text); break
+          case 'done': handlers.onDone?.(payload); return
+          case 'error':
+            if (!handlers.onError) throw Object.assign(new Error(payload.message), { code: payload.code })
+            handlers.onError(payload)
+            return
+        }
+      }
+      if (done) throw new Error('悄悄话连接中断了')
+    }
+  } finally {
+    signal?.removeEventListener('abort', cancel)
+    cancel()
+    reader.releaseLock()
+  }
+}
+
+export interface ProvenanceItem {
+  id: string
+  kind: string
+  tier: 'direct' | 'window'
+  text: string
+  who: string
+  at: string | null
+  basis: string | null
+  quiet: boolean
+  memorable: boolean
+  excludedInSession: boolean
+  actions: { canCorrect: boolean; canQuiet: boolean; canDelete: boolean; canExcludeInSession: boolean }
+}
+export interface ProvenanceSpan {
+  start: number
+  end: number
+  memoryId: string
+  confidence: 'high' | 'medium'
+  method: 'lexical' | 'semantic'
+}
+export interface ProvenanceResponse {
+  sessionId: string
+  messageId: string
+  replyTextLength: number
+  redactedCount: number
+  items: ProvenanceItem[]
+  spans: ProvenanceSpan[]
+  alignmentState: 'none' | 'lexical' | 'semantic'
+}
+export function fetchChatProvenance(sessionId: string, messageId: string, align: ProvenanceResponse['alignmentState'] = 'lexical') {
+  return api<ProvenanceResponse>('api/kin/chat/provenance?' + new URLSearchParams({ sessionId, messageId, align }))
+}
+export function excludeChatProvenance(sessionId: string, memoryId: string, exclude: boolean) {
+  return api<{ ok: true; sessionId: string; memoryId: string; excluded: boolean; excludedIds: string[] }>(
+    'api/kin/chat/provenance/exclude', { sessionId, memoryId, exclude })
+}
+export type MessageMemoryAction = 'memorable' | 'quiet' | 'unquiet' | 'delete' | 'correct'
+export interface MessageMemoryRequest {
+  sessionId: string
+  messageId: string
+  action: MessageMemoryAction
+  reason?: string
+  correction?: string
+}
+export function postChatMessageMemory(req: MessageMemoryRequest) {
+  return api<{ ok: boolean; action?: MessageMemoryAction; id?: string; corrected?: boolean; quiet?: boolean
+    deleted?: boolean; cleanup?: 'pending' | 'complete'; job_ids?: string[]; cleanup_error?: string }>(
+    'api/kin/chat/message-memory', req)
+}
+
+export type DesireArchiveRequest = { id: string; reason?: string }
+  | { mode: 'retention'; apply?: boolean; days?: number; keep?: number; limit?: number }
+export interface DesireArchiveResponse {
+  ok: true
+  state: 'archived' | 'deferred' | 'dry-run'
+  moved: string[]
+  movedCount: number
+  holding: Record<string, string[]>
+  archivedTotal: number
+}
+export const archiveDesire = (req: DesireArchiveRequest) => api<DesireArchiveResponse>('api/kin/desires/archive', req)
+
+type QWeatherFields = Pick<NonNullable<SavedWeatherConfig['qweather']>, 'apiHost' | 'authMode' | 'kid' | 'sub' | 'iss'>
+export interface WeatherConfigView {
+  provider: SavedWeatherConfig['provider']
+  dailyBudget: number
+  qweather: QWeatherFields & { hasApiKey: boolean; hasPrivateKey: boolean; keySource: 'none' | 'keychain' | 'env' }
+  usageToday: { qweatherCalls: number; openMeteoCalls: number; fallbackActive: boolean; lastError?: string }
+}
+export interface WeatherConfigPatch {
+  provider?: WeatherConfigView['provider']
+  dailyBudget?: number
+  qweather?: (Partial<QWeatherFields> & { apiKey?: string; privateKeyPem?: string; clearSecret?: boolean }) | null
+}
+export interface WeatherTestResult {
+  ok: boolean
+  provider: WeatherConfigView['provider']
+  ms: number
+  weather35: Weather35 | null
+  rawText: string
+  tempC: number | null
+  alertApiSupported: boolean
+  error?: string
+}
+export const fetchWeatherConfig = () => api<WeatherConfigView>('api/kin/weather/config')
+export const saveWeatherConfig = (patch: WeatherConfigPatch) => api<WeatherConfigView>('api/kin/weather/config', patch)
+export const testWeatherConfig = (patch: WeatherConfigPatch = {}) => api<WeatherTestResult>('api/kin/weather/test', patch)
+
+export interface PhoneRelayConfigView { enabled: boolean; baseUrl: string; tlsPinSha256: string; hasToken: boolean }
+export interface PhoneRelayConfigPatch extends Omit<PhoneRelayConfigView, 'hasToken'> { token?: string }
+export interface PhoneRelayStatusView {
+  state: 'stopped' | 'configuration-error' | 'connecting' | 'reconnecting' | 'wss' | 'poll'
+  enabled: boolean
+}
+export const fetchPhoneRelayConfig = () => api<PhoneRelayConfigView>('api/kin/phone-relay/config')
+export const savePhoneRelayConfig = (patch: PhoneRelayConfigPatch) => api<PhoneRelayConfigView>('api/kin/phone-relay/config', patch)
+export const fetchPhoneRelayStatus = () => api<PhoneRelayStatusView>('api/kin/phone-relay/status')
+
+export function unsealWorkBatch(id: string, expectedGeneration: number, batchId: string) {
+  return api<{ ok: true; batchId: string; unsealedAt: string }>('api/kin/work/unseal', { id, expectedGeneration, batchId })
+}
+export function archiveWork(id: string, expectedGeneration: number, archived: boolean) {
+  return api<{ ok: true; work: Work }>('api/kin/work/archive', { id, expectedGeneration, archived })
+}
+export function renameWork(id: string, expectedGeneration: number, label: string) {
+  return api<{ ok: true; work: Work }>('api/kin/work/rename', { id, expectedGeneration, label })
+}
+export function cancelWorkRun(id: string, expectedGeneration: number, runId: string) {
+  return api<{ ok: true; cancelled: true; runId: string; specialistId: string }>('api/kin/work/cancel-run', { id, expectedGeneration, runId })
+}
+export function clearWorkAllowRules(id: string, expectedGeneration?: number) {
+  return api<{ ok: true }>('api/kin/work/allow-rules/clear', { id, expectedGeneration })
+}
+export interface ChannelTestResult {
+  id: 'wechat' | 'feishu'
+  ok: boolean
+  ms: number
+  state?: 'connected' | 'reachable' | 'login-required' | 'failed'
+  reachable?: boolean
+  socketState?: string
+  botName?: string
+  userId?: string
+  openId?: string
+  error?: string
+}
+export const testChannel = (id: ChannelTestResult['id']) => api<ChannelTestResult>('api/kin/channels/test', { id })
+
+interface RhythmTiming {
+  interactionSettleSeconds: number
+  idleMinMinutes: number
+  idleMaxMinutes: number
+  idleQuietMinutes: number
+  coalesceDelivery: boolean
+  enrichmentSettleMinutes: number
+  concernStaleDays: number | null
+}
+export interface RhythmStatusData extends RhythmTiming {
+  preset: 'active' | 'balanced' | 'saver' | 'custom'
+  presets: Record<'active' | 'balanced' | 'saver', RhythmTiming>
+}
+export interface HealthStatusData {
+  rearview?: { recent: RearviewEntry[]; stats: RearviewStats }
+  frozen: { since: string; until?: string } | null
+  problems: { key: string; level: 'error' | 'warn'; title: string; detail?: string; todo?: string; since: string }[]
+  resolved: { title: string; since: string; until: string }[]
+  checked: Partial<Record<'watch' | 'self' | 'daily', string>>
+  days: { at: string; ok: boolean; problems: string[]; reviews: Record<string, number> }[]
+  now: { replying: boolean; delivering: boolean; rounds: { lane: string; name: string; since: string }[]; lastMinute: string | null }
+  worker: { pid?: number; since?: string; ends: { at: string; how: string }[] }
+  replies: Reply[]
+}
+export interface CalendarPreviewData {
+  items: Item[]
+  partial: boolean
+  recipients?: { id: string; name: string; group?: boolean }[]
+  routines?: RoutineView[]
+  cycles?: CycleTracker[]
+}
+export const fetchRhythmStatus = () => api<RhythmStatusData>('api/kin/rhythm')
+export const fetchHealthStatus = () => api<HealthStatusData>('api/kin/health')
+export function fetchCalendarPreview(from: string, to: string, ahead = true) {
+  return api<CalendarPreviewData>('api/kin/calendar?' + new URLSearchParams({ from, to }) + (ahead ? '&ahead' : ''))
+}

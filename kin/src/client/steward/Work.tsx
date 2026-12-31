@@ -1,3 +1,4 @@
+import { summarizeProgress } from '../lg/words/tools.js'
 /**
  * 手头的活: what she has handed to her helpers for the owner (src/steward/work.ts) — what, in which
  * folder, how far, inline approvals, output files, a quick "捎句话" input, and a way to stop it;
@@ -50,7 +51,7 @@ export function Work() {
       setError('这位专家需要人工审批。请进入「蜂群」，打开该任务，选择专家后点击「授权并发送」。')
       refresh()
     } else if (reason.status === 409 || /generation-conflict|\b409\b/.test(reason.message)) {
-      setError('任务已换轮或席位设置有变，请刷新并核对后再试。')
+      setError('任务已换轮或帮手设置有变，请刷新并核对后再试。')
       refresh()
     } else setError(reason.message)
   }
@@ -118,6 +119,8 @@ export function Work() {
           const note = item.state === 'running' && !item.blind
             ? (workers.length && isSpecialistDispatchProgress(rawNote) ? undefined : formatWorkProgress(rawNote ? resolve(rawNote) : undefined) || undefined)
             : rawNote ? resolve(rawNote) : undefined
+          const toolLine = item.state === 'running' && !item.blind && rawNote?.startsWith('在用 ') && note
+            ? <details><summary>{summarizeProgress(rawNote, note)}</summary>{rawNote}</details> : undefined
           const runningElapsed = item.state === 'running' ? formatElapsed(item.still?.since ?? item.started, now) : ''
           const draft = tellDraft[item.id] ?? ''
           const changeDraft = (value: string) => {
@@ -156,19 +159,19 @@ export function Work() {
                         <span className="kin-live-dot" aria-hidden="true" />
                         <SpecialistLogo id={w.specialistId} size={15} />
                         <strong>{specialistLabel(w.specialistId)}</strong>
-                        <span>{w.phaseLabel} · {detail}</span>
+                        <details><summary>{w.phaseLabel} · {summarizeProgress(detail).replace(/^正在/, '') || detail}</summary>{detail}</details>
                         {runElapsed ? <time>{runElapsed}</time> : null}
                       </span>
                     }) : (
                       <span className="kin-work-live-pill" data-state="running">
                         <span className="kin-live-dot" aria-hidden="true" />
                         <strong>Kin · 总指挥</strong>
-                        <span>{note || '正在统筹处理'}</span>
+                        {toolLine ?? <span>{note || '正在统筹处理'}</span>}
                       </span>
                     )}
                   </div>
                 ) : null}
-                {note && !(item.state === 'running' && !item.blind && item.swarm && !workers.length) ? <p className="kin-work-note">{note}</p> : null}
+                {note && !(item.state === 'running' && !item.blind && item.swarm && !workers.length) ? toolLine ?? <p className="kin-work-note">{note}</p> : null}
                 {approval ? (
                   <div className="kin-work-approval" role="alert">
                     <p className="kin-work-approval-q"><strong>需要你点头：</strong>{resolve(approval.question)}</p>

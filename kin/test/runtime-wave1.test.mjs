@@ -156,7 +156,7 @@ describe('P0-2: compaction erasure sync & context-overflow safety', () => {
     const secretText = 'SYNTHETIC_ERASED_MEMORY_PAYLOAD_DO_NOT_LEAK'
     session.append('system/message', { message: createSystemMessage('sys') }, APPEND)
     session.append('turn/start', { turn: 1 })
-    session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'hello '.repeat(250) }] }), APPEND)
+    session.append('user/message', createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'hello '.repeat(250) }] }), APPEND)
     session.append('user/message', createUserMessage({
       content: [{ type: 'text', text: secretText + ' '.repeat(100) + 'detail '.repeat(250) }],
       source: { kind: 'kin-context', form: 'snapshot', sections: [{ name: 'kin-context', text: secretText }], rests: ['mem_erased_1'] },
@@ -291,7 +291,7 @@ describe('P0-2: compaction erasure sync & context-overflow safety', () => {
     session.append('system/message', { message: createSystemMessage('sys') }, APPEND)
     // Earlier Turn 1: balanced user + tool exchange (with a large tool result that will be pruned) + an unbalanced trailing tool-call before Turn 2.
     session.append('turn/start', { turn: 1 })
-    session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'turn one discussion details '.repeat(1200) }] }), APPEND)
+    session.append('user/message', createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'turn one discussion details '.repeat(1200) }] }), APPEND)
     const call1 = ToolCallId('call_t1')
     session.append('step/start', { turn: 1, step: 1 })
     session.append('assistant/message', {
@@ -335,7 +335,7 @@ describe('P0-2: compaction erasure sync & context-overflow safety', () => {
       step: 1,
       message: createToolResultMessage({ callId: callStraddle, isError: false, content: [{ type: 'text', text: 'ok' }] }),
     }, APPEND)
-    session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'current turn input' }] }), APPEND)
+    session.append('user/message', createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'current turn input' }] }), APPEND)
 
     const { engine, upstreamCalls } = makeCompactionHarness({ withPruner: true })
     const agent = { session, status: 'running', options: { provider: 'kin', model: 'chat' } }
