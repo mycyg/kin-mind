@@ -679,7 +679,9 @@ class EventGraph:
         rows = conn.execute(
             f"SELECT n.data FROM mind_graph_nodes n {join} WHERE n.scope=? AND n.state='active' "
             "AND (? IS NULL OR n.kind=?) AND (? IS NULL OR n.occurred_at>=?) AND (? IS NULL OR n.occurred_at<=?) "
-            "AND n.kind!='share' AND n.id NOT GLOB 'share_*' AND json_extract(n.data,'$.operation') IS NULL "
+            "AND n.kind NOT IN ('share','work','artifact','thread') AND n.id NOT GLOB 'share_*' "
+            "AND n.id NOT GLOB 'runtime_*' AND n.id NOT GLOB 'work_*' AND n.id NOT GLOB 'artifact_*' "
+            "AND json_extract(n.data,'$.operation') IS NULL "
             f"{match} ORDER BY {order} n.occurred_at DESC,n.id DESC LIMIT ? OFFSET ?", [*args, limit, cursor])
         nodes = [json.loads(r[0]) for r in rows]
         return nodes

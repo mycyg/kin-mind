@@ -60,9 +60,11 @@ def test_event_pages(tmp_path):
     engine = Engine(tmp_path)
     graph = MemoryContinuity(Mind(engine, Scope())).graph
     with engine.db.connect(write=True) as conn:
-        for key in ("a", "b", "share_test", "z"):
-            graph._put(conn, dict(id=key, kind="event", title="rain", text="rain", evidence=[],
+        for key, kind in (("a", "event"), ("b", "event"), ("share_test", "event"), ("z", "event"),
+                          ("runtime_abc:artifact", "artifact"), ("work_def", "work")):
+            graph._put(conn, dict(id=key, kind=kind, title="rain", text="rain", evidence=[],
                                   **({"operation": "delivery"} if key == "z" else {})))
+    assert [n["id"] for n in graph.read(hops=0, limit=10, exclude_runtime_events=True)["nodes"]] == ["b", "a"]
     for query in ("", "rain"):
         args = dict(query=query, kind="event", hops=0, limit=1, exclude_runtime_events=True)
         first = graph.read(**args)

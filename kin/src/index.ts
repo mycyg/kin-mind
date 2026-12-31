@@ -2629,7 +2629,7 @@ export async function recallMemories(
   for (const node of nodes) {
     if (!node || typeof node !== 'object' || !node.id) continue
     if ((node.state && INACTIVE_MEMORY_STATES.has(node.state)) || node.needs_review) continue
-    if (erased.has(node.id) || node.operation != null || node.kind === 'share' || node.id.startsWith('share_')) continue
+    if (erased.has(node.id) || node.operation != null || ['share', 'work', 'artifact', 'thread'].includes(node.kind ?? '') || /^(?:share|runtime|work|artifact|art)_/.test(node.id)) continue
     if (Array.isArray(node.source_ids) && node.source_ids.length && node.source_ids.every(id => erased.has(id))) continue
     const title = typeof node.title === 'string' ? node.title.trim() : ''
     const bodyText = typeof node.text === 'string' ? node.text.trim() : ''
