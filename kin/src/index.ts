@@ -38,7 +38,7 @@ import { Mind, MindError } from './mind.js'
 import { CONTEXT_WINDOW, IDLE_COMPACT_MS, IDLE_COMPACT_TOKENS, PRESSURE_RATIO, HEADROOM_TOKENS, OUTPUT_BUDGET } from './model-budget.js'
 import { KinModel, registerKinTitles, LANES, PROVIDER, type Lane, type MessageLink, type Route } from './models.js'
 import { KIN, memoriesOf, RECALL, type Dimension, type Names } from './render.js'
-import { isNoiseMemoryText } from './recall-clean.js'
+import { describeSleepNoise, isNoiseMemoryText } from './recall-clean.js'
 import { DEFAULT_PERSONA, personaText } from './persona.js'
 import { steward } from './steward/index.js'
 import { canonicalPath } from './steward/workspace.js'
@@ -601,6 +601,19 @@ type PreviewEntry = { content?: string; source_ids?: string[]; member_ids?: stri
 type SleepPreview = {
   archive_proposed?: PreviewEntry[]; synthesis_proposed?: PreviewEntry[]; kept_ids?: string[]
   examined?: number; archive_total?: number; synthesis_total?: number; kept_count?: number; offset?: number
+}
+
+function topicTitle(raw: string): string {
+  const title = raw.trim()
+  if (/\/(?:Users|home|var|tmp|private|opt|etc)\/|[A-Za-z]:[\\/]|\[(?:图片|文件|语音|视频)\]\s*(?:\/|$)|^\{/u.test(title)) return ''
+  const phrase = title.replace(/^(?:(?:\d{4}-\d{1,2}-\d{1,2}|\d{1,2}·\d{1,2})\s*)?(?:\d{1,2}:\d{2}|凌晨|清晨|早上?|上午|中午|下午|傍晚|晚上?)?\s*(?:飞书|微信|桌面端|探索笔记)?[：:\s]+/u, '').trim()
+  const clean = phrase.length >= 4 ? phrase : title
+  return isNoiseMemoryText(clean) ? '' : clean
+}
+
+function sleepCard(item: PreviewEntry) {
+  const label = describeSleepNoise(item.content ?? '')
+  return label ? { ...item, content: label } : item
 }
 
 export function sleepPage(raw: SleepPreview, offset: number, limit: number, size: number) {
@@ -1377,7 +1390,8 @@ export function apply(ctx: Context, config: Config) {
     const offset = pageNumber(params.get('offset'), 0)
     const maxChars = pageNumber(params.get('max_chars'), 280, 80, 2000)
     const preview = await mind.previewSleep({ limit, offset, max_content_chars: maxChars, include_kept_ids: false })
-    return sleepPage(preview as SleepPreview, offset, limit, maxChars)
+    const raw = preview as SleepPreview
+    return sleepPage({ ...raw, archive_proposed: raw.archive_proposed?.map(sleepCard) }, offset, limit, maxChars)
   } })
   route('/api/kin/memory/sleep/run', { POST: () => {
     mind.invalidateSleepPreview()
@@ -1394,7 +1408,8 @@ export function apply(ctx: Context, config: Config) {
       const args: Record<string, unknown> = { include_expired, include_restored }
       if (Number.isInteger(limit) && limit > 0) args.limit = Math.min(limit, 200)
       if (Number.isInteger(offset) && offset >= 0) args.offset = offset
-      return mind.call('memory-sleep-archive', args)
+      return mind.call<{ items: PreviewEntry[] }>('memory-sleep-archive', args)
+        .then(page => ({ ...page, items: page.items.map(sleepCard) }))
     },
   })
   route('/api/kin/memory/sleep/restore', {
@@ -1890,7 +1905,7 @@ export function apply(ctx: Context, config: Config) {
         if (!entry || typeof entry !== 'object') return []
         const e = entry as Record<string, unknown>
         const id = String(e.id ?? '').trim()
-        const title = String(e.title ?? e.name ?? e.topic ?? '').trim()
+        const title = topicTitle(String(e.title ?? e.name ?? e.topic ?? ''))
         if (!title || /^(topic|message|bash|share|note|none|null|untitled|event|memory)$/i.test(title)) return []
         const count = typeof e.member_count === 'number' ? e.member_count
           : Array.isArray(e.members) ? e.members.length
@@ -2554,7 +2569,33 @@ const messageAction = schema.strictObject({ sessionId: identifier, messageId: id
 
 const RECENT_RECALL_LIMIT = 16
 const INACTIVE_MEMORY_STATES = new Set(['merged', 'deleted', 'retracted', 'archived'])
-type RecallGraphNode = MemoryEventNode & { basis?: string; needs_review?: boolean; source_ids?: string[] }
+type RecallGraphNode = MemoryEventNode & { occurred_at_basis?: string; source_occurred_at?: string; basis?: string; needs_review?: boolean; source_ids?: string[] }
+
+function recentTime(node: RecallGraphNode, text: string) {
+  const at = node.occurred_at ?? node.updated_at ?? null
+  if (!at || node.occurred_at_basis !== 'unspecified') return at
+  const source = node.source_occurred_at
+  const best = source && Date.parse(source) < Date.parse(at) ? source : at
+  for (const match of text.matchAll(/(\d{4})(?:年(\d{1,2})月(\d{1,2})日|-(\d{2})-(\d{2}))/g)) {
+    const date = match[1] + '-' + (match[2] ?? match[4])!.padStart(2, '0') + '-' + (match[3] ?? match[5])!.padStart(2, '0')
+    const ms = Date.parse(date)
+    if (ms < Date.parse(best) - 86_400_000 && new Date(ms).toISOString().startsWith(date)) return new Date(ms).toISOString()
+  }
+  return best
+}
+
+function pairs(text: string) {
+  const chars = Array.from(text.toLowerCase().replace(/[^\p{L}\p{N}]/gu, ''))
+  return new Set(chars.slice(1).map((ch, i) => chars[i] + ch))
+}
+
+function overlaps(a: Set<string>, b: Set<string>) {
+  const size = Math.min(a.size, b.size)
+  if (size < 3) return false
+  let matches = 0
+  for (const pair of a) if (b.has(pair)) matches++
+  return matches / size >= 0.45
+}
 
 export async function recallMemories(
   mind: Pick<Host['mind'], 'call'>,
@@ -2570,14 +2611,24 @@ export async function recallMemories(
   }
   const [contextRes, graphRes] = await Promise.allSettled([
     mind.call('memory-context', { query: '', ...RECALL }),
-    mind.call<{ nodes?: RecallGraphNode[] }>('graph', { limit: 24, hops: 0, exclude_runtime_events: true }),
+    mind.call<{ nodes?: RecallGraphNode[]; cursor?: number }>('graph', { limit: 24, hops: 0, exclude_runtime_events: true }),
   ])
   if (contextRes.status === 'rejected' && graphRes.status === 'rejected') throw contextRes.reason
   const combined = contextRes.status === 'fulfilled'
-    ? memoriesOf(contextRes.value, forOwner, erased, { filterNoise: true })
+    ? memoriesOf(contextRes.value, forOwner, erased, { filterNoise: true, includeSources: true })
     : []
+  const backfill = new Set<string>()
   const seen = new Set(combined.map(item => item.id ?? item.text))
-  const nodes = graphRes.status === 'fulfilled' && Array.isArray(graphRes.value?.nodes) ? graphRes.value.nodes : []
+  const graph = graphRes.status === 'fulfilled' ? graphRes.value : null
+  let nodes = Array.isArray(graph?.nodes) ? graph.nodes : []
+  const isBackfill = (node: RecallGraphNode) => node?.kind === 'finding' && node.basis === 'documented' && node.occurred_at_basis === 'unspecified'
+  // A batch import can fill the entire first page before we get to rank it.
+  if (graph?.cursor != null && nodes.some(isBackfill) && nodes.filter(n => !isBackfill(n)).length < RECENT_RECALL_LIMIT) {
+    const events = await mind.call<{ nodes?: RecallGraphNode[] }>('graph', {
+      kind: 'event', limit: RECENT_RECALL_LIMIT, hops: 0, exclude_runtime_events: true,
+    })
+    nodes = nodes.concat(events.nodes ?? [])
+  }
   for (const node of nodes) {
     if (!node || typeof node !== 'object' || !node.id) continue
     if ((node.state && INACTIVE_MEMORY_STATES.has(node.state)) || node.needs_review) continue
@@ -2588,13 +2639,22 @@ export async function recallMemories(
     const rawText = title && bodyText && !bodyText.includes(title) ? `${title}：${bodyText}` : (bodyText || title)
     const text = rawText.replace(/\s*\r?\n+\s*/g, ' / ').trim()
     if (!text || isNoiseMemoryText(text) || (bodyText && isNoiseMemoryText(bodyText))) continue
-    if (seen.has(node.id)) continue
+    if (seen.has(node.id)) {
+      const existing = combined.find(item => item.id === node.id)
+      if (existing && node.occurred_at_basis === 'unspecified') {
+        existing.at = recentTime(node, text)
+        if (isBackfill(node)) backfill.add(node.id)
+      }
+      continue
+    }
     seen.add(node.id)
+    if (isBackfill(node)) backfill.add(node.id)
     combined.push({
+      sourceIds: node.source_ids,
       id: node.id,
       revision: node.revision ?? null,
       text,
-      at: node.occurred_at ?? node.updated_at ?? null,
+      at: recentTime(node, text),
       who: '',
       basis: typeof node.basis === 'string' ? node.basis : null,
     })
@@ -2603,7 +2663,19 @@ export async function recallMemories(
     const parsed = at ? Date.parse(at) : Number.NaN
     return Number.isFinite(parsed) ? parsed : -Infinity
   }
-  return combined.sort((a, b) => timeMs(b.at) - timeMs(a.at)).slice(0, RECENT_RECALL_LIMIT).map(item => ({ ...item, text: clipped(item.text, 600) }))
+  const candidates = combined.map(({ sourceIds, ...item }) => ({
+    item, sources: new Set(sourceIds), grams: pairs(item.text), time: timeMs(item.at),
+    historical: Number(backfill.has(item.id ?? '')),
+  }))
+  const unique: typeof candidates = []
+  for (const row of candidates.sort((a, b) => a.historical - b.historical ||
+    Number(Boolean(b.item.who)) - Number(Boolean(a.item.who)) || b.item.text.length - a.item.text.length)) {
+    const duplicate = unique.some(other => [...row.sources].some(id => other.sources.has(id)) ||
+      (Math.abs(row.time - other.time) <= 300_000 && (row.item.text === other.item.text || overlaps(row.grams, other.grams))))
+    if (!duplicate) unique.push(row)
+  }
+  return unique.sort((a, b) => a.historical - b.historical || b.time - a.time).slice(0, RECENT_RECALL_LIMIT)
+    .map(({ item }) => ({ ...item, text: clipped(item.text, 600) }))
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>

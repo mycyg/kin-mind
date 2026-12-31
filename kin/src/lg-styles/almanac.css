@@ -1074,13 +1074,22 @@
 .kin[data-shell="living-glass"] .mem-sheet > :is(.waiting, .again) { margin: 12px 20px; }
 .kin[data-shell="living-glass"] .mem-note { margin: 12px 12px 8px 44px; }
 
-/* What she comes back to: words of different weight */
+/* Memory topics */
 .kin[data-shell="living-glass"] .mem-topics { padding: 18px 18px 26px 20px; }
-.kin[data-shell="living-glass"] .mem-topics > ul { position: relative; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 34px; margin-top: 12px; }
-.kin[data-shell="living-glass"] .mem-topics button { padding: 5px 0 7px; font-family: var(--font-display); font-size: calc(1.375rem + var(--w) * 1.25rem); line-height: 1.3; text-align: left; color: color-mix(in srgb, var(--ink) calc(56% + var(--near) * 44%), var(--ink-2));
-  background: linear-gradient(90deg, var(--lum), color-mix(in srgb, var(--spec) 70%, var(--lum))) 0 calc(100% - 4px) / 0 1.5px no-repeat; transition: background-size var(--d-sheet) var(--spring-sheet), color var(--d-quick), scale var(--d-press) var(--ease-settle); }
+.kin[data-shell="living-glass"] .mem-topics > ul { position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
+.kin[data-shell="living-glass"] .mem-topics li { min-width: 0; max-width: min(100%, 32rem); }
+.kin[data-shell="living-glass"] .mem-topics button {
+  display: block; max-width: 100%; min-height: 38px; padding: 8px 12px; border-radius: 14px;
+  font-family: var(--font-display); font-size: 14px; line-height: 19px; text-align: left;
+  color: color-mix(in srgb, var(--ink) calc(65% + var(--near, 0) * 35%), var(--ink-2));
+  background: color-mix(in srgb, var(--spec) calc(10% + var(--w, 0) * 6%), transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--spec) 20%, transparent);
+  backdrop-filter: blur(12px); transition: color var(--d-quick), scale var(--d-press) var(--ease-settle);
+}
+.kin[data-shell="living-glass"] .mem-topics button span { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.kin[data-shell="living-glass"] .mem-topics button[aria-expanded] { color: var(--ink-2); }
 .kin[data-shell="living-glass"] .mem-topics button:active { scale: .985; }
-.kin[data-shell="living-glass"] .mem-topics button:focus-visible { background-size: 100% 1.5px; }
+.kin[data-shell="living-glass"] .mem-topics button:focus-visible { outline: 2px solid var(--lum); }
 .kin[data-shell="living-glass"] .mem-carried { position: absolute; z-index: var(--z-pop); transform-origin: 0 0; font-family: var(--font-display); line-height: 1.3; white-space: nowrap; color: var(--ink); pointer-events: none; }
 
 .kin[data-shell="living-glass"] .mem-lately { position: relative; padding-top: 18px; }
@@ -1215,7 +1224,7 @@
 
 /* Pointer and finger */
 @media (hover: hover) and (pointer: fine) {
-  .kin[data-shell="living-glass"] .mem-topics button:hover { color: var(--ink); background-size: 100% 1.5px; }
+  .kin[data-shell="living-glass"] .mem-topics button:hover { color: var(--ink); background-color: color-mix(in srgb, var(--spec) 24%, transparent); }
   .kin[data-shell="living-glass"] .mem-about:hover { background: var(--wash-2); }
   .kin[data-shell="living-glass"] .mem-row:hover { background: var(--key); box-shadow: var(--key-edge); }
   .kin[data-shell="living-glass"] :is(.mem-row:hover, .mem-row:hover + .mem-row)::before { opacity: 0; }
@@ -1261,8 +1270,7 @@
   .kin[data-shell="living-glass"] .mem-topics { padding: 16px 14px 20px 14px; }
   .kin[data-shell="living-glass"] .mem-lately::before { left: 14px; }
   .kin[data-shell="living-glass"] .mem-lately > .micro { margin-inline: 14px; }
-  .kin[data-shell="living-glass"] .mem-topics > ul { gap: 2px 26px; margin-top: 8px; }
-  .kin[data-shell="living-glass"] .mem-topics button { font-size: calc(1.3125rem + var(--w) * .9375rem); }
+  .kin[data-shell="living-glass"] .mem-topics > ul { margin-top: 8px; }
   .kin[data-shell="living-glass"] .mem-sheet { padding: 6px 4px 8px 8px; }
   .kin[data-shell="living-glass"] .mem-row { grid-template-columns: 24px minmax(0, 1fr) 44px; gap: 0 8px; padding: 14px 2px 14px 4px; }
   .kin[data-shell="living-glass"] .mem-list[data-beads] > .mem-row { grid-template-columns: 34px minmax(0, 1fr) 44px; gap: 0 12px; }

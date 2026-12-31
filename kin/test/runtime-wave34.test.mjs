@@ -632,7 +632,11 @@ describe('Wave 4B: World summary, window notes, memory actions, explore controls
 import { appendFileSync, mkdirSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 const args = process.argv.slice(2)
-if (args.includes('worker')) {
+const sleepRows = ['A'.repeat(6000), '{"text":null}', 'view_image', '雨后散步'].map((content, i) =>
+        ({content, archive_id: 'a'+i, original_id: 'm'+i, source_ids: ['s'+i], reason: 'duplicate'}))
+if (args.includes('memory-sleep-preview')) {
+  process.stdout.write(JSON.stringify({archive_proposed: sleepRows}))
+} else if (args.includes('worker')) {
   setInterval(() => {}, 60000)
 } else if (args.includes('serve')) {
   let habits = { exploration_paused: false, exploration_directions: ['音乐'], exploration_min_interval_minutes: 30 }
@@ -686,11 +690,14 @@ if (args.includes('worker')) {
       process.stdout.write(JSON.stringify({ id: req.id, ok: false, error: { error: 'ValueError', kind: 'runtime', code: 'Unknown host action' } }) + '\\n')
       return
     }
+    else if (req.action === 'memory-sleep-archive') result = {items: sleepRows}
     else if (req.action === 'chat-tool') {
       const name = req.args?.name
       if (name === 'browse_topics') {
         if (!req.args.arguments.compact) throw Error('full topic records')
-        result = { isError: false, content: [{ type: 'text', text: JSON.stringify({ items: [{ title: 'Topic' }, { id: 'fam_1', title: '咖啡与书', members: ['m1'], kind: 'family' }, {title: ' 咖啡与书 ', count: 1}] }) }] }
+        result = { isError: false, content: [{ type: 'text', text: JSON.stringify({ items: [{ title: 'Topic' }, { id: 'fam_1', title: '咖啡与书', members: ['m1'], kind: 'family' }, {title: ' 咖啡与书 ', count: 1},
+          {title: '[图片] /tmp/mock'}, {title: '甲：[文件]'}, {title: '12·14 晚飞书：咖啡与书'}, {title: '探索笔记：咖啡与书'},
+          {title: '12·14 上午：咖啡与书'}, {title: '18:43 咖啡与书'}, {title: '2026-12-14 咖啡与书'}] }) }] }
       } else if (name === 'read_memory') {
         result = req.args?.arguments?.record_id === 'mem_missing'
           ? { isError: true, content: [{ type: 'text', text: 'missing' }] }
@@ -796,6 +803,11 @@ if (args.includes('worker')) {
       assert.equal(wn.json.enabled, true)
       assert.equal(wn.json.notes[0].summary, '这一段聊得很开心')
 
+      for (const [path, key] of [['preview', 'archive_proposed'], ['archive', 'items']]) {
+        const cards = (await dispatch('/api/kin/memory/sleep/' + path)).json[key]
+        assert.deepEqual(cards.map(row => row.content), ['无效图片/编码缓存', '空白消息记录', '内部工具记录', '雨后散步'])
+        assert.deepEqual(cards[2], {content: '内部工具记录', archive_id: 'a2', original_id: 'm2', source_ids: ['s2'], reason: 'duplicate'})
+      }
       const topics = await dispatch('/api/kin/memories/topics')
       assert.equal(topics.status, 200)
       assert.equal(topics.json.total, 1)

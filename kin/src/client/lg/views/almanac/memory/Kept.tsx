@@ -4,7 +4,7 @@ import { useStore } from '../../../store.js'
 import { useHeld } from '../../../ui/Menu.js'
 import type { MenuList } from '../../../ui/Menu.js'
 import { Again, Empty, Waiting } from '../../../ui/Quiet.js'
-import { msOf, sayError } from '../../../words.js'
+import { sayError } from '../../../words.js'
 import { recallMemories } from '../../lg-fetch.js'
 import type { MemoryTopic, RecalledMemory } from '../../lg-fetch.js'
 import { MemoryRow } from './MemoryRow.js'
@@ -22,7 +22,7 @@ const arrows = arrowsAmong('.mem-dots')
 /** So many of the last ones stand below the topics. */
 const LATELY = 8
 /** What she took in last. A backend that needs a question for an answer says nothing here, and the topics stand alone. */
-const lately = (): Promise<RecalledMemory[]> => recallMemories('').then(({ memories: all }) => all.filter((memory) => !memory.quiet).sort((a, b) => (msOf(b.at) ?? 0) - (msOf(a.at) ?? 0)).slice(0, LATELY), () => [])
+const lately = (): Promise<RecalledMemory[]> => recallMemories('').then(({ memories: all }) => all.filter((memory) => !memory.quiet).slice(0, LATELY), () => [])
 
 export function Kept({ topics, onTalk, onBusy, search }: {
   readonly search: Search

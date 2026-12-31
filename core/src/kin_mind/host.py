@@ -210,7 +210,12 @@ def run_action(config, action, request):
             memory_sleep.ensure_sleep_schema(conn)
             options = dict(request)
             paging = {k: options.pop(k) for k in ("limit", "offset", "max_content_chars", "include_kept_ids") if k in options}
-            return memory_sleep.preview_page(memory_sleep.preview_sleep_cycle(conn, items, **options), **paging)
+            # Keep the original content for duplicate matching and reversible archival.
+            plan = memory_sleep.preview_sleep_cycle(conn, items, **options)
+            for entry in plan["archive_proposed"]:
+                if re.search(r"(.)\1{24,}|[A-Za-z0-9+/=_-]{120,}", entry["content"]):
+                    entry["content"] = "无效图片/编码缓存"
+            return memory_sleep.preview_page(plan, **paging)
 
     engine = Engine(root)
     db = engine.db

@@ -1,3 +1,10 @@
+## 2027-01-01 — Memory recall and topic cleanup
+
+- Resume organization after the graph dependency becomes available. Repair path, attachment and unreadable topic titles from sibling records.
+- Show short labels for empty messages, encoded data and tool records in sleep cards. Keep original records available for restoration.
+- Use evidence dates for graph entries, demote undated archive findings and merge duplicate recent memories.
+- Group topics by cleaned title and show the ten most recent as expandable, single-line search chips.
+
 ## 2026-12-31 — Memory and Living Glass progressive loading
 
 - Exclude operational records from sleep and runtime events from memory lists. Return bounded sleep previews and paginated events, topics and WeChat summaries.

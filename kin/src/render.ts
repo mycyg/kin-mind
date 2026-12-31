@@ -49,6 +49,7 @@ interface ContextItem {
 
 /** A remembered thing in words, with when it happened, who said it to whom, and what kind of knowing it is. */
 interface Memory {
+  sourceIds?: string[]
   /** Core's id for it: a record, an event, a source. */
   id: string | null
   revision?: string | number | null
@@ -113,7 +114,7 @@ export function memoriesOf(
   answer: Answer,
   name: Names,
   excludeSources?: ReadonlySet<string>,
-  options: { filterNoise?: boolean } = {},
+  options: { filterNoise?: boolean; includeSources?: boolean } = {},
 ): Memory[] {
   return itemsOf(answer).filter((item) => {
     if (STANDING.has(item.id ?? '')) return false
@@ -137,7 +138,7 @@ export function memoriesOf(
     if (options.filterNoise && (isNoiseMemoryText(rawText) || isNoiseMemoryText(text))) return []
     const basis = facts?.content_class === 'imagined' ? 'imagined' : item.basis ?? item.evidence?.[0]?.basis ?? null
     const who = whoOf(facts, name) || (item.id?.startsWith('share_') ? '你之前发过' : '')
-    return [{ id: item.id ?? null, revision: item.revision ?? null, text, at: atOf(facts), who, basis, ...(facts?.truncated ? { truncated: true } : {}) }]
+    return [{ ...(options.includeSources ? { sourceIds: itemSources(item) } : {}), id: item.id ?? null, revision: item.revision ?? null, text, at: atOf(facts), who, basis, ...(facts?.truncated ? { truncated: true } : {}) }]
   })
 }
 

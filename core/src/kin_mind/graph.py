@@ -563,6 +563,21 @@ class EventGraph:
             self.link(conn, identifier, "part_of", tid, refs, reason="Same host task identifier")
         return node
 
+    def _source_times(self, conn, ids):
+        if not ids:
+            return {}
+        ceiling = timestamp(self.mind.clock())
+        times = {}
+        for sid, occurred, received in conn.execute(
+            "SELECT id,occurred_at,received_at FROM sources WHERE id IN (SELECT value FROM json_each(?))",
+            (dumps(list(ids)),),
+        ):
+            for at in (occurred, received):
+                if at and timestamp(at) <= ceiling:
+                    times[sid] = at
+                    break
+        return times
+
     def apply(self, conn, proposal, refs, event_id, receipt, *, external_aliases=None, items=None, keys=None):
         """`items` (memory_items.Items): the memory section applies each node and edge whole or not at all,
         under the `keys` it has in that proposal. Without it every fault raises, as it always did."""
@@ -599,6 +614,12 @@ class EventGraph:
                     raise Conflict("Graph kind is immutable")
                 if item.occurred_at:
                     timestamp(item.occurred_at)
+                source_ids = sorted({r["source_id"] for r in evidence})
+                at = item.occurred_at or (previous or {}).get("occurred_at")
+                at_basis = "assessment" if item.occurred_at else (previous or {}).get("occurred_at_basis", "unspecified")
+                if not at:
+                    at = max(self._source_times(conn, source_ids).values(), key=timestamp, default=None)
+                    at_basis = "source" if at else "unspecified"
                 basis = item.basis
                 if basis == "explicit" and not any(r.get("authority") == "explicit" for r in evidence):
                     basis = "inferred"
@@ -607,9 +628,8 @@ class EventGraph:
                 named = (memory_formation.check_entity(conn, self.engine, self.scope.key(), item, evidence, previous)
                          if names_checked and item.kind == "entity" else None)
                 value = {**(previous or {}), **item.model_dump(exclude={"id", "key", "expected_revision", "evidence_ids"}), "id": identifier,
-                    "basis": basis, "source_ids": sorted({r["source_id"] for r in evidence}), "evidence": evidence,
-                    "occurred_at": item.occurred_at or (previous or {}).get("occurred_at") or self.mind.clock(),
-                    "occurred_at_basis": "assessment" if item.occurred_at else (previous or {}).get("occurred_at_basis", "unspecified"),
+                    "basis": basis, "source_ids": source_ids, "evidence": evidence,
+                    "occurred_at": at or self.mind.clock(), "occurred_at_basis": at_basis,
                     "assessment_event": event_id, "configuration_version": receipt.get("configuration_version"),
                     "model": receipt.get("model"), "state": "active"}
                 if named is not None:
@@ -779,6 +799,11 @@ class EventGraph:
             start = cursor if focus or (query and (not exclude_runtime_events or hops)) else 0
             more = paged or len(values) > start + limit
             nodes = values[start:start+limit]
+            legacy = [n for n in nodes if n.get("occurred_at_basis") == "unspecified" and n.get("source_ids")]
+            times = self._source_times(conn, {sid for n in legacy for sid in n["source_ids"]})
+            for node in legacy:
+                if at := max((times[s] for s in node["source_ids"] if s in times), key=timestamp, default=None):
+                    node["source_occurred_at"] = at
             allowed, edges = {n["id"] for n in nodes}, {}
             for node in nodes:
                 node["needs_review"] = not fresh(node)

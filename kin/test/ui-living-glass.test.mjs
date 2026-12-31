@@ -711,7 +711,7 @@ test('Almanac | recall, topics, event detail and memory sleep', async t => {
   let polls = 0
   const archive = { original_id: 'mem_b', content: '旧画展安排', reason: 'expired' }
   const f = await page(t, { routes: {
-    'memories/topics': { topics: [{ id: 'topic_a', title: '手作', count: 3 }] },
+    'memories/topics': { topics: [{ id: 'topic_a', title: '手作', count: 3 }, ...Array.from({length:10}, (_, i) => ({id: 'pill'+i, title: '温室里的植物在雨季怎样补光'+i, count: 100}))] },
     recall: ({ body }) => ({ memories: [{ id: 'mem_a', text: body.query + '的记录', who: 'Kin', at: at(-10) }] }),
     'memories/events': { events: [event] },
     'wechat-archive/events': { events: [{ event_id: 'ev1', title: '折纸课安排' }] },
@@ -733,6 +733,12 @@ test('Almanac | recall, topics, event detail and memory sleep', async t => {
   assert.equal(f.requests('elsewhere').length, 0)
   assert.equal(f.requests('memory/sleep/preview')[0].params.get('limit'), '30')
   assert.equal(f.requests('memories/events')[0].params.get('limit'), '20')
+  const pills = () => cls(panel, 'mem-topics')
+  assert.equal(tags(pills(), 'button').length, 11)
+  await f.click(btn(pills(), '更多话题'))
+  includes(pills(), '温室里的植物在雨季怎样补光9')
+  await f.click(btn(pills(), '收起'))
+  assert.equal(tags(pills(), 'button').length, 11)
   await f.change(label(panel, '想找哪件事'), ' 纸鹤 ')
   await f.fire(cls(panel,'mem-field'),'onSubmit')
   await f.tick(400)

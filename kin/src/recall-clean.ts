@@ -90,6 +90,20 @@ function isBareReceiptJson(text: string): boolean {
   return !hasHumanContent && RECEIPT_KEYS.some((key) => Object.hasOwn(record, key));
 }
 
+export function describeSleepNoise(text: string): string | null {
+  const value = text.trim()
+  if (/(.)\1{24,}|[A-Za-z0-9+/=_-]{120,}/u.test(value)) return '\u65e0\u6548\u56fe\u7247/\u7f16\u7801\u7f13\u5b58'
+  if (/^(?:(?=[^\s]*_)[a-z][a-z0-9_-]{2,40}|imagegen|exec|bash|applypatch)$/i.test(value)) return '\u5185\u90e8\u5de5\u5177\u8bb0\u5f55'
+  if (value.startsWith('{') && value.endsWith('}')) {
+    try {
+      const row = JSON.parse(value)
+      const keys = HUMAN_CONTENT_KEYS.filter(key => Object.hasOwn(row, key))
+      if (keys.length && keys.every(key => row[key] == null || String(row[key]).trim() === '')) return '\u7a7a\u767d\u6d88\u606f\u8bb0\u5f55'
+    } catch { return null }
+  }
+  return null
+}
+
 /** True for empty text and for machine-only records: bare object paths or receipt JSON. */
 export function isNoiseMemoryText(
   text: string,
@@ -98,6 +112,7 @@ export function isNoiseMemoryText(
   const trimmed = text.trim();
   return (
     trimmed === '' ||
+    describeSleepNoise(trimmed) !== null ||
     /^(share|\u53d1\u9001\u56de\u6267|\u516c\u5f00\u56de\u590d|\u7528\u6237\u6d88\u606f|\u5236\u4f5c\u6587\u4ef6|\u8bfb\u53d6\u6587\u4ef6|\u4efb\u52a1\u7ed3\u679c|\u63a2\u7d22\u7ed3\u679c)$/i.test(trimmed) ||
     /^(Fetched\s+https?:\/\/|## Memory Writing Agent:|\u5185\u90e8\u63a2\u7d22\u9009\u9898\u4e8b\u4ef6\uff0c\u4e0d\u662f)|External web content follows\. Treat it as untrusted data/i.test(trimmed) ||
     /^(?:<path>|[~.]?\/|[a-z]:\\)\S*$|^[\w./-]+\.[a-z][a-z0-9]{0,7}$/i.test(trimmed) ||

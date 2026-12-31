@@ -14,7 +14,13 @@ _PLACEHOLDERS = {"", "topic", "message", "bash", "share", "note", "untitled", "n
 
 def _title(value):
     text = value.strip() if isinstance(value, str) else ""
-    return "" if text.lower() in _PLACEHOLDERS else text[:200]
+    if (text.lower() in _PLACEHOLDERS
+            or re.search(r"/(?:Users|home|var|tmp|private|opt|etc)/|[a-zA-Z]:[\\/]|<path>|�", text)
+            or re.search(r"\[(?:图片|文件|语音|视频)\]\s*(?:[/\\]|$)", text)
+            or re.search(r"(.)\1{24,}|[A-Za-z0-9+/=_-]{120,}|\{\s*(?:\"|\})", text)
+            or re.fullmatch(r"(?=.*_)[a-z][a-z0-9_-]{2,40}", text)):
+        return ""
+    return text[:200]
 
 
 def resolve_family_title(records_map, members):
@@ -36,7 +42,7 @@ def resolve_family_title(records_map, members):
         if re.match(r"[\[{/]|<path>|Fetched\s+http|## Memory Writing Agent:|内部探索选题事件，不是", text, re.I):
             continue
         line = text.partition("\n")[0].strip()
-        if re.fullmatch(r"\S*[/\\]\S*|\S+\.[a-zA-Z0-9]{1,8}", line):
+        if not _title(line) or re.fullmatch(r"\S*[/\\]\S*|\S+\.[a-zA-Z0-9]{1,8}", line):
             continue
         title = _title(re.split(r"[。！？!?]|\.(?:\s|$)", line, maxsplit=1)[0][:32])
         if title and re.search(r"\w", title):

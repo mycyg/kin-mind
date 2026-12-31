@@ -849,3 +849,34 @@ test('screen bursts coalesce during a slow pass and forget interrupts it', async
   await tick()
   assert.equal(pushes.length, 2)
 })
+
+test('recent recall ranks conversations before batch findings and merges pairs by wording or evidence', async () => {
+  const at = '2030-05-20T09:10:00Z'
+  const finding = { kind: 'finding', basis: 'documented', occurred_at_basis: 'unspecified', occurred_at: '2030-05-20T09:10:01Z' }
+  const nodes = [
+    { ...finding, id: 'cn', text: '记录于2030年2月3日的春季展览', source_occurred_at: at },
+    { ...finding, id: 'iso', text: '2030-03-12 海边观测' },
+    { ...finding, id: 'source', text: '早期的绘画', source_occurred_at: '2030-01-01T01:00:00Z' },
+    { ...finding, id: 'unknown', text: '一份没有日期的记录' },
+    { id: 'graph_event_1', kind: 'event', text: '给温室里的植物换花盆', occurred_at: at },
+    { id: 'graph_event_2', kind: 'event', text: '风筝', source_ids: ['src_k'], occurred_at: at },
+    { id: 'graph_event_3', kind: 'event', text: '练习打鼓', occurred_at: at },
+  ]
+  const lines = ['给温室里的植物换花盆，顺便浇水', '在草地上放飞纸鸢', 'view_image', 'image_genimagegen', 'A'.repeat(6000),
+    'Ab12+/'.repeat(20), '{"message":null}', '{"content":null}', '{"text":""}', 'web_fetch', 'read_file']
+    .map((text, i) => JSON.stringify({ id: 'mem_'+i, text, facts: { occurred_at: at }, source_ids: i === 1 ? ['src_k'] : [] }))
+  const rows = await recallMemories({call: async action => action === 'graph' ? {nodes} : {rendered_text: lines.join('\n')}}, '', id => id)
+  assert.deepEqual(rows.map(r => r.id), ['mem_0', 'mem_1', 'graph_event_3', 'unknown', 'iso', 'cn', 'source'])
+  assert.deepEqual(rows.slice(-3).map(r => r.at.slice(0, 10)), ['2030-03-12', '2030-02-03', '2030-01-01'])
+  assert.ok(rows.every(row => !('sourceIds' in row)))
+})
+
+test('a full page of older findings cannot displace the first eight recent events', async () => {
+  const batch = Array.from({length: 24}, (_, i) => ({id: 'graph_finding_'+i, kind:'finding', basis:'documented',
+    occurred_at_basis:'unspecified', text:'历史条目'+i, occurred_at:'2030-06-01T17:00:00Z'}))
+  const events = Array.from({length: 8}, (_, i) => ({id:'graph_event_'+i, kind:'event', text:'演练场次'+i,
+    occurred_at:'2030-06-01T0'+i+':00:00Z'}))
+  const rows = await recallMemories({call: async (action, args) => action !== 'graph' ? {} :
+    args.kind === 'event' ? {nodes:events} : {nodes:batch, cursor:24}}, '', id => id)
+  assert.deepEqual(rows.slice(0, 8).map(r => r.id), events.map(e => e.id).reverse())
+})

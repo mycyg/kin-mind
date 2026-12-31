@@ -109,3 +109,66 @@ def test_repair_preserves_titles_and_revisions(tmp_path):
         assert conn.execute("SELECT data FROM family_revisions WHERE id='f' ORDER BY revision DESC").fetchone()[0] == expected
         assert dict(conn.execute("SELECT id,json_extract(data,'$.title') FROM family_revisions WHERE revision=1 OR id='g'")) == {"f": "Earlier", "g": "Valid"}
     assert not resolve_family_title({1: None, 2: {"attributes": [], "content": "Topic."}}, [1, 2])
+
+
+def test_maintenance_wakes_installed_organizer(tmp_path, monkeypatch):
+    from eventmem.core.jobs import Worker
+    engine = Engine(tmp_path)
+    monkeypatch.setattr("importlib.util.find_spec", lambda name: object() if name == "igraph" else None)
+    with engine.db.connect(write=True) as conn:
+        conn.executemany("INSERT INTO jobs(id,kind,unique_key,payload,state,available,error,created_at,updated_at) "
+                         "VALUES(?, 'organize', ?, '{}','waiting_config',0,?,'','')",
+                         [(e, e, e) for e in ("ModuleNotFoundError", "ImportError", "NotConfigured")])
+    Worker(engine).schedule_maintenance()
+    with engine.db.connect() as conn:
+        rows = {i: (state, error, available > 0) for i, state, error, available in
+                conn.execute("SELECT id,state,error,available FROM jobs WHERE kind='organize'")}
+    assert rows["ModuleNotFoundError"] == rows["ImportError"] == ("pending", None, True)
+    assert rows["NotConfigured"] == ("waiting_config", "NotConfigured", False)
+
+
+def test_dirty_family_titles(tmp_path):
+    from eventmem.core.organize import repair_placeholder_family_titles
+    engine = Engine(tmp_path)
+    rid = engine.add_record(RecordInput(kind="fact", title="雨后散步", content="rain"), "rain")["id"]
+    bad = ["[图片] /tmp/mock", "甲：[语音]", "附录 C:\\mock\\x", '{"text":null}', "A"*6000, "abc123"*40]
+    with engine.db.connect(write=True) as conn:
+        for i, title in enumerate(bad):
+            record = dict(title=title, content=title, attributes=dict(topic=title))
+            assert not resolve_family_title({1: record}, [1])
+            raw = dumps(dict(title=title, members=[rid]))
+            conn.execute("INSERT INTO families VALUES(?,?,'family','candidate',1,?)", (str(i), Scope().key(), raw))
+    assert repair_placeholder_family_titles(engine, Scope())["updated"] == len(bad)
+    with engine.db.connect() as conn:
+        assert {json.loads(r[0])["title"] for r in conn.execute("SELECT data FROM families")} == {"雨后散步"}
+
+
+def test_sleep_encoded_duplicates_keep_original(tmp_path):
+    engine = Engine(tmp_path)
+    for i in range(2):
+        engine.add_record(RecordInput(kind="fact", content="A"*6000), str(i))
+    plan = host.dispatch({"root": str(tmp_path)}, "memory-sleep-preview", {})
+    entry, = plan["archive_proposed"]
+    assert entry["content"] == "无效图片/编码缓存"
+    with engine.db.connect() as conn:
+        assert engine._get(conn, entry["original_id"])["content"] == "A"*6000
+
+
+def test_graph_evidence_time_and_legacy_read(tmp_path):
+    from kin_mind.graph import GraphAssessment, GraphNode
+    engine = Engine(tmp_path)
+    graph = MemoryContinuity(Mind(engine, Scope())).graph
+    old = "2024-01-01T00:00:00Z"
+    sid = engine.receive(SourceInput(namespace="synthetic", key="old", text="rain", occurred_at=old))["id"]
+    with engine.db.connect(write=True) as conn:
+        refs = graph.proof(conn, [sid])
+        proposal = GraphAssessment(nodes=[GraphNode(key="rain", kind="finding", title="rain",
+                                                    basis="documented", evidence_ids=[refs[0]["record_id"]])])
+        graph.apply(conn, proposal, refs, "evaluation", {})
+        graph._put(conn, dict(id="legacy", kind="finding", title="sky", evidence=refs, source_ids=[sid],
+                              occurred_at="2025-01-01T00:00:00Z", occurred_at_basis="unspecified"))
+    legacy, new = graph.read(kind="finding", exclude_runtime_events=True, hops=0)["nodes"]
+    assert legacy["source_occurred_at"].startswith("2024-01-01")
+    assert new["occurred_at_basis"] == "source" and new["occurred_at"] == legacy["source_occurred_at"]
+    with engine.db.connect() as conn:
+        assert "source_occurred_at" not in graph.get(conn, "legacy")
