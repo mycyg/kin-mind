@@ -343,7 +343,14 @@ export function channels(host: Host) {
 
   // Meme library manager API for World.tsx.
   host.route('/api/kin/memes', {
-    GET: async () => ({ items: listStickers(host.file('memes')) }),
+    GET: async request => {
+      const all = listStickers(host.file('memes'))
+      if (!request) return { items: all }
+      const params = new URL(request.url).searchParams
+      const offset = params.has('limit') ? Math.max(0, Math.floor(Number(params.get('offset')) || 0)) : 0
+      const limit = Math.max(1, Math.floor(Number(params.get('limit')) || all.length))
+      return { items: all.slice(offset, offset + limit), total: all.length, has_more: offset + limit < all.length }
+    },
     POST: async (request) => {
       let body: { action?: string; id?: string; description?: string; tags?: string[]; dataUrl?: string; filename?: string }
       try {

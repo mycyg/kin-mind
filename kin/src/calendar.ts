@@ -2473,7 +2473,13 @@ export function calendar(host: Host) {
             return pending
           })()
       const routines = await listRoutines()
-      return { ...result, items: [...result.items, ...heldItems(from, to)], recipients: recipientOptions(), routines, cycles: book.cycles }
+      const compact = to - from > 14 * DAY || query.get('compact') === '1'
+      const items = [...result.items, ...heldItems(from, to)]
+      const short = (text: string) => text.length > 64 ? text.slice(0, 63) + '…' : text
+      return { ...result, items: compact ? items.map(item => ({
+        ...item, ...(item.title && { title: short(item.title) }),
+        ...('note' in item && typeof item.note === 'string' && { note: short(item.note) }),
+      })) : items, recipients: recipientOptions(), routines, cycles: book.cycles }
     },
     // The owner creates/toggles/edits/removes daily plans, reminders, routines, cycles, and stretches of days.
     POST: async (request) => {

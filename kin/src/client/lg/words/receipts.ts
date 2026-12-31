@@ -24,10 +24,10 @@ export function tidySays(result: { state?: string; merged?: number; faded_stale?
 
 type Listed = readonly unknown[]
 /** 归档 3 条，合并 2 条: what the night did with her memories, or 将…… for what it would do. */
-export function nightSays(result: { archived?: number; synthesized?: number; archive_proposed?: Listed; synthesis_proposed?: Listed } | null | undefined): string {
+export function nightSays(result: { archived?: number; synthesized?: number; archive_total?: number; synthesis_total?: number; archive_proposed?: Listed; synthesis_proposed?: Listed } | null | undefined): string {
   if (!result) return ''
   const done = result.archived !== undefined
-  const away = result.archived ?? result.archive_proposed?.length ?? 0, joined = result.synthesized ?? result.synthesis_proposed?.length ?? 0
+  const away = result.archived ?? result.archive_total ?? result.archive_proposed?.length ?? 0, joined = result.synthesized ?? result.synthesis_total ?? result.synthesis_proposed?.length ?? 0
   if (!away && !joined) return done ? '整理完成，暂无需要归档的记忆' : '暂无需要整理的记忆'
   return (done ? '' : '预计') + together([away && `归档 ${away} 条`, joined && `合并 ${joined} 条`])
 }

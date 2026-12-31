@@ -758,7 +758,7 @@ test('W1.3 owner-state parses structured {format:"json"} phone signals, logs dis
   logs.length = 0
   statusReply = { ok: true, text: JSON.stringify({ telemetry_age_sec: 50_000, status: { device: { battery_pct: 50 } } }) }
   usageReply = { ok: true, text: JSON.stringify({ telemetry_age_sec: 50_000, usage: { date: '2026-12-30', usage_permission_granted: false, total_screen_time_min: 0 } }) }
-  await host.routes['/api/kin/owner-state'].GET(new Request('https://example.test/api/kin/owner-state'))
+  await host.routes['/api/kin/owner-state'].GET(new Request('https://example.test/api/kin/owner-state?refresh=1'))
   assert.ok(logs.some(l => l.includes('手机数据已过期')))
   assert.ok(logs.some(l => l.includes('未授予使用情况权限')))
   assert.deepEqual(mindCalls.at(-1)[1].phone.usage, { usage_permission_granted: false, date: '2026-12-30' })

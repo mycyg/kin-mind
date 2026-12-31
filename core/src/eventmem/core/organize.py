@@ -2,9 +2,64 @@ from __future__ import annotations
 
 import json
 import math
+import re
+from collections import Counter
 
 from .db import Conflict, Missing, digest, dumps
 from .models import Scope, now
+
+
+_PLACEHOLDERS = {"", "topic", "message", "bash", "share", "note", "untitled", "none", "null", "event", "memory"}
+
+
+def _title(value):
+    text = value.strip() if isinstance(value, str) else ""
+    return "" if text.lower() in _PLACEHOLDERS else text[:200]
+
+
+def resolve_family_title(records_map, members):
+    records = [records_map[m] for m in members if m in records_map]
+    topics = Counter(t for r in records if (t := _title((r.get("attributes") or {}).get("topic"))))
+    if topics:
+        return topics.most_common(1)[0][0]
+    semantic = {"episode", "fact", "preference", "knowledge", "procedure"}
+    records.sort(key=lambda r: r.get("kind") not in semantic)
+    for record in records:
+        if title := _title(record.get("title")):
+            return title
+    for record in records:
+        text = str(record.get("content") or "").strip()
+        if re.match(r"[\[{/]|<path>|Fetched\s+http|## Memory Writing Agent:|内部探索选题事件，不是", text, re.I):
+            continue
+        line = text.partition("\n")[0].strip()
+        if re.fullmatch(r"\S*[/\\]\S*|\S+\.[a-zA-Z0-9]{1,8}", line):
+            continue
+        title = _title(re.split(r"[。！？!?]|\.(?:\s|$)", line, maxsplit=1)[0][:32])
+        if title and re.search(r"\w", title):
+            return title
+    return ""
+
+
+def repair_placeholder_family_titles(engine, scope):
+    scanned = updated = 0
+    with engine.db.connect(write=True) as conn:
+        rows = conn.execute("SELECT id,revision,data FROM families WHERE scope=? AND kind='family'",
+                            (scope.key(),)).fetchall()
+        for fid, revision, raw in rows:
+            family = json.loads(raw)
+            if _title(family.get("title")):
+                continue
+            scanned += 1
+            members = family.get("members", [])
+            records = {rid: json.loads(data) for rid, data in conn.execute(
+                "SELECT id,data FROM records WHERE scope=? AND deleted=0 AND status='active' "
+                "AND id IN (SELECT value FROM json_each(?))", (scope.key(), dumps(members)))}
+            if title := resolve_family_title(records, members):
+                for table in ("families", "family_revisions"):
+                    conn.execute(f"UPDATE {table} SET data=json_set(data,'$.title',?) WHERE id=? AND revision=?",
+                                 (title, fid, revision))
+                updated += 1
+    return {"scanned": scanned, "updated": updated, "unresolvable": scanned - updated}
 
 
 def prepare_communities(engine, scope):
@@ -78,11 +133,9 @@ def prepare_communities(engine, scope):
         positions = {
             node_ids[original]: list(layout[i]) for i, original in enumerate(cluster)
         }
-        title = (
-            records[members[0]]["attributes"].get("topic")
-            or records[members[0]]["title"]
-            or "Topic"
-        )
+        title = resolve_family_title(records, members)
+        if not title:
+            continue
         families.append(
             {
                 "id": fid,

@@ -27,7 +27,7 @@ export function MemoriesTab({ onOpenDialogue, onNavigate }: AlmanacViewProps) {
   const archive = search.data?.archive
   const matches = events.use().over(archive?.status === 'fulfilled' ? archive.value.events : [])
   const secrets = useSecrets(matches.map(event => event.title || event.summary))
-  const topics = useLive('topics', getMemoryTopics, 60_000)
+  const topics = useLive(place === 'kept' ? 'topics' : '', getMemoryTopics, 60_000)
   const [busy, setBusy] = useState(false)
   const clearing = useClearing()
   const finding = useLive(asked && place === 'kept' ? 'finding' : '', getEmbedStatus, 120_000)
@@ -44,7 +44,7 @@ export function MemoriesTab({ onOpenDialogue, onNavigate }: AlmanacViewProps) {
   const settings = useCallback(() => onNavigate('settings', { section: 'wechat-archive' }), [onNavigate])
   return (
     <div className="mem-page" data-place={place} data-asked={asked ? '' : undefined}>
-      <SearchBar topics={topics.data?.topics ?? []} busy={busy} />
+      <SearchBar topics={topics.data?.topics.filter(t => t.title.trim().toLowerCase() !== 'topic') ?? []} busy={busy} />
       <section ref={sheet} className="plane mem-sheet" aria-label={place === 'kept' ? '她记住的' : place === 'wechat' ? '微信归档' : '别处说过的'}>
         {place === 'kept' ? <Kept search={search} topics={topics} onTalk={talk} onBusy={setBusy} /> : null}
         {matches.length > 0 && <section className="mem-lately">
@@ -60,10 +60,10 @@ export function MemoriesTab({ onOpenDialogue, onNavigate }: AlmanacViewProps) {
         {clearing.state === 'over' ? <Note tone="ok" className="mem-note">清理完成</Note> : null}
         {clearing.state === 'stuck' ? <Again text="清理未完成，重试" onClick={clearing.again} className="mem-note" /> : null}
       </section>
-      <aside className="mem-side" aria-label="来龙去脉和记忆整理">
+      {place === 'kept' && <aside className="mem-side" aria-label="来龙去脉和记忆整理">
         <Stories search={place === 'kept' && asked ? search : undefined} onTalk={talk} />
         <Night onChanged={() => void topics.reload()} />
-      </aside>
+      </aside>}
     </div>
   )
 }

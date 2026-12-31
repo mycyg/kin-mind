@@ -84,6 +84,7 @@ function fixture(t, initial, memory = new Map()) {
             return { ok: true, conv_id: conv, tier: args.tier }
           case 'wechat-archive-query':
             if (args.op === 'list') return { conversations: args.include_off || state.tier !== 'off' ? conversations : [] }
+            if (args.op === 'events' && args.offset === 20) return { events: [{ ...event, timeline: [1, 2, 3, 4] }] }
             if (args.op === 'events') return { events: [event] }
             if (args.op === 'event_detail') return args.event_id === event.event_id ? { event } : {}
             if (args.op === 'thread') return { messages: thread }
@@ -671,6 +672,10 @@ it('routes settings reads and writes, reschedules polling live, and invalidates 
   assert.deepEqual(await request('events?status=pending&query=proof&limit=4'), { events: [event] })
   const { config, ...filters } = calls.at(-1).args
   assert.deepEqual(filters, { op: 'events', status: 'pending', query: 'proof', limit: 4 })
+  const compact = await request('events?offset=20&compact=1&limit=20')
+  assert.deepEqual(compact.events[0].timeline, [2, 3, 4])
+  assert.equal(compact.next_offset, 21)
+  assert.equal(compact.has_more, false)
   let now = Date.now()
   t.mock.method(Date, 'now', () => now)
   await lane.fn()

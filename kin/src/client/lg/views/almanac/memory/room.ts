@@ -23,7 +23,7 @@ export const stories = createOverlay<MainMemoryEvent>((story) => story.id, (stor
 export const events = createOverlay<WeChatArchiveEvent>((event) => event.event_id, (event) => event.revision)
 
 /** Something did not work: what happened and what to do about it. */
-export function sorry(error: unknown, doing: 'save' | 'act' = 'save'): void {
+export function sorry(error: unknown, doing: 'save' | 'act' | 'read' = 'save'): void {
   const message = sayError(error, doing)
   if (message) pushToast({ message, tone: 'warn' })
 }

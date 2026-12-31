@@ -1306,7 +1306,14 @@ def test_sleep_archive_and_restore_memory_nodes_and_admission(tmp_path):
         return [item["id"] for item in result["admitted"]]
 
     assert ranked_recall() == ["work_dup", "work_keep"]
-    run_res = host.dispatch(config, "memory-sleep-run", {})
+    assert host.dispatch(config, "memory-sleep-preview", {})["archive_total"] == 0
+    # Exercise restore of legacy work archives now excluded from automatic sleep.
+    with engine.db.connect(write=True) as conn:
+        memory_sleep.ensure_sleep_schema(conn)
+        items = [{**memory._get(conn, key), "content": "synthetic cedar desk",
+                  "source_table": "mind_memory_nodes", "scope": scope.key(), "original_status": "active"}
+                 for key in ("work_dup", "work_keep")]
+        run_res = memory_sleep.run_sleep_cycle(conn, items, scope=scope.key(), engine=engine)
     dup_entry = next(e for e in run_res["archive_proposed"] if e["original_id"] == "work_dup")
     archive_id = dup_entry["archive_id"]
 

@@ -587,7 +587,57 @@ export function memoryAction(body: Host['body'], sources: ReturnType<typeof sour
   }
 }
 
+function pageNumber(value: string | null, fallback: number, min = 0, max = Number.MAX_SAFE_INTEGER) {
+  const n = Number(value?.trim() || fallback)
+  return Number.isSafeInteger(n) ? Math.max(min, Math.min(max, n)) : fallback
+}
+
+function clipped(text: string, size: number) {
+  return text.length <= size ? text : text.slice(0, size - 1).replace(/[\uD800-\uDBFF]$/, '').trimEnd() + '…'
+}
+
+type PreviewEntry = { content?: string; source_ids?: string[]; member_ids?: string[]; truncated?: boolean }
+type SleepPreview = {
+  archive_proposed?: PreviewEntry[]; synthesis_proposed?: PreviewEntry[]; kept_ids?: string[]
+  examined?: number; archive_total?: number; synthesis_total?: number; kept_count?: number; offset?: number
+}
+
+export function sleepPage(raw: SleepPreview, offset: number, limit: number, size: number) {
+  const archive = raw.archive_proposed ?? []
+  const synthesis = raw.synthesis_proposed ?? []
+  const start = raw.offset === offset && raw.archive_total != null ? 0 : offset
+  const result = {
+    examined: raw.examined ?? 0, archive_total: raw.archive_total ?? archive.length,
+    synthesis_total: raw.synthesis_total ?? synthesis.length,
+    kept_count: raw.kept_count ?? raw.kept_ids?.length ?? 0, kept_ids: [],
+    archive_proposed: [] as PreviewEntry[], synthesis_proposed: [] as PreviewEntry[], offset, limit, has_more: false,
+  }
+  let remaining = 39_000
+  function fill(items: PreviewEntry[], page: PreviewEntry[]) {
+    for (const item of items) {
+      const content = clipped(item.content ?? '', size)
+      const row = { ...item, content }
+      if (content !== item.content) row.truncated = true
+      let bytes = Buffer.byteLength(JSON.stringify(row)) + 1
+      if (bytes > 39_000) {
+        if (row.source_ids) row.source_ids = []
+        if (row.member_ids) row.member_ids = []
+        row.truncated = true
+        bytes = Buffer.byteLength(JSON.stringify(row)) + 1
+      }
+      if (bytes > remaining) break
+      remaining -= bytes
+      page.push(row)
+    }
+  }
+  fill(archive.slice(start, start + limit), result.archive_proposed)
+  fill(synthesis.slice(0, limit), result.synthesis_proposed)
+  result.has_more = offset + result.archive_proposed.length < result.archive_total
+  return result
+}
+
 interface MemoryEventNode {
+  operation?: unknown
   id: string
   kind: string
   state?: string
@@ -1317,7 +1367,14 @@ export function apply(ctx: Context, config: Config) {
     },
   })
   route('/api/kin/dreams', { GET: () => mind.call('dreams', { limit: 30 }) })
-  route('/api/kin/memory/sleep/preview', { GET: () => mind.previewSleep() })
+  route('/api/kin/memory/sleep/preview', { GET: async request => {
+    const params = new URL(request.url).searchParams
+    const limit = pageNumber(params.get('limit'), 30, 1, 100)
+    const offset = pageNumber(params.get('offset'), 0)
+    const maxChars = pageNumber(params.get('max_chars'), 280, 80, 2000)
+    const preview = await mind.previewSleep({ limit, offset, max_content_chars: maxChars, include_kept_ids: false })
+    return sleepPage(preview as SleepPreview, offset, limit, maxChars)
+  } })
   route('/api/kin/memory/sleep/run', { POST: () => {
     mind.invalidateSleepPreview()
     return mind.run('memory-sleep-run', {}).finally(() => mind.invalidateSleepPreview())
@@ -1811,12 +1868,12 @@ export function apply(ctx: Context, config: Config) {
     },
   })
   route('/api/kin/memories/topics', {
-    GET: async () => {
+    GET: async request => {
       const scope = { recipient_person_id: OWNER, conversation_key: 'app' }
       const answer = await mind.call<{ isError?: boolean; content?: { type?: string; text?: string }[] }>('chat-tool', {
-        name: 'browse_topics', arguments: {}, ...scope,
+        name: 'browse_topics', arguments: { compact: true }, ...scope,
       })
-      if (answer?.isError) return { topics: [] }
+      if (answer?.isError) return { topics: [], total: 0, has_more: false }
       const parsed = parseChatToolJson(answer)
       const rawItems = Array.isArray(parsed)
         ? parsed
@@ -1829,8 +1886,8 @@ export function apply(ctx: Context, config: Config) {
         if (!entry || typeof entry !== 'object') return []
         const e = entry as Record<string, unknown>
         const id = String(e.id ?? '').trim()
-        const title = String(e.title ?? e.name ?? e.topic ?? id).trim()
-        if (!id && !title) return []
+        const title = String(e.title ?? e.name ?? e.topic ?? '').trim()
+        if (!title || /^(topic|message|bash|share|note|none|null|untitled|event|memory)$/i.test(title)) return []
         const count = typeof e.member_count === 'number' ? e.member_count
           : Array.isArray(e.members) ? e.members.length
             : typeof e.count === 'number' ? e.count : undefined
@@ -1845,7 +1902,22 @@ export function apply(ctx: Context, config: Config) {
           ...(kind ? { kind } : {}),
         }]
       })
-      return { topics }
+      const params = new URL(request.url).searchParams
+      const offset = pageNumber(params.get('offset'), 0)
+      const limit = pageNumber(params.get('limit'), 40, 1, 200)
+      const byTitle = new Map<string, typeof topics[number]>()
+      for (const topic of topics) {
+        const key = topic.title.toLowerCase()
+        const old = byTitle.get(key)
+        if (!old) byTitle.set(key, topic)
+        else {
+          old.count = (old.count ?? 0) + (topic.count ?? 0)
+          if ((topic.updated_at ?? '') > (old.updated_at ?? '')) old.updated_at = topic.updated_at
+        }
+      }
+      const sorted = [...byTitle.values()].sort((a, b) =>
+        (b.updated_at ?? '').localeCompare(a.updated_at ?? '') || (b.count ?? 0) - (a.count ?? 0))
+      return { topics: sorted.slice(offset, offset + limit), total: sorted.length, has_more: offset + limit < sorted.length }
     },
   })
   const eventId = (value: unknown) => {
@@ -1863,12 +1935,15 @@ export function apply(ctx: Context, config: Config) {
     GET: async (request) => {
       const search = new URL(request.url).searchParams
       const query = search.get('query')?.trim()
-      const requested = Number(search.get('limit')?.trim() || 30)
-      const limit = Number.isInteger(requested) ? Math.min(60, Math.max(1, requested)) : 30
+      const limit = pageNumber(search.get('limit'), 20, 1, 60)
+      const offset = pageNumber(search.get('offset') ?? search.get('cursor'), 0)
       const { nodes } = await mind.call<{ nodes: MemoryEventNode[] }>('graph', {
-        kind: 'event', ...(query ? { query } : {}), limit, hops: 0,
+        kind: 'event', ...(query ? { query } : {}), limit: limit + 1, cursor: offset, hops: 0, exclude_runtime_events: true,
       })
-      return { events: Array.isArray(nodes) ? nodes.filter(activeEvent).map(eventItem) : [] }
+      const events = (Array.isArray(nodes) ? nodes : []).filter(n => activeEvent(n) && n.operation == null
+        && (n.text?.trim() || !isNoiseMemoryText(n.title ?? ''))).map(eventItem)
+      const page = events.slice(0, limit)
+      return { events: page, has_more: events.length > limit, next_offset: offset + page.length }
     },
   })
   route('/api/kin/memories/event', {
@@ -1992,7 +2067,7 @@ export function apply(ctx: Context, config: Config) {
     }),
   })
   route('/api/kin/explore', {
-    GET: async () => {
+    GET: async request => {
       const [read, plans, explorations, rawControls] = await Promise.all([
         mind.call('read', { projection: 'page', include_cadence: true, include_findings: true }),
         mind.call('autonomous-plans', { status: 'active' }),
@@ -2001,7 +2076,11 @@ export function apply(ctx: Context, config: Config) {
       ])
       return {
         wishes: (read.state.desires as { kind?: string }[]).filter((wish) => wish.kind === 'explore'),
-        explorations: explorations.activities, findings: read.findings, cadence: read.exploration_cadence, plans: plans.plans,
+        explorations: explorations.activities,
+        findings: new URL(request.url).searchParams.get('full') === '1' ? read.findings
+          : read.findings?.map(({ evaluated_sources, web_observations, computer_observations, ...item }: Record<string, any>) =>
+            ({ ...item, source_count: evaluated_sources?.length ?? item.source_count ?? 0 })),
+        cadence: read.exploration_cadence, plans: plans.plans,
         controls: normalizeExploreControls(rawControls, read.state),
       }
     },
@@ -2472,11 +2551,13 @@ export async function recallMemories(
 ) {
   const trimmed = query.trim()
   if (trimmed) {
-    return memoriesOf(await mind.call('memory-context', { query: trimmed, ...RECALL }), forOwner, erased)
+    return memoriesOf(await mind.call('memory-context', { query: trimmed, ...RECALL }), forOwner, erased,
+      { filterNoise: !/\.[a-z0-9]{1,5}$|https?:\/\//i.test(trimmed) })
+      .map(item => ({ ...item, text: clipped(item.text, 2000) }))
   }
   const [contextRes, graphRes] = await Promise.allSettled([
     mind.call('memory-context', { query: '', ...RECALL }),
-    mind.call<{ nodes?: RecallGraphNode[] }>('graph', { limit: 24, hops: 0 }),
+    mind.call<{ nodes?: RecallGraphNode[] }>('graph', { limit: 24, hops: 0, exclude_runtime_events: true }),
   ])
   if (contextRes.status === 'rejected' && graphRes.status === 'rejected') throw contextRes.reason
   const combined = contextRes.status === 'fulfilled'
@@ -2487,13 +2568,13 @@ export async function recallMemories(
   for (const node of nodes) {
     if (!node || typeof node !== 'object' || !node.id) continue
     if ((node.state && INACTIVE_MEMORY_STATES.has(node.state)) || node.needs_review) continue
-    if (erased.has(node.id)) continue
+    if (erased.has(node.id) || node.operation != null || node.kind === 'share' || node.id.startsWith('share_')) continue
     if (Array.isArray(node.source_ids) && node.source_ids.length && node.source_ids.every(id => erased.has(id))) continue
     const title = typeof node.title === 'string' ? node.title.trim() : ''
     const bodyText = typeof node.text === 'string' ? node.text.trim() : ''
     const rawText = title && bodyText && !bodyText.includes(title) ? `${title}：${bodyText}` : (bodyText || title)
     const text = rawText.replace(/\s*\r?\n+\s*/g, ' / ').trim()
-    if (!text || isNoiseMemoryText(text)) continue
+    if (!text || isNoiseMemoryText(text) || (bodyText && isNoiseMemoryText(bodyText))) continue
     if (seen.has(node.id)) continue
     seen.add(node.id)
     combined.push({
@@ -2509,7 +2590,7 @@ export async function recallMemories(
     const parsed = at ? Date.parse(at) : Number.NaN
     return Number.isFinite(parsed) ? parsed : -Infinity
   }
-  return combined.sort((a, b) => timeMs(b.at) - timeMs(a.at)).slice(0, RECENT_RECALL_LIMIT)
+  return combined.sort((a, b) => timeMs(b.at) - timeMs(a.at)).slice(0, RECENT_RECALL_LIMIT).map(item => ({ ...item, text: clipped(item.text, 600) }))
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -2675,6 +2756,30 @@ export function registerLivingRoutes(host: Host, sources: Pick<ReturnType<typeof
   const { mind, ctx, heartbeat, model, route } = host
   const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone
   const dayEnd = (start: Date) => new Date(start.getFullYear(), start.getMonth(), start.getDate() + 1)
+  type Cached = { at: number; data?: unknown; pending?: Promise<unknown> }
+  const responses = new Map<string, Cached>()
+  function cached(key: string, request: Request, load: () => Promise<unknown>) {
+    const now = Date.now()
+    if (!request.url) return load()
+    const refresh = new URL(request.url).searchParams.get('refresh') === '1'
+    const entry: Cached = responses.get(key) ?? { at: 0 }
+    const age = now - entry.at
+    if (!refresh && age < 60_000 && entry.data !== undefined) return entry.data
+    if (!entry.pending) {
+      for (const [id, item] of responses) if (!item.pending && now - item.at >= 360_000) responses.delete(id)
+      responses.set(key, entry)
+      entry.pending = load().then(data => {
+        entry.data = data
+        entry.at = Date.now()
+        return data
+      }).finally(() => { entry.pending = undefined })
+    }
+    if (!refresh && age < 360_000 && entry.data !== undefined) {
+      void entry.pending.catch(error => console.warn('刷新失败', error))
+      return entry.data
+    }
+    return entry.pending
+  }
   route('/api/kin/day-timeline', { GET: async request => {
     const date = new URL(request.url).searchParams.get('date') ?? dayKey(new Date())
     if (!schema.iso.date().safeParse(date).success) throw new BadRequestError('日期应为有效的 YYYY-MM-DD')
@@ -2686,33 +2791,36 @@ export function registerLivingRoutes(host: Host, sources: Pick<ReturnType<typeof
     const recipient = entry ? entry.recipient ?? OWNER : undefined
     const group = entry?.address?.kind === 'group' || recipient?.startsWith('group:') || params.get('conversation_kind') === 'group'
     const privateView = ownerPrivateConversation(entry) && !group
-    const [day, calendar] = await Promise.all([
-      mind.call('day-timeline', { date, timezone, include_private: privateView, recipient_person_id: recipient,
-        owner_private: privateView, conversation_kind: group ? 'group' : 'p2p' }),
-      ctx.get('kinCalendar')?.items(start, end) ?? [],
-    ])
-    const ambient = day.is_today ? await ctx.get('kinAmbient')?.snapshot?.() : undefined
-    const moments = day.moments.map(({ local_hour, source_id, ...rest }: Record<string, unknown>) =>
-      ({ ...rest, localHour: local_hour, sourceId: source_id }))
-    for (const item of calendar as DayCalendarItem[]) {
-      if (!item.at || !['reminder', 'routine', 'daily', 'work', 'period', 'review', 'cycle'].includes(item.kind)) continue
-      const at = new Date(timeOf(item))
-      if (at >= end || (at < start && !item.until) || moments.some((m: { id: string }) => m.id === item.id)) continue
-      moments.push({
-        id: item.id, at: item.at, title: item.title, kind: item.kind, done: item.done,
-        localHour: item.at.length === 10 ? null : at.getHours() + at.getMinutes() / 60, until: item.until,
-        ...(typeof item.cycleId === 'string' && item.cycleId ? { cycleId: item.cycleId } : {}),
-        ...(typeof item.purpose === 'string' && item.purpose ? { purpose: item.purpose } : {}),
-        ...(typeof item.predictedFor === 'string' && item.predictedFor ? { predictedFor: item.predictedFor } : {}),
-        ...(typeof item.noteCode === 'string' && item.noteCode ? { noteCode: item.noteCode } : {}),
-      })
-    }
-    return { date: day.date, tz: day.tz, isToday: day.is_today, asOf: day.as_of,
-      snapshots: day.snapshots.map(({ local_hour, rhythm_phase, vitals, ...rest }: Record<string, any>) =>
-        ({ ...rest, localHour: local_hour, rhythmPhase: rhythm_phase,
-          vitals: vitals && { heartRate: vitals.heart_rate ?? vitals.heartRate, breathRate: vitals.breath_rate ?? vitals.breathRate } })),
-      moments: moments.sort((a: { at: string }, b: { at: string }) => timeOf(a) - timeOf(b)),
-      astronomy: ambient?.astronomy ?? null, hourlyWeather: timelineWeather(ambient, date) }
+    const key = JSON.stringify([date, dayKey(new Date()), id, recipient, group, privateView])
+    return cached(key, request, async () => {
+      const [day, calendar] = await Promise.all([
+        mind.call('day-timeline', { date, timezone, include_private: privateView, recipient_person_id: recipient,
+          owner_private: privateView, conversation_kind: group ? 'group' : 'p2p' }),
+        ctx.get('kinCalendar')?.items(start, end) ?? [],
+      ])
+      const ambient = day.is_today ? await ctx.get('kinAmbient')?.snapshot?.() : undefined
+      const moments = day.moments.map(({ local_hour, source_id, ...rest }: Record<string, unknown>) =>
+        ({ ...rest, localHour: local_hour, sourceId: source_id }))
+      for (const item of calendar as DayCalendarItem[]) {
+        if (!item.at || !['reminder', 'routine', 'daily', 'work', 'period', 'review', 'cycle'].includes(item.kind)) continue
+        const at = new Date(timeOf(item))
+        if (at >= end || (at < start && !item.until) || moments.some((m: { id: string }) => m.id === item.id)) continue
+        moments.push({
+          id: item.id, at: item.at, title: item.title, kind: item.kind, done: item.done,
+          localHour: item.at.length === 10 ? null : at.getHours() + at.getMinutes() / 60, until: item.until,
+          ...(typeof item.cycleId === 'string' && item.cycleId ? { cycleId: item.cycleId } : {}),
+          ...(typeof item.purpose === 'string' && item.purpose ? { purpose: item.purpose } : {}),
+          ...(typeof item.predictedFor === 'string' && item.predictedFor ? { predictedFor: item.predictedFor } : {}),
+          ...(typeof item.noteCode === 'string' && item.noteCode ? { noteCode: item.noteCode } : {}),
+        })
+      }
+      return { date: day.date, tz: day.tz, isToday: day.is_today, asOf: day.as_of,
+        snapshots: day.snapshots.map(({ local_hour, rhythm_phase, vitals, ...rest }: Record<string, any>) =>
+          ({ ...rest, localHour: local_hour, rhythmPhase: rhythm_phase,
+            vitals: vitals && { heartRate: vitals.heart_rate ?? vitals.heartRate, breathRate: vitals.breath_rate ?? vitals.breathRate } })),
+        moments: moments.sort((a: { at: string }, b: { at: string }) => timeOf(a) - timeOf(b)),
+        astronomy: ambient?.astronomy ?? null, hourlyWeather: timelineWeather(ambient, date) }
+    })
   } })
   const healthLine = (metrics: unknown) => metrics ? '手机健康记录：' + JSON.stringify(metrics) : ''
   let ownerOptOutCache: { day: number; health?: string; checked?: number; refreshing?: boolean; optedOut?: boolean; probe?: Promise<OwnerStateData> } | undefined
@@ -2837,7 +2945,13 @@ export function registerLivingRoutes(host: Host, sources: Pick<ReturnType<typeof
     const normalized = normalizeOwnerState(result, input)
     return phone?.health && !result.doNotReadToday ? { ...normalized, phone_health: phone.health } : normalized
   }
-  route('/api/kin/owner-state', { GET: ownerState, POST: ownerState })
+  route('/api/kin/owner-state', {
+    GET: async request => cached('owner:' + dayKey(new Date()), request, () => ownerState(request)),
+    POST: async request => {
+      responses.clear()
+      try { return await ownerState(request) } finally { responses.clear() }
+    },
+  })
   route('/api/kin/desires/archive', { POST: async request => {
     const parsed = archiveInput.safeParse(await host.body(request))
     if (!parsed.success) throw new BadRequestError('请检查心愿编号或归档条件')
@@ -2883,6 +2997,7 @@ export function registerLivingRoutes(host: Host, sources: Pick<ReturnType<typeof
     const current = () => cache === ownerOptOutCache && cache.optedOut === false && new Date().setHours(0, 0, 0, 0) === day
     if (!current()) return ''
     const phone = await phoneSignals(host, AbortSignal.timeout(5000), current, true)
+    if (current() && cache.health !== healthLine(phone?.health)) responses.delete('owner:' + dayKey(new Date()))
     return current() ? healthLine(phone?.health) : ''
   }
   return Object.assign(refreshHealth, { cached() {

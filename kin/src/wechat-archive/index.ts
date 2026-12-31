@@ -753,8 +753,18 @@ export function wechatArchive(host: Host, memory?: Map<string, string>) {
   host.route(base + 'events', {
     GET: async (request) => {
       const search = new URL(request.url).searchParams
-      const params = readParams({ op: 'events', status: search.get('status'), query: search.get('query'), limit: Number(search.get('limit')) })
-      return { events: rows((await rpc('query', params)).events) }
+      if (!search.has('offset') && search.get('compact') !== '1') {
+        const params = readParams({ op: 'events', status: search.get('status'), query: search.get('query'), limit: Number(search.get('limit')) })
+        return { events: rows((await rpc('query', params)).events) }
+      }
+      const limit = Math.max(1, Math.floor(Number(search.get('limit')) || 20))
+      const offset = Math.max(0, Math.floor(Number(search.get('offset')) || 0))
+      const params = readParams({ op: 'events', status: search.get('status'), query: search.get('query'), limit: limit + 1 })
+      const found = rows((await rpc('query', { ...params, offset })).events)
+      const compact = search.get('compact') === '1'
+      const events = found.slice(0, limit).map(event => compact && Array.isArray(event.timeline)
+        ? { ...event, timeline: event.timeline.slice(-3) } : event)
+      return { events, has_more: found.length > limit, next_offset: offset + events.length }
     },
   })
   host.route(base + 'event', {

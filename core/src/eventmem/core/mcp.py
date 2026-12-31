@@ -134,10 +134,18 @@ def create_mcp(engine, *, instructions=DEFAULT_INSTRUCTIONS):
         return boundary(engine, SessionBoundary.model_validate(request))
 
     @server.tool()
-    def browse_topics(scope: Scope, family_id: str | None = None) -> dict:
+    def browse_topics(scope: Scope, family_id: str | None = None, compact: bool = False) -> dict:
         """按页读取话题族、叙事卷册和图谱背景。"""
         from .organize import Organizer
 
+        if compact and not family_id:
+            with engine.db.connect() as conn:
+                rows = conn.execute(
+                    "SELECT id,kind,json_extract(data,'$.title'),json_array_length(data,'$.members'),"
+                    "coalesce(json_extract(data,'$.updated_at'),json_extract(data,'$.generated_at')) "
+                    "FROM families WHERE scope=? ORDER BY id", (scope.key(),))
+                return {"items": [dict(id=i, kind=k, title=t, member_count=n, updated_at=at)
+                                  for i, k, t, n, at in rows]}
         return (
             Organizer(engine).graph(scope, family_id)
             if family_id

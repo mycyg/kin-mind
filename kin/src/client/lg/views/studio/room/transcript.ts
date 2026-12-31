@@ -72,7 +72,7 @@ export function useRoomTranscript(item?: LgWork) {
         let revision = before.revision
         let more = before.more
         do {
-          const limit = 30
+          const limit = 40
           const page = await getWorkRoom(id, { limit, beforeSeq, sinceSeq })
           // a new round has begun; the list brings it in a moment, and until then what stands here stays
           if (!active || page.workId !== id || page.generation !== expectedGeneration) return

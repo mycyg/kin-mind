@@ -223,6 +223,8 @@ describe('Wave 4: /api/kin/memes CRUD, upload security & /api/kin/media?path=', 
     assert.equal(uploaded.ok, true)
     assert.equal(uploaded.item.description, '一只乖巧小猫')
     assert.deepEqual(uploaded.item.tags, ['卖萌', '乖巧'])
+    const page = await route.GET(new Request('https://host.invalid/api/kin/memes?limit=1&offset=1'))
+    assert.deepEqual(page, { items: [], total: 1, has_more: false })
     assert.equal(uploaded.item.width, 1)
     assert.equal(uploaded.item.height, 1)
     assert.match(uploaded.item.url, /^\/api\/kin\/media\?path=memes%2Foriginals%2F/)

@@ -824,6 +824,7 @@ def _query(store, data_dir, request, engine):
                 start=_iso(start),
                 end=_iso(end),
                 limit=limit,
+                offset=max(0, int(request.get("offset", 0))),
                 vector_index=_vectors(data_dir, engine, options),
             )
         }

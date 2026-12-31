@@ -134,7 +134,7 @@ export function memoriesOf(
     const text = rawText && extraPaths.length ? `${rawText}（文件路径：${extraPaths.join('；')}）`
       : rawText || (extraPaths.length ? `文件路径：${extraPaths.join('；')}` : '')
     if (!text) return []
-    if (options.filterNoise && isNoiseMemoryText(text)) return []
+    if (options.filterNoise && (isNoiseMemoryText(rawText) || isNoiseMemoryText(text))) return []
     const basis = facts?.content_class === 'imagined' ? 'imagined' : item.basis ?? item.evidence?.[0]?.basis ?? null
     const who = whoOf(facts, name) || (item.id?.startsWith('share_') ? '你之前发过' : '')
     return [{ id: item.id ?? null, revision: item.revision ?? null, text, at: atOf(facts), who, basis, ...(facts?.truncated ? { truncated: true } : {}) }]

@@ -408,9 +408,9 @@ def index_node(conn, rowid, node):
 
 
 def member_title(record):
-    """The title eventmem's organize gives a family whose first member is `record`: its topic, else
-    its title (eventmem/core/organize.py)."""
-    return str((record.get("attributes") or {}).get("topic") or record.get("title") or "Topic")[:200]
+    from eventmem.core.organize import resolve_family_title
+
+    return resolve_family_title({0: record}, [0])
 
 
 def align_search(conn):
@@ -960,7 +960,7 @@ class MemoryContinuity:
                             # family's where a listed member has it, else the first listed member's. A member
                             # left out (not current, hidden from this read, past the first 12) lends none
                             # (CL7B-MM-03).
-                            title = family["title"] if family["title"] in titles else titles[0]
+                            title = family["title"] if family["title"] in titles else next(filter(None, titles), "")
                             topic_candidates.append({"id": family["id"], "revision": family["revision"], "title": title,
                                 "candidate_only": True, "members": members, "omitted_count": len(family["members"]) - len(members)})
         return {"cursor": cursor["seq"], "through_seq": pending[-1]["seq"] if pending else cursor["seq"],

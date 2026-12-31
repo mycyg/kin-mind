@@ -25,6 +25,7 @@ import { StoryRow } from './StoryRow.js'
 import { Thread } from './Thread.js'
 import type { Knot } from './Thread.js'
 import { arrowsAmong } from './useArrows.js'
+import { useMore } from './useMore.js'
 import { useLive } from './useLive.js'
 import { useSecrets } from './useSecrets.js'
 
@@ -39,10 +40,12 @@ export function WeChat({ from, onTalk, onBusy, onSettings }: {
   readonly from: Direction; readonly onTalk: (text: string) => void; readonly onBusy: (busy: boolean) => void; readonly onSettings: () => void
 }) {
   const { asked, filter } = useStore(roomStore, (room) => room)
-  const live = useLive(`wechat:${filter}:${asked}`, useCallback(() => getWeChatEvents({ status: filter, query: asked || undefined }), [filter, asked]), 60_000)
+  const read = useCallback((offset = 0) => getWeChatEvents({ status: filter, query: asked || undefined, limit: 20, offset, compact: 1 }), [filter, asked])
+  const live = useLive(`wechat:${filter}:${asked}`, read, 60_000)
+  const more = useMore(live.data, read)
   const { over } = events.use()
   const last = useRef<readonly WeChatArchiveEvent[]>()
-  if (live.data) last.current = live.data.events
+  if (more.page) last.current = more.page.events
   const behind = !live.data && live.error === undefined
   useEffect(() => { onBusy(behind); return () => onBusy(false) }, [behind, onBusy])
   const all = over(last.current ?? []).filter((event) => nameOf(event) && fits(event, filter)).sort((a, b) => Date.parse(b.last_at) - Date.parse(a.last_at))
@@ -61,6 +64,7 @@ export function WeChat({ from, onTalk, onBusy, onSettings }: {
             onToggle={() => setOpen(open === event.event_id ? '' : event.event_id)} onTalk={onTalk} menuRef={(menu) => { menus.current.set(event.event_id, menu) }} />
         ))}
       </ul>
+      {more.page?.has_more && <GlassButton busy={more.busy} onClick={more.load}>加载更多</GlassButton>}
       <Watching onLooked={live.reload} onSettings={onSettings} />
     </>
   )

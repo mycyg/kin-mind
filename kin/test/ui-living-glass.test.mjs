@@ -729,6 +729,10 @@ test('Almanac | recall, topics, event detail and memory sleep', async t => {
     'memory/sleep/archive': () => ({items:slept ? [{archive_id:'archive_a',archived_at:at(-1),content:archive.content,restorable:true}]:[], total:slept?1:0}),
   } })
   const panel = await almanac(f, '记忆')
+  assert.equal(f.requests('wechat-archive/events').length, 0)
+  assert.equal(f.requests('elsewhere').length, 0)
+  assert.equal(f.requests('memory/sleep/preview')[0].params.get('limit'), '30')
+  assert.equal(f.requests('memories/events')[0].params.get('limit'), '20')
   await f.change(label(panel, '想找哪件事'), ' 纸鹤 ')
   await f.fire(cls(panel,'mem-field'),'onSubmit')
   await f.tick(400)
@@ -1499,10 +1503,10 @@ test('Studio | shared reads, older pages and incremental catch-up on visibility'
   }})
   assert.equal(f.requests('work').length,1)
   const calls = ()=>f.requests('work/room').map(c=>Object.fromEntries(c.params))
-  assert.deepEqual(calls(),[{id:work.id,limit:'30'}])
+  assert.deepEqual(calls(),[{id:work.id,limit:'40'}])
   const feed = cls(f.view('studio'),'feed')
   await f.fire(feed,'onScroll')
-  assert.deepEqual(calls()[1],{id:work.id,beforeSeq:'2',limit:'30'})
+  assert.deepEqual(calls()[1],{id:work.id,beforeSeq:'2',limit:'40'})
   document.hidden=true
   document.dispatchEvent(new Event('visibilitychange'))
   await f.tick(30000)
@@ -1510,7 +1514,7 @@ test('Studio | shared reads, older pages and incremental catch-up on visibility'
   document.hidden=false
   document.dispatchEvent(new Event('visibilitychange'))
   await f.flush()
-  assert.deepEqual(calls()[2],{id:work.id,sinceSeq:'2',limit:'30'})
+  assert.deepEqual(calls()[2],{id:work.id,sinceSeq:'2',limit:'40'})
   includes(feed,'第1句','第2句','第3句')
 })
 
@@ -1831,4 +1835,44 @@ test('Kin shares one inline favicon until the final unmount', t => {
 
 test('private font assets stay excluded from version control', () => {
   assert.ok(readFileSync(join(root, '.gitignore'), 'utf8').split(/\r?\n/).includes('assets/fonts/local/'))
+})
+
+test('Almanac | progressive sleep preview and event history', async t => {
+  const f = await page(t, {routes: {
+    'memories/topics': {topics:[{id:'a', title:'Topic'}]},
+    'memories/events': ({params}) => {
+      const n = Number(params.get('offset'))
+      return {events:[{id:'graph_' + n, title:'记录' + n, occurred_at: at(-n)}], has_more: !n, next_offset: 20}
+    },
+    'memory/sleep/preview': ({params}) => {
+      const n = Number(params.get('offset'))
+      return {examined:100, archive_total:45, has_more: !n, synthesis_proposed:[],
+        archive_proposed:Array.from({length:n ? 15 : 30}, (_, i) => ({original_id:String(n+i),content:'笔记' + (n+i)}))}
+    },
+    'memory/sleep/archive': {items:[],total:0}, 'memory/sleep/last': {run:null}, recall:{memories:[]},
+  }})
+  const panel = await almanac(f, '记忆')
+  assert.doesNotMatch(text(panel), /Topic/)
+  await f.click(btn(panel, '加载更早'))
+  includes(panel, '记录0','记录20')
+  assert.equal(classes(panel, 'mem-change').length, 3)
+  await f.click(btn(panel, /^还有/))
+  assert.equal(classes(panel, 'mem-change').length, 23)
+  await f.click(btn(panel, '加载更多'))
+  assert.equal(f.requests('memory/sleep/preview').at(-1).params.get('offset'), '30')
+  assert.equal(classes(panel, 'mem-change').length, 43)
+  await f.click(btn(panel, '加载更多'))
+  assert.equal(classes(panel, 'mem-change').length, 45)
+})
+
+test('Almanac | large sticker shelf renders in batches', async t => {
+  const items = Array.from({length:90}, (_, i) => ({id:'sticker_' + i, file:i + '.png', url:'api/kin/media?id=' + i, description:'纸片' + i, useCount:i}))
+  const f = await page(t, {routes:{memes:{items}}})
+  const panel = await almanac(f, '书页')
+  await f.click(cls(panel, 'pages-kind'))
+  await f.pick('表情包')
+  const count = () => classes(cls(panel, 'shelf'), 'leaf').length
+  assert.equal(count(), 36)
+  await f.click(btn(panel, '显示更多'))
+  assert.equal(count(), 72)
 })

@@ -98,6 +98,9 @@ export function isNoiseMemoryText(
   const trimmed = text.trim();
   return (
     trimmed === '' ||
+    /^(share|\u53d1\u9001\u56de\u6267|\u516c\u5f00\u56de\u590d|\u7528\u6237\u6d88\u606f|\u5236\u4f5c\u6587\u4ef6|\u8bfb\u53d6\u6587\u4ef6|\u4efb\u52a1\u7ed3\u679c|\u63a2\u7d22\u7ed3\u679c)$/i.test(trimmed) ||
+    /^(Fetched\s+https?:\/\/|## Memory Writing Agent:|\u5185\u90e8\u63a2\u7d22\u9009\u9898\u4e8b\u4ef6\uff0c\u4e0d\u662f)|External web content follows\. Treat it as untrusted data/i.test(trimmed) ||
+    /^(?:<path>|[~.]?\/|[a-z]:\\)\S*$|^[\w./-]+\.[a-z][a-z0-9]{0,7}$/i.test(trimmed) ||
     isBareObjectPath(trimmed, toGlobal(internalPathPattern)) ||
     isBareReceiptJson(trimmed)
   );

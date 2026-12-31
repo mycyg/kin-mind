@@ -11,7 +11,7 @@ const outfile = join(dir, 'api.mjs')
 const modules = ['ambient', 'appearance', 'weather-qweather', 'weather-openmeteo', 'phone-relay/index',
   'credential-store', 'channels/voice', 'contact/index', 'models', 'steward/orchestrator-config']
 await build({ stdin: { loader: 'ts', resolveDir: join(import.meta.dirname, '../src'),
-  contents: [...modules.map(m => "export * from './" + m + ".ts'"), "export {registerLivingRoutes} from './index.ts'"].join('\n') },
+  contents: [...modules.map(m => "export * from './" + m + ".ts'"), "export {registerLivingRoutes, sleepPage} from './index.ts'"].join('\n') },
   bundle: true, platform: 'node', format: 'esm', packages: 'external', outfile })
 const api = await import(outfile)
 function fixture() {
@@ -207,4 +207,48 @@ test('successful tool steps can continue on the fallback after a permanent failu
     assert.equal(output.at(-1).reason.kind, 'tool-calls')
   }
   assert.deepEqual(calls, ['primary', ...Array(7).fill('backup')])
+})
+
+test('preview stays under 40 KB and advances by returned rows with raw or paginated input', () => {
+  const archive_proposed = Array.from({length: 100}, (_, i) => ({original_id: String(i), content: '雨'.repeat(52000)}))
+  const raw = { examined: 200, archive_proposed, kept_ids: Array(100).fill('sample') }
+  const first = api.sleepPage(raw, 3, 90, 2000)
+  assert.ok(Buffer.byteLength(JSON.stringify(first)) < 40000)
+  assert.equal(first.kept_count, 100)
+  assert.deepEqual(first.kept_ids, [])
+  assert.equal(first.archive_proposed[0].original_id, '3')
+  assert.ok(first.archive_proposed[0].content.endsWith('…'))
+  assert.equal(first.has_more, true)
+  const offset = 3 + first.archive_proposed.length
+  const last = api.sleepPage({...raw, archive_proposed: archive_proposed.slice(offset), offset, archive_total: 100}, offset, 30, 280)
+  assert.equal(last.archive_proposed[0].original_id, String(offset))
+})
+
+test('living reads share work, revalidate in background and respect refresh, date and writes', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const h = fixture()
+  h.body = async request => request.body
+  let days = 0, reads = 0
+  h.conversations = () => ({})
+  h.mind = { call: async action => action === 'day-timeline'
+    ? { snapshots: [], moments: [], as_of: ++days }
+    : { doNotReadToday: false, revision: ++reads } }
+  api.registerLivingRoutes(h, {})
+  const get = (name, query = '') => h.routes[name].GET(new Request('https://host.invalid/' + name + query))
+  await Promise.all([get('owner-state'), get('owner-state')])
+  const before = reads
+  await get('owner-state')
+  assert.equal(reads, before)
+  await get('owner-state', '?refresh=1')
+  assert.equal(reads, before + 1)
+  const day = () => get('day-timeline', '?date=2031-01-01')
+  assert.equal((await day()).asOf, 1)
+  t.mock.timers.tick(61000)
+  assert.equal((await day()).asOf, 1)
+  await tick()
+  assert.equal((await day()).asOf, 2)
+  await get('day-timeline', '?date=2031-01-02')
+  assert.equal(days, 3)
+  await h.routes['owner-state'].POST({method:'POST', body:{action:'clear-correction'}})
+  assert.equal((await day()).asOf, 4)
 })

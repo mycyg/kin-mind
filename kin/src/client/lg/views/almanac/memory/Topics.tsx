@@ -37,7 +37,7 @@ function carryUp(word: HTMLElement): void {
 
 export function Topics({ live }: { readonly live: Live<{ topics: MemoryTopic[] }> }) {
   const list = useRef<HTMLUListElement>(null)
-  const topics = [...live.data?.topics ?? []].filter((topic) => asWritten(topic.title)).sort((a, b) => (b.count ?? 0) - (a.count ?? 0)).slice(0, MOST)
+  const topics = [...live.data?.topics ?? []].filter((topic) => asWritten(topic.title) && topic.title.trim().toLowerCase() !== 'topic').sort((a, b) => (b.count ?? 0) - (a.count ?? 0)).slice(0, MOST)
   useCascade(list, 'li', 'topics')
   if (!live.data) return live.error ? <Again onClick={() => void live.reload()} text={sayError(live.error, 'read')} /> : <Waiting lines={3} height={30} />
   if (!topics.length) return <Empty text="还没有常说起的事，聊着聊着就有了。" />

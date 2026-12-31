@@ -480,6 +480,7 @@ def search_events(
     start=None,
     end=None,
     limit=20,
+    offset=0,
     vector_index=None,
 ):
     store.ensure_event_schema()
@@ -513,11 +514,11 @@ def search_events(
         with store._connect() as db:
             return [
                 _event(r)
-                for r in db.execute(sql + where + " ORDER BY" + order + " LIMIT ?", (*values, limit))
+                for r in db.execute(sql + where + " ORDER BY" + order + " LIMIT ? OFFSET ?", (*values, limit, offset))
             ]
     # Combine lexical and semantic ranks, keeping the archive authoritative for
     # revisions, tier changes and deletions, even if a vector update was missed.
-    n = max(16, limit * 2)
+    n = max(16, (offset + limit) * 2)
     tokens = _unique(tokenize(query).split())
     semantic = vector_index.search(query, n) if vector_index else []
     results, scores = {}, {}
@@ -550,7 +551,7 @@ def search_events(
     ranked = [results[i] for i in sorted(scores, key=scores.get, reverse=True)]
     if vector_index and semantic:
         ranked = vector_index.reorder(query, ranked)
-    return ranked[:limit]
+    return ranked[offset:offset + limit]
 
 
 def get_event_detail(store, event_id):

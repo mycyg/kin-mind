@@ -9,6 +9,7 @@ import { asWritten, sayDay, sayError } from '../../../words.js'
 import type { Tone } from '../../../words.js'
 import { getMemoryEvent, getMemoryEvents, reviseMemoryEvent } from '../../lg-fetch.js'
 import type { MainMemoryEvent, MainMemoryEventDetail } from '../../lg-fetch.js'
+import { useMore } from './useMore.js'
 import { Ask } from './Ask.js'
 import { glow, useCascade } from './moves.js'
 import { Rewrite } from './Rewrite.js'
@@ -32,14 +33,14 @@ function standing(story: Story): { word: string; tone: Tone } | undefined {
 
 export function Stories({ onTalk, search }: { readonly search?: import('./SearchBar.js').Search; readonly onTalk: (text: string) => void }) {
   const asked = useStore(roomStore, (room) => room.asked)
-  const single = useLive(search ? '' : `stories:${asked}`, useCallback(() => getMemoryEvents(asked || undefined), [asked]), 60_000)
+  const single = useLive(search ? '' : `stories:${asked}`, useCallback(() => getMemoryEvents(asked || undefined, 20, 0), [asked]), 60_000)
   const threads = search?.data?.threads
   const live = search ? { data: threads?.status === 'fulfilled' ? threads.value : undefined,
     error: threads?.status === 'rejected' ? threads.reason : search.error, reload: search.reload } : single
   const { over } = stories.use()
   const last = useRef<readonly Story[]>()
-  if (search) last.current = live.data?.events
-  else if (live.data) last.current = live.data.events
+  const more = useMore(live.data, offset => getMemoryEvents(asked || undefined, 20, offset))
+  if (search || more.page) last.current = more.page?.events
   const all = over(last.current ?? []).filter((story) => asWritten(story.title)) as Story[]
   const [open, setOpen] = useState('')
   const list = useRef<HTMLUListElement>(null)
@@ -57,6 +58,7 @@ export function Stories({ onTalk, search }: { readonly search?: import('./Search
             menuRef={(menu) => { menus.current.set(story.id, menu) }} />
         ))}
       </ul>
+      {more.page?.has_more && <button type="button" className="link" disabled={more.busy} onClick={more.load}>加载更早</button>}
     </section>
   )
 }

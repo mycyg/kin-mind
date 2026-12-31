@@ -30,7 +30,7 @@ export function usePages(zone: Zone): ShelfReads {
   const now = useNowTick(true, MINUTE / 2)
   const creations = useApi<{ creations: CreationItem[] }>('api/kin/creations', every(1))
   const outing = useApi<OutingData>('api/kin/outing', every(1 / 4))
-  const explore = useApi<ExploreData>('api/kin/explore', every(1 / 2))
+  const explore = useApi<ExploreData>('api/kin/explore', every(2))
   const memes = useApi<{ items: MemeItem[] }>('api/kin/memes', every(1))
   const letters = useApi<LettersData>('api/kin/letters', every(1 / 2))
   const dreams = useApi<Dreams>('api/kin/dreams', every(1 / 2))

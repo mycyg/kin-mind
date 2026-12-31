@@ -39,7 +39,7 @@ async function carryOut(root: HTMLElement | null): Promise<void> {
   if (!root || isReducedMotion()) return
   const rows = [...root.querySelectorAll<HTMLElement>('.mem-change')]
   await Promise.all(rows.map(async (row, index) => {
-    await wait(index * 120)
+    await wait(Math.min(index, 10) * 120)
     const after = row.querySelector<HTMLElement>('.mem-after')
     const to = after?.offsetTop
     await Promise.all([...row.querySelectorAll<HTMLElement>('.mem-before, small')].map((line) => line.animate(
@@ -71,8 +71,24 @@ export function Night({ onChanged }: { readonly onChanged: () => void }) {
   const [done, setDone] = useState('')
   const box = useRef<HTMLElement>(null)
   useCascade(box, '.mem-away > li', 'away')
-  const plan = live.data
+  const [tail, setTail] = useState<{ first: MemorySleepPreview; plan: MemorySleepPreview }>()
+  const [shown, setShown] = useState(SHOWN + 20)
+  const [loading, setLoading] = useState(false)
+  const plan = live.data && tail?.first === live.data ? tail.plan : live.data
+  const more = async () => {
+    if (loading || !plan || !live.data) return
+    setLoading(true)
+    try {
+      if (shown + 20 > changes.length && plan.has_more) {
+        const next = await previewMemorySleep(plan.archive_proposed.length)
+        setTail({ first: live.data, plan: { ...plan, has_more: next.has_more,
+          archive_proposed: [...plan.archive_proposed, ...next.archive_proposed] } })
+      }
+      setShown(n => n + 20)
+    } catch (error) { sorry(error, 'read') } finally { setLoading(false) }
+  }
   const changes = plan ? changesOf(plan) : []
+  const total = plan?.archive_total ?? changes.length
   const secrets = useSecrets([...changes.flatMap((change) => [...change.before, change.after]), ...away.map((item) => item.content)])
   const today = away.filter((item) => item.content !== undefined)
   const earlier = [...new Set(away.filter((item) => item.content === undefined).map((item) => sayDay(item.at)))].map((day) => [day, away.filter((item) => item.content === undefined && sayDay(item.at) === day)] as const)
@@ -119,9 +135,10 @@ export function Night({ onChanged }: { readonly onChanged: () => void }) {
       {changes.length ? (
         <>
           <ul className="mem-changes">{changes.slice(0, SHOWN).map((change) => <ChangeRow key={change.key} change={change} secrets={secrets} />)}</ul>
-          {changes.length > SHOWN ? (
-            <Fold label={`还有${howMany(changes.length - SHOWN, '处')}`} className="mem-fold">
-              <ul className="mem-changes">{changes.slice(SHOWN).map((change) => <ChangeRow key={change.key} change={change} secrets={secrets} />)}</ul>
+          {total > SHOWN || changes.length > SHOWN ? (
+            <Fold label={`还有${howMany(Math.max(total, changes.length) - SHOWN, '处')}`} className="mem-fold">
+              <ul className="mem-changes">{changes.slice(SHOWN, shown).map((change) => <ChangeRow key={change.key} change={change} secrets={secrets} />)}</ul>
+              {(shown < changes.length || plan?.has_more) && <GlassButton busy={loading} onClick={more}>加载更多</GlassButton>}
             </Fold>
           ) : null}
           <GlassButton busy={busy} onClick={() => void tidy()}>立刻整理</GlassButton>
@@ -157,10 +174,14 @@ export function Night({ onChanged }: { readonly onChanged: () => void }) {
 }
 
 function ChangeRow({ change, secrets }: { readonly change: Change; readonly secrets: Secrets }) {
+  const [expanded, expand] = useState(false)
+  const style = expanded ? undefined : { display: '-webkit-box', WebkitLineClamp: 4, WebkitBoxOrient: 'vertical' as const, overflow: 'hidden' }
   return (
     <li className="mem-change" data-joins={change.after === undefined ? undefined : ''}>
-      {change.before.map((text, index) => <p key={index} className="mem-before">{plain(text, secrets.show)}</p>)}
-      {change.after === undefined ? null : <p className="mem-after">{plain(change.after, secrets.show)}</p>}
+      {change.before.map((text, index) => <p key={index} style={style} className="mem-before">{plain(text, secrets.show)}</p>)}
+      {change.after === undefined ? null : <p style={style} className="mem-after">{plain(change.after, secrets.show)}</p>}
+      {[...change.before, change.after].some(text => text && text.length > 60) &&
+        <button type="button" className="link" aria-expanded={expanded} onClick={() => expand(!expanded)}>{expanded ? '收起' : '展开'}</button>}
       {change.why ? <small>{change.why}</small> : null}
     </li>
   )

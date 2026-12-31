@@ -329,7 +329,7 @@ export const deleteMeme = (id: string) => post<Ok & { id: string }>('api/kin/mem
 // Memories
 export interface RecalledMemory extends Memory { revision: string | number | null; truncated?: true }
 export interface MemoriesData { memories: RecalledMemory[] }
-export interface MemoryEventsData { events: MainMemoryEvent[] }
+export interface MemoryEventsData { events: MainMemoryEvent[]; has_more?: boolean; next_offset?: number }
 export interface MemoryEventData { event: MainMemoryEventDetail }
 export type MemoryEventRevision = { id: string; expectedRevision: number; reason?: string } & (
   | { action: 'correct'; title: string; text?: string }
@@ -363,6 +363,7 @@ export type MemoryActionResult =
   | MemoryDeletion | MemoryCleanupStatus
 
 export interface SleepArchiveEntry {
+  truncated?: boolean
   original_id: string
   content: string
   source_ids: string[]
@@ -370,6 +371,8 @@ export interface SleepArchiveEntry {
   merged_into: string | null
 }
 export interface MemorySleepPreview {
+  archive_total?: number; synthesis_total?: number; kept_count?: number
+  offset?: number; limit?: number; has_more?: boolean
   examined: number
   archive_proposed: SleepArchiveEntry[]
   synthesis_proposed: {
@@ -396,8 +399,8 @@ export interface EmbedStatus {
 
 export const recallMemories = (query: string) => post<MemoriesData>('api/kin/recall', { query })
 export const correctMemory = (input: { id: string; text: string; memory: string }) => post<{ corrected: true }>('api/kin/correct', input)
-export const getMemoryTopics = () => get<{ topics: MemoryTopic[] }>('api/kin/memories/topics')
-export const getMemoryEvents = (query?: string, limit?: number) => get<MemoryEventsData>('api/kin/memories/events', { query, limit })
+export const getMemoryTopics = (offset = 0, limit = 40) => get<{ topics: MemoryTopic[]; total?: number; has_more?: boolean }>('api/kin/memories/topics', { offset, limit })
+export const getMemoryEvents = (query?: string, limit = 20, offset = 0) => get<MemoryEventsData>('api/kin/memories/events', { query, limit, offset })
 export const getMemoryEvent = (id: string) => get<MemoryEventData>('api/kin/memories/event', { id })
 export const reviseMemoryEvent = (change: MemoryEventRevision) => post<MemoryRevisionResult>('api/kin/memories/event/revise', change)
 export function memoryAction(input: CleanupQuery): Promise<MemoryCleanupStatus>
@@ -406,7 +409,7 @@ export function memoryAction(input: MemoryAction): Promise<MemoryActionResult>
 export function memoryAction(input: MemoryAction) {
   return post<MemoryActionResult>('api/kin/memories/action', input)
 }
-export const previewMemorySleep = () => get<MemorySleepPreview>('api/kin/memory/sleep/preview')
+export const previewMemorySleep = (offset = 0, limit = 30) => get<MemorySleepPreview>('api/kin/memory/sleep/preview', { offset, limit, max_chars: 280 })
 export const runMemorySleep = () => post<MemorySleepRun>('api/kin/memory/sleep/run')
 export const restoreMemorySleep = (archiveId: string) => post<MemorySleepRestore>('api/kin/memory/sleep/restore', { archive_id: archiveId })
 export const getEmbedStatus = () => get<EmbedStatus>('api/kin/memory/embed-status')
@@ -527,7 +530,7 @@ export async function getWork(query?: WorkQuery): Promise<LgWorkSummary> {
   return { ...result, work: result.work.map(asLgWork) }
 }
 export const workRoomUrl = (id: string, cursor?: RoomCursor) => queryUrl('api/kin/work/room', { id, ...cursor })
-export const getWorkRoom = (id: string, cursor?: RoomCursor) => get<LgWorkRoomResponse>(workRoomUrl(id, cursor))
+export const getWorkRoom = (id: string, cursor: RoomCursor = { limit: 40 }) => get<LgWorkRoomResponse>(workRoomUrl(id, cursor))
 export async function launchWork(input: WorkLaunch): Promise<WorkLaunchResult> {
   const result = await post<WorkLaunchResult>('api/kin/work/launch', input)
   return result.pruned ? result : { ...result, work: asLgWork(result.work) }
@@ -806,7 +809,7 @@ export interface WeChatTierInput {
   linkedPersonId?: string | null
 }
 export type WeChatEventStatus = 'ongoing' | 'pending' | 'resolved' | 'archived'
-export type WeChatEventsQuery = { status?: WeChatEventStatus | 'active' | 'all'; query?: string; limit?: number }
+export type WeChatEventsQuery = { offset?: number; compact?: number; status?: WeChatEventStatus | 'active' | 'all'; query?: string; limit?: number }
 interface WeChatEventFields { expectedRevision?: number; title?: string; status?: WeChatEventStatus; summary?: string }
 export interface WeChatEventUpdate extends WeChatEventFields {
   eventId: string
@@ -871,7 +874,7 @@ export const getWeChatConversations = (refresh = false) =>
   get<{ conversations: WeChatArchiveConversation[] }>(archive + 'conversations', { refresh: refresh ? 1 : undefined })
 export const setWeChatTier = (input: WeChatTierInput) =>
   post<Ok & Pick<WeChatTierInput, 'convId' | 'tier'>>(archive + 'tier', input)
-export const getWeChatEvents = (params?: WeChatEventsQuery) => get<{ events: WeChatArchiveEvent[] }>(archive + 'events', params)
+export const getWeChatEvents = (params?: WeChatEventsQuery) => get<{ events: WeChatArchiveEvent[]; has_more?: boolean; next_offset?: number }>(archive + 'events', params)
 export const getWeChatEvent = (eventId: string) => get<{ event: WeChatArchiveEventDetail | null }>(archive + 'event', { eventId })
 export const updateWeChatEvent = (input: WeChatEventUpdate) => post<Ok & { event: WeChatArchiveEvent }>(archive + 'event/update', input)
 export const mergeWeChatEvents = (input: WeChatEventMerge) =>

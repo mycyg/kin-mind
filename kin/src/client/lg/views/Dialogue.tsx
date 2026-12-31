@@ -90,7 +90,7 @@ export function Dialogue(props: DialogueProps) {
   const online = useOnline()
   const loadOlder = useCallback((): void => void binding?.session.loadOlder?.().catch(() => undefined), [binding])
   const sending = useSending(ctx, binding, running, entries)
-  const elsewhere = useApi<{ turns: ElsewhereTurn[] }>('api/kin/elsewhere', 30_000).data?.turns
+  const elsewhere = useApi<{ turns: ElsewhereTurn[] }>(visible ? 'api/kin/elsewhere' : undefined, 30_000).data?.turns
   const others = elsewhere ?? []
   const raw = useMemo(() => itemsOf(entries, session?.pendingSubmissions ?? [], sending.outgoing, sessionId, running), [entries, session?.pendingSubmissions, sending.outgoing, sessionId, running])
   const { resolved, resolve } = useSensitiveRefs([...raw.map((item) => (item.kind === 'act' ? item.arguments : item.text)), ...others.map((turn) => turn.text)])

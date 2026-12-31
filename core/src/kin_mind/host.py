@@ -115,8 +115,19 @@ def _sleep_items(conn, config):
             data = json.loads(raw)
             if not isinstance(data, dict) or data.get("state") in {"deleted", "archived"}:
                 continue
+            if table == "mind_memory_nodes" and data.get("kind") in {"work", "artifact", "share", "event"}:
+                continue
+            if table == "records":
+                event = (data.get("attributes") or {}).get("host_event")
+                if isinstance(event, str) and (event.startswith("internal-") or event in {
+                    "delivery", "web-observation", "computer-observation", "wechat-observation",
+                    "tool", "artifact-created", "artifact-observed", "task-result", "exploration-result", "deployment",
+                }):
+                    continue
             content = data.get("content") or search_text(data).strip()
             if not isinstance(content, str) or not content.strip() or content == ERASED:
+                continue
+            if re.match(r"\s*(Fetched\s+https?://|## Memory Writing Agent:|内部探索选题事件，不是)", content, re.I):
                 continue
             sources = data.get("source_ids") or []
             if not isinstance(sources, list) or not all(isinstance(s, str) for s in sources):
@@ -197,7 +208,9 @@ def run_action(config, action, request):
                 items = _sleep_items(conn, config)
         with closing(sqlite3.connect(":memory:")) as conn:
             memory_sleep.ensure_sleep_schema(conn)
-            return memory_sleep.preview_sleep_cycle(conn, items, **request)
+            options = dict(request)
+            paging = {k: options.pop(k) for k in ("limit", "offset", "max_content_chars", "include_kept_ids") if k in options}
+            return memory_sleep.preview_page(memory_sleep.preview_sleep_cycle(conn, items, **options), **paging)
 
     engine = Engine(root)
     db = engine.db
@@ -289,6 +302,10 @@ def _dispatch(config, action, request):
             conn.execute("PRAGMA busy_timeout=0")
             return cleanup_status(conn, request, db.root)
     engine = Engine(Path(config["root"]))
+    if action == "repair-topic-titles":
+        from eventmem.core.organize import repair_placeholder_family_titles
+
+        return repair_placeholder_family_titles(engine, Scope.model_validate(config.get("scope", {})))
     if action.startswith("wechat-archive-"):
         from .wechat_archive import service as archive
 
@@ -1726,7 +1743,7 @@ UNDO_ACTIONS = (MIGRATION_ACTION, "slim-evidence-refs")
 # no long executor. Exploration, creation's completion review, memory preparation and every
 # request that may take a native review keep their own process, executor and lease.
 RESIDENT_ACTIONS = frozenset({
-    *_MEMORY_ACTIONS,
+    *_MEMORY_ACTIONS, "repair-topic-titles",
     "day-timeline", "owner-state", "provenance-resolve", "desire-archive",
     "private-note-save", "private-notes",
     "reply-status", "reply-choices", "ingest", "runtime-event", "observe", "read", "candidate", "contact-gate", "reconsider", "claim",

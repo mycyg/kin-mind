@@ -156,22 +156,26 @@ const FOREGROUND_ACTIONS = new Set([
 type ImpressionProgress = (personId: string, batches: number, remaining: number) => void
 
 export class Mind {
-  private sleepPreview?: { expires: number; value: Promise<unknown> }
+  private sleepPreview?: Map<string, { expires: number; value: Promise<unknown> }>
 
   invalidateSleepPreview() {
     this.sleepPreview = undefined
   }
 
-  previewSleep(): Promise<unknown> {
-    if (this.sleepPreview && this.sleepPreview.expires > Date.now()) return this.sleepPreview.value
-    const value: Promise<unknown> = this.run('memory-sleep-preview', {}).then(result => {
+  previewSleep(opts: { limit?: number; offset?: number; max_content_chars?: number; include_kept_ids?: boolean } = {}): Promise<unknown> {
+    const pages = this.sleepPreview ??= new Map()
+    const key = JSON.stringify(opts)
+    const hit = pages.get(key)
+    if (hit && hit.expires > Date.now()) return hit.value
+    for (const [k, page] of pages) if (page.expires <= Date.now()) pages.delete(k)
+    const value: Promise<unknown> = this.run('memory-sleep-preview', opts).then(result => {
       // Do not hand a snapshot taken before erasure to a waiting reader.
-      return this.sleepPreview?.value === value ? result : this.previewSleep()
+      return this.sleepPreview === pages ? result : this.previewSleep(opts)
     }, error => {
-      if (this.sleepPreview?.value === value) this.invalidateSleepPreview()
+      if (pages.get(key)?.value === value) pages.delete(key)
       throw error
     })
-    this.sleepPreview = { expires: Date.now() + 60_000, value }
+    pages.set(key, { expires: Date.now() + 60_000, value })
     return value
   }
 

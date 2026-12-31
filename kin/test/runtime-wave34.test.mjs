@@ -596,6 +596,13 @@ describe('Wave 4A: kin_remind tool & Calendar routines + in-place edit APIs', ()
     assert.equal(editedMark.mark.text, '改后日程')
     assert.equal(editedMark.mark.from, '2026-12-24')
     assert.equal(editedMark.mark.to, '2026-12-25')
+    const long = kinCalendar.mark({ from: '2031-01-05', to: '2031-01-06', text: 'rain '.repeat(30).trim(), by: 'owner' })
+    const markFor = async to => {
+      const request = new Request('https://host.invalid/api/kin/calendar?from=2031-01-01&to=' + to)
+      return (await routes.get('/api/kin/calendar').GET(request)).items.find(row => row.mark === long.id)
+    }
+    assert.equal((await markFor('2031-02-01')).title.length, 64)
+    assert.equal((await markFor('2031-01-08')).title, long.text)
 
     const deletedRoutine = await calPost({ kind: 'routine', action: 'delete', id: createdRoutine.routine.id })
     assert.equal(deletedRoutine.removed, true)
@@ -637,6 +644,7 @@ if (args.includes('worker')) {
     else if (req.action === 'read') result = {
       state: { dimensions: {}, desires: [], conversation_habits: { preferences: habits } },
       memory: { settings: { window_notes: true } },
+      findings: [{ id: 'f1', evaluated_sources: [1,2], web_observations: ['raw'], computer_observations: [] }],
     }
     else if (req.action === 'deleted-sources') result = { deleted: (req.args.source_ids || []).filter(id => id === 'gone') }
     else if (req.action === 'memory-config') result = { idle_min_minutes: 60, idle_max_minutes: 250, idle_quiet_minutes: 180,
@@ -650,6 +658,10 @@ if (args.includes('worker')) {
         { id: 'l3', state: 'sealed', unlock_at: '2099-01-01T00:00:00Z' },
       ],
     }
+    else if (req.action === 'graph') result = { nodes: [
+      { kind: 'event', title: '发送回执' }, { kind: 'event', operation: 'tool', title: 'tool' },
+      ...Array.from({length: 21}, (_, n) => ({ id: 'graph_' + n, kind: 'event', title: 'rain ' + n }))
+    ] }
     else if (req.action === 'explorations') result = { total: 3, activities: [{ at: '2026-12-01T05:00:00Z', title: 'walk' }] }
     else if (req.action === 'creations') result = { creations: [{ id: 'c1', finished_at: new Date().toISOString() }] }
     else if (req.action === 'window-notes-list') result = {
@@ -671,7 +683,7 @@ if (args.includes('worker')) {
     else if (req.action === 'chat-tool') {
       const name = req.args?.name
       if (name === 'browse_topics') {
-        result = { isError: false, content: [{ type: 'text', text: JSON.stringify({ items: [{ id: 'fam_1', title: '咖啡与书', members: ['m1', 'm2'], kind: 'family' }] }) }] }
+        result = { isError: false, content: [{ type: 'text', text: JSON.stringify({ items: [{ title: 'Topic' }, { id: 'fam_1', title: '咖啡与书', members: ['m1'], kind: 'family' }, {title: ' 咖啡与书 ', count: 1}] }) }] }
       } else if (name === 'read_memory') {
         result = req.args?.arguments?.record_id === 'mem_missing'
           ? { isError: true, content: [{ type: 'text', text: 'missing' }] }
@@ -779,6 +791,12 @@ if (args.includes('worker')) {
 
       const topics = await dispatch('/api/kin/memories/topics')
       assert.equal(topics.status, 200)
+      assert.equal(topics.json.total, 1)
+      const events = (await dispatch('/api/kin/memories/events')).json
+      assert.equal(events.events.length, 20)
+      assert.equal(events.events[0].id, 'graph_0')
+      assert.equal(events.next_offset, 20)
+      assert.equal(events.has_more, true)
       assert.deepEqual(topics.json.topics, [{ id: 'fam_1', title: '咖啡与书', count: 2, kind: 'family' }])
 
       // Memory actions: missing target on quiet fails with 400 and does NOT ingest; valid quiet, memorable, and delete succeed; delete marks model.erased!
@@ -814,6 +832,9 @@ if (args.includes('worker')) {
       // Explore controls: defaults frequency to 'normal', updates via owner-habit fallback, rejects invalid input with 400.
       const exp1 = await dispatch('/api/kin/explore')
       assert.equal(exp1.status, 200)
+      assert.deepEqual(exp1.json.findings, [{ id: 'f1', source_count: 2 }])
+      const full = await routes.get('/api/kin/explore').fetch(new Request('https://host.invalid/api/kin/explore?full=1'))
+      assert.deepEqual((await full.json()).findings[0].web_observations, ['raw'])
       assert.equal(exp1.json.controls.frequency, 'normal')
       assert.deepEqual(exp1.json.controls.directions, ['音乐'])
       const expBad = await dispatch('/api/kin/explore/controls', 'POST', { minIntervalMinutes: -5 })

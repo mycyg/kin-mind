@@ -1,3 +1,9 @@
+## 2026-12-31 — Memory and Living Glass progressive loading
+
+- Exclude operational records from sleep and runtime events from memory lists. Return bounded sleep previews and paginated events, topics and WeChat summaries.
+- Resolve topic names across family members. The optional `repair-topic-titles` action updates placeholder titles and their matching revisions in the requested scope.
+- Cache owner state and daily timelines per host, slim exploration and month responses, and load earlier Studio messages in batches of 40.
+
 ## 2026-12-31 — Fix AGY read-only mode & recovery, Codex local quota cache, and Claude domain/IP restoration
 
 - **Fix AGY read-only invocation, Turn-1 Seatbelt conversation persistence, and recovered tool-step evaluation** (`kin/src/steward/backends.ts`, `kin/test/{swarm-backends-auth-agy,orchestrator,swarm-v2-parallel-resume}.test.mjs`):

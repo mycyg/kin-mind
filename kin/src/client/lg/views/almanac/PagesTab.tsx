@@ -335,7 +335,7 @@ function Rest({ shelf, reads, count, more, searching, settings, write }: { reado
     return <div className="shelf-rest" data-alone={count === 0 ? '' : undefined}><Again text={text} onClick={() => void again(failed)} /></div>
   }
   if (count > 0) {
-    if (more) return <div className="shelf-rest"><GlassButton tone="bare" onClick={more}>加载更多</GlassButton></div>
+    if (more) return <div className="shelf-rest"><GlassButton tone="bare" onClick={more}>显示更多</GlassButton></div>
     if (!olderDiary || (shelf !== 'diary' && shelf !== 'all')) return null
     return <div className="shelf-rest"><GlassButton tone="bare" busy={olderDiary.busy} onClick={olderDiary.run}>加载更早的日记</GlassButton></div>
   }

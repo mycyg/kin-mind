@@ -226,6 +226,7 @@ export function Feed(props: FeedProps) {
       if (more && !loading && (follow.scroll.current?.scrollTop ?? 999) < 240) history.earlier()
     }}>
       <div className="feed-in" ref={follow.inner} role="log" aria-live="polite" aria-relevant="additions" onCopy={copyClean}>
+        {more && !loading && <button type="button" className="link" onClick={history.earlier}>加载更早</button>}
         {more && loading && <Waiting lines={2} />}
         {error && !messages.length && <Again onClick={history.reload} />}
         {drawn}

@@ -644,9 +644,26 @@ class EventGraph:
         return {"node_ids": [aliases[n.key] for key, n in zip(node_keys, proposal.nodes) if items.kept(key)],
                 "edge_count": sum(items.kept(key) for key in edge_keys)}
 
-    def candidates(self, conn, query="", limit=40, policy=None, *, include_recent_fallback: bool = True):
-        limit = min(40, max(1, limit))
+    def candidates(self, conn, query="", limit=40, policy=None, *, include_recent_fallback: bool = True,
+                   exclude_runtime_events: bool = False, kind=None, cursor=0, since=None, until=None):
         policy = self.policy(conn, policy=policy)
+        if exclude_runtime_events:
+            words = query_terms(query)
+            if query and not words:
+                return []
+            join = "JOIN mind_graph_search f ON f.id=n.id" if words else ""
+            match = "AND mind_graph_search MATCH ?" if words else ""
+            order = "bm25(mind_graph_search)," if words else ""
+            args = [self.scope.key(), kind, kind, since, since, until, until]
+            if words:
+                args.append(" OR ".join('"' + w.replace('"', '""') + '"' for w in words))
+            rows = conn.execute(
+                f"SELECT n.data FROM mind_graph_nodes n {join} WHERE n.scope=? AND n.state='active' "
+                "AND (? IS NULL OR n.kind=?) AND (? IS NULL OR n.occurred_at>=?) AND (? IS NULL OR n.occurred_at<=?) "
+                "AND n.kind!='share' AND n.id NOT LIKE 'share_%' AND json_extract(n.data,'$.operation') IS NULL "
+                f"{match} ORDER BY {order} n.occurred_at DESC,n.id DESC LIMIT ? OFFSET ?", [*args, limit, cursor])
+            return self.visible(conn, [json.loads(r[0]) for r in rows], policy)
+        limit = min(40, max(1, limit))
         words = query_terms(query)
         found = []
         if words:
@@ -683,7 +700,7 @@ class EventGraph:
             "ORDER BY object,edge_row LIMIT ?", (self.scope.key(), identifier, layer, layer, self.scope.key(), identifier, layer, layer, limit))
 
     def read(self, *, focus=None, query="", since=None, until=None, layer=None, kind=None, cursor=0, limit=150, hops=1,
-             policy=None, include_recent_fallback: bool = True):
+             policy=None, include_recent_fallback: bool = True, exclude_runtime_events: bool = False):
         limit, cursor, hops = min(300, max(1, int(limit))), max(0, int(cursor)), min(3, max(0, int(hops)))
         if layer not in {None, "evidence", "association"}:
             raise ValueError("Unknown graph layer")
@@ -718,8 +735,15 @@ class EventGraph:
                     if len(ids) >= 1200:
                         break
                 values = [known[i] for i in sorted(ids)]
+            elif exclude_runtime_events and (not query or not hops):
+                values = self.candidates(conn, query, limit + 1, policy, exclude_runtime_events=True,
+                                         cursor=cursor, kind=kind, since=since, until=until)
             elif query:
-                values = self.candidates(conn, query, policy=policy, include_recent_fallback=include_recent_fallback)
+                values = self.candidates(
+                    conn, query, cursor + limit + 1 if exclude_runtime_events else 40, policy,
+                    include_recent_fallback=include_recent_fallback, exclude_runtime_events=exclude_runtime_events,
+                    kind=kind, since=since, until=until,
+                )
                 known = {n["id"] for n in values}
                 frontier, seen = set(known), set(known)
                 for _ in range(hops):
@@ -740,12 +764,16 @@ class EventGraph:
                 # and a page thinned by the policy still leads to the next one.
                 paged, values = len(rows) > limit, self.visible(conn, [json.loads(r[0]) for r in rows[:limit]], policy)
             values = [n for n in values if (not since or n["occurred_at"] >= since) and (not until or n["occurred_at"] <= until) and (not kind or n["kind"] == kind)]
+            if exclude_runtime_events:
+                values = [n for n in values if n.get("operation") is None and n["kind"] != "share"
+                          and not n["id"].startswith("share_")]
             # Query order comes from lexical relevance, followed by graph
             # neighbors. Sorting by time here hid old, exact matches.
             if not query:
                 values.sort(key=lambda n: (n["occurred_at"], n["id"]), reverse=True)
-            more = paged or len(values) > (cursor + limit if focus or query else limit)
-            nodes = values[cursor:cursor+limit] if focus or query else values[:limit]
+            start = cursor if focus or (query and (not exclude_runtime_events or hops)) else 0
+            more = paged or len(values) > start + limit
+            nodes = values[start:start+limit]
             allowed, edges = {n["id"] for n in nodes}, {}
             for node in nodes:
                 node["needs_review"] = not fresh(node)

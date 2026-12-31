@@ -724,6 +724,22 @@ def _archive_live_item(
     return ("skipped", scope, None, None, None)
 
 
+def preview_page(plan, *, offset=0, limit=None, max_content_chars=None, include_kept_ids=True):
+    offset = max(0, int(offset))
+    if limit is not None:
+        limit = max(1, min(200, int(limit)))
+    entries = plan["archive_proposed"]
+    page = entries[offset:None if limit is None else offset + limit]
+    if max_content_chars is not None:
+        size = max(80, min(2000, int(max_content_chars)))
+        page = [{**e, "content": e["content"][:size-1].rstrip() + "…", "truncated": True}
+                if len(e["content"]) > size else e for e in page]
+    return {**plan, "archive_proposed": page, "archive_total": len(entries),
+            "synthesis_total": len(plan["synthesis_proposed"]), "kept_count": len(plan["kept_ids"]),
+            "kept_ids": plan["kept_ids"] if include_kept_ids else [], "offset": offset,
+            "limit": limit, "has_more": offset + len(page) < len(entries)}
+
+
 def preview_sleep_cycle(
     conn: sqlite3.Connection,
     items: Iterable[dict],
