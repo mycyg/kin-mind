@@ -210,10 +210,11 @@ def run_action(config, action, request):
             memory_sleep.ensure_sleep_schema(conn)
             options = dict(request)
             paging = {k: options.pop(k) for k in ("limit", "offset", "max_content_chars", "include_kept_ids") if k in options}
+            from eventmem.core.organize import is_encoded_blob
             # Keep the original content for duplicate matching and reversible archival.
             plan = memory_sleep.preview_sleep_cycle(conn, items, **options)
             for entry in plan["archive_proposed"]:
-                if re.search(r"(.)\1{24,}|[A-Za-z0-9+/=_-]{120,}", entry["content"]):
+                if is_encoded_blob(entry["content"]):
                     entry["content"] = "无效图片/编码缓存"
             return memory_sleep.preview_page(plan, **paging)
 
@@ -1111,8 +1112,14 @@ def _dispatch(config, action, request):
         if not request.get('activity_focus') and isinstance(request.get('intent'), dict):
             request['activity_focus'] = request['intent'].get('activity_ref') or request['intent'].get('exploration_id')
         # A lean draft snapshot carries the last turns itself: who said what, when, and its source id.
+        include_quiet = request.pop("include_quiet_ids", False) and request.get("purpose") == "read"
         recent = request.pop("recent_dialogue", False)
         built = {**Contexts(mind).build(**request), "clock": clock_context(mind.clock())}
+        if include_quiet and memory.settings()["recall_quiet_marks"]:
+            from .recall_admission import QuietMarks
+            marks = QuietMarks(mind)
+            with engine.db.connect() as conn:
+                built["quiet_ids"] = sorted(marks.active(conn))
         if recent:
             from .dialogue import recent_dialogue
             fields = ("role", "text", "occurred_at", "source_id", "speaker_person_id", "recipient_person_id")

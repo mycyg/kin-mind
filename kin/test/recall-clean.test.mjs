@@ -6,6 +6,7 @@ import {
   capRenderedMemoryText,
   filterOmittedRecallIds,
   isNoiseMemoryText,
+  describeSleepNoise,
   stripLeadingSpeakerPrefix,
 } from '../src/recall-clean.ts';
 
@@ -159,6 +160,24 @@ describe('isNoiseMemoryText', () => {
     kept('\u7528\u6237\u559C\u6B22\u8336');
     kept('The receipt is in the attachments folder.');
   });
+
+  test('sleep labels cover only whole machine rows at the threshold', () => {
+    for (const text of ['\u54c8\u54c8\u54c8\u54c8', '\u54c8'.repeat(25), 'Python', 'OK', 'Bash', '\u4eca\u5929\u7528 Python \u6253\u5f00 report.txt',
+      '\u5173\u4e8e view_image \u7684\u7528\u6cd5', '\u8d44\u6599\u89c1 https://example.invalid/' + 'a'.repeat(130) + ' \u3002',
+      'A'.repeat(24), 'Ab12+/'.repeat(19)+'abcde', '{"text":null,"message":"\u6709\u5185\u5bb9"}']) {
+      kept(text)
+      assert.equal(describeSleepNoise(text), null)
+    }
+    for (const text of ['A'.repeat(25), 'Ab12+/'.repeat(20), 'data:image/png;base64,'+'Ab12+/'.repeat(20)]) {
+      noise(text)
+      assert.equal(describeSleepNoise(text), '\u65e0\u6548\u56fe\u7247/\u7f16\u7801\u7f13\u5b58')
+    }
+    for (const text of ['view_image', 'image_genimagegen', 'read_file']) {
+      noise(text)
+      assert.equal(describeSleepNoise(text), '\u5185\u90e8\u5de5\u5177\u8bb0\u5f55')
+    }
+    assert.equal(describeSleepNoise('{"text":null}'), '\u7a7a\u767d\u6d88\u606f\u8bb0\u5f55')
+  })
 
   test('flags bare object paths, nested or repeated', () => {
     noise(OBJECT_PATH);

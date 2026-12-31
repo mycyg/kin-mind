@@ -633,7 +633,7 @@ import { appendFileSync, mkdirSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 const args = process.argv.slice(2)
 const sleepRows = ['A'.repeat(6000), '{"text":null}', 'view_image', '雨后散步'].map((content, i) =>
-        ({content, archive_id: 'a'+i, original_id: 'm'+i, source_ids: ['s'+i], reason: 'duplicate'}))
+        ({content, archive_id: 'a'+i, original_id: 'm'+i, source_ids: ['s'+i], restorable: i % 2 === 0, reason: 'duplicate'}))
 if (args.includes('memory-sleep-preview')) {
   process.stdout.write(JSON.stringify({archive_proposed: sleepRows}))
 } else if (args.includes('worker')) {
@@ -696,8 +696,10 @@ if (args.includes('memory-sleep-preview')) {
       if (name === 'browse_topics') {
         if (!req.args.arguments.compact) throw Error('full topic records')
         result = { isError: false, content: [{ type: 'text', text: JSON.stringify({ items: [{ title: 'Topic' }, { id: 'fam_1', title: '咖啡与书', members: ['m1'], kind: 'family' }, {title: ' 咖啡与书 ', count: 1},
-          {title: '[图片] /tmp/mock'}, {title: '甲：[文件]'}, {title: '12·14 晚飞书：咖啡与书'}, {title: '探索笔记：咖啡与书'},
-          {title: '12·14 上午：咖啡与书'}, {title: '18:43 咖啡与书'}, {title: '2026-12-14 咖啡与书'}] }) }] }
+          {title: '[图片] /tmp/mock'}, {title: '甲：[文件]'}, {title: '12·14 晚飞书：咖啡与书', count:1}, {title: '探索笔记：咖啡与书', count:1},
+          {title: '12·14 上午：咖啡与书', count:1}, {title: '18:43 咖啡与书', count:1}, {title: '2026-12-14 咖啡与书', count:1},
+          {title: '12·14：雨'}, {title:'18:43 散步'}, {title:'12·14 上午：'}, {title:'12·14 晚飞书： ！'},
+          {title:'2026年计划'}, {title:'讨论 /tmp/ 文件夹'}, {title:'12·14：view_image'}] }) }] }
       } else if (name === 'read_memory') {
         result = req.args?.arguments?.record_id === 'mem_missing'
           ? { isError: true, content: [{ type: 'text', text: 'missing' }] }
@@ -806,11 +808,13 @@ if (args.includes('memory-sleep-preview')) {
       for (const [path, key] of [['preview', 'archive_proposed'], ['archive', 'items']]) {
         const cards = (await dispatch('/api/kin/memory/sleep/' + path)).json[key]
         assert.deepEqual(cards.map(row => row.content), ['无效图片/编码缓存', '空白消息记录', '内部工具记录', '雨后散步'])
-        assert.deepEqual(cards[2], {content: '内部工具记录', archive_id: 'a2', original_id: 'm2', source_ids: ['s2'], reason: 'duplicate'})
+        cards.forEach(({content, ...fields}, i) => assert.deepEqual(fields, {
+          archive_id: 'a'+i, original_id: 'm'+i, source_ids: ['s'+i], restorable: i % 2 === 0, reason: 'duplicate',
+        }))
       }
       const topics = await dispatch('/api/kin/memories/topics')
       assert.equal(topics.status, 200)
-      assert.equal(topics.json.total, 1)
+      assert.equal(topics.json.total, 5)
       const events = (await dispatch('/api/kin/memories/events')).json
       assert.equal(events.events.length, 20)
       assert.equal(events.events[0].id, 'graph_0')
@@ -820,7 +824,8 @@ if (args.includes('memory-sleep-preview')) {
       const last = await tail.json()
       assert.deepEqual([...events.events, ...last.events].map(row => row.id), Array.from({length:23}, (_, n) => 'graph_' + n))
       assert.equal(last.has_more, false)
-      assert.deepEqual(topics.json.topics, [{ id: 'fam_1', title: '咖啡与书', count: 2, kind: 'family' }])
+      assert.deepEqual(topics.json.topics, [{ id: 'fam_1', title: '咖啡与书', count: 7, kind: 'family' },
+        ...['雨', '散步', '2026年计划', '讨论 /tmp/ 文件夹'].map(title => ({ id:title, title }))])
 
       // Memory actions: missing target on quiet fails with 400 and does NOT ingest; valid quiet, memorable, and delete succeed; delete marks model.erased!
       const readActions = () => readFileSync(actionsLog, 'utf8').trim().split('\n').map(line => JSON.parse(line))

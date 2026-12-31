@@ -224,6 +224,16 @@ test('preview stays under 40 KB and advances by returned rows with raw or pagina
   assert.equal(last.archive_proposed[0].original_id, String(offset))
 })
 
+test('a single oversized source list survives preview paging without blocking the next row', () => {
+  const source_ids = Array.from({length: 2500}, (_, i) => 'synthetic_source_' + i)
+  const row = {content: '内部工具记录', original_id: 'm1', source_ids}
+  const raw = {archive_proposed: [row, {original_id:'m2', content:'纸鹤'}]}
+  const first = api.sleepPage(raw, 0, 2, 280)
+  assert.deepEqual(first.archive_proposed, [row])
+  assert.equal(first.has_more, true)
+  assert.equal(api.sleepPage(raw, 1, 2, 280).archive_proposed[0].original_id, 'm2')
+})
+
 test('living reads share work, revalidate in background and respect refresh, date and writes', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: +new Date(2031, 0, 1, 12) })
   const h = fixture()

@@ -20,7 +20,7 @@ from eventmem.core.read_policy import (
 
 from . import evidence_refs
 from .autonomy_schema import enabled
-from .state import timestamp
+from .state import evidence_time, timestamp
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS mind_graph_nodes(
@@ -573,7 +573,8 @@ class EventGraph:
             (dumps(list(ids)),),
         ):
             for at in (occurred, received):
-                if at and timestamp(at) <= ceiling:
+                instant = evidence_time(at)
+                if instant is not None and instant <= ceiling:
                     times[sid] = at
                     break
         return times
@@ -618,7 +619,8 @@ class EventGraph:
                 at = item.occurred_at or (previous or {}).get("occurred_at")
                 at_basis = "assessment" if item.occurred_at else (previous or {}).get("occurred_at_basis", "unspecified")
                 if not at:
-                    at = max(self._source_times(conn, source_ids).values(), key=timestamp, default=None)
+                    # proof() already loaded and validated these source timestamps.
+                    at = max((r["occurred_at"] for r in evidence), key=timestamp, default=None)
                     at_basis = "source" if at else "unspecified"
                 basis = item.basis
                 if basis == "explicit" and not any(r.get("authority") == "explicit" for r in evidence):

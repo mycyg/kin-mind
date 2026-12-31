@@ -22,7 +22,7 @@ const arrows = arrowsAmong('.mem-dots')
 /** So many of the last ones stand below the topics. */
 const LATELY = 8
 /** What she took in last. A backend that needs a question for an answer says nothing here, and the topics stand alone. */
-const lately = (): Promise<RecalledMemory[]> => recallMemories('').then(({ memories: all }) => all.filter((memory) => !memory.quiet).slice(0, LATELY), () => [])
+const lately = (): Promise<RecalledMemory[]> => recallMemories('').then(({ memories }) => memories, () => [])
 
 export function Kept({ topics, onTalk, onBusy, search }: {
   readonly search: Search
@@ -42,7 +42,7 @@ export function Kept({ topics, onTalk, onBusy, search }: {
   const behind = Boolean(asked) && shown?.query !== asked && !live && !search.error
   useEffect(() => { onBusy(behind); return () => onBusy(false) }, [behind, onBusy])
 
-  const found = over((asked ? shown?.found : fresh.data) ?? [])
+  const found = asked ? over(shown?.found ?? []) : over(fresh.data ?? []).filter(memory => !memory.quiet).slice(0, LATELY)
   const secrets = useSecrets(found.flatMap((memory) => [memory.text, memory.who]))
   const list = useRef<HTMLUListElement>(null)
   const menus = useRef(new Map<string, () => MenuList>())

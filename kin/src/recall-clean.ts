@@ -92,8 +92,8 @@ function isBareReceiptJson(text: string): boolean {
 
 export function describeSleepNoise(text: string): string | null {
   const value = text.trim()
-  if (/(.)\1{24,}|[A-Za-z0-9+/=_-]{120,}/u.test(value)) return '\u65e0\u6548\u56fe\u7247/\u7f16\u7801\u7f13\u5b58'
-  if (/^(?:(?=[^\s]*_)[a-z][a-z0-9_-]{2,40}|imagegen|exec|bash|applypatch)$/i.test(value)) return '\u5185\u90e8\u5de5\u5177\u8bb0\u5f55'
+  if (/^(?:data:[^,\s]*;base64,)?(?:([!-~])\1{24,}|[A-Za-z0-9+/=_-]{120,})$/u.test(value)) return '\u65e0\u6548\u56fe\u7247/\u7f16\u7801\u7f13\u5b58'
+  if (/^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$/.test(value)) return '\u5185\u90e8\u5de5\u5177\u8bb0\u5f55'
   if (value.startsWith('{') && value.endsWith('}')) {
     try {
       const row = JSON.parse(value)

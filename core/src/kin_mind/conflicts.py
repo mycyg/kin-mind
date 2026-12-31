@@ -94,6 +94,7 @@ REGISTRY = {
     "Evidence source belongs to another scope": ("semantic", "reference-cross-scope", "block"),
     "Evidence belongs to another scope": ("semantic", "reference-cross-scope", "block"),
     "Evidence must retain its source": ("semantic", "evidence-unsourced", "block"),
+    "Invalid evidence timestamp": ("semantic", "invalid-evidence-time", "block"),
     "Future evidence cannot describe an observed state": ("semantic", "evidence-in-future", "block"),
     "Evidence is not current": ("runtime", "evidence-not-current", "reuse"),
     "This evidence was already appraised; use a source correction or new evidence": ("runtime", "evidence-already-appraised", "terminal"),

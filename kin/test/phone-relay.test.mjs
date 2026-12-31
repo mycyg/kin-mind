@@ -850,7 +850,8 @@ test('screen bursts coalesce during a slow pass and forget interrupts it', async
   assert.equal(pushes.length, 2)
 })
 
-test('recent recall ranks conversations before batch findings and merges pairs by wording or evidence', async () => {
+test('recent recall ranks conversations before batch findings and merges pairs by wording or evidence', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2030-05-21T00:00:00Z') })
   const at = '2030-05-20T09:10:00Z'
   const finding = { kind: 'finding', basis: 'documented', occurred_at_basis: 'unspecified', occurred_at: '2030-05-20T09:10:01Z' }
   const nodes = [
@@ -879,4 +880,54 @@ test('a full page of older findings cannot displace the first eight recent event
   const rows = await recallMemories({call: async (action, args) => action !== 'graph' ? {} :
     args.kind === 'event' ? {nodes:events} : {nodes:batch, cursor:24}}, '', id => id)
   assert.deepEqual(rows.slice(0, 8).map(r => r.id), events.map(e => e.id).reverse())
+  assert.equal(rows.length, 16)
+  assert.equal(new Set(rows.slice(8).map(r => r.id)).size, 8)
+})
+
+
+test('recent recall ignores invalid, partial and future calendar references', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-04-01T00:00:00Z') })
+  const at = '2028-04-01T00:00:00Z'
+  const titles = ['2025年2月30日的纸船', '2025-02-29 雨伞', '2027年计划', '2027-01-05 假期',
+    '编号12024-01-016', '2024年2月29日看海', '2025-13-40 的记录', '2025-02-12 看展']
+  const nodes = titles.map((text, i) => ({id:'graph_finding_'+i, kind:'finding', text, occurred_at: at,
+    occurred_at_basis:'unspecified', source_occurred_at:'broken'}))
+  const rows = await recallMemories({call: async action => action === 'graph' ? {nodes} : {}}, '', id => id)
+  const times = new Map(rows.map(r => [r.text, r.at]))
+  assert.deepEqual(titles.map(title => times.get(title)), [at, at, at, at, at, '2024-02-29T00:00:00.000Z', at, '2025-02-12T00:00:00.000Z'])
+})
+
+test('recent recall preserves different actions in the same conversation and unrelated shared evidence', async () => {
+  const at = '2025-01-01T00:00:00Z'
+  const lines = ['今天给温室里的植物浇水', '今天给温室里的植物施肥'].map((text, i) =>
+    JSON.stringify({id:'mem_'+i, text, source_ids:['src_'+i], facts:{occurred_at:at}}))
+  const nodes = [
+    {id:'graph_event_1', text:'今天给温室里的植物换盆', source_ids:['src_2']},
+    {id:'graph_event_2', text:'今天给温室里的植物修枝', source_ids:['src_2']},
+    {id:'graph_event_3', text:'在草地上放风筝', source_ids:['src_1'], occurred_at:'2025-01-01T01:00:00Z'},
+    {id:'graph_event_4', text:'今天给温室里的植物浇水，顺便开窗'},
+  ].map(n => ({kind:'event', occurred_at:at, ...n}))
+  const rows = await recallMemories({call: async action => action === 'graph' ? {nodes} : {rendered_text:lines.join('\n')}}, '', id => id)
+  assert.deepEqual(rows.map(r => r.id).sort(), ['graph_event_1','graph_event_2','graph_event_3','mem_0','mem_1'])
+})
+
+test('quiet marks apply to the combined recent list but remain reversible in explicit search', async () => {
+  const mind = {async call(action, args) {
+    if (action === 'graph') return {nodes: [{id:'graph_event_hushed', kind:'event', text:'雨后的散步'}]}
+    return {text: ['纸鹤', '花盆'].map((text, i) => JSON.stringify({id:'mem_'+i, text})).join('\n'),
+      quiet_ids: args.include_quiet_ids ? ['mem_0', 'graph_event_hushed'] : []}
+  }}
+  assert.deepEqual((await recallMemories(mind, '', id => id)).map(row => row.id), ['mem_1'])
+  assert.deepEqual((await recallMemories(mind, '纸鹤', id => id)).map(row => [row.id, !!row.quiet]),
+    [['mem_0', true], ['mem_1', false]])
+})
+
+test('one source can describe two events and only the matching event collapses', async () => {
+  const occurred_at = '2025-01-01T00:00:00Z'
+  const source_ids = ['src_shared']
+  const text = '温室里换花盆'
+  const nodes = [text, '借书证续期'].map((text, i) => ({id:'graph_event_'+i, kind:'event', text, occurred_at, source_ids}))
+  const context = {text: JSON.stringify({id:'mem_0', text, facts:{occurred_at}, source_ids})}
+  const rows = await recallMemories({call:async action => action === 'graph' ? {nodes} : context}, '', id => id)
+  assert.deepEqual(rows.map(row => row.id).sort(), ['graph_event_1','mem_0'])
 })

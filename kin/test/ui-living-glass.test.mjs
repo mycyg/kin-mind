@@ -712,7 +712,10 @@ test('Almanac | recall, topics, event detail and memory sleep', async t => {
   const archive = { original_id: 'mem_b', content: '旧画展安排', reason: 'expired' }
   const f = await page(t, { routes: {
     'memories/topics': { topics: [{ id: 'topic_a', title: '手作', count: 3 }, ...Array.from({length:10}, (_, i) => ({id: 'pill'+i, title: '温室里的植物在雨季怎样补光'+i, count: 100}))] },
-    recall: ({ body }) => ({ memories: [{ id: 'mem_a', text: body.query + '的记录', who: 'Kin', at: at(-10) }] }),
+    recall: ({ body }) => ({ memories: body.query ? [{ id: 'mem_a', text: body.query + '的记录', who: 'Kin', at: at(-10) }] : [
+      {id:'mem_first', text:'手工作品', at:at(-80)}, {id:'mem_muted', text:'静音内容', quiet:true},
+      {id:'mem_next', text:'植物观察', at:at(-10)},
+    ] }),
     'memories/events': { events: [event] },
     'wechat-archive/events': { events: [{ event_id: 'ev1', title: '折纸课安排' }] },
     'memories/event': { event: { ...event, summaryText: '彩纸展台', narrative: [{ text: '搭好展台' }],
@@ -733,11 +736,17 @@ test('Almanac | recall, topics, event detail and memory sleep', async t => {
   assert.equal(f.requests('elsewhere').length, 0)
   assert.equal(f.requests('memory/sleep/preview')[0].params.get('limit'), '30')
   assert.equal(f.requests('memories/events')[0].params.get('limit'), '20')
+  const recent = text(cls(panel, 'mem-lately'))
+  assert.match(recent, /手工作品.*植物观察/)
+  assert.doesNotMatch(recent, /静音内容/)
   const pills = () => cls(panel, 'mem-topics')
+  assert.equal(text(tags(pills(), 'button')[0]), '手作')
+  assert.doesNotMatch(text(pills()), /补光9/)
   assert.equal(tags(pills(), 'button').length, 11)
   await f.click(btn(pills(), '更多话题'))
   includes(pills(), '温室里的植物在雨季怎样补光9')
   await f.click(btn(pills(), '收起'))
+  assert.doesNotMatch(text(pills()), /补光9/)
   assert.equal(tags(pills(), 'button').length, 11)
   await f.change(label(panel, '想找哪件事'), ' 纸鹤 ')
   await f.fire(cls(panel,'mem-field'),'onSubmit')

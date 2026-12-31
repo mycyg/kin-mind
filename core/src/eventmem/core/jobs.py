@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import importlib.util
 import json
 import logging
 import sqlite3
@@ -908,13 +907,18 @@ class Worker:
             from kin_mind.lifecycle import schedule
             schedule(self.engine, conn, now())
             resume_history(self.engine, conn)
-            if importlib.util.find_spec("igraph") is not None:
-                conn.execute(
-                    "UPDATE jobs SET state='pending', error=NULL, available=?, updated_at=? "
-                    "WHERE kind='organize' AND state='waiting_config' "
-                    "AND (error LIKE '%ImportError%' OR error LIKE '%ModuleNotFoundError%')",
-                    (time.time(), now()),
-                )
+            waiting = ("kind='organize' AND state='waiting_config' "
+                       "AND error IN ('ImportError','ModuleNotFoundError')")
+            if conn.execute(f"SELECT 1 FROM jobs WHERE {waiting} LIMIT 1").fetchone():
+                try:
+                    import igraph  # noqa: F401 - a discoverable extension can still fail to load
+                except (ImportError, OSError):
+                    pass  # Leave the original error and waiting state intact.
+                else:
+                    conn.execute(
+                        f"UPDATE jobs SET state='pending', error=NULL, available=?, updated_at=? WHERE {waiting}",
+                        (time.time(), now()),
+                    )
             scopes = conn.execute(
                 "SELECT r.scope,COUNT(*),MAX(d.revision) FROM dirty d JOIN records r ON r.id=d.record_id WHERE r.deleted=0 AND r.status='active' AND d.revision=r.revision GROUP BY r.scope LIMIT 30"
             ).fetchall()

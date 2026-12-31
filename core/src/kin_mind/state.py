@@ -352,6 +352,16 @@ def timestamp(value):
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
+def evidence_time(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        instant = timestamp(value)
+    except ValueError:
+        return None
+    return instant if instant.tzinfo is not None else None
+
+
 # A short-term drive runs for four of its half-lives (at most two days), and then it has run its
 # course: the value goes on from where it got to, toward the dimension's own baseline at the
 # dimension's own pace. Nothing is reset, and the end only asks Kin to look again (K1-02).
@@ -480,7 +490,10 @@ class Mind(Continuity):
         if row["scope"] != self.scope.key():
             raise Conflict("Evidence source belongs to another scope")
         data = json.loads(row["data"])
-        if timestamp(row["occurred_at"]) > timestamp(self.clock()):
+        occurred = evidence_time(row["occurred_at"])
+        if occurred is None:
+            raise Conflict("Invalid evidence timestamp")
+        if occurred > timestamp(self.clock()):
             raise Conflict("Future evidence cannot describe an observed state")
         record = self.engine._get(conn, rid)
         if (

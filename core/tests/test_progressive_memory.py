@@ -112,9 +112,12 @@ def test_repair_preserves_titles_and_revisions(tmp_path):
 
 
 def test_maintenance_wakes_installed_organizer(tmp_path, monkeypatch):
+    import sys
+    from types import ModuleType
     from eventmem.core.jobs import Worker
+
     engine = Engine(tmp_path)
-    monkeypatch.setattr("importlib.util.find_spec", lambda name: object() if name == "igraph" else None)
+    monkeypatch.setitem(sys.modules, "igraph", ModuleType("igraph"))
     with engine.db.connect(write=True) as conn:
         conn.executemany("INSERT INTO jobs(id,kind,unique_key,payload,state,available,error,created_at,updated_at) "
                          "VALUES(?, 'organize', ?, '{}','waiting_config',0,?,'','')",
@@ -131,7 +134,7 @@ def test_dirty_family_titles(tmp_path):
     from eventmem.core.organize import repair_placeholder_family_titles
     engine = Engine(tmp_path)
     rid = engine.add_record(RecordInput(kind="fact", title="雨后散步", content="rain"), "rain")["id"]
-    bad = ["[图片] /tmp/mock", "甲：[语音]", "附录 C:\\mock\\x", '{"text":null}', "A"*6000, "abc123"*40]
+    bad = ["[图片] /tmp/mock", "甲：[语音]", "附录 C:\\mock\\x", '{"text":null}', "A"*6000, "abc123"*40, "/synthetic/docs/file", "~/archive/test", "./assets/file", "docs/file.txt"]
     with engine.db.connect(write=True) as conn:
         for i, title in enumerate(bad):
             record = dict(title=title, content=title, attributes=dict(topic=title))
@@ -153,6 +156,22 @@ def test_sleep_encoded_duplicates_keep_original(tmp_path):
     with engine.db.connect() as conn:
         assert engine._get(conn, entry["original_id"])["content"] == "A"*6000
 
+    config = {"root": str(tmp_path)}
+    host.dispatch(config, "memory-sleep-run", {})
+    row, = host.dispatch(config, "memory-sleep-archive", {})["items"]
+    assert row["restorable"] and row["source_ids"] == entry["source_ids"] and row["original_id"] == entry["original_id"]
+    restored = host.dispatch(config, "memory-sleep-restore", {"archive_id": row["archive_id"]})["restored"]
+    assert restored["id"] == entry["original_id"] and restored["content"] == "A"*6000
+
+
+def test_sleep_preview_keeps_prose_before_clipping(tmp_path):
+    engine = Engine(tmp_path)
+    for i, text in enumerate(["哈"*25, "会议资料 " + "a"*130, "Ab12+/"*20]):
+        for j in range(2):
+            engine.add_record(RecordInput(kind="fact", content=text), f"{i}-{j}")
+    plan = host.dispatch({"root": str(tmp_path)}, "memory-sleep-preview", {"max_content_chars": 80})
+    assert {r["content"] for r in plan["archive_proposed"]} == {"哈"*25, "会议资料 " + "a"*74 + "…", "无效图片/编码缓存"}
+
 
 def test_graph_evidence_time_and_legacy_read(tmp_path):
     from kin_mind.graph import GraphAssessment, GraphNode
@@ -172,3 +191,96 @@ def test_graph_evidence_time_and_legacy_read(tmp_path):
     assert new["occurred_at_basis"] == "source" and new["occurred_at"] == legacy["source_occurred_at"]
     with engine.db.connect() as conn:
         assert "source_occurred_at" not in graph.get(conn, "legacy")
+
+
+def test_broken_organizer_stays_asleep(tmp_path, monkeypatch):
+    import importlib.util
+    import sys
+    from eventmem.core.jobs import Worker
+
+    engine = Engine(tmp_path)
+    with engine.db.connect(write=True) as conn:
+        conn.execute("INSERT INTO jobs(id,kind,unique_key,payload,state,available,error,created_at,updated_at) "
+                     "VALUES('job','organize','job','{}','waiting_config',0,'ImportError','','')")
+    monkeypatch.delitem(sys.modules, "igraph", raising=False)
+    (tmp_path / "igraph.py").write_text("raise ImportError('extension unavailable')")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    assert importlib.util.find_spec("igraph") is not None
+    for _ in range(2):
+        Worker(engine).schedule_maintenance()
+        with engine.db.connect() as conn:
+            assert tuple(conn.execute("SELECT state, error FROM jobs WHERE id='job'").fetchone()) == ("waiting_config", "ImportError")
+
+
+def test_family_title_prose_survives_repair(tmp_path):
+    from eventmem.core.organize import repair_placeholder_family_titles
+    engine = Engine(tmp_path)
+    rid = engine.add_record(RecordInput(kind="fact", title="替代标题", content="rain"), "rain")["id"]
+    titles = ["关于 /tmp/ 文件夹的讨论", "输入/输出的区别", "JSON 示例 " + '{"text":null}', "哈" * 25]
+    with engine.db.connect(write=True) as conn:
+        for i, title in enumerate(titles):
+            assert resolve_family_title({1: {"title": title}}, [1]) == title
+            conn.execute("INSERT INTO families VALUES(?,?,'family','candidate',1,?)",
+                         (str(i), Scope().key(), dumps(dict(title=title, members=[rid]))))
+    assert repair_placeholder_family_titles(engine, Scope())["updated"] == 0
+
+
+def test_graph_source_time_batch_and_bad_dates(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from kin_mind.graph import GraphAssessment, GraphNode
+    engine = Engine(tmp_path)
+    graph = MemoryContinuity(Mind(engine, Scope())).graph
+    ids = [engine.receive(SourceInput(namespace="synthetic", key=str(i), text="rain",
+                                     occurred_at=f"2024-01-0{i}T00:00:00Z"))["id"] for i in (1, 2)]
+    connect = engine.db.connect
+    reads = []
+
+    @contextmanager
+    def traced(*args, **kwargs):
+        with connect(*args, **kwargs) as conn:
+            conn.set_trace_callback(lambda sql: reads.append(sql) if "occurred_at" in sql and "FROM sources" in sql else None)
+            yield conn
+
+    monkeypatch.setattr(engine.db, "connect", traced)
+    with engine.db.connect(write=True) as conn:
+        refs = graph.proof(conn, ids)
+        nodes = [GraphNode(key=str(i), kind="finding", title="rain", basis="documented", evidence_ids=ids)
+                 for i in range(3)]
+        reads.clear()
+        graph.apply(conn, GraphAssessment(nodes=nodes), refs, "evaluation", {})
+        assert len(reads) <= 1
+        for i, sources in enumerate([ids, ids[:1], []]):
+            graph._put(conn, dict(id=f"legacy{i}", kind="finding", title="sky", evidence=refs, source_ids=sources,
+                                  occurred_at_basis="unspecified"))
+    reads.clear()
+    rows = {r["id"]: r for r in graph.read(hops=0)["nodes"]}
+    assert len(reads) == 1
+    assert rows["legacy0"]["source_occurred_at"].startswith("2024-01-02")
+    assert rows["legacy1"]["source_occurred_at"].startswith("2024-01-01")
+    assert "source_occurred_at" not in rows["legacy2"]
+    with engine.db.connect(write=True) as conn:
+        conn.execute("UPDATE sources SET occurred_at='broken',received_at='2024-02-02T01:00:00Z' WHERE id=?", (ids[0],))
+        conn.execute("UPDATE sources SET occurred_at='2024-02-30',received_at='2024-01-01' WHERE id=?", (ids[1],))
+    rows = {r["id"]: r for r in graph.read(hops=0)["nodes"]}
+    assert rows["legacy0"]["source_occurred_at"] == "2024-02-02T01:00:00Z"
+    assert rows["legacy0"]["needs_review"]
+
+
+def test_explicit_recall_can_show_quiet_marks_without_hiding_search_hits(tmp_path):
+    from kin_mind.recall_admission import QuietMarks
+    engine = Engine(tmp_path)
+    scope = Scope()
+    mind = Mind(engine, scope)
+    sid = engine.receive(SourceInput(namespace="synthetic", key="start", text="synthetic start"))["id"]
+    mind.initialize(agent_version="fixture", evidence_ids=[sid])
+    MemoryContinuity(mind).configure({"context": True, "records": True, "recall_quiet_marks": True})
+    plant = engine.receive(SourceInput(namespace="synthetic", key="plant", text="synthetic greenhouse", extract=False))["id"]
+    rid = engine.source(plant)["record_ids"][0]
+    marks = QuietMarks(mind)
+    config = dict(root=str(tmp_path), scope=scope.model_dump(), agent_version="fixture", session_id="fixture")
+    for quiet in (True, False):
+        marks.change(dict(command_id=str(quiet), item_id=rid, quiet=quiet), actor="console")
+        page = host.dispatch(config, "memory-context", dict(query="greenhouse", purpose="read", mode="deep", budget=4000,
+                                                           allow_model=False, include_quiet_ids=True))
+        assert rid in {json.loads(line)["id"] for line in page["text"].splitlines() if line.startswith("{")}
+        assert page["quiet_ids"] == ([rid] if quiet else [])

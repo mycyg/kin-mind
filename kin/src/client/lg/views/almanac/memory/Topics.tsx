@@ -17,8 +17,10 @@ function carryUp(word: HTMLElement): void {
   const field = pane?.querySelector<HTMLElement>('.mem-field .input')
   if (!isDomElement(field) || !pane || isReducedMotion()) return
   const from = word.getBoundingClientRect(), to = field.getBoundingClientRect(), base = pane.getBoundingClientRect()
-  const inset = parseFloat(getComputedStyle(field).paddingLeft)
-  const size = parseFloat(getComputedStyle(field).fontSize) / parseFloat(getComputedStyle(word).fontSize)
+  const fieldStyle = getComputedStyle(field)
+  const inset = parseFloat(fieldStyle.paddingLeft)
+  const size = parseFloat(fieldStyle.fontSize) / parseFloat(getComputedStyle(word).fontSize)
+  const landingWidth = Math.max(0, to.width - inset - parseFloat(fieldStyle.paddingRight)) / size
   const ghost = document.createElement('span')
   ghost.className = 'mem-carried'
   ghost.textContent = word.textContent
@@ -28,7 +30,10 @@ function carryUp(word: HTMLElement): void {
   field.dataset.landing = ''
   word.animate([{ opacity: 0 }, { opacity: 0 }], { duration: 900 }) // it cannot be in two places at once
   const x = to.left + inset - from.left, y = to.top + to.height / 2 - (from.top + (from.height * size) / 2)
-  ghost.animate([{ transform: 'none', opacity: 1 }, { transform: `translate(${x}px,${y}px) scale(${size})`, opacity: 0.9 }], { duration: 340, easing: E.settle.easing }).finished.catch(() => undefined).then(() => {
+  ghost.animate([
+    { transform: 'none', width: from.width + 'px', opacity: 1 },
+    { transform: `translate(${x}px,${y}px) scale(${size})`, width: landingWidth + 'px', opacity: 0.9 },
+  ], { duration: 340, easing: E.settle.easing }).finished.catch(() => undefined).then(() => {
     ghost.remove()
     delete field.dataset.landing
   })

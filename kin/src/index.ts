@@ -604,10 +604,8 @@ type SleepPreview = {
 }
 
 function topicTitle(raw: string): string {
-  const title = raw.trim()
-  if (/\/(?:Users|home|var|tmp|private|opt|etc)\/|[A-Za-z]:[\\/]|\[(?:图片|文件|语音|视频)\]\s*(?:\/|$)|^\{/u.test(title)) return ''
-  const phrase = title.replace(/^(?:(?:\d{4}-\d{1,2}-\d{1,2}|\d{1,2}·\d{1,2})\s*)?(?:\d{1,2}:\d{2}|凌晨|清晨|早上?|上午|中午|下午|傍晚|晚上?)?\s*(?:飞书|微信|桌面端|探索笔记)?[：:\s]+/u, '').trim()
-  const clean = phrase.length >= 4 ? phrase : title
+  const clean = raw.trim().replace(/^(?:(?:\d{4}-\d{1,2}-\d{1,2}|\d{1,2}·\d{1,2})\s*)?(?:\d{1,2}:\d{2}|凌晨|清晨|早上?|上午|中午|下午|傍晚|晚上?)?\s*(?:飞书|微信|桌面端|探索笔记)?[：:\s]+/u, '').trim()
+  if (!/[\p{L}\p{N}]/u.test(clean) || /^(?:~|\.{1,2})?[/\\]|(?:^|[\s：:])[A-Za-z]:[\\/]\S+$|\[(?:图片|文件|语音|视频)\]\s*(?:[/\\]|$)|^\{/u.test(clean)) return ''
   return isNoiseMemoryText(clean) ? '' : clean
 }
 
@@ -632,14 +630,9 @@ export function sleepPage(raw: SleepPreview, offset: number, limit: number, size
       const content = clipped(item.content ?? '', size)
       const row = { ...item, content }
       if (content !== item.content) row.truncated = true
-      let bytes = Buffer.byteLength(JSON.stringify(row)) + 1
-      if (bytes > 39_000) {
-        if (row.source_ids) row.source_ids = []
-        if (row.member_ids) row.member_ids = []
-        row.truncated = true
-        bytes = Buffer.byteLength(JSON.stringify(row)) + 1
-      }
-      if (bytes > remaining) break
+      const bytes = Buffer.byteLength(JSON.stringify(row)) + 1
+      // Never discard source ids. A single oversized entry must still advance the cursor.
+      if (bytes > remaining && remaining < 39_000) break
       remaining -= bytes
       page.push(row)
     }
@@ -2572,29 +2565,28 @@ const INACTIVE_MEMORY_STATES = new Set(['merged', 'deleted', 'retracted', 'archi
 type RecallGraphNode = MemoryEventNode & { occurred_at_basis?: string; source_occurred_at?: string; basis?: string; needs_review?: boolean; source_ids?: string[] }
 
 function recentTime(node: RecallGraphNode, text: string) {
-  const at = node.occurred_at ?? node.updated_at ?? null
-  if (!at || node.occurred_at_basis !== 'unspecified') return at
+  const at = [node.occurred_at, node.updated_at].find(value => value && Number.isFinite(Date.parse(value)))
+  if (node.occurred_at_basis !== 'unspecified') return at ?? null
   const source = node.source_occurred_at
-  const best = source && Date.parse(source) < Date.parse(at) ? source : at
-  for (const match of text.matchAll(/(\d{4})(?:年(\d{1,2})月(\d{1,2})日|-(\d{2})-(\d{2}))/g)) {
+  const best = source && Number.isFinite(Date.parse(source)) && (!at || Date.parse(source) < Date.parse(at)) ? source : at
+  if (!best) return null
+  const before = Math.min(Date.now(), Date.parse(best) - 86_400_000)
+  for (const match of text.matchAll(/(?<!\d)(\d{4})(?:年(\d{1,2})月(\d{1,2})日|-(\d{2})-(\d{2})(?!\d))/g)) {
     const date = match[1] + '-' + (match[2] ?? match[4])!.padStart(2, '0') + '-' + (match[3] ?? match[5])!.padStart(2, '0')
     const ms = Date.parse(date)
-    if (ms < Date.parse(best) - 86_400_000 && new Date(ms).toISOString().startsWith(date)) return new Date(ms).toISOString()
+    if (!Number.isFinite(ms) || ms >= before) continue
+    const iso = new Date(ms).toISOString()
+    if (iso.startsWith(date)) return iso
   }
   return best
 }
 
-function pairs(text: string) {
-  const chars = Array.from(text.toLowerCase().replace(/[^\p{L}\p{N}]/gu, ''))
-  return new Set(chars.slice(1).map((ch, i) => chars[i] + ch))
-}
-
-function overlaps(a: Set<string>, b: Set<string>) {
-  const size = Math.min(a.size, b.size)
-  if (size < 3) return false
-  let matches = 0
-  for (const pair of a) if (b.has(pair)) matches++
-  return matches / size >= 0.45
+// A graph summary may quote one clause of a longer message. Shared vocabulary
+// alone is weak evidence: two actions often have the very same subject.
+function quotesMessage(a: string, b: string) {
+  if (a === b) return true
+  const [short, long] = a.length < b.length ? [a, b] : [b, a]
+  return short.length >= 4 && long.split(/[，。！？；：,!?;:\n]/u).some(part => part.trim() === short)
 }
 
 export async function recallMemories(
@@ -2604,16 +2596,21 @@ export async function recallMemories(
   erased: ReadonlySet<string> = new Set(),
 ) {
   const trimmed = query.trim()
+  const context = mind.call<Parameters<typeof memoriesOf>[0] & { quiet_ids?: string[] }>(
+    'memory-context', { query: trimmed, ...RECALL, include_quiet_ids: true })
   if (trimmed) {
-    return memoriesOf(await mind.call('memory-context', { query: trimmed, ...RECALL }), forOwner, erased,
+    const answer = await context
+    const quiet = new Set(answer.quiet_ids)
+    return memoriesOf(answer, forOwner, erased,
       { filterNoise: !/\.[a-z0-9]{1,5}$|https?:\/\//i.test(trimmed) })
-      .map(item => ({ ...item, text: clipped(item.text, 2000) }))
+      .map(item => ({ ...item, ...(item.id && quiet.has(item.id) ? { quiet: true } : {}), text: clipped(item.text, 2000) }))
   }
   const [contextRes, graphRes] = await Promise.allSettled([
-    mind.call('memory-context', { query: '', ...RECALL }),
+    context,
     mind.call<{ nodes?: RecallGraphNode[]; cursor?: number }>('graph', { limit: 24, hops: 0, exclude_runtime_events: true }),
   ])
   if (contextRes.status === 'rejected' && graphRes.status === 'rejected') throw contextRes.reason
+  const quiet = new Set(contextRes.status === 'fulfilled' ? contextRes.value.quiet_ids : [])
   const combined = contextRes.status === 'fulfilled'
     ? memoriesOf(contextRes.value, forOwner, erased, { filterNoise: true, includeSources: true })
     : []
@@ -2641,6 +2638,7 @@ export async function recallMemories(
     if (!text || isNoiseMemoryText(text) || (bodyText && isNoiseMemoryText(bodyText))) continue
     if (seen.has(node.id)) {
       const existing = combined.find(item => item.id === node.id)
+      if (existing && !existing.sourceIds?.length && node.source_ids) existing.sourceIds = node.source_ids
       if (existing && node.occurred_at_basis === 'unspecified') {
         existing.at = recentTime(node, text)
         if (isBackfill(node)) backfill.add(node.id)
@@ -2664,17 +2662,32 @@ export async function recallMemories(
     return Number.isFinite(parsed) ? parsed : -Infinity
   }
   const candidates = combined.map(({ sourceIds, ...item }) => ({
-    item, sources: new Set(sourceIds), grams: pairs(item.text), time: timeMs(item.at),
+    item, sources: new Set(sourceIds), time: timeMs(item.at),
     historical: Number(backfill.has(item.id ?? '')),
   }))
-  const unique: typeof candidates = []
-  for (const row of candidates.sort((a, b) => a.historical - b.historical ||
-    Number(Boolean(b.item.who)) - Number(Boolean(a.item.who)) || b.item.text.length - a.item.text.length)) {
-    const duplicate = unique.some(other => [...row.sources].some(id => other.sources.has(id)) ||
-      (Math.abs(row.time - other.time) <= 300_000 && (row.item.text === other.item.text || overlaps(row.grams, other.grams))))
-    if (!duplicate) unique.push(row)
+  const messages = candidates.filter(row => row.item.id?.startsWith('mem_'))
+  // A shared source identifies a pair only when it belongs to a single event.
+  const eventCounts = new Map<string, number>()
+  for (const row of candidates) {
+    if (!row.item.id?.startsWith('graph_event_')) continue
+    for (const id of row.sources) eventCounts.set(id, (eventCounts.get(id) ?? 0) + 1)
   }
-  return unique.sort((a, b) => a.historical - b.historical || b.time - a.time).slice(0, RECENT_RECALL_LIMIT)
+  const unique = candidates.filter(row => {
+    if (row.item.id && quiet.has(row.item.id)) return false
+    if (!row.item.id?.startsWith('graph_event_')) return true
+    return !messages.some(message => {
+      const gap = Math.abs(row.time - message.time)
+      if (!Number.isFinite(gap) || gap > 300_000) return false
+      if (row.sources.size && message.sources.size) {
+        const shared = [...row.sources].find(id => message.sources.has(id))
+        if (!shared) return false
+        if (row.sources.size === 1 && message.sources.size === 1 && eventCounts.get(shared) === 1) return true
+      }
+      return quotesMessage(row.item.text, message.item.text)
+    })
+  })
+  return unique.sort((a, b) => a.historical - b.historical || b.time - a.time ||
+    Number(Boolean(b.item.who)) - Number(Boolean(a.item.who)) || b.item.text.length - a.item.text.length).slice(0, RECENT_RECALL_LIMIT)
     .map(({ item }) => ({ ...item, text: clipped(item.text, 600) }))
 }
 
