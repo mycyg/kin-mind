@@ -141,7 +141,9 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     }
   })
 
-  it('POST /api/kin/health/freeze thaw awaits in-flight ready so lastMinute and worker start immediately, yet still returns 200 if boot fails', async () => {
+  for (const failed of [false, true]) it(failed
+    ? 'thaw returns an unfrozen view without a worker when startup rejects'
+    : 'thaw waits for startup and immediately shows the first heartbeat and worker', async () => {
     const dir = mkdtempSync(join(tempRoot, 'health-thaw-'))
     writeFileSync(join(dir, 'health.json'), JSON.stringify({
       frozen: { since: new Date().toISOString() }, problems: {}, resolved: [], checked: {}, days: [],
@@ -156,8 +158,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       get memoryWorker() { return { pid: workerStarted ? 4321 : undefined, ends: [] } },
     }
     const hb = new heartbeatMod.Heartbeat(fakeMind, () => false, () => {}, 1)
-    let resolveReady
-    const readyPromise = new Promise((r) => { resolveReady = r })
+    const { promise: readyPromise, resolve: resolveReady, reject: rejectReady } = Promise.withResolvers()
     const routes = new Map()
     healthMod.health({
       ctx: {
@@ -186,10 +187,17 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       const thawPromise = routes.get('/api/kin/health/freeze').POST(
         new Request('http://127.0.0.1/api/kin/health/freeze', { method: 'POST', body: JSON.stringify({ frozen: false }) }),
       )
-      setTimeout(async () => {
-        await hb.start()
-        resolveReady()
-      }, 30)
+      if (failed) {
+        rejectReady(new Error('startup failed'))
+        const view = await thawPromise
+        assert.equal(view.frozen, null)
+        assert.equal(view.now.lastMinute, null)
+        assert.equal(view.worker.pid, undefined)
+        return
+      }
+      await new Promise(resolve => setImmediate(resolve))
+      await hb.start()
+      resolveReady()
 
       const view = await thawPromise
       assert.equal(view.frozen, null)
@@ -1604,4 +1612,62 @@ it('daily lane distinguishes stale evidence, conflicts and validation from outag
     assert.ok(finding.todo.includes(hint))
     assert.equal(finding.todo.includes('模型'), hint === '网络')
   }
+})
+
+it('daily keeps its failure through review, retries on cadence and resolves the persisted finding on success', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const interval = 15 * 60_000
+  let attempts = 0
+  const mind = {
+    memoryWorker: { pid: 1, ends: [] },
+    call: async action => action === 'review-due' ? { daily: true } : null,
+    async run(action) {
+      if (action === 'lifecycle-status') return { digests: {} }
+      assert.equal(action, 'daily')
+      attempts++
+      if (attempts <= 66) throw new mindMod.MindError('daily', { code: 'conflict' })
+      if (attempts === 67) return { state: 'needs-review', error: 'Conflict', code: 'evidence-not-current' }
+      return { state: 'complete' }
+    },
+  }
+  const hb = new heartbeatMod.Heartbeat(mind, () => false, () => {}, 1)
+  const routes = new Map()
+  let saved
+  healthMod.health({
+    ctx: { logger: () => ({ info() {}, warn() {} }), effect() {}, get() {} },
+    config: { dataDir: tempRoot }, model: { last: {} }, mind, heartbeat: hb,
+    ready: new Promise(() => {}), timeline: { list: () => [] }, replying: () => false,
+    load: (_, empty) => empty, save: (_, state) => { saved = structuredClone(state) },
+    route: (path, handlers) => routes.set(path, handlers),
+  })
+  const check = routes.get('/api/kin/health/check').POST
+  const minute = async () => { hb.minute(); await new Promise(resolve => setImmediate(resolve)) }
+  try {
+    await minute()
+    t.mock.timers.tick(interval - 1)
+    await minute()
+    assert.equal(attempts, 1)
+    t.mock.timers.tick(1)
+    await minute()
+    assert.equal(attempts, 2)
+    for (let i = 2; i < 67; i++) {
+      t.mock.timers.tick(interval)
+      await minute()
+    }
+    assert.equal(attempts, 67)
+    await check()
+    const finding = saved.problems['lane:daily']
+    assert.match(finding.title, /67/)
+    assert.match(finding.todo, /归档/)
+    assert.equal(finding.detail, 'evidence-not-current')
+    t.mock.timers.tick(interval)
+    await minute()
+    assert.equal(attempts, 68)
+    assert.equal(hb.beats.daily.state, 'complete')
+    assert.ok(hb.beats.daily.done)
+    assert.equal(hb.beats.daily.failures ?? 0, 0)
+    await check()
+    assert.equal(saved.problems['lane:daily'], undefined)
+    assert.ok(saved.resolved.some(item => item.title === finding.title && item.since === finding.since))
+  } finally { hb.close() }
 })

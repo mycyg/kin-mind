@@ -426,8 +426,13 @@ class SelfKnowledge:
         )
 
     def _fresh(self, conn, row):
+        from kin_mind.erasure import tombstoned
+
         stamp = self.clock()
-        for rid, revision in metadata(row).get("evidence_revisions", {}).items():
+        revisions = metadata(row).get("evidence_revisions", {})
+        if tombstoned(conn, [row["id"], *row["source_ids"], *row.get("evidence_ids", []), *revisions]):
+            return False
+        for rid, revision in revisions.items():
             try:
                 evidence = self._get(conn, rid)
             except Missing:

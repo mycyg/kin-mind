@@ -1,3 +1,4 @@
+import time
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -6,6 +7,7 @@ import pytest
 from eventmem.core import Engine
 from eventmem.core.db import Conflict
 from eventmem.core.jobs import Worker
+from eventmem.core.models import RevisionInput
 from eventmem.core.providers import NotConfigured, Providers
 from kin_mind.appraisal import Appraisal, Appraisals, DailyReview
 from kin_mind.memory import MemoryContinuity
@@ -157,6 +159,160 @@ def test_deleted_proposal_input_cannot_be_replaced_by_another_message(setup):
         baseline_changes={"initiative": base + 1}))
     mind.engine.delete(origin)
     source("unrelated")
+    assert not review.due()
+    assert review.run(None, "new")["state"] == "waiting"
+    assert mind.read()["dimensions"]["initiative"]["baseline"] == base
+
+
+def test_daily_rejects_incomplete_or_invalid_changes():
+    for value in ({}, {"claim_id": "mem_claim", "traits": {"tone": "quiet"}},
+                  {"assessment_id": "mem_check", "baseline_changes": {"initiative": 20}},
+                  {"half_life_changes": {"initiative": 0}}, {"baseline_changes": {"unknown": 20}},
+                  {"baseline_changes": {"initiative": True}}, {"traits": {" ": "quiet"}}):
+        with pytest.raises(ValueError):
+            Appraisal(evolution=value)
+
+
+def test_daily_does_not_apply_to_an_edit_the_model_never_saw(setup):
+    mind, source, _ = setup
+    MemoryContinuity(mind).configure({"behavior_chain": False, "trait_ledger": False})
+    rid = record_id(source("before-edit"))
+    base = mind.read()["dimensions"]["initiative"]["baseline"]
+
+    def appraise(context):
+        assert rid in {item["id"] for item in context["new_evidence"]}
+        mind.engine.revise(rid, RevisionInput(expected_revision=1, command_id="edit",
+                                              action="correct", content="edited"))
+        return Appraisal(reason="Old interpretation", evolution=Evolution(
+            baseline_changes={"initiative": base + 1})), {}
+
+    result = DailyReview(mind).run(SimpleNamespace(appraise=appraise), "new")
+    assert mind.read()["dimensions"]["initiative"]["baseline"] == base
+    assert result["state"] == "needs-review" and result["code"] == "evidence-not-current"
+    assert result["reason_withheld"] == "sources-changed" and "reason" not in result
+
+
+def test_cited_trial_with_tombstoned_prediction_is_not_current(setup):
+    from eventmem.core.self_knowledge import metadata
+    from test_derived_erasure import prospective_check
+
+    mind, source, clock = setup
+    MemoryContinuity(mind).configure({"behavior_chain": False, "trait_ledger": False})
+    claim, assessment = prospective_check(mind, source, clock)
+    with mind.engine.db.connect(write=True) as conn:
+        conn.execute("INSERT INTO tombstones VALUES(?,?)", (metadata(assessment)["prediction_id"], mind.clock()))
+    base = mind.read()["dimensions"]["initiative"]["baseline"]
+
+    def appraise(context):
+        return Appraisal(reason="Reflection", evolution=Evolution(
+            claim_id=claim["id"], assessment_id=assessment["id"], baseline_changes={"initiative": base + 1})), {}
+
+    result = DailyReview(mind).run(SimpleNamespace(appraise=appraise), "new")
+    assert mind.read()["dimensions"]["initiative"]["baseline"] == base
+    assert result["evolution_skipped"] == "evidence-not-current" and "result" not in result
+
+
+def test_embedding_worker_retries_outage_and_broken_batches_without_spending_attempts(setup, monkeypatch):
+    from eventmem.core.local_embedding import LocalEmbeddingUnavailable
+
+    mind, source, _ = setup
+    engine = mind.engine
+    rid = record_id(source("index"))
+    engine.settings("models", {"embedding": {"model": "test", "endpoint": "offline"}})
+    jid = engine.enqueue("embed", {"record_id": rid, "revision": 1}, "index", priority=-100)
+    with engine.db.connect(write=True) as conn:
+        conn.execute("UPDATE jobs SET attempts=1 WHERE id=?", (jid,))
+    replies = iter([LocalEmbeddingUnavailable("offline"), {"data": []},
+                    {"data": [{"index": 0, "embedding": [float("nan")]}]},
+                    {"data": [{"index": 0, "embedding": [0.2, 0.8]}]}])
+
+    def request(*args, **kwargs):
+        answer = next(replies)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(Providers, "request", request)
+    for status, attempts in [("retry", 1)] * 3 + [("complete", 2)]:
+        worker = Worker(engine)
+        assert worker.run_once()
+        with engine.db.connect(write=True) as conn:
+            row = conn.execute("SELECT state,attempts,available FROM jobs WHERE id=?", (jid,)).fetchone()
+            assert tuple(row[:2]) == (status, attempts)
+            if status == "retry":
+                assert row["available"] > time.time() + 30
+                conn.execute("UPDATE jobs SET available=0 WHERE id=?", (jid,))
+
+
+def test_broken_organizer_import_waits_then_finishes(tmp_path, monkeypatch):
+    import builtins
+
+    engine = Engine(tmp_path)
+    jid = engine.enqueue("organize", {"scope": {}}, "organize", priority=-100)
+    original = builtins.__import__
+
+    def broken(name, *args, **kwargs):
+        if name == "igraph":
+            raise OSError("native library unavailable")
+        return original(name, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(builtins, "__import__", broken)
+        assert Worker(engine).run_once()
+        with engine.db.connect(write=True) as conn:
+            conn.execute("UPDATE jobs SET available=0 WHERE id=?", (jid,))
+        engine.settings("maintenance", {"interval_seconds": 60})
+        Worker(engine).schedule_maintenance()
+        with engine.db.connect() as conn:
+            assert tuple(conn.execute("SELECT state,attempts FROM jobs WHERE id=?", (jid,)).fetchone()) == ("waiting_config", 0)
+    worker = Worker(engine)
+    worker.schedule_maintenance()
+    assert worker.run_once()
+    with engine.db.connect() as conn:
+        assert tuple(conn.execute("SELECT state,attempts FROM jobs WHERE id=?", (jid,)).fetchone()) == ("complete", 1)
+
+
+def test_chain_merges_after_sleep_archives_a_duplicate(setup):
+    from kin_mind.memory_sleep import ensure_sleep_schema, run_sleep_cycle
+
+    mind, source, clock = setup
+    clock[0] += timedelta(days=1)
+    live = source("original", "same")
+    hours = mind.read()["dimensions"]["initiative"]["half_life_hours"]
+    chain_commit(Appraisals(mind), mind, lambda key: live, "original",
+                 evolution=Evolution(half_life_changes={"initiative": hours * 2}))
+    duplicate = source("duplicate", "same")
+    with mind.engine.db.connect(write=True) as conn:
+        ensure_sleep_schema(conn)
+        items = [{"id": record_id(sid), "content": "same", "source_ids": [sid], "importance": rank}
+                 for sid, rank in [(live, 2), (duplicate, 1)]]
+        result = run_sleep_cycle(conn, items, engine=mind.engine, scope=mind.scope.key(), now_iso=mind.clock())
+        assert result["archived"] == 1
+        assert conn.execute("SELECT deleted FROM sources WHERE id=?", (duplicate,)).fetchone()[0] == 0
+    assert mind.engine.get(record_id(duplicate))["status"] == "archived"
+    review = DailyReview(mind)
+    assert review.due()
+    result = review.run(None, "new")
+    assert result["state"] == "complete" and result["result"]["rests_on"] == [record_id(live)]
+    assert mind.read()["dimensions"]["initiative"]["half_life_hours"] == pytest.approx(hours * 1.1)
+
+
+def test_legacy_proposal_cannot_outlive_its_deleted_appraisal_input(setup):
+    mind, source, _ = setup
+    review = DailyReview(mind)
+    origin = source("old-proposal")
+    base = mind.read()["dimensions"]["initiative"]["baseline"]
+    chain_commit(Appraisals(mind), mind, source, "old-proposal",
+                 evolution=Evolution(baseline_changes={"initiative": base + 1}))
+    assert review.due()
+    with mind.engine.db.connect(write=True) as conn:
+        conn.execute("UPDATE mind_evolution_proposals SET data=json_remove(data,'$.evidence_ids','$.compat')")
+    assert review.due()
+    mind.engine.delete(origin)
+    source("independent")
+    with mind.engine.db.connect() as conn:
+        row = conn.execute("SELECT json_extract(data,'$.erased'), data FROM mind_evolution_proposals").fetchone()
+        assert row[0] == 1 and "A chain step" not in row[1]
     assert not review.due()
     assert review.run(None, "new")["state"] == "waiting"
     assert mind.read()["dimensions"]["initiative"]["baseline"] == base

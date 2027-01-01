@@ -1167,11 +1167,14 @@ class Engine:
                     (key, dumps(value)),
                 )
                 self.db.bump(conn)
-                # Explicit configuration changes make pending model jobs retryable.
-                conn.execute(
-                    "UPDATE jobs SET state='pending',available=? WHERE state='waiting_config'",
-                    (time.time(),),
-                )
+                # Changing a model cannot repair a broken library or enable a lifecycle feature.
+                if key == "models":
+                    conn.execute(
+                        "UPDATE jobs SET state='pending',error=NULL,available=? WHERE state='waiting_config' AND "
+                        "(error LIKE 'Configure model role: %' OR error LIKE 'Set environment variable for role: %' "
+                        "OR error LIKE 'Embedding requires %')",
+                        (time.time(),),
+                    )
             row = conn.execute(
                 "SELECT data FROM settings WHERE key=?", (key,)
             ).fetchone()

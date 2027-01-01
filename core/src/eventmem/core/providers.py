@@ -3,6 +3,7 @@ from __future__ import annotations
 import atexit
 import base64
 import json
+import math
 import os
 import threading
 import time
@@ -272,6 +273,8 @@ class Providers:
                         f"Model role {role} returned HTTP {response.status_code}"
                     )
                 result = response.json()
+                if not isinstance(result, dict):
+                    raise ProviderError("Expected a JSON object from the model endpoint")
                 break
             except httpx.TimeoutException:
                 unknown_usage("timeout")
@@ -425,12 +428,18 @@ class Providers:
             payload["dimensions"] = config.dimensions
         if input_type and config.local_embedding:
             payload["input_type"] = input_type
-        response = self.request(role, "embeddings", json_=payload)
-        vectors = [
-            r["embedding"] for r in sorted(response["data"], key=lambda r: r["index"])
-        ]
-        if len(vectors) != len(texts):
-            raise ValueError("Embedding endpoint returned an incomplete batch")
+        try:
+            response = self.request(role, "embeddings", json_=payload)
+            rows = sorted(response["data"], key=lambda r: r["index"])
+            vectors = [row["embedding"] for row in rows]
+        except (KeyError, TypeError, json.JSONDecodeError) as error:
+            raise ProviderError("Invalid embedding response") from error
+        if [row["index"] for row in rows] != list(range(len(texts))):
+            raise ProviderError("Embedding endpoint returned an incomplete batch")
+        for vector in vectors:
+            if (not isinstance(vector, list) or not vector or len(vector) != (config.dimensions or len(vectors[0]))
+                    or any(type(x) not in (int, float) or not math.isfinite(x) for x in vector)):
+                raise ProviderError("Invalid embedding vector")
         from .vectors import VectorIndex
 
         index = VectorIndex.register(

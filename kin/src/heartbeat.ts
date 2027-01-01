@@ -48,6 +48,7 @@ export interface Answer {
   /** Why an appraisal is still waiting, or what failed it. */
   waiting_reason?: string
   error?: string
+  code?: string
   result?: {
     already_integrated?: boolean
     event_id?: string
@@ -292,10 +293,12 @@ export class Heartbeat {
   /** How a lane is doing, for her page. */
   note(lane: Lane, answer: Answer) {
     const at = new Date().toISOString()
-    const reason = answer.reason ?? answer.waiting_reason ?? answer.error
     const previous = this.beats[lane]
+    const failed = answer.state === 'failed' || (lane === 'daily' && answer.state === 'needs-review')
+    const reason = lane === 'daily' && failed ? answer.code ?? answer.error ?? answer.reason
+      : answer.reason ?? answer.waiting_reason ?? answer.error ?? (answer.state === 'running' ? previous?.reason : undefined)
     const done = answer.state === 'complete' ? at : previous?.done
-    const failures = answer.state === 'failed' ? (previous?.failures ?? 0) + 1 : answer.state === 'running' ? previous?.failures : 0
+    const failures = failed ? (previous?.failures ?? 0) + 1 : answer.state === 'running' ? previous?.failures : 0
     this.beats[lane] = {
       state: answer.state ?? 'unknown', ...(reason ? { reason } : {}), at, ...(done ? { done } : {}), ...(failures ? { failures } : {}),
     }

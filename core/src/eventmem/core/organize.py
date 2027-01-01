@@ -82,7 +82,10 @@ def repair_placeholder_family_titles(engine, scope):
 
 
 def prepare_communities(engine, scope):
-    import igraph as ig
+    try:
+        import igraph as ig
+    except OSError as error:
+        raise ImportError("Cannot load the graph library") from error
 
     with engine.db.connect() as conn:
         dirty = conn.execute(

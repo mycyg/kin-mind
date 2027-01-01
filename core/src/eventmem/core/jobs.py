@@ -7,6 +7,8 @@ import threading
 import time
 import uuid
 
+import httpx
+
 from .db import Conflict, Deleted, Missing, digest, dumps
 from .envelopes import current_message
 from .models import RecordInput, Scope, now
@@ -60,7 +62,7 @@ def environmental(kind, exc):
     """Whether this failure says nothing about the job, so it costs the job no attempt."""
     name = type(exc).__name__
     return name in UNSENT_ERRORS or (kind in MODEL_FREE_KINDS and (
-        name in ENVIRONMENTAL_ERRORS or isinstance(exc, ProviderError)))
+        name in ENVIRONMENTAL_ERRORS or isinstance(exc, (ProviderError, httpx.TransportError))))
 
 
 # Full-text indexes whose deleted rows have to leave the index itself after an erase.
@@ -128,6 +130,15 @@ def rebuild_step(engine, job, payload):
             conn.execute("DELETE FROM search WHERE rowid NOT IN (SELECT rowid FROM records WHERE deleted=0)")
 
     return apply
+
+
+def _vector_dependencies():
+    try:
+        import lancedb  # noqa: F401
+        import numpy  # noqa: F401
+        import pyarrow  # noqa: F401
+    except OSError as error:
+        raise ImportError("Cannot load the vector libraries") from error
 
 
 class Worker:
@@ -669,6 +680,7 @@ class Worker:
             record = engine.get(payload["record_id"])
             if record["revision"] != payload["revision"]:
                 return lambda conn: None
+            _vector_dependencies()
             if kind == "visual_embed":
                 locator = record["locator"]
                 raw = (
@@ -900,9 +912,7 @@ class Worker:
                 if kind == "embed" and role.protocol != "openai":
                     return False
                 if missing_import:
-                    import lancedb  # noqa: F401
-                    import numpy  # noqa: F401
-                    import pyarrow  # noqa: F401
+                    _vector_dependencies()
                 return True
             if missing_import:
                 if kind == "organize":

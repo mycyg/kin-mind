@@ -833,11 +833,30 @@ def erase(conn, records, sources, at, *, write=True, again=False, stopped=False)
     return counts
 
 
+def proposal_inputs(conn, scope, data):
+    """Older evolution proposals named the originating appraisal instead of copying its inputs."""
+    if "evidence_ids" in data or not data.get("job_id"):
+        return data.get("evidence_ids", [])
+    row = conn.execute("SELECT data FROM mind_appraisals WHERE scope=? AND id=?", (scope, data["job_id"])).fetchone()
+    if not row:
+        return None
+    job = json.loads(row[0])
+    refs = job.get("evaluated_sources") or []
+    if any(ref.get("erased") for ref in refs):
+        return None
+    return sorted(set(job.get("evaluated_ids") or ()) | set(job.get("evidence_ids") or ())
+                  | {ref[k] for ref in refs for k in ("record_id", "source_id")}) or None
+
+
 def _plain(conn, table, ids, changed_ids=None, *, write=True, keys=None, links=None):
     changed, after = 0, None
     from .evidence_refs import TABLE as ORIGINALS
     from .evidence_refs import erase_kept
-    rows = mentions(conn, table, ids, "rowid AS key,path,data" if table == ORIGINALS else "rowid AS key,data")
+    if table == "mind_evolution_proposals":
+        # Legacy rows may name only the parent job, which may already be scrubbed in this transaction.
+        rows = conn.execute("SELECT rowid AS key,scope,data FROM mind_evolution_proposals").fetchall()
+    else:
+        rows = mentions(conn, table, ids, "rowid AS key,path,data" if table == ORIGINALS else "rowid AS key,data")
     if links:
         seen = {row["key"] for row in rows}
         rows.extend({"key": key} for key, choice in links.items() if key not in seen and _field_cites(choice, "reason", ids))
@@ -863,7 +882,15 @@ def _plain(conn, table, ids, changed_ids=None, *, write=True, keys=None, links=N
             data = links[row["key"]] if links and row["key"] in links else json.loads(row["data"])
         except ValueError:
             continue
-        if table in PROCESS_TABLES:
+        if table == "mind_evolution_proposals":
+            if data.get("erased"):
+                continue
+            inputs = proposal_inputs(conn, row["scope"], data)
+            if inputs is None or ids.intersection(inputs):
+                new = {**scrub(data, ids, erase=True), "erased": True}
+            else:
+                new = scrub(data, ids)
+        elif table in PROCESS_TABLES:
             # What a row's model read counts from where its call began (CL6E-MM-02).
             after = after or _deleted_after(conn, ids)
             new = scrub_process(data, ids, after=after)

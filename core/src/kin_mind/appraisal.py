@@ -505,11 +505,6 @@ class Appraisal(Model):
     next_move: NextMove | None = None
     dream: Dream | None = None
 
-    @field_validator("evolution", mode="before")
-    @classmethod
-    def empty_evolution(cls, value):
-        return None if value == {} else value
-
     @field_validator("understanding", mode="before")
     @classmethod
     def an_interpretation_as_given(cls, value):
@@ -5315,7 +5310,7 @@ class Appraisals:
                                                  value=proposal.evolution, proposal=proposal, receipt=receipt,
                                                  sources=list(semantic_refs.values()), stimulus=data.get("stimulus"),
                                                  version=effective_version, job_id=row["id"], settings=settings)
-                        section("evolution", lambda: behavior_chain.hold_evolution(proposed))
+                        section("evolution", lambda: behavior_chain.hold_evolution(proposed, data["evaluated_ids"]))
                     if "prediction_outcomes" in offered:
                         # Host bookkeeping, after the outcomes this commit gave: a prediction no outcome
                         # can settle any more is closed as inconclusive (behavior_chain.close_lapsed).
@@ -5775,6 +5770,8 @@ class DailyReview:
                     # Where it began, for a later erase that passes earlier deletes (erasure.read_by).
                     "tombstone_mark": mark}
             if proposal.evolution:
+                if proposal.evolution.revert_event_id:
+                    raise ValueError("A reversion is a host action, not an appraisal proposal")
                 expected_rev = view["revision"]
                 for rebase_try in range(3):
                     event = AffectiveEvent(
@@ -5792,6 +5789,8 @@ class DailyReview:
                         gone = deleted(conn, evaluated, receipt)
                         if gone:
                             raise Conflict("Something the model was shown has been deleted", target=min(gone))
+                        if not self.mind._fresh(conn, shown):
+                            raise Conflict("Evidence is not current", code="evidence-not-current")
                         return self.mind._apply_event(conn, state, event, eid)
 
                     try:
@@ -5820,6 +5819,8 @@ class DailyReview:
             ) or "revision" in str(error).lower()
             state = "waiting" if is_rev_drift else "needs-review"
             data["error"] = type(error).__name__
+            if error.code:
+                data["code"] = error.code
             if is_rev_drift:
                 data["reason"] = "revision-conflict-retry"
         except Exception as error:  # noqa: BLE001 - worker boundary persists a redacted failure receipt

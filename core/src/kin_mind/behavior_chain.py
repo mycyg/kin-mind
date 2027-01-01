@@ -207,7 +207,7 @@ def commit_outcomes(commit):
             evidence_ids=sorted({ref["record_id"] for ref in refs}), note=outcome.reason), compat=current)
 
 
-def hold_evolution(commit):
+def hold_evolution(commit, evaluated_ids):
     """A personality proposal an ordinary appraisal returned: kept as pending, never applied here.
 
     The day's merge checks the chain and the limits. Dropping this silently, as the previous
@@ -222,11 +222,12 @@ def hold_evolution(commit):
         raise Conflict("The trait ledger is the only writer of traits", code="traits-owned-by-ledger")
     _ensure(conn)
     current = compat.stamp(mind, conn, commit.state)
+    evidence = set(evaluated_ids) | {r[k] for r in commit.sources for k in ("source_id", "record_id")}
     identifier = "evolution_" + digest([commit.event_id, "proposal"])[:32]
     conn.execute("INSERT OR REPLACE INTO mind_evolution_proposals VALUES(?,?,?,?,?,?)",
                  (identifier, mind.scope.key(), "pending", mind.clock(), current["key"],
                   dumps({"evolution": value.model_dump(), "event_id": commit.event_id, "job_id": commit.job_id,
-                         "evidence_ids": sorted({r[k] for r in commit.sources for k in ("source_id", "record_id")}),
+                         "evidence_ids": sorted(evidence),
                          "agent_version": commit.version, "reason": commit.proposal.reason,
                          "receipt": commit.receipt, "compat": current})))
 
@@ -241,8 +242,9 @@ def pending(conn, mind, current=None):
     items = []
     for row in rows:
         data = json.loads(row["data"])
-        evidence = data.get("evidence_ids", [])
-        if erasure.tombstoned(conn, evidence):
+        evidence = erasure.proposal_inputs(conn, row["scope"], data)
+        if (data.get("erased") or evidence is None or data.get("reason") == erasure.ERASED
+                or erasure.tombstoned(conn, evidence)):
             continue
         # Older reviews may only carry an agent version. Only an explicit change
         # of the behavior contract is incompatible with a subjective adjustment.
@@ -456,7 +458,7 @@ def merge_daily(mind, agent_version):
             evolution=Evolution(**chosen["evolution"]))
 
         def apply(conn, state, eid):
-            if erasure.tombstoned(conn, chosen["evidence_ids"]):
+            if erasure.tombstoned(conn, chosen["evidence_ids"]) or not mind._fresh(conn, shown):
                 raise Conflict("Evidence is not current", code="evidence-not-current")
             return mind._apply_event(conn, state, event, eid)
 

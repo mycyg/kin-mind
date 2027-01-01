@@ -1,5 +1,7 @@
 ## 2027-01-01 — Daily reflection and background recovery
 
+- Recheck the original revisions before applying a daily change. Follow legacy proposals back to their appraisal when erasing inputs.
+- Keep failed reviews visible in health checks. Preserve job attempts during library failures and invalid embedding responses.
 - Review one or more current user messages from today. Skip archived and superseded candidates and keep deletion checks in force.
 - Use behavioral assessments as optional context, bound daily changes and retain reflections when a personality update conflicts.
 - Resume background jobs when dependencies or model settings recover. Distinguish evidence and validation errors from network failures in daily health checks.
