@@ -327,11 +327,11 @@ class Worker:
                         if job["attempts"] >= job["max_attempts"]
                         else "retry"
                     )
-                    if unbilled:
+                    if unbilled or state == "waiting_config":
                         # Waiting for admission, or an environment that is down, is not an
                         # attempt at this job: nothing about the job failed.
                         conn.execute("UPDATE jobs SET attempts=MAX(0,attempts-1) WHERE id=?", (job["id"],))
-                    if unbilled and not wait:
+                    if (unbilled and not wait) or state == "waiting_config":
                         self.paused[job["kind"]] = time.time() + ENVIRONMENT_PAUSE
                     error = (
                         str(exc)
@@ -340,7 +340,7 @@ class Worker:
                         )
                         else type(exc).__name__
                     )
-                    delay = (RETRY_SECONDS if wait else ENVIRONMENT_PAUSE if unbilled
+                    delay = (RETRY_SECONDS if wait else ENVIRONMENT_PAUSE if unbilled or state == "waiting_config"
                              else min(RETRY_CAP, 2 ** job["attempts"]))
                     conn.execute(
                         "UPDATE jobs SET state=?,error=?,available=?,lease_until=NULL,updated_at=? WHERE id=?",
@@ -891,6 +891,37 @@ class Worker:
             if not busy:
                 self.stopped.wait(0.5)
 
+    def _ready(self, kind, error):
+        """Probe known dependencies. Other import failures retry at maintenance cadence."""
+        missing_import = error in ("ImportError", "ModuleNotFoundError")
+        try:
+            if kind in ("embed", "visual_embed"):
+                role = Providers(self.engine).role("embedding" if kind == "embed" else "visual_embedding")
+                if kind == "embed" and role.protocol != "openai":
+                    return False
+                if missing_import:
+                    import lancedb  # noqa: F401
+                    import numpy  # noqa: F401
+                    import pyarrow  # noqa: F401
+                return True
+            if missing_import:
+                if kind == "organize":
+                    import igraph  # noqa: F401
+                return True
+            if error and error.startswith(("Configure model role: ", "Set environment variable for role: ")):
+                Providers(self.engine).role(error.split(": ", 1)[1])
+                return True
+            if error and error.startswith("Install eventmem[media]"):
+                if "FFmpeg" in error:
+                    from .media import ffmpeg
+                    ffmpeg()
+                else:
+                    from docling.document_converter import DocumentConverter  # noqa: F401
+                return True
+        except (ImportError, OSError, NotConfigured, ValueError):
+            return False
+        return False
+
     def schedule_maintenance(self):
         config = self.engine.settings("maintenance")
         interval = max(30, min(86400, config.get("interval_seconds", 60)))
@@ -902,23 +933,24 @@ class Worker:
         self.last_maintenance = time.monotonic()
         from datetime import datetime, timedelta, timezone
 
+        # Imports and provider configuration reads can be slow. Keep them outside the write lock.
+        cutoff = time.time()
+        with self.engine.db.connect() as conn:
+            waiting = conn.execute(
+                "SELECT DISTINCT kind,error FROM jobs WHERE state='waiting_config' AND available<=?", (cutoff,)
+            ).fetchall()
+        ready = [(kind, error) for kind, error in waiting if self._ready(kind, error)]
         with self.engine.db.connect(write=True) as conn:
             from kin_mind.erasure import resume_history
             from kin_mind.lifecycle import schedule
             schedule(self.engine, conn, now())
             resume_history(self.engine, conn)
-            waiting = ("kind='organize' AND state='waiting_config' "
-                       "AND error IN ('ImportError','ModuleNotFoundError')")
-            if conn.execute(f"SELECT 1 FROM jobs WHERE {waiting} LIMIT 1").fetchone():
-                try:
-                    import igraph  # noqa: F401 - a discoverable extension can still fail to load
-                except (ImportError, OSError):
-                    pass  # Leave the original error and waiting state intact.
-                else:
-                    conn.execute(
-                        f"UPDATE jobs SET state='pending', error=NULL, available=?, updated_at=? WHERE {waiting}",
-                        (time.time(), now()),
-                    )
+            for kind, error in ready:
+                conn.execute(
+                    "UPDATE jobs SET state='pending',error=NULL,available=?,updated_at=? "
+                    "WHERE state='waiting_config' AND kind=? AND error IS ? AND available<=?",
+                    (cutoff, now(), kind, error, cutoff),
+                )
             scopes = conn.execute(
                 "SELECT r.scope,COUNT(*),MAX(d.revision) FROM dirty d JOIN records r ON r.id=d.record_id WHERE r.deleted=0 AND r.status='active' AND d.revision=r.revision GROUP BY r.scope LIMIT 30"
             ).fetchall()

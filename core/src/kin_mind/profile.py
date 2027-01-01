@@ -350,7 +350,7 @@ def default_profile():
         },
         "exploration": {"trigger": "curiosity", "threshold": 75, "budget_seconds": 1200},
         "evolution": {
-            "minimum_interactions": 3,
+            "minimum_interactions": 1,
             "max_baseline_delta": 2,
             "max_half_life_ratio": 0.1,
             "timezone": "Asia/Singapore",

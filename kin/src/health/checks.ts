@@ -250,6 +250,14 @@ function models(model: KinModel): Finding[] {
   })
 }
 
+function dailyAdvice(reason = ''): string {
+  if (/evidence[-_ ]not[-_ ]current|evidence is not current/i.test(reason)) return '回顾引用的记忆已归档或有更新，请查看每日回顾的证据记录'
+  if (/conflict|revision.changed/i.test(reason)) return '回顾期间记录有变动，请查看每日回顾的版本冲突记录'
+  if (/validation|valueerror|invalid.input/i.test(reason)) return '回顾内容未通过校验，请查看日志里标出的字段和取值'
+  if (/model|network|timeout|connect|provider|模型|网络/i.test(reason)) return '检查做事线的模型连接和网络，DSH 日志里有每次的原因'
+  return '请在 DSH 日志里查看每日回顾的具体报错'
+}
+
 /** Her heartbeat's lanes: failing round after round, or one round going on and on. */
 function rounds(heartbeat: Heartbeat): Finding[] {
   const found: Finding[] = []
@@ -257,7 +265,7 @@ function rounds(heartbeat: Heartbeat): Finding[] {
     if ((beat?.failures ?? 0) < 3) continue
     found.push({
       key: 'lane:' + lane, level: 'error', title: `「${laneName(lane)}」连续 ${beat!.failures} 次没做成`, detail: beat!.reason,
-      todo: lane === 'wechat-sync'
+      todo: lane === 'daily' ? dailyAdvice(beat?.reason) : lane === 'wechat-sync'
         ? '检查微信数据库路径、解密密钥或数据源状态，再在设置的「微信工作上下文」点「立即同步」'
         : '多半是做事线接不上模型；DSH 日志里有每次的原因',
     })

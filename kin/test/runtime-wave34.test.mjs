@@ -1591,3 +1591,17 @@ it('creation previews reject pending sensitive output and withdrawn files withou
   assert.throws(() => refs.creationSources(join(pending, 'work.txt')))
   assert.deepEqual(refs.creationSources(join(dir, 'public.txt')), [])
 })
+
+it('daily lane distinguishes stale evidence, conflicts and validation from outages', async () => {
+  const checks = await import(pathToFileURL(join(outDir, 'health/checks.js')).href)
+  for (const [reason, hint] of [['evidence-not-current', '归档'], ['Conflict', '冲突'], ['ValidationError', '校验'], ['NetworkError', '网络']]) {
+    const host = {
+      config: { dataDir: tempRoot }, model: { last: {} },
+      heartbeat: { frozen: true, beats: { daily: { failures: 3, reason } }, rounds: [] },
+      mind: { run: async () => ({ attempts: [] }), call: async () => null }, ctx: { get: () => undefined },
+    }
+    const finding = (await checks.watch(host)).find(f => f.key === 'lane:daily')
+    assert.ok(finding.todo.includes(hint))
+    assert.equal(finding.todo.includes('模型'), hint === '网络')
+  }
+})

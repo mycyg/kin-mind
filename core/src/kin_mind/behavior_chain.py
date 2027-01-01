@@ -10,7 +10,7 @@ execution receipt, or evidence of this same evaluation — and only when the pre
 the same moment is not first. Kin's own report that a prediction came true settles nothing.
 
 A non-empty `evolution` from an ordinary appraisal is kept as a pending proposal. The daily action
-merges it host side with no model call: a confirmed prediction under the same stamp, the day's
+merges it host side with no model call: optional behavioral context, the day's
 limits unchanged, one separate evolution event. What the stamp no longer matches is marked stale
 with the ingredient that moved, and stays readable.
 """
@@ -31,15 +31,8 @@ from eventmem.core.self_knowledge import (
     metadata,
 )
 
-from . import appraisal, compat, trait_refs
-from .evidence_classes import (
-    episode_key,
-    never_evidence,
-    root_key,
-    verified_behavior,
-    window_of,
-)
-from .rhythm import interaction_windows
+from . import appraisal, compat, erasure, trait_refs
+from .evidence_classes import never_evidence, verified_behavior
 from .rhythm import stamp as moment
 from .state import AffectiveEvent, Evolution
 
@@ -58,7 +51,7 @@ UNSCORED_PROBABILITY = 0.5
 OUTCOMES = {"confirmed": True, "refuted": False, "inconclusive": None}
 # Why a day's merge did not happen. Static reasons; the proposals stay where they are.
 NO_PROPOSAL, INCOMPATIBLE = "need-personality-proposal", "proposal-incompatible"
-NO_EPISODES, NO_CHECK = "need-three-independent-interactions", "need-prospective-behavioral-check"
+NO_EPISODES = "need-user-interaction"
 # A prediction nothing settled stays open for a day past its window, so a verified result that
 # comes late can still settle it; then it is closed as inconclusive (`close_lapsed`). Of the 25
 # predictions made before this, 23 had run out unsettled and were still shown as open. One made
@@ -233,6 +226,7 @@ def hold_evolution(commit):
     conn.execute("INSERT OR REPLACE INTO mind_evolution_proposals VALUES(?,?,?,?,?,?)",
                  (identifier, mind.scope.key(), "pending", mind.clock(), current["key"],
                   dumps({"evolution": value.model_dump(), "event_id": commit.event_id, "job_id": commit.job_id,
+                         "evidence_ids": sorted({r[k] for r in commit.sources for k in ("source_id", "record_id")}),
                          "agent_version": commit.version, "reason": commit.proposal.reason,
                          "receipt": commit.receipt, "compat": current})))
 
@@ -247,27 +241,20 @@ def pending(conn, mind, current=None):
     items = []
     for row in rows:
         data = json.loads(row["data"])
-        items.append({"id": row["id"], "state": row["state"], "created_at": row["created_at"],
-                      "evolution": data["evolution"], "reason": data.get("reason"),
-                      "stale_reason": data.get("stale_reason") if current is None
-                      else compat.stale_reason(data.get("compat"), current)})
-    return items
-
-
-def owner_episodes(mind, conn, refs):
-    """How many separate times the owner spoke, among these references.
-
-    One interaction window is one episode, however many messages it holds and however many
-    namespaces carried them. A message outside every window keeps its existing source identity."""
-    windows = interaction_windows(conn, mind.scope.key(), mind.clock())["recent_windows"]
-    episodes = set()
-    for ref in refs:
-        if (ref["authority"] != "explicit" or never_evidence(ref)
-                or ref["metadata"].get("role") != "user" or ref["metadata"].get("host_event") != "message"):
+        evidence = data.get("evidence_ids", [])
+        if erasure.tombstoned(conn, evidence):
             continue
-        window = window_of(windows, ref["occurred_at"])
-        episodes.add(episode_key(window=window) if window else episode_key(root=root_key(source_id=ref["source_id"])))
-    return episodes
+        # Older reviews may only carry an agent version. Only an explicit change
+        # of the behavior contract is incompatible with a subjective adjustment.
+        stored = data.get("compat") or {}
+        reason = data.get("stale_reason")
+        if current is not None:
+            reason = compat.stale_reason(stored, current) if (stored.get("parts") or {}).get("contract") else None
+        items.append({"id": row["id"], "state": row["state"], "created_at": row["created_at"],
+                      "evidence_ids": evidence,
+                      "evolution": data["evolution"], "reason": data.get("reason"),
+                      "stale_reason": reason})
+    return items
 
 
 def open_predictions(conn, mind, *, limit=4):
@@ -358,8 +345,7 @@ def close_lapsed(conn, mind, *, event_id, current=None):
 def confirmed_checks(conn, mind, *, limit=CONFIRMED_SHOWN, current=None):
     """What an `evolution` may cite: an assessment that confirmed its prediction, with that prediction
     and the hypothesis it tested, all three still current and made under the configuration that is
-    running now -- exactly what the day's merge and Mind._apply_event accept, which check it all
-    again. A check an applied evolution already rested on is not offered twice. The model was only
+    running now. A check an applied evolution already rested on is not offered twice. The model was only
     ever shown the open predictions, never a confirmed check, so no evolution could name one and the
     daily merge waited for a proposal for ever. Newest first."""
     current = current or compat.stamp(mind, conn)
@@ -407,21 +393,6 @@ def manifest_entries(conn, mind, *, limit=4):
                          "compat": item["compat"]} for item in open_predictions(conn, mind, limit=limit)}
 
 
-def _confirmed(conn, knowledge, proposal, current):
-    """A prediction of this configuration that actually came true, cited by this proposal. The
-    revisions, the freshness and the claim's own status are checked again by the commit itself."""
-    try:
-        claim = knowledge._get(conn, proposal["claim_id"], "claim")
-        assessment = knowledge._get(conn, proposal["assessment_id"], "assessment")
-        prediction = knowledge._get(conn, metadata(assessment)["prediction_id"], "prediction")
-    except (Conflict, Missing, KeyError, TypeError):
-        return False
-    return (metadata(assessment).get("outcome") is True
-            and metadata(prediction).get("claim_id") == claim["id"]
-            and all(compat.holds(metadata(row).get("compat"), current)
-                    for row in (claim, prediction, assessment)))
-
-
 def due(conn, mind):
     """Whether the day's merge has anything to do: no merge recorded for today, and a proposal it
     would look at -- one still `pending` (the merge uses it or marks it stale, once), or a `stale`
@@ -444,18 +415,14 @@ def due(conn, mind):
             return False
     except sqlite3.OperationalError:
         pass  # no day has been reviewed yet
-    if "pending" in states:
-        return True
-    return "stale" in states and any(not item["stale_reason"] for item in pending(conn, mind, compat.stamp(mind, conn, state)))
+    return any(item["state"] == "pending" or not item["stale_reason"]
+               for item in pending(conn, mind, compat.stamp(mind, conn, state)))
 
 
 def merge_daily(mind, agent_version):
     """The daily action, host side and with no model call.
 
-    It reads what an ordinary appraisal already proposed, checks that the configuration has not
-    moved under it and that a prediction of that configuration came true, and commits the proposal
-    as its own evolution event. Every limit `Mind` enforces stays where it is: at most one evolution
-    a day, a baseline step of 2, a half-life step of a tenth, and a reversion that still works."""
+    Apply the newest compatible proposal with today's user evidence. Mind enforces daily limits."""
     scope = mind.scope.key()
     with mind.engine.db.connect(write=True) as conn:
         _ensure(conn)
@@ -475,34 +442,38 @@ def merge_daily(mind, agent_version):
         if not usable:
             return {"state": "waiting", "day": day, "reason": INCOMPATIBLE if proposals else NO_PROPOSAL,
                     "proposals": [{k: item[k] for k in ("id", "state", "stale_reason")} for item in proposals]}
-        rows = conn.execute(
-            "SELECT id FROM sources WHERE scope=? AND deleted=0 AND json_extract(data,'$.authority')='explicit'"
-            " AND json_extract(data,'$.metadata.host_event')='message' AND json_extract(data,'$.metadata.role')='user'"
-            " ORDER BY received_at DESC LIMIT 60", (scope,)).fetchall()
-        refs = mind._evidence(conn, [row["id"] for row in rows]) if rows else []
-        unique = {ref["source_id"]: ref for ref in refs if mind._fresh(conn, [ref])}
-        shown = list(unique.values())[:20]
-        if len(owner_episodes(mind, conn, shown)) < state["profile"]["evolution"]["minimum_interactions"]:
+        shown = mind._daily_evidence(conn, ZoneInfo(state["profile"]["evolution"]["timezone"]))
+        if not shown:
             return {"state": "waiting", "day": day, "reason": NO_EPISODES}
-        knowledge = SelfKnowledge(mind.engine, mind.scope, clock=mind.clock)
-        chosen = next((item for item in usable if _confirmed(conn, knowledge, item["evolution"], current)), None)
-        if not chosen:
-            return {"state": "waiting", "day": day, "reason": NO_CHECK}
+        chosen = usable[0]
         revision, ids = state["revision"], [ref["record_id"] for ref in shown]
         conn.execute("INSERT INTO mind_daily_reviews VALUES(?,?,?,?)", (scope, day, "merging", "{}"))
     data = {"proposal_id": chosen["id"], "compat": current["key"], "model_calls": 0}
     try:
-        data["result"] = mind.record(AffectiveEvent(
+        event = AffectiveEvent(
             command_id="daily:" + day, agent_version=agent_version, expected_revision=revision,
             evidence_ids=ids, reason=chosen["reason"], origin="reflection",
-            evolution=Evolution(**chosen["evolution"])))
+            evolution=Evolution(**chosen["evolution"]))
+
+        def apply(conn, state, eid):
+            if erasure.tombstoned(conn, chosen["evidence_ids"]):
+                raise Conflict("Evidence is not current", code="evidence-not-current")
+            return mind._apply_event(conn, state, event, eid)
+
+        data["result"] = mind._mutate(event, "evolution", apply)
         state_name = "complete"
+    except (Conflict, Missing) as error:
+        state_name = "complete"
+        data["evolution_skipped"] = error.code or type(error).__name__
     except Exception as error:  # noqa: BLE001 - host boundary; the proposal stays pending for review
         state_name, data["error"] = "needs-review", type(error).__name__
     with mind.engine.db.connect(write=True) as conn:
         conn.execute("UPDATE mind_daily_reviews SET state=?,data=? WHERE scope=? AND day=?",
                      (state_name, dumps(data), scope, day))
-        if state_name == "complete":
+        if "evolution_skipped" in data:
+            conn.execute("UPDATE mind_evolution_proposals SET state='skipped',data=json_set(data,'$.evolution_skipped',?)"
+                         " WHERE scope=? AND id=?", (data["evolution_skipped"], scope, chosen["id"]))
+        if "result" in data:
             conn.execute("UPDATE mind_evolution_proposals SET state='applied',data=json_set(data,'$.applied_event_id',?)"
                          " WHERE scope=? AND id=?", (data["result"]["event_id"], scope, chosen["id"]))
     return dict(state=state_name, day=day, **data)

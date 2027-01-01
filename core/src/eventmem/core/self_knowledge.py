@@ -445,6 +445,7 @@ class SelfKnowledge:
         *,
         agent_version=None,
         history=False,
+        across_versions=False,
         aspect=None,
         context=None,
         limit=50,
@@ -463,7 +464,7 @@ class SelfKnowledge:
         ]
         args = [self.scope.key()]
         for field, value in (
-            ("agent_version", agent_version),
+            ("agent_version", None if across_versions else agent_version),
             ("aspect", aspect),
             ("context", context),
         ):

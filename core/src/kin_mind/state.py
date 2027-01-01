@@ -10,7 +10,7 @@ import json
 import math
 from copy import deepcopy
 from datetime import datetime, timedelta
-from typing import Literal
+from typing import Annotated, Literal
 from zoneinfo import ZoneInfo
 
 from pydantic import Field, FiniteFloat, StrictInt, field_validator, model_validator
@@ -72,12 +72,15 @@ def ensure_schema(engine, name, script):
     return True
 
 
+EvolutionNumber = Annotated[FiniteFloat, Field(strict=True)]
+
+
 class Evolution(Model):
     claim_id: str | None = None
     assessment_id: str | None = None
     revert_event_id: str | None = None
-    baseline_changes: dict[str, FiniteFloat] = Field(default_factory=dict)
-    half_life_changes: dict[str, FiniteFloat] = Field(default_factory=dict)
+    baseline_changes: dict[str, EvolutionNumber] = Field(default_factory=dict)
+    half_life_changes: dict[str, EvolutionNumber] = Field(default_factory=dict)
     traits: dict[str, str] = Field(default_factory=dict, max_length=20)
 
     @model_validator(mode="after")
@@ -87,10 +90,12 @@ class Evolution(Model):
                 raise ValueError(
                     "A reversion cannot also propose new personality changes"
                 )
-        elif not self.claim_id or not self.assessment_id:
-            raise ValueError(
-                "Evolution requires a hypothesis and a behavioral assessment"
-            )
+        elif not (self.baseline_changes or self.half_life_changes or self.traits):
+            raise ValueError("An evolution needs a personality change")
+        for key, value in self.traits.items():
+            if not key.strip() or len(key) > 100 or not value.strip():
+                raise ValueError("Invalid personality trait")
+            self.traits[key] = value.strip()[:1200].rstrip()
         return self
 
 
@@ -442,6 +447,7 @@ class Mind(Continuity):
             )
         self._loaded = row["data"]
         state = json.loads(row["data"])
+        state["profile"]["evolution"]["minimum_interactions"] = 1
         self._curves = curves(state)
         return state
 
@@ -480,6 +486,34 @@ class Mind(Continuity):
                 continue
             refs.append(self._reference(conn, sid, rid))
         return refs
+
+    def _current_evidence(self, conn, ids):
+        """Independent candidates only. A derived record needs all its sources."""
+        refs = []
+        for identifier in dict.fromkeys(ids):
+            try:
+                group = self._evidence(conn, [identifier])
+            except (Conflict, Missing):
+                continue
+            keys = [r[k] for r in group for k in ("source_id", "record_id")]
+            if self._fresh(conn, group) and not erasure.tombstoned(conn, keys):
+                refs.extend(group)
+        return refs
+
+    def _daily_evidence(self, conn, zone):
+        from .evidence_classes import never_evidence
+        start = timestamp(self.clock()).astimezone(zone).replace(hour=0, minute=0, second=0, microsecond=0)
+        rows = conn.execute(
+            "SELECT id FROM sources WHERE scope=? AND deleted=0 AND json_extract(data,'$.authority')='explicit'"
+            " AND json_extract(data,'$.metadata.host_event')='message' AND json_extract(data,'$.metadata.role')='user'"
+            " AND julianday(occurred_at)>=julianday(?) ORDER BY received_at DESC,id",
+            (self.scope.key(), start.isoformat()))
+        shown = []
+        while batch := rows.fetchmany(60):
+            shown.extend(r for r in self._current_evidence(conn, [row["id"] for row in batch]) if not never_evidence(r))
+            if len(shown) >= 20:
+                break
+        return shown[:20]
 
     def _reference(self, conn, sid, rid):
         row = conn.execute(
@@ -1577,97 +1611,48 @@ class Mind(Continuity):
         )
         if state["last_evolution_day"] == day:
             raise Conflict("Personality was already evaluated today")
-        from .autonomy_schema import optimized
-        chain = optimized(conn, self.scope.key(), "behavior_chain")
-        if chain:
-            # An evening of ten messages counted as ten independent interactions while interactions
-            # were content hashes. One interaction window is one episode, which can only be stricter.
-            from .behavior_chain import owner_episodes
-            interactions = owner_episodes(self, conn, refs)
-        else:
-            interactions = {
-                r["source_id"]
-                for r in refs
-                if r["authority"] == "explicit"
-                and r["metadata"].get("role") == "user"
-                and r["metadata"].get("host_event") == "message"
-            }
-        if len(interactions) < spec["minimum_interactions"]:
-            raise Conflict(
-                "Personality changes require three independent user interactions"
-            )
-        sk, proposal = SelfKnowledge(self.engine, self.scope, clock=self.clock if chain else now), request.evolution
-        claim = sk._get(conn, proposal.claim_id, "claim")
-        assessment = sk._get(conn, proposal.assessment_id, "assessment")
-        prediction = sk._get(conn, metadata(assessment)["prediction_id"], "prediction")
-        if chain:
-            # What decides how Kin behaves, not the version string that moves for every unrelated
-            # edit. An entry written before the stamp existed carries none and is not compatible.
-            from .compat import holds
-            from .compat import stamp as compat_stamp
-            current = compat_stamp(self, conn, state)
-            def compatible(row):
-                return holds(metadata(row).get("compat"), current)
-        else:
-            def compatible(row):
-                return metadata(row).get("agent_version") == request.agent_version
-        if (
-            metadata(claim).get("basis") != "hypothesis"
-            or metadata(prediction).get("claim_id") != claim["id"]
-            or metadata(assessment).get("outcome") is None
-            or prediction["revision"] != 1
-            or metadata(prediction).get("claim_revision") != claim["revision"]
-            or any(
-                r["status"] not in {"active", "unverified"}
-                or not compatible(r)
-                or not sk._fresh(conn, r)
-                for r in (claim, prediction, assessment)
-            )
-        ):
-            if chain:
-                raise Conflict(
-                    "A current, compatible prospective behavioral check is required"
-                )
-            raise Conflict(
-                "A current, version-matched prospective behavioral check is required"
-            )
+        from .evidence_classes import never_evidence
+        proposal = request.evolution
+        ids = [r[k] for r in refs for k in ("source_id", "record_id")]
+        ids.extend(i for i in (proposal.claim_id, proposal.assessment_id) if i)
+        if erasure.tombstoned(conn, ids) or not self._fresh(conn, refs):
+            raise Conflict("Evidence is not current", code="evidence-not-current")
+        if not any(r["authority"] == "explicit" and not never_evidence(r)
+                   and r["metadata"].get("role") == "user" and r["metadata"].get("host_event") == "message"
+                   for r in refs):
+            raise Conflict("Personality changes require a current user interaction")
         before = deepcopy(state["profile"])
-        proof = {
-            "evidence": refs,
-            "claim_id": claim["id"],
-            "claim_revision": claim["revision"],
-            "assessment_id": assessment["id"],
-            "assessment_revision": assessment["revision"],
-            "basis": "hypothesis_trial",
-            "event_id": event_id,
-        }
+        proof = {"evidence": refs, "basis": "subjective", "event_id": event_id}
+        claim_status = None
+        if proposal.claim_id and proposal.assessment_id:
+            # Preserve the provenance of a cited trial without requiring one for a preference.
+            chain = optimized(conn, self.scope.key(), "behavior_chain")
+            sk = SelfKnowledge(self.engine, self.scope, clock=self.clock if chain else now)
+            claim = sk._get(conn, proposal.claim_id, "claim")
+            assessment = sk._get(conn, proposal.assessment_id, "assessment")
+            prediction = sk._get(conn, metadata(assessment)["prediction_id"], "prediction")
+            if (metadata(prediction).get("claim_id") != claim["id"]
+                    or metadata(prediction).get("claim_revision") != claim["revision"]
+                    or any(r["status"] not in {"active", "unverified"} or not sk._fresh(conn, r)
+                           for r in (claim, prediction, assessment))):
+                raise Conflict("Cited evidence is not current", code="evidence-not-current")
+            claim_status = claim["status"]
+            proof.update(claim_id=claim["id"], claim_revision=claim["revision"],
+                         assessment_id=assessment["id"], assessment_revision=assessment["revision"],
+                         basis="hypothesis_trial")
         for key, value in proposal.baseline_changes.items():
             old = state["profile"]["dimensions"].get(key)
-            if (
-                old is None
-                or not 0 <= value <= 100
-                or abs(value - old["baseline"]) > spec["max_baseline_delta"]
-            ):
-                raise ValueError("Baseline change exceeds the daily limit")
-            old["baseline"] = value
+            if old is None:
+                raise ValueError("Unknown affective dimension")
+            base, delta = old["baseline"], spec["max_baseline_delta"]
+            old["baseline"] = max(0, base - delta, min(value, base + delta, 100))
         for key, value in proposal.half_life_changes.items():
             old = state["profile"]["dimensions"].get(key)
-            if (
-                old is None
-                or value <= 0
-                or abs(value / old["half_life_hours"] - 1)
-                > spec["max_half_life_ratio"] + 1e-9
-            ):
-                raise ValueError("Half-life change exceeds the daily limit")
-            old["half_life_hours"] = value
+            if old is None or value <= 0:
+                raise ValueError("Invalid half-life")
+            hours, ratio = old["half_life_hours"], spec["max_half_life_ratio"]
+            old["half_life_hours"] = max(hours * (1 - ratio), min(value, hours * (1 + ratio)))
         for key, value in proposal.traits.items():
-            if (
-                not key.strip()
-                or not value.strip()
-                or len(key) > 100
-                or len(value) > 1200
-            ):
-                raise ValueError("Personality trait is empty or too long")
             state["traits"][key] = dict(text=value, **proof)
         # Configuration changes start new trajectories at the current effective value.
         # Earlier event parameters remain frozen in the event snapshots.
@@ -1690,8 +1675,8 @@ class Mind(Continuity):
         return {
             "previous_profile": before,
             "profile_version": state["profile_version"],
-            "basis": "hypothesis_trial",
-            "claim_status": claim["status"],
+            "basis": proof["basis"],
+            "claim_status": claim_status,
         }
 
     def _revert(self, conn, state, request, refs, event_id):

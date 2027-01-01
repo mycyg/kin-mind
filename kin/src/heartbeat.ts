@@ -24,7 +24,7 @@ const NUDGE_DEBOUNCE_MS = 20_000
 const DAILY_RETRY_MS = 15 * MINUTE
 /** Waits of the day's review that only a newly completed appraisal can end. */
 const APPRAISAL_WAITS = new Set([
-  'need-personality-proposal', 'proposal-incompatible', 'need-three-independent-interactions', 'need-prospective-behavioral-check',
+  'need-personality-proposal', 'proposal-incompatible', 'need-user-interaction',
 ])
 
 /** review, daily, enrichment, preparation, and whatever lanes her other modules add with `every`. */

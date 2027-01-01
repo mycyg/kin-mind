@@ -505,6 +505,11 @@ class Appraisal(Model):
     next_move: NextMove | None = None
     dream: Dream | None = None
 
+    @field_validator("evolution", mode="before")
+    @classmethod
+    def empty_evolution(cls, value):
+        return None if value == {} else value
+
     @field_validator("understanding", mode="before")
     @classmethod
     def an_interpretation_as_given(cls, value):
@@ -606,7 +611,7 @@ SECTIONS_WITHHELD = {"memory-backfill", "memory-enrichment", FOLLOW_UP, "continu
 TRAIT_OBSERVATIONS_PROMPT = "trait_observations 记下这轮看到、和性格喜好有关的真实表现（兴趣、审美、幽默感、说话或拿主意的方式），有苗头就能记。evidence_class 三选一：owner_statement（对方原话）、verified_behavior（宿主核验过的行动回执，填 result_ids）、self_statement（Kin 自己的话或日记反思；同一篇日记多看几次只算一段经历）。evidence_ids 只填本轮真实证据，内部运行消息不算。category 取 state.traits.categories 允许的类型并沿用已有 slug，正反都照实写，没有就留空。用自然口语留住人味和细节，不要四字词串烧或公文腔，不要把某次没看清、搞混细节或工具报错的教训写成约束自己的规矩或自我检讨。"
 TRAIT_DECISIONS_PROMPT = "trait_decisions 记下会延续下去的主观偏好（爱好、审美、开玩笑尺度、说话亲疏、作息习惯），category 从 state.traits.self_preference_categories 里选。优先更新或淡化已有同义条目并带 trait_id、expected_revision；没变就留空，不必等用户确认每一次成长，也别把每轮小情绪写成规则。正文用自然口语写，保留分寸和细节，别写公文腔或技术清单。自己偏好用 basis=self_preference 随时可改（只管自己，不覆写用户要求或事实）；推断客观行为走 basis=inference；按对方明确要求改或撤回用 basis=owner_instruction/owner_correction 并附逐字 quote（revoke 只走这一条）。不要把某次没看清、搞混细节或工具报错的教训写成约束自己的规矩或自我检讨。"
 SELF_HYPOTHESIS_PROMPT = """self_hypothesis 是对自己行为做的一个能检验的小猜测：statement 写清楚什么情况下你会怎么反应，reason 写为什么这么猜。最多带两条具体的预测（predictions），写明大约多少小时内能看出结果（test_window_hours，1—168）；evidence_ids 只用这次拿到的来源。愿望、心绪和过去已经发生的事不算预测，没有可检验的念头就留空。
-如果 state.confirmed_checks 里出现了已经核实、并且配置一致的行为检验，可以在 evolution 里借那条（带上对应的 claim_id 和 assessment_id）微调长期情绪底色：baseline_changes 最多改 2 分，half_life_changes 最多调一成。单纯的喜好变动走 trait_decisions 就好；没有相关的核实记录，evolution 保持 null。"""
+根据近期互动，可以在 evolution 里微调长期情绪底色：baseline_changes 最多改 2 分，half_life_changes 最多调一成。state.confirmed_checks 中的行为检验可供参考，引用时带上对应的 claim_id 和 assessment_id。单纯的喜好变动走 trait_decisions；没有变化时 evolution 保持 null。"""
 PREDICTION_OUTCOMES_PROMPT = """prediction_outcomes 用来结算 state.open_predictions 里还没出结果的预测：写对应 prediction_id、结果 outcome（confirmed、refuted 或 inconclusive）和简短的 reason。判断全靠宿主能核对的真实依据：result_ids 填完成并核验过的行动回执，evidence_ids 填这一轮见到的、晚于预测写下时间的新来源；只靠自己嘴上说做到了不算数。compat 为 stale 或过期太久还没结论的预测，宿主要直接收尾成 inconclusive，不需要硬凑结论，真有必要时再写新的猜测。"""
 EXPRESSION_INTENT_PROMPT = "expression_intent 写下来几轮聊天想怎么带着情绪在场。stance 用自然口语记下此刻鲜活的心情和真实想法——比如想黏着撒娇、拌嘴拆台、嘴毒调侃、带点小脾气、分享刚冒出的念头，或者安安静静陪着——别总是默认写成客气懂事地安静守着，也别只列干巴巴的话题清单。顺着当下的心绪和最近几句私密札记自然延续，想继续聊的留一两个在 continue_topics（有对应心事可带 concern_id），avoid 只填对方明确不想提或会剧透惊喜的事，valid_minutes 设大概时长（10—720）。态度随时可随心情变，evidence_ids、trait_refs、reason 都能留空；没要调整的就不交。"
 NEXT_MOVE_PROMPT = "next_move 记下眼下的选择：准备开口选 reply，想保持沉默选 quiet，想先歇会儿选 rest。idle-review 时 next_move 必填：想联系选 reply，否则在 quiet 和 rest 里挑一个。纯主观决定不强求理由和证据，grounds、reason、alternative 都能空着；真要填 grounds，只能放手头看到的来源、特征或心事编号，别放自然语言、plan_ 编号或任务结果编号，说明白意思写在 reason 里。这是留给自己的行动打算，真正发言或发消息另走正常回复。"
@@ -4541,14 +4546,14 @@ class Appraisals:
                             if not node.get("needs_review") and self.memory._fresh(conn, node):
                                 identity_versions = {r["id"]: r["revision"] for r in node.get("identity_evidence", [])}
                                 record_ids = list(dict.fromkeys([*self.memory._record_ids(conn, node["id"]), *identity_versions]))
-                                for ref in self.mind._evidence(conn, record_ids):
+                                for ref in self.mind._current_evidence(conn, record_ids):
                                     if ref["record_id"] in identity_versions and ref["revision"] != identity_versions[ref["record_id"]]:
                                         raise Conflict("Event identity evidence changed during preparation", target=ref["record_id"],
                                                        expected=identity_versions[ref["record_id"]], actual=ref["revision"])
                                     semantic_refs[(ref["record_id"], ref["source_id"])] = ref
                     for family in (memory_context or {}).get("topic_candidates", []):
                         for record in family["members"]:
-                            for ref in self.mind._evidence(conn, [record["id"]]):
+                            for ref in self.mind._current_evidence(conn, [record["id"]]):
                                 if ref["revision"] != record["revision"]:
                                     raise Conflict("Topic candidate evidence changed during preparation", target=record["id"],
                                                    expected=record["revision"], actual=ref["revision"])
@@ -4556,7 +4561,7 @@ class Appraisals:
                     for deferral in (memory_context or {}).get("pending_deferrals", []):
                         # A deferred route's members, as shown, may be placed by this assessment (event_deferrals).
                         for record in deferral["members"]:
-                            for ref in self.mind._evidence(conn, [record["id"]]):
+                            for ref in self.mind._current_evidence(conn, [record["id"]]):
                                 if ref["revision"] != record["revision"]:
                                     raise Conflict("Deferred event evidence changed during preparation", target=record["id"],
                                                    expected=record["revision"], actual=ref["revision"])
@@ -5706,7 +5711,7 @@ class DailyReview:
         provider.memory_recall = False
         from .dialogue import configured_zoneinfo
 
-        from eventmem.core.self_knowledge import SelfKnowledge, metadata
+        from eventmem.core.self_knowledge import SelfKnowledge
 
         day = (
             timestamp(self.mind.clock())
@@ -5721,34 +5726,9 @@ class DailyReview:
                 (self.mind.scope.key(), day),
             ).fetchone():
                 return {"state": "already-evaluated", "day": day}
-            rows = conn.execute(
-                "SELECT id FROM sources WHERE scope=? AND deleted=0 AND json_extract(data,'$.authority')='explicit' AND json_extract(data,'$.metadata.host_event')='message' AND json_extract(data,'$.metadata.role')='user' ORDER BY received_at DESC LIMIT 60",
-                (self.mind.scope.key(),),
-            ).fetchall()
-            refs = self.mind._evidence(conn, [r["id"] for r in rows]) if rows else []
-            unique = {r["source_id"]: r for r in refs if self.mind._fresh(conn, [r])}
-            if len(unique) < 3:
-                return {
-                    "state": "waiting",
-                    "reason": "need-three-independent-interactions",
-                }
-            # No new call merely because of a timer; a prospective record must exist.
-            records = conn.execute(
-                "SELECT data FROM records WHERE scope=? AND deleted=0 AND json_extract(data,'$.attributes.self_knowledge.entry')='assessment'",
-                (self.mind.scope.key(),),
-            ).fetchall()
-            assessments = [json.loads(r[0]) for r in records]
-            valid = [
-                r
-                for r in assessments
-                if metadata(r).get("agent_version") == agent_version
-                and metadata(r).get("outcome") is not None
-            ]
-            if not valid:
-                return {
-                    "state": "waiting",
-                    "reason": "need-prospective-behavioral-check",
-                }
+            shown = self.mind._daily_evidence(conn, configured_zoneinfo(self.mind, conn=conn))
+            if not shown:
+                return {"state": "waiting", "reason": "need-user-interaction"}
             conn.execute(
                 "INSERT INTO mind_daily_reviews VALUES(?,?,?,?) ON CONFLICT(scope,day) DO UPDATE SET state=excluded.state,data=excluded.data",
                 (self.mind.scope.key(), day, "evaluating", "{}"),
@@ -5766,7 +5746,6 @@ class DailyReview:
 
         data = {}
         # What the review is shown is what its words rest on, named with them (CR5-MM-09).
-        shown = list(unique.values())[:20]
         try:
             view = self.mind.read()
             ids = [r["record_id"] for r in shown]
@@ -5780,9 +5759,9 @@ class DailyReview:
                 "definitions": DIMENSIONS,
                 "new_evidence": sources,
                 "self_knowledge": SelfKnowledge(self.engine, self.mind.scope).view(
-                    agent_version=agent_version
+                    agent_version=agent_version, across_versions=True
                 ),
-                "instruction": "只依据给定的当前假设与事前行为检验编号提出人格发展建议。不修改短期情绪值或愿望，保留反例；证据不足时 evolution=null。",
+                "instruction": "结合近期互动反思自己的变化，已有的行为检验可供参考。不修改短期情绪值或愿望，保留反例；证据不足时 evolution=null。",
             }
             proposal, receipt = provider.appraise(context)
             with self.engine.db.connect() as conn:
@@ -5818,16 +5797,17 @@ class DailyReview:
                     try:
                         data["result"] = self.mind._mutate(event, "evolution", apply)
                         break
-                    except Conflict as conflict:
+                    except (Conflict, Missing) as conflict:
                         is_rev_drift = (
                             getattr(conflict, "expected", None) is not None
                             and getattr(conflict, "actual", None) is not None
                         ) or "revision" in str(conflict).lower()
-                        if not is_rev_drift or rebase_try >= 2:
-                            raise
                         with self.engine.db.connect() as conn:
                             if deleted(conn, evaluated, receipt) or not self.mind._fresh(conn, shown):
                                 raise
+                            if not is_rev_drift or rebase_try >= 2:
+                                data["evolution_skipped"] = conflict.code or type(conflict).__name__
+                                break
                             expected_rev = self.mind._load(conn)["revision"]
             state = "complete"
         except ModelAdmissionWait:

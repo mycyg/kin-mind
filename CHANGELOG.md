@@ -1,3 +1,9 @@
+## 2027-01-01 — Daily reflection and background recovery
+
+- Review one or more current user messages from today. Skip archived and superseded candidates and keep deletion checks in force.
+- Use behavioral assessments as optional context, bound daily changes and retain reflections when a personality update conflicts.
+- Resume background jobs when dependencies or model settings recover. Distinguish evidence and validation errors from network failures in daily health checks.
+
 ## 2027-01-01 — Memory recall and topic cleanup
 
 - Resume organization only once the graph dependency imports successfully. Repair path, attachment and unreadable topic titles from sibling records.
