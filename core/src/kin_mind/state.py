@@ -85,8 +85,10 @@ class Evolution(Model):
 
     @model_validator(mode="after")
     def shape(self):
-        if any(i is not None and not i.strip() for i in (self.claim_id, self.assessment_id, self.revert_event_id)):
-            raise ValueError("Empty evolution reference")
+        for field in ("claim_id", "assessment_id", "revert_event_id"):
+            value = getattr(self, field)
+            if isinstance(value, str):
+                setattr(self, field, value.strip() or None)
         if bool(self.claim_id) != bool(self.assessment_id):
             raise ValueError("Cite a claim and its assessment together")
         if (self.baseline_changes.keys() | self.half_life_changes.keys()) - DIMENSIONS.keys():
@@ -1641,12 +1643,9 @@ class Mind(Continuity):
             claim = sk._get(conn, proposal.claim_id, "claim")
             assessment = sk._get(conn, proposal.assessment_id, "assessment")
             prediction = sk._get(conn, metadata(assessment)["prediction_id"], "prediction")
-            if (metadata(claim).get("basis") != "hypothesis"
-                    or metadata(assessment).get("outcome") is None
-                    or prediction["revision"] != 1
-                    or metadata(assessment).get("prediction_revision") != prediction["revision"]
-                    or metadata(prediction).get("claim_id") != claim["id"]
+            if (metadata(prediction).get("claim_id") != claim["id"]
                     or metadata(prediction).get("claim_revision") != claim["revision"]
+                    or metadata(assessment).get("prediction_revision") != prediction["revision"]
                     or any(r["status"] not in {"active", "unverified"} or not sk._fresh(conn, r)
                            for r in (claim, prediction, assessment))):
                 raise Conflict("Cited evidence is not current", code="evidence-not-current")

@@ -2151,6 +2151,13 @@ def _normalize_raw_proposal(raw):
                     out[field] = None if not parsed else parsed
         elif isinstance(val, dict) and not val:
             out[field] = None
+    if isinstance(out.get("evolution"), dict):
+        evo = out["evolution"]
+        if evo and set(evo) <= {"claim_id", "assessment_id", "revert_event_id", "baseline_changes", "half_life_changes", "traits"} and all(
+            v is None or v == {} or (isinstance(v, str) and not v.strip())
+            for v in evo.values()
+        ):
+            out["evolution"] = None
     if "next_review_minutes" in out:
         val = out["next_review_minutes"]
         if val is None or (isinstance(val, str) and val.strip().lower() in ("", "null", "none")):

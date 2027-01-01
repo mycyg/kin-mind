@@ -165,12 +165,23 @@ def test_deleted_proposal_input_cannot_be_replaced_by_another_message(setup):
 
 
 def test_daily_rejects_incomplete_or_invalid_changes():
+    from kin_mind.appraisal import _normalize_raw_proposal
+
     for value in ({}, {"claim_id": "mem_claim", "traits": {"tone": "quiet"}},
+                  {"claim_id": "mem_claim", "assessment_id": "  ", "traits": {"tone": "quiet"}},
                   {"assessment_id": "mem_check", "baseline_changes": {"initiative": 20}},
                   {"half_life_changes": {"initiative": 0}}, {"baseline_changes": {"unknown": 20}},
                   {"baseline_changes": {"initiative": True}}, {"traits": {" ": "quiet"}}):
         with pytest.raises(ValueError):
             Appraisal(evolution=value)
+    # Blank optional IDs and all-empty wire evolution dicts normalize cleanly without failing daily review.
+    cleaned = Evolution(claim_id=" ", assessment_id="", baseline_changes={"curiosity": 52})
+    assert cleaned.claim_id is None and cleaned.assessment_id is None
+    wire = _normalize_raw_proposal({
+        "reason": "No change",
+        "evolution": {"claim_id": "", "assessment_id": None, "baseline_changes": {}, "half_life_changes": {}, "traits": {}},
+    })
+    assert wire["evolution"] is None and Appraisal.model_validate(wire).evolution is None
 
 
 def test_daily_does_not_apply_to_an_edit_the_model_never_saw(setup):
