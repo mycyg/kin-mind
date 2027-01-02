@@ -16,12 +16,12 @@ const tmp = realpathSync(mkdtempSync(join(root, '.test-dispatch-')))
 after(() => rmSync(tmp, { recursive: true, force: true }))
 const outfile = join(tmp, 'swarm.mjs')
 await build({ stdin: { resolveDir: join(root, 'src'), loader: 'ts', contents: [
-  "export { createOrchestrator } from './steward/orchestrator.ts'",
-  "export { HostProcessRunner } from './steward/backends.ts'",
+  "export { createOrchestrator, isHighRiskApproval } from './steward/orchestrator.ts'",
+  "export { cliArguments, HostProcessRunner, runSpecialist } from './steward/backends.ts'",
   "export { SensitiveRefStore } from './sensitive-refs.ts'",
 ].join('\n') }, outfile, platform: 'node', format: 'esm', bundle: true, packages: 'external',
   define: { 'process.env.KIN_SWARM_DISABLE_EXTERNAL_EXEC': '"0"' } })
-const { createOrchestrator, HostProcessRunner, SensitiveRefStore } = await import(pathToFileURL(outfile).href)
+const { createOrchestrator, isHighRiskApproval, cliArguments, HostProcessRunner, runSpecialist, SensitiveRefStore } = await import(pathToFileURL(outfile).href)
 
 const args = { specialistId: 'task', prompt: 'inspect sample' }
 const failure = { health: 'failed', code: 1, stdout: '', stderr: 'backend error' }
@@ -306,5 +306,151 @@ test('a conflicting final session id cannot authorize a headless resume', async 
     const result = await api.runSpecialistTool(b, args)
     assert.equal(result.stderr, 'native-session-mismatch')
     assert.equal(approvals, 0)
+  } finally { runner.clearWork(b.workId) }
+})
+
+test('recovered intermediate permission errors on completed workspace-write Codex and Claude runs stay completed', async () => {
+  const { api, b, runner } = fixture()
+  const [launch] = Object.getOwnPropertySymbols(HostProcessRunner.prototype)
+  const codexId = crypto.randomUUID(), claudeId = crypto.randomUUID()
+  let approvals = 0, launches = 0
+  b.waitForHuman = async () => { approvals++; return true }
+  runner[launch] = async req => {
+    launches++
+    if (req.backend === 'codex-cli') {
+      return {
+        health: 'completed', code: 0, stderr: '',
+        stdout: [
+          { type: 'thread.started', thread_id: codexId },
+          { type: 'item.completed', item: { type: 'command_execution', status: 'failed', exit_code: 1, aggregated_output: "python3: couldn't open cache file (errno=Operation not permitted)" } },
+          { type: 'item.completed', item: { type: 'agent_message', text: 'all outputs written cleanly' } },
+          { type: 'turn.completed' },
+        ].map(e => JSON.stringify(e)).join('\n'),
+      }
+    }
+    return {
+      health: 'completed', code: 0, stderr: '',
+      stdout: [
+        { type: 'system', subtype: 'init', session_id: claudeId },
+        { type: 'result', session_id: claudeId, is_error: false, result: 'finished editing workspace',
+          permission_denials: [{ tool_name: 'Bash', tool_input: { command: 'ls' } }] },
+      ].map(e => JSON.stringify(e)).join('\n'),
+    }
+  }
+  try {
+    const codexRes = await api.runSpecialistTool(b, { specialistId: 'astra', prompt: 'build files', write: true })
+    assert.equal(codexRes.health, 'completed', codexRes.stderr)
+    assert.equal(codexRes.response, 'all outputs written cleanly')
+    assert.equal(approvals, 0)
+    assert.equal(launches, 1)
+
+    const claudeProfile = api.config().specialists.find(p => p.id === 'opus')
+    const claudeWriteRes = await runSpecialist({ host: runner }, {
+      workId: b.workId, generation: 1, runId: 'r-claude-rw', boundary: b.boundary, signal: b.signal,
+      silenceMs: 1000, stallMs: 2000, profile: claudeProfile, prompt: 'edit workspace', write: true,
+    })
+    assert.equal(claudeWriteRes.health, 'completed')
+    // Read-only Claude with permission_denials still surfaces permission-denied so it can escalate to write.
+    const claudeReadRes = await runSpecialist({ host: runner }, {
+      workId: b.workId, generation: 1, runId: 'r-claude-ro', boundary: b.boundary, signal: b.signal,
+      silenceMs: 1000, stallMs: 2000, profile: claudeProfile, prompt: 'edit workspace', write: false,
+    })
+    assert.equal(claudeReadRes.health, 'permission-denied')
+  } finally { runner.clearWork(b.workId) }
+})
+
+test('read-only claude-cli adds --add-dir for boundary.inputsDir under --restricted', () => {
+  const { b } = fixture()
+  const inputsDir = join(b.boundary.dataDir, 'inputs')
+  mkdirSync(inputsDir)
+  const profile = { id: 'opus', enabled: true, backend: 'claude-cli', model: 'opus', approvalMode: 'auto', strengths: '', weaknesses: '', notes: '' }
+  const ro = cliArguments({ ...b, profile, prompt: 'read', write: false, boundary: { ...b.boundary, inputsDir } })
+  assert.ok(ro.includes('--restricted'))
+  const addIdx = ro.indexOf('--add-dir')
+  assert.ok(addIdx > 0 && ro[addIdx + 1] === realpathSync(inputsDir))
+  const rw = cliArguments({ ...b, profile, prompt: 'edit', write: true, boundary: { ...b.boundary, inputsDir } })
+  assert.equal(rw.includes('--add-dir'), false)
+  const noInputs = cliArguments({ ...b, profile, prompt: 'read', write: false })
+  assert.equal(noInputs.includes('--add-dir'), false)
+})
+
+test('permission resume with liveRuns and specialistMcp issues a fresh MCP attemptId and succeeds', async () => {
+  const { api, b, runner } = fixture()
+  const [launch] = Object.getOwnPropertySymbols(HostProcessRunner.prototype)
+  const id = crypto.randomUUID()
+  const calls = [], tokens = []
+  b.waitForHuman = async () => true
+  runner[launch] = async (req, env) => {
+    calls.push(req)
+    tokens.push(env.KIN_SWARM_MCP_TOKEN)
+    const resume = calls.length === 2
+    return {
+      health: 'completed', code: 0, stderr: '',
+      stdout: [
+        { type: 'thread.started', thread_id: id },
+        { type: 'item.completed', item: resume ? { type: 'agent_message', text: 'resumed ok' }
+          : { type: 'command_execution', status: 'failed', exit_code: 1, aggregated_output: 'Operation not permitted' } },
+        { type: 'turn.completed' },
+      ].map(e => JSON.stringify(e)).join('\n'),
+    }
+  }
+  try {
+    const run = api.liveRuns.start(b, { specialistId: 'astra', prompt: 'inspect and fix' })
+    const result = await run.completion
+    assert.equal(result.health, 'completed', result.stderr)
+    assert.equal(result.response, 'resumed ok')
+    assert.equal(calls.length, 2)
+    assert.ok(tokens[0] && tokens[1] && tokens[0] !== tokens[1], 'expected distinct MCP tokens per launch attempt')
+  } finally { runner.clearWork(b.workId) }
+})
+
+test('commander-full delegates read-only permission upgrade in a creation workspace under dataDir while still flagging secrets', async () => {
+  const dir = mkdtempSync(join(tmp, 'creation-'))
+  const dataDir = join(dir, 'data')
+  const creationWs = join(dataDir, 'KIN/creations/p_demo/s_demo')
+  mkdirSync(creationWs, { recursive: true })
+  assert.equal(isHighRiskApproval({ workspaceRoot: creationWs, candidatePaths: ['strip.svg'], prompt: 'check strip.svg and make_print.py' }, dataDir), null)
+  assert.ok(isHighRiskApproval({ workspaceRoot: creationWs, candidatePaths: ['.env'], prompt: 'read' }, dataDir))
+  assert.ok(isHighRiskApproval({ workspaceRoot: creationWs, prompt: 'cat ../../db/memory.sqlite3' }, dataDir))
+  assert.ok(isHighRiskApproval({ workspaceRoot: creationWs, prompt: 'cat ~/.ssh/config' }, dataDir))
+
+  const hooks = {}
+  const ctx = { get: key => ctx[key], on(name, fn) { (hooks[name] ??= []).push(fn); return () => {} } }
+  const config = { swarmEnabled: true, specialistMcp: true, kinApprovalPolicy: 'commander-full' }
+  const host = { ctx, config: { dataDir }, sensitiveRefs: new SensitiveRefStore(dataDir),
+    load: (key, fallback) => key === 'orchestrator.json' ? config : fallback, log() {}, save() {} }
+  const runner = new HostProcessRunner(dataDir, {})
+  const [launch] = Object.getOwnPropertySymbols(HostProcessRunner.prototype)
+  const id = crypto.randomUUID()
+  let kinReviews = 0, humanApprovals = 0, launches = 0
+  runner[launch] = async () => {
+    launches++
+    return {
+      health: 'completed', code: 0, stderr: '',
+      stdout: [
+        { type: 'thread.started', thread_id: id },
+        { type: 'item.completed', item: launches === 2 ? { type: 'agent_message', text: 'approved by kin' }
+          : { type: 'command_execution', status: 'failed', exit_code: 1, aggregated_output: 'Operation not permitted' } },
+        { type: 'turn.completed' },
+      ].map(e => JSON.stringify(e)).join('\n'),
+    }
+  }
+  const api = createOrchestrator(host, {
+    runner,
+    reviewApproval: async () => { kinReviews++; return { decision: 'allow', reason: 'creation workspace write' } },
+  })
+  const abort = new AbortController()
+  const boundary = { workspaceRoot: creationWs, dataDir, writableRoots: [creationWs], readableRoots: [creationWs],
+    exemptDirs: [creationWs], network: true, allowShell: true, allowExternalEffects: true, strictIsolation: false, writeScope: 'workspace-sandbox' }
+  const b = { workId: 'work-creation', generation: 1, room: api.createRoom('work-creation', 1), boundary,
+    isCurrent: () => true, signal: abort.signal, sourceIds: () => [],
+    waitForHuman: async () => { humanApprovals++; return false } }
+  try {
+    const result = await api.runSpecialistTool(b, { specialistId: 'astra', prompt: 'inspect strip.svg', candidatePaths: ['strip.svg'], write: false })
+    assert.equal(result.health, 'completed', result.stderr)
+    assert.equal(result.response, 'approved by kin')
+    assert.equal(kinReviews, 1)
+    assert.equal(humanApprovals, 0)
+    assert.equal(launches, 2)
   } finally { runner.clearWork(b.workId) }
 })

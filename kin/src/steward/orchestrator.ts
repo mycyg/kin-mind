@@ -134,10 +134,10 @@ export function isHighRiskApproval(req: Pick<ApprovalReviewRequest,
   const pathOf = (path: string) => path.startsWith('~/') ? join(homedir(), path.slice(2)) : resolve(req.workspaceRoot, path)
   const paths = [...req.candidatePaths ?? [], ...req.filePath ? [req.filePath] : []]
   const tokens = command.match(/"[^"]+"|'[^']+'|[^\s"';&|<>=]+/g) ?? []
-  if (paths.some(p => isHostSecretPath(pathOf(p), dataDir)) ||
+  if (paths.some(p => isHostSecretPath(pathOf(p), dataDir, req.workspaceRoot)) ||
       tokens.some(t => {
         const path = t.replace(/^['"]|['"]$/g, '')
-        return /[/.]|^id_|keystore/i.test(path) && isHostSecretPath(pathOf(path), dataDir)
+        return /[/.]|^id_|keystore/i.test(path) && isHostSecretPath(pathOf(path), dataDir, req.workspaceRoot)
       })) return '可能访问凭据或受保护的数据'
   if (req.filePath && (req.action === 'edit' || req.action === 'write')) {
     try {
@@ -1545,7 +1545,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
         },
       })
       const grant = await mcp.issueGrant({ workId: b.workId, generation: b.generation, specialistId: id, runId: rid,
-        attemptId: rid, signal, peerAsk: peer, stepApproval: false, expiresAt: b.room.budget.deadline, isCurrent: active,
+        attemptId: randomUUID(), signal, peerAsk: peer, stepApproval: false, expiresAt: b.room.budget.deadline, isCurrent: active,
         neutral: backend === 'claude-cli',
         peerAvailable: to => !peerOff && cfg.specialistPeerAsk === 'via-kin' && eligibleSpecialists(b).some(p => p.id === to),
         claimQuestion() { if (run.chain.loops >= maxNeedLoops) return false; run.chain.loops++; return true } })
@@ -2501,7 +2501,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
               for (const path of r.changedPaths) changed.add(path)
               b.onChangedPaths?.(r.changedPaths)
             }
-            if (ordinary && r.health === 'permission-denied' && r.nativeId && !permissionResume &&
+            if (ordinary && !write && r.health === 'permission-denied' && r.nativeId && !permissionResume &&
                 boundary.writableRoots.length && (!claudeNeutral || syncedWs)) {
               const nativeId = r.nativeId
               const approvalId = randomUUID()
@@ -2541,7 +2541,7 @@ export function createOrchestrator(host: Host, deps: OrchestratorDeps = {}): Orc
                 canAlwaysAllow: false as const, resumeKind: 'native-resume' as const, deadline: budget.deadline, askedAt: Date.now() }
               const decide = async () => {
                 if (profile.approvalMode !== 'human-approve' && cfg.kinApprovalPolicy === 'commander-full' &&
-                    (write || b.scratch || result.worktreeRunId) && !isHighRiskApproval({ action, workspaceRoot: realWorkspaceRoot,
+                    !isHighRiskApproval({ action, workspaceRoot: realWorkspaceRoot,
                       candidatePaths: args.candidatePaths, prompt: args.prompt }, data)) {
                   const decision = await delegatedReview(b, [target], action, { prompt: args.prompt, write: true }, signal)
                   if (decision.decision !== 'escalate') return decision.decision === 'allow'

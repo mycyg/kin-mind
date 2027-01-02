@@ -1,7 +1,10 @@
-## 2027-01-02 — Claude OAuth refresh Seatbelt read rules
+## 2027-01-02 — Swarm permission approval, resume MCP grants, and Claude OAuth Seatbelt read rules
 
 - Restore scoped Seatbelt read and metadata access for Claude CLI OAuth refresh lock/credential prefixes under `~/.claude` and `~/Library/Keychains` matching the existing write grants, while keeping sensitive sibling files and directory listings denied.
-- Upgrade the macOS `sandbox-exec` regression test to validate the real `confine()` profile end to end.
+- Issue a fresh MCP `attemptId` per launch attempt in `collaboration()` so approved same-session permission resumes and transport retries no longer fail with `attempt-unavailable`.
+- Stop misclassifying recovered intermediate permission errors on completed `workspace-write` Codex/Claude runs as `permission-denied`, pass `--add-dir` for `boundary.inputsDir` on read-only `--restricted` Claude runs, and only trigger `work_resume_permission` when upgrading from read-only to workspace-write.
+- Allow `isHostSecretPath()` to distinguish files inside an authorized creation workspace from protected host data (`data/db`, `swarm-state`, `memory`, `wechat-archive`, credentials) and let `commander-full` route non-high-risk read-only permission upgrades through Kin's delegated review instead of escalating straight to the owner.
+- Upgrade the macOS `sandbox-exec` regression test to validate the real `confine()` profile end to end, and add regression coverage for MCP resume grants, recovered writable runs, `--restricted --add-dir`, and creation-workspace delegated approval.
 
 ## 2027-01-01 — Daily reflection and background recovery
 

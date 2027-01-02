@@ -931,16 +931,19 @@ export function cliArguments(req: SpecialistRequest) {
         '--skip-git-repo-check', '--ignore-user-config', '--ignore-rules', '-c', 'approval_policy="never"', '--json', '-m', model,
         ...(p.reasoningEffort ? ['-c', 'model_reasoning_effort=' + JSON.stringify(p.reasoningEffort)] : []),
         ...(ephemeral ? ['--ephemeral'] : []), ...(resume ? ['resume', resume] : []), '-']
-    case 'claude-cli':
+    case 'claude-cli': {
+      const restrictedAddDir = !bypass && !write && req.boundary.inputsDir
+        ? ['--add-dir', canonicalPath(req.boundary.inputsDir)] : []
       return [binary, '--print', '--output-format', 'stream-json', '--verbose', '--model', model,
         ...(p.reasoningEffort ? ['--effort', p.reasoningEffort] : []),
         '--disable-slash-commands', ...(bypass ? [] : ['--permission-prompts', 'none']), '--strict-mcp-config',
         '--setting-sources', 'user',
         ...(!resume && ephemeral !== false ? ['--no-session-persistence'] : []),
         ...(bypass ? ['--permission-mode', 'bypassPermissions', '--allow-dangerously-skip-permissions']
-          : !write ? ['--restricted', '--tools', 'Read,Glob,Grep', '--disallowedTools', 'Bash,Edit,Write']
+          : !write ? ['--restricted', '--tools', 'Read,Glob,Grep', '--disallowedTools', 'Bash,Edit,Write', ...restrictedAddDir]
           : ['--permission-mode', 'acceptEdits']),
         ...(resume ? ['--resume', resume] : [])]
+    }
     case 'agy-cli':
       // Outer Seatbelt enforces read-only when !write; --mode plan is ignored with --disable-slash-commands.
       return [binary, '--model', model, '--output-format', 'stream-json',
@@ -1259,9 +1262,19 @@ async function executeSpecialist(services: BackendServices, req: SpecialistReque
       const item = e.item as { type?: string; status?: string; exit_code?: number; aggregated_output?: string } | undefined
       return e.type === 'item.completed' && item?.type === 'command_execution' &&
         (item.status === 'failed' || !!item.exit_code) && PERMISSION_DENIED_RE.test(item.aggregated_output ?? '')
-    })) health = 'permission-denied'
+    })) {
+      const recovered = req.write && health === 'completed' && complete && events.some(e => {
+        const item = e.item as { type?: string; text?: string } | undefined
+        return e.type === 'item.completed' && item?.type === 'agent_message' && typeof item.text === 'string' && !!item.text.trim()
+      })
+      if (!recovered) health = 'permission-denied'
+    }
     if (profile.backend === 'claude-cli' && last?.type === 'result' && Array.isArray(last.permission_denials) &&
-        last.permission_denials.length && !['auth-required', 'rate-limited'].includes(health)) health = 'permission-denied'
+        last.permission_denials.length && !['auth-required', 'rate-limited'].includes(health)) {
+      const recovered = req.write && health === 'completed' && complete &&
+        typeof last.result === 'string' && !!last.result.trim()
+      if (!recovered) health = 'permission-denied'
+    }
     return { ...result, health, nativeId: typeof nativeId === 'string' ? nativeId : undefined }
   }
   return result

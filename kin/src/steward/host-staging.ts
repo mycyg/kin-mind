@@ -38,29 +38,46 @@ const secretLocation = /\/(?:library\/keychains|\.config\/gh|\.codex\/auth\.json
 const systemSecret = /^\/(?:private\/)?(?:etc\/(?:shadow|master\.passwd)|var\/db\/dslocal)(?:\/|$)/i
 const fold = (path: string) => path.normalize('NFC').toLowerCase()
 
-function secretPath(path: string, dataRoots: string[]) {
+const protectedDataSubdirs = ['swarm-state', 'db', 'memory', 'wechat-archive', 'appearance', 'KIN/skills'] as const
+
+function secretPath(path: string, dataRoots: string[], allowedWorkspace?: string) {
   const normalized = fold(path)
-  return normalized.split(sep).some(part => secretNames.has(part) || secretPattern.test(part)) ||
-    secretLocation.test(normalized) || systemSecret.test(normalized) || dataRoots.some(root => inside(normalized, root))
+  if (normalized.split(sep).some(part => secretNames.has(part) || secretPattern.test(part)) ||
+      secretLocation.test(normalized) || systemSecret.test(normalized)) return true
+  if (allowedWorkspace && inside(normalized, allowedWorkspace)) return false
+  return dataRoots.some(root => inside(normalized, root))
+}
+
+function safeWorkspaceException(workspaceRoot: string | undefined, dataRoots: string[]) {
+  if (!workspaceRoot?.trim()) return undefined
+  try {
+    const normalized = fold(canonicalPath(expandRootPath(workspaceRoot)))
+    if (normalized.split(sep).some(part => secretNames.has(part) || secretPattern.test(part)) ||
+        secretLocation.test(normalized) || systemSecret.test(normalized)) return undefined
+    if (dataRoots.some(root => normalized === root ||
+        protectedDataSubdirs.some(sub => inside(normalized, fold(join(root, sub)))))) return undefined
+    return normalized
+  } catch { return undefined }
 }
 
 // Resolve the data directory once per scan, and use the same checked path for access.
-function hostPathGuard(dataDir: string) {
+function hostPathGuard(dataDir: string, allowedWorkspaceRoot?: string) {
   let data: string[]
   try { data = [...new Set([fold(expandRootPath(dataDir)), fold(canonicalPath(dataDir))])] }
   catch { return () => null }
+  const allowedWorkspace = safeWorkspaceException(allowedWorkspaceRoot, data)
   return (candidate: string) => {
     try {
       const lexical = expandRootPath(candidate)
-      if (!lexical || !dataDir.trim() || secretPath(lexical, data)) return null
+      if (!lexical || !dataDir.trim() || secretPath(lexical, data, allowedWorkspace)) return null
       const real = canonicalPath(lexical)
-      return real !== lexical && secretPath(real, data) ? null : real
+      return real !== lexical && secretPath(real, data, allowedWorkspace) ? null : real
     } catch { return null } // Inaccessible ancestors and dangling links fail closed.
   }
 }
 
-export function isHostSecretPath(candidatePath: string, dataDir: string): boolean {
-  return !hostPathGuard(dataDir)(candidatePath)
+export function isHostSecretPath(candidatePath: string, dataDir: string, allowedWorkspaceRoot?: string): boolean {
+  return !hostPathGuard(dataDir, allowedWorkspaceRoot)(candidatePath)
 }
 
 function existingRoots(paths: readonly string[], dataDir: string, allowed?: readonly string[]) {
