@@ -1,3 +1,8 @@
+## 2027-01-02 — Claude OAuth refresh Seatbelt read rules
+
+- Restore scoped Seatbelt read and metadata access for Claude CLI OAuth refresh lock/credential prefixes under `~/.claude` and `~/Library/Keychains` matching the existing write grants, while keeping sensitive sibling files and directory listings denied.
+- Upgrade the macOS `sandbox-exec` regression test to validate the real `confine()` profile end to end.
+
 ## 2027-01-01 — Daily reflection and background recovery
 
 - Recheck the original revisions before applying a daily change. Follow legacy proposals back to their appraisal when erasing inputs.

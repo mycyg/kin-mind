@@ -97,6 +97,9 @@ function claudeProject(root: string) {
   return join(canonicalPath(homedir()), '.claude', 'projects', root.replace(/[^a-zA-Z0-9]/g, '-'))
 }
 
+const CLAUDE_AUTH_CONFIG_PREFIXES = ['.oauth_refresh.lock', '.storage-write.lock', '.credentials.json', '.set-aside-'] as const
+const CLAUDE_AUTH_KEYCHAIN_PREFIXES = ['login.keychain', '.fl', 'lck~'] as const
+
 export async function confine(sandbox: Sandbox, argv: string[], boundary: ExecutionBoundary, write: boolean, signal?: AbortSignal,
   runtimeWritableDir?: string, backend?: Backend, ownedSession?: string) {
   assertOnline()
@@ -177,20 +180,15 @@ export async function confine(sandbox: Sandbox, argv: string[], boundary: Execut
     if (!intersects(claudeDir, data)) {
       // Tightly scoped OAuth refresh locks and credential overflow files inside ~/.claude.
       // Sensitive sibling paths (history.jsonl, plans, sessions, projects, settings.json, ~/.claude.json) stay write-denied.
-      claudeAuthWrites.push(
-        '(prefix ' + JSON.stringify(join(claudeDir, '.oauth_refresh.lock')) + ')',
-        '(prefix ' + JSON.stringify(join(claudeDir, '.storage-write.lock')) + ')',
-        '(prefix ' + JSON.stringify(join(claudeDir, '.credentials.json')) + ')',
-        '(prefix ' + JSON.stringify(join(claudeDir, '.set-aside-')) + ')',
-      )
+      for (const prefix of CLAUDE_AUTH_CONFIG_PREFIXES) {
+        claudeAuthWrites.push('(prefix ' + JSON.stringify(join(claudeDir, prefix)) + ')')
+      }
     }
     if (!intersects(keychainsDir, data)) {
       // Tightly scoped login keychain db + Security.framework lock files for Keychain write-check and OAuth token persistence.
-      claudeAuthWrites.push(
-        '(prefix ' + JSON.stringify(join(keychainsDir, 'login.keychain')) + ')',
-        '(prefix ' + JSON.stringify(join(keychainsDir, '.fl')) + ')',
-        '(prefix ' + JSON.stringify(join(keychainsDir, 'lck~')) + ')',
-      )
+      for (const prefix of CLAUDE_AUTH_KEYCHAIN_PREFIXES) {
+        claudeAuthWrites.push('(prefix ' + JSON.stringify(join(keychainsDir, prefix)) + ')')
+      }
     }
     if (claudeAuthWrites.length) scratchRule += ' (allow file-write* ' + claudeAuthWrites.join(' ') + ')'
   }
@@ -266,11 +264,25 @@ export async function confine(sandbox: Sandbox, argv: string[], boundary: Execut
 
   if (backend === 'claude-cli') {
     const config = join(home, '.claude')
+    const keychainsDir = join(home, 'Library/Keychains')
     reads += denyRead(config)
     reads += ' (allow file-read-metadata (literal ' + JSON.stringify(config) + '))'
     for (const file of ['.credentials.json', 'settings.json']) {
       reads += ' (allow file-read* (literal ' + JSON.stringify(join(config, file)) + '))'
       reads += ' (allow file-read-data (literal ' + JSON.stringify(join(config, file)) + '))'
+    }
+    if (!intersects(config, data)) {
+      for (const prefix of CLAUDE_AUTH_CONFIG_PREFIXES) {
+        reads += ' (allow file-read* (prefix ' + JSON.stringify(join(config, prefix)) + '))'
+        reads += ' (allow file-read-data (prefix ' + JSON.stringify(join(config, prefix)) + '))'
+      }
+    }
+    if (!intersects(keychainsDir, data)) {
+      reads += ' (allow file-read-metadata (literal ' + JSON.stringify(keychainsDir) + '))'
+      for (const prefix of CLAUDE_AUTH_KEYCHAIN_PREFIXES) {
+        reads += ' (allow file-read* (prefix ' + JSON.stringify(join(keychainsDir, prefix)) + '))'
+        reads += ' (allow file-read-data (prefix ' + JSON.stringify(join(keychainsDir, prefix)) + '))'
+      }
     }
   }
 

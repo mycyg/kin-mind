@@ -215,7 +215,10 @@ test('confine grants tightly scoped claude-cli OAuth refresh writes while preser
     const confined = await confine(fakeSandbox, ['/bin/echo', '--print'], boundary, write, undefined, undefined, 'claude-cli')
     const profile = confined[2]
 
-    // Tightly scoped OAuth lock/credential + login keychain write prefixes are granted.
+    // Tightly scoped OAuth lock/credential + login keychain write AND read prefixes are granted.
+    const denyClaudeIdx = profile.indexOf(`(deny file-read* (subpath ${JSON.stringify(claudeDir)}))`)
+    assert.ok(denyClaudeIdx >= 0)
+    assert.ok(profile.includes(`(allow file-read-metadata (literal ${JSON.stringify(keychainsDir)}))`))
     for (const prefixPath of [
       join(claudeDir, '.oauth_refresh.lock'),
       join(claudeDir, '.storage-write.lock'),
@@ -229,6 +232,10 @@ test('confine grants tightly scoped claude-cli OAuth refresh writes while preser
         profile.includes(`(prefix ${JSON.stringify(prefixPath)})`),
         `expected scoped file-write* prefix for ${prefixPath} (write=${write})`,
       )
+      const readStarIdx = profile.indexOf(`(allow file-read* (prefix ${JSON.stringify(prefixPath)}))`)
+      const readDataIdx = profile.indexOf(`(allow file-read-data (prefix ${JSON.stringify(prefixPath)}))`)
+      assert.ok(readStarIdx > denyClaudeIdx, `expected scoped file-read* after denyRead(~/.claude) for ${prefixPath} (write=${write})`)
+      assert.ok(readDataIdx > denyClaudeIdx, `expected scoped file-read-data after denyRead(~/.claude) for ${prefixPath} (write=${write})`)
     }
 
     // Broad writes to ~/.claude, ~/.claude.json, or ~/Library/Keychains must NEVER be granted.
@@ -257,22 +264,88 @@ test('confine grants tightly scoped claude-cli OAuth refresh writes while preser
   }
 })
 
-test('sandbox-exec permits scoped OAuth writes and blocks unrelated files', {
+test('sandbox-exec permits scoped OAuth reads/writes through real confine() and blocks unrelated files', {
   skip: process.platform !== 'darwin' && 'macOS sandbox-exec only',
-}, t => {
-  const probe = realpathSync(mkdtempSync(join(tmpdir(), 'kin-sbpl-oauth-')))
-  t.after(() => rmSync(probe, { recursive: true, force: true }))
-  const profile = [
-    '(version 1) (allow default) (deny file-write*) (allow file-write* (literal "/dev/null"))',
-    `(allow file-write* (prefix ${JSON.stringify(join(probe, '.oauth_refresh.lock'))}) (prefix ${JSON.stringify(join(probe, '.credentials.json'))}) (prefix ${JSON.stringify(join(probe, 'login.keychain'))}))`,
-  ].join(' ')
+}, async t => {
+  const probeHome = realpathSync(mkdtempSync(join(tmpdir(), 'kin-sbpl-oauth-')))
+  const probeData = realpathSync(mkdtempSync(join(tmpdir(), 'kin-sbpl-data-')))
+  const probeWs = realpathSync(mkdtempSync(join(tmpdir(), 'kin-sbpl-ws-')))
+  const claudeDir = join(probeHome, '.claude')
+  const keychainsDir = join(probeHome, 'Library/Keychains')
+  mkdirSync(claudeDir, { recursive: true })
+  mkdirSync(keychainsDir, { recursive: true })
+  writeFileSync(join(claudeDir, 'settings.json'), '{"ok":true}')
+  writeFileSync(join(claudeDir, 'history.jsonl'), 'private-history')
+  writeFileSync(join(probeHome, '.claude.json'), '{"ok":true}')
+  writeFileSync(join(keychainsDir, 'login.keychain-db'), 'login-db')
+  writeFileSync(join(keychainsDir, 'metadata.keychain-db'), 'meta-db')
+
+  const prevHome = process.env.HOME
+  process.env.HOME = probeHome
+  t.after(() => {
+    process.env.HOME = prevHome
+    rmSync(probeHome, { recursive: true, force: true })
+    rmSync(probeData, { recursive: true, force: true })
+    rmSync(probeWs, { recursive: true, force: true })
+  })
+
+  const boundary = {
+    workspaceRoot: probeWs,
+    dataDir: probeData,
+    readableRoots: [probeWs],
+    writableRoots: [probeWs],
+    network: true,
+    allowShell: true,
+    allowExternalEffects: true,
+    strictIsolation: false,
+    writeScope: 'workspace-sandbox',
+  }
+  const confined = await confine(fakeSandbox, ['/bin/sh', '-c', 'true'], boundary, false, undefined, undefined, 'claude-cli')
+  const profile = confined[2]
+
+  // Real confine() profile must allow lock mkdir/stat/read/write/remove and Keychain atomic temp/lock files.
   execFileSync('/usr/bin/sandbox-exec', [
-    '-p', profile, '--', '/bin/sh', '-c',
-    `mkdir ${JSON.stringify(join(probe, '.oauth_refresh.lock'))} && echo 1 > ${JSON.stringify(join(probe, '.oauth_refresh.lock.owner.tmp.1'))} && echo ok > ${JSON.stringify(join(probe, '.credentials.json.tmp'))}`,
+    '-p', profile, '--', '/bin/sh', '-c', [
+      'set -e',
+      `mkdir ${JSON.stringify(join(claudeDir, '.oauth_refresh.lock'))}`,
+      `stat ${JSON.stringify(join(claudeDir, '.oauth_refresh.lock'))} >/dev/null`,
+      `echo 1 > ${JSON.stringify(join(claudeDir, '.oauth_refresh.lock.owner.tmp.1'))}`,
+      `cat ${JSON.stringify(join(claudeDir, '.oauth_refresh.lock.owner.tmp.1'))} >/dev/null`,
+      `rm ${JSON.stringify(join(claudeDir, '.oauth_refresh.lock.owner.tmp.1'))}`,
+      `rmdir ${JSON.stringify(join(claudeDir, '.oauth_refresh.lock'))}`,
+      `echo ok > ${JSON.stringify(join(claudeDir, '.credentials.json.tmp'))}`,
+      `cat ${JSON.stringify(join(claudeDir, '.credentials.json.tmp'))} >/dev/null`,
+      `rm ${JSON.stringify(join(claudeDir, '.credentials.json.tmp'))}`,
+      `cat ${JSON.stringify(join(claudeDir, 'settings.json'))} >/dev/null`,
+      `stat ${JSON.stringify(keychainsDir)} >/dev/null`,
+      `echo sb > ${JSON.stringify(join(keychainsDir, 'login.keychain-db.sb-test'))}`,
+      `cat ${JSON.stringify(join(keychainsDir, 'login.keychain-db.sb-test'))} >/dev/null`,
+      `rm ${JSON.stringify(join(keychainsDir, 'login.keychain-db.sb-test'))}`,
+      `echo fl > ${JSON.stringify(join(keychainsDir, '.flTEST'))}`,
+      `stat ${JSON.stringify(join(keychainsDir, '.flTEST'))} >/dev/null`,
+      `rm ${JSON.stringify(join(keychainsDir, '.flTEST'))}`,
+    ].join(' && '),
   ])
-  for (const forbidden of ['settings.json', 'history.jsonl', 'metadata.keychain-db', '.claude.json']) {
+
+  // Unrelated writes and sensitive sibling reads/listings must remain blocked.
+  for (const forbiddenWrite of [
+    join(claudeDir, 'settings.json'),
+    join(claudeDir, 'history.jsonl'),
+    join(keychainsDir, 'metadata.keychain-db'),
+    join(probeHome, '.claude.json'),
+  ]) {
     assert.throws(() => execFileSync('/usr/bin/sandbox-exec', [
-      '-p', profile, '--', '/bin/sh', '-c', `echo x > ${JSON.stringify(join(probe, forbidden))}`,
+      '-p', profile, '--', '/bin/sh', '-c', `echo x > ${JSON.stringify(forbiddenWrite)}`,
+    ], { stdio: 'pipe' }))
+  }
+  for (const forbiddenRead of [
+    `cat ${JSON.stringify(join(claudeDir, 'history.jsonl'))}`,
+    `ls ${JSON.stringify(claudeDir)}`,
+    `cat ${JSON.stringify(join(keychainsDir, 'metadata.keychain-db'))}`,
+    `ls ${JSON.stringify(keychainsDir)}`,
+  ]) {
+    assert.throws(() => execFileSync('/usr/bin/sandbox-exec', [
+      '-p', profile, '--', '/bin/sh', '-c', forbiddenRead,
     ], { stdio: 'pipe' }))
   }
 })
